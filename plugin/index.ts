@@ -288,8 +288,15 @@ export class Backend {
  * a system message and a message appended after the rows were read are model
  * input that the daemon never saw, so nothing attributes them to a dropped row
  * and they stay: dropping model-visible content is the worse error. */
-export function applyDrop(messages: ReadonlyArray<Message>, drop: ReadonlySet<string>): Message[] {
-  if (drop.size === 0) return messages as Message[]
+export function applyDrop(
+  messages: ReadonlyArray<Message>,
+  drop: ReadonlySet<string>,
+  summary?: string,
+): Message[] {
+  if (drop.size === 0) {
+    if (!summary) return messages as Message[]
+    return [{ role: "user", content: [{ type: "text", text: summary }] } as Message, ...messages]
+  }
   const owner = new Map<string, string>()
   for (const message of messages) {
     if (!message.id) continue
@@ -314,8 +321,14 @@ export function applyDrop(messages: ReadonlyArray<Message>, drop: ReadonlySet<st
     }
     out.push(message)
   }
-  // Never hand the provider an empty conversation.
-  return out.length > 0 ? out : (messages as Message[])
+  // The summary stands where the rows it replaced stood. Restoring the whole
+  // request because the drop set covered every row would undo the fold the daemon
+  // just committed, and hand the provider the summary *and* everything it
+  // summarised. An empty conversation is only possible when there is no summary
+  // to stand in for the rows, and that case is refused rather than papered over.
+  if (out.length === 0 && !summary) return messages as Message[]
+  if (summary) out.unshift({ role: "user", content: [{ type: "text", text: summary }] } as Message)
+  return out
 }
 
 /** Plain row projection: the id and the row exactly as OC2 holds it.
@@ -402,11 +415,17 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
     }
 
     const drop = new Set(reply.drop ?? [])
-    if (drop.size > 0) {
-      event.messages = applyDrop(event.messages as ReadonlyArray<Message>, drop) as typeof event.messages
-    }
-    if (typeof reply.summary === "string" && reply.summary.length > 0) {
-      event.system.push({ type: "text", text: reply.summary })
+    const summary = typeof reply.summary === "string" ? reply.summary.trim() : ""
+    if (drop.size > 0 || summary.length > 0) {
+      // The summary replaces the rows it covers in the conversation itself. The
+      // system prompt belongs to OC2: a historical summary placed there would read
+      // as standing instruction on every later turn and would sit outside the
+      // position the folded rows occupied.
+      event.messages = applyDrop(
+        event.messages as ReadonlyArray<Message>,
+        drop,
+        summary.length > 0 ? summary : undefined,
+      ) as typeof event.messages
     }
   } catch (error) {
     log(`left the request untouched: ${error instanceof Error ? error.message : String(error)}`)

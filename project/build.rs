@@ -9,7 +9,7 @@
 // developer mid-change in the sibling can still build, but the pin itself is
 // never forgiven.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SIBLING: &str = "../../acp-rust";
@@ -36,19 +36,39 @@ fn main() {
         );
     }
 
+    // Where this checkout keeps its git data. In a linked worktree `.git` is a
+    // file naming the real gitdir, so reading `.git/HEAD` directly would find
+    // nothing and the pin would silently stop being re-verified.
+    let git_dir = match git_dir(sibling) {
+        Some(path) => path,
+        None => panic!(
+            "{SIBLING}/.git is neither a directory nor a gitdir pointer:\n  \
+             the kernel revision cannot be verified, so the build is refused"
+        ),
+    };
+
     // Watch the ref the sibling is checked out on, not only `acp-rust.rev`:
     // moving that checkout to another commit rewrites the ref file, and without
     // this cargo keeps the previous verdict until something else forces a rerun.
-    if let Some(reference) = sibling_ref(Path::new("../../acp-rust/.git")) {
+    if let Some(reference) = sibling_ref(&git_dir) {
         println!("cargo:rerun-if-changed={}", reference.display());
     }
 
     // The ref file changes on checkout, not on edit, so also watch what an edit
-    // touches: the kernel's sources and the index git reads to answer `status`.
-    // Without this a dirty tree is only caught when something else forces a rerun,
-    // and a stale target directory would keep a dirty verdict out of the build.
-    for watched in ["src", "tests", "Cargo.toml", ".git/index"] {
-        println!("cargo:rerun-if-changed={SIBLING}/{watched}");
+    // touches: every kernel source file and the index git reads to answer
+    // `status`. Watching the directories alone is not enough — cargo records the
+    // directory's own mtime, which a file edit inside it does not change.
+    watch_tree(&sibling.join("src"));
+    watch_tree(&sibling.join("tests"));
+    for watched in ["Cargo.toml", "Cargo.lock"] {
+        let path = sibling.join(watched);
+        if path.exists() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    let index = git_dir.join("index");
+    if index.exists() {
+        println!("cargo:rerun-if-changed={}", index.display());
     }
 
     let output = Command::new("git")
@@ -109,9 +129,55 @@ fn main() {
     }
 }
 
-/// The file a sibling checkout's commit is recorded in: `.git/HEAD` holds either
-/// the ref name or, when detached, the commit itself.
-fn sibling_ref(git_dir: &Path) -> Option<std::path::PathBuf> {
+/// The directory holding a checkout's git data.
+///
+/// An ordinary checkout has a `.git` directory. A linked worktree has a `.git`
+/// *file* containing `gitdir: <path>`, and its refs, index and HEAD live there —
+/// with the `.git/HEAD`-shaped assumptions this script used to make, a worktree
+/// silently disabled both the ref watch and the index watch.
+fn git_dir(sibling: &Path) -> Option<PathBuf> {
+    let dot = sibling.join(".git");
+    let meta = std::fs::metadata(&dot).ok()?;
+    if meta.is_dir() {
+        return Some(dot);
+    }
+    let text = std::fs::read_to_string(&dot).ok()?;
+    let target = text.trim().strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target = Path::new(target);
+    Some(if target.is_absolute() { target.to_path_buf() } else { sibling.join(target) })
+}
+
+/// Watch every file under a directory. `rerun-if-changed` on a directory tracks
+/// the directory's mtime, so an edit to a file inside it would not force a rerun.
+fn watch_tree(root: &Path) {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // A build script that watched its own target directory would rerun for
+            // every artefact it produces.
+            if path.file_name().is_some_and(|name| name == "target") {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(_) => println!("cargo:rerun-if-changed={}", path.display()),
+                Err(_) => continue,
+            }
+        }
+    }
+}
+
+/// The file a sibling checkout's commit is recorded in: `HEAD` holds either the
+/// ref name or, when detached, the commit itself.
+fn sibling_ref(git_dir: &Path) -> Option<PathBuf> {
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
     match head.strip_prefix("ref: ") {

@@ -92,8 +92,13 @@ const event = () => ({
   check("the summary prompt is the one the daemon sent", prompt === "PLEASE SUMMARISE", prompt)
   check("the commit carries the fold id", backend.calls[1]?.request?.fold === 7, JSON.stringify(backend.calls[1]?.request))
   check("the commit carries the trimmed summary", backend.calls[1]?.request?.summary === "the summary", String(backend.calls[1]?.request?.summary))
-  check("the drop list is applied", ev.messages.length === 1 && ev.messages[0].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
-  check("the summary is pushed onto the system block", ev.system.length === 1 && (ev.system[0] as any).text === "COMMITTED TEXT", JSON.stringify(ev.system))
+  check("the drop list is applied", ev.messages.length === 2 && ev.messages[1].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
+  check("the summary is not pushed into the system block", ev.system.length === 0, JSON.stringify(ev.system))
+  check(
+    "the summary takes the position the dropped rows had",
+    ev.messages.length === 2 && (ev.messages[0] as any).content?.[0]?.text === "COMMITTED TEXT" && (ev.messages[1] as any).id === "msg_b",
+    JSON.stringify(ev.messages).slice(0, 300),
+  )
 }
 
 // (b) A model call that rejects leaves the request untouched and does not throw.
@@ -141,9 +146,10 @@ const event = () => ({
   const ev = event()
   await handleContext(request, ev)
   // Dropping every message would hand the provider an empty conversation, and
-  // `applyDrop` returns the input untouched in that case.
+  // there is no summary to stand in for the rows, so the request is left as it
+  // came: the alternative is dispatching nothing at all.
   check("an unsafe dispatch replies through the drop list", backend.calls.length === 1)
-  check("an unsafe dispatch keeps the whole request when the list is total", ev.messages.length === 2, String(ev.messages.length))
+  check("an unsafe dispatch with no summary keeps the whole request", ev.messages.length === 2, String(ev.messages.length))
 }
 
 {

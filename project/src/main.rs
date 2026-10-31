@@ -66,6 +66,19 @@ const EXCERPT_CHARS: usize = 2_000;
 /// this point is still drift and still visible to the kernel's binding.
 const FIELD_CLIP: usize = 4_000;
 
+/// Longest session id kept verbatim in a file name. OpenCode ids are far shorter,
+/// so a longer one is capped rather than trusted to fit a file system.
+const NAME_LIMIT: usize = 96;
+
+/// Element operations one lineage replay may spend. Both the append count and the
+/// rewrite count come from the lineage file, so a corrupt pair would otherwise turn
+/// a single `sync` into an unbounded loop.
+const REPLAY_WORK_LIMIT: u128 = 50_000_000;
+
+/// Sessions kept resident at once. Past this the least recently used one is
+/// dropped; its state is on disk, so the next request reopens it.
+const SESSION_CAP: usize = 32;
+
 /// Marker left behind when a rewrite has started and the state it produces may
 /// not be recorded yet. A sync that finds it finishes the transition instead of
 /// trusting the append-only comparison, which would otherwise read the rows the
@@ -120,11 +133,14 @@ fn main() {
 struct Daemon {
     dir: PathBuf,
     sessions: HashMap<String, Session>,
+    /// Monotonic access counter. Sessions are kept least-recently-used first, so a
+    /// long-lived daemon does not accumulate a history for every id it has seen.
+    tick: u64,
 }
 
 impl Daemon {
     fn new(dir: PathBuf) -> Daemon {
-        Daemon { dir, sessions: HashMap::new() }
+        Daemon { dir, sessions: HashMap::new(), tick: 0 }
     }
 
     fn handle(&mut self, line: &str) -> String {
@@ -156,10 +172,41 @@ impl Daemon {
             .ok_or_else(|| Failure::new("no_session", "request has no session"))?;
         let dir = self.dir.clone();
         let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(0);
-        Ok(self
-            .sessions
-            .entry(id.to_string())
-            .or_insert_with(|| Session::new(dir, id, limit)))
+        self.tick += 1;
+        let tick = self.tick;
+        {
+            let entry = self
+                .sessions
+                .entry(id.to_string())
+                .or_insert_with(|| Session::new(dir, id, limit));
+            entry.last_used = tick;
+        }
+        self.evict();
+        self.sessions
+            .get_mut(id)
+            .ok_or_else(|| Failure::new("internal", "the session disappeared while it was being acquired"))
+    }
+
+    /// Hold at most [`SESSION_CAP`] sessions in memory.
+    ///
+    /// A resident session is a cache, not a source of truth: the journal, the
+    /// lineage and the floor are on disk, so evicting one costs a reopen on its next
+    /// request and loses nothing. Without a cap every id the shim ever mentions
+    /// would keep its history, id map and kernel for the life of the process.
+    fn evict(&mut self) {
+        while self.sessions.len() > SESSION_CAP {
+            let oldest = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, session)| session.last_used)
+                .map(|(id, _)| id.clone());
+            match oldest {
+                Some(id) => {
+                    self.sessions.remove(&id);
+                }
+                None => break,
+            }
+        }
     }
 
     fn sync(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
@@ -184,8 +231,16 @@ impl Daemon {
     }
 
     fn status(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
-        let session = self.session(req)?;
-        session.status()
+        let mut reply = {
+            let session = self.session(req)?;
+            session.status()?
+        };
+        // How many sessions this daemon is holding: the value the eviction cap acts
+        // on, so an operator can see the bound rather than infer it.
+        if let Some(object) = reply.as_object_mut() {
+            object.insert("open".into(), serde_json::json!(self.sessions.len()));
+        }
+        Ok(reply)
     }
 
     /// Explicit reset: retire whatever journal is here and bootstrap a fresh store.
@@ -294,6 +349,9 @@ struct Session {
     /// cleared it, so the first reply can say so instead of leaving the operator to
     /// wonder why the store reopened without a rewrite.
     cleared_transition: bool,
+    /// Access stamp for the daemon's least-recently-used eviction. Not persisted:
+    /// it orders in-memory entries only.
+    last_used: u64,
 }
 
 impl Session {
@@ -311,6 +369,7 @@ impl Session {
             summary_gain: None,
             next_id: 1,
             cleared_transition: false,
+            last_used: 0,
         }
     }
 
@@ -1590,8 +1649,27 @@ fn build_history(rows: &[Row]) -> History {
     history
 }
 
+/// The name every state file for one session is built from.
+///
+/// Mapping is lossy — several distinct ids collapse onto one string — so a
+/// lossy or over-long id carries a digest of the id it came from. Without it two
+/// sessions could share one journal, which is the one collision that mixes a
+/// conversation into another's history.
 fn sanitize(id: &str) -> String {
-    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    let mapped: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if mapped == id && mapped.len() <= NAME_LIMIT {
+        return mapped;
+    }
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in id.as_bytes() {
+        digest ^= *byte as u64;
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let head: String = mapped.chars().take(NAME_LIMIT).collect();
+    format!("{head}-{digest:016x}")
 }
 
 fn read_store(path: &Path) -> Option<StoreId> {
@@ -1803,6 +1881,30 @@ impl Lineage {
             if !seen.insert(item.id) {
                 return Err(format!("message id {} is recorded twice", item.id));
             }
+        }
+        // Every append and every rewrite advances the revision once, and a rewrite
+        // may also mint ids for the rows it appends (a replacement does). So the
+        // ids bound the appends from above rather than counting them: the revision
+        // is at most one per minted id plus one per rewrite, and at least one per
+        // rewrite. A file outside that range is one this daemon never wrote.
+        let mints = self.next_id - 1;
+        let rewrites = self.epoch - 1;
+        let most = mints as u128 + rewrites as u128;
+        if self.rev as u128 > most || (self.rev as u128) < rewrites as u128 {
+            return Err(format!(
+                "revision {} cannot follow {mints} ids and {rewrites} rewrites",
+                self.rev
+            ));
+        }
+        // Both counts are read from the file and both drive the replay loop, so an
+        // edit that keeps them consistent can still ask for unbounded work. The
+        // bound is far above any session this daemon writes — a fold is committed
+        // once every few turns, not once per message.
+        let work = mints as u128 + rewrites as u128 * self.items.len() as u128;
+        if work > REPLAY_WORK_LIMIT {
+            return Err(format!(
+                "a replay of {mints} appends and {rewrites} rewrites is past the {REPLAY_WORK_LIMIT}-step bound"
+            ));
         }
         Ok(())
     }
