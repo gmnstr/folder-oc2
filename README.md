@@ -49,6 +49,19 @@ downgrades *only* the tracked-modification condition (to a `cargo:warning` and a
 `pin: dirty … allowed by ACP_OC2_ALLOW_DIRTY=1` line), for working against a kernel branch;
 it never excuses a wrong or unreadable revision.
 
+When the sibling checkout has moved past the pin — another agent is working in it, for
+instance — build and verify against the pinned revision without disturbing that work:
+
+```sh
+git -C ../acp-rust worktree add --detach /tmp/kernel-$(cat project/acp-rust.rev | cut -c1-7) $(cat project/acp-rust.rev)
+cp -a . /tmp/verify/acp-oc2 && rm -rf /tmp/verify/acp-oc2/project/target
+ln -sfn /tmp/kernel-$(cat project/acp-rust.rev | cut -c1-7) /tmp/verify/acp-rust
+```
+
+The copy resolves `path = "../../acp-rust"` to that worktree, so `build.rs` and `pin.ts`
+both see the pinned revision, and the checks run in the copy. Remove the worktree with
+`git -C ../acp-rust worktree remove /tmp/kernel-<rev>` afterwards.
+
 ## Wire protocol
 
 One JSON object per line in, one per line out, in order. `sync` carries the current

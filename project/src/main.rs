@@ -1372,8 +1372,9 @@ fn view_tokens(view: &RenderView) -> u64 {
 /// The display rendering clips long tool fields and reduces attachments to their
 /// count. The provider receives the row whole, so budgeting on the clipped text
 /// would bill a sixty-thousand-character tool result as its first four thousand and
-/// call a request `safe` that is already past the window. `full` therefore means
-/// "everything the row carries", and clipping stays a presentation concern.
+/// call a request `safe` that is already past the window. In `full` mode the row is
+/// therefore billed as the JSON it is stored as, and clipping stays a presentation
+/// concern.
 fn slot_tokens(slot: &RenderSlot) -> u64 {
     match slot {
         RenderSlot::Message { msg } => budget::estimate_tokens(&render_content(&msg.content, true)),
@@ -1429,12 +1430,18 @@ fn parse_raw(raw: &str) -> Option<serde_json::Value> {
 /// Reasoning is rendered rather than dropped, because it is part of what the model
 /// reads back and a budget that ignored it would understate the window.
 fn render(raw: &serde_json::Value, full: bool) -> String {
+    // The budget bills the stored row itself: the provider receives the whole
+    // message, and every selective arm below can leave a sibling field unbilled.
+    // Selection is a display concern, so only the display path takes it.
+    if full {
+        return raw.to_string();
+    }
     let kind = raw.get("type").and_then(|value| value.as_str()).unwrap_or("");
     match kind {
         "user" => {
             let mut out = field(raw, "text");
-            note(&mut out, "files", raw.get("files"), full);
-            note(&mut out, "skills", raw.get("skills"), full);
+            note(&mut out, "files", raw.get("files"));
+            note(&mut out, "skills", raw.get("skills"));
             out
         }
         "system" => field(raw, "text"),
@@ -1454,21 +1461,17 @@ fn render(raw: &serde_json::Value, full: bool) -> String {
             .map(|parts| {
                 parts
                     .iter()
-                    .filter_map(|part| render_part(part, full))
+                    .filter_map(render_part)
                     .filter(|text| !text.is_empty())
                     .collect::<Vec<String>>()
                     .join("\n")
             })
             .unwrap_or_default(),
-        // A row this renderer does not know still costs the window by everything it
-        // carries: billing it as nothing would let `dispatch` call an over-window
-        // request safe, which is the one direction the accounting must never take.
-        _ if full => raw.to_string(),
         _ => String::new(),
     }
 }
 
-fn render_part(part: &serde_json::Value, full: bool) -> Option<String> {
+fn render_part(part: &serde_json::Value) -> Option<String> {
     match part.get("type").and_then(|value| value.as_str())? {
         "text" => Some(field(part, "text")),
         // Counted, not dropped: the model reads its own reasoning back on the next
@@ -1476,16 +1479,6 @@ fn render_part(part: &serde_json::Value, full: bool) -> Option<String> {
         "reasoning" => Some(field(part, "text")),
         "tool" => {
             let state = part.get("state");
-            if full {
-                // The provider receives the whole state — input, content, error,
-                // metadata, status — so budgeting serialises it rather than picking
-                // the one field a reader is shown.
-                return Some(
-                    format!("[tool {}] {}", field(part, "name"), state.map(|value| value.to_string()).unwrap_or_default())
-                        .trim_end()
-                        .to_string(),
-                );
-            }
             let status = state
                 .and_then(|state| state.get("status"))
                 .and_then(|value| value.as_str())
@@ -1497,9 +1490,6 @@ fn render_part(part: &serde_json::Value, full: bool) -> Option<String> {
                 .unwrap_or_default();
             Some(format!("[tool {} {status}] {input} {output}", field(part, "name")).trim_end().to_string())
         }
-        // An unrendered part is still content the model reads: serialise it rather
-        // than billing zero for it.
-        _ if full => Some(part.to_string()),
         _ => None,
     }
 }
@@ -1520,17 +1510,9 @@ fn field(value: &serde_json::Value, key: &str) -> String {
     value.get(key).and_then(|field| field.as_str()).unwrap_or("").to_string()
 }
 
-fn note(out: &mut String, label: &str, value: Option<&serde_json::Value>, full: bool) {
+fn note(out: &mut String, label: &str, value: Option<&serde_json::Value>) {
     if let Some(items) = value.and_then(|value| value.as_array()) {
         if items.is_empty() {
-            return;
-        }
-        if full {
-            // An attachment costs the window by what it carries, not by how many
-            // there are: a request with one large file is not a request with one
-            // small one.
-            let rendered = serde_json::to_string(items).unwrap_or_default();
-            out.push_str(&format!("\n[{label}: {rendered}]"));
             return;
         }
         out.push_str(&format!("\n[{label}: {}]", items.len()));
