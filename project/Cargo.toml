@@ -1,0 +1,15 @@
+[package]
+name = "acp-oc2d"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "acp-oc2d"
+path = "src/main.rs"
+
+[dependencies]
+# The kernel crate at the repository root. This adapter consumes it as a path
+# dependency and never modifies it.
+acp-txn = { package = "acp-transaction-prototype", path = "../../acp-rust" }
+serde_json = "1.0.149"

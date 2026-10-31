@@ -1,0 +1,120 @@
+// Budget checks for `acp-oc2d`.
+//
+// Run: bun checks/budget.ts
+//
+// These assert the property the live trace broke: a projection that crosses the
+// ceiling is folded back under it, and it keeps being folded back — not once, and
+// not only after ten messages. The driver speaks the same NDJSON the plugin does.
+
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const dir = mkdtempSync(join(tmpdir(), "acp-budget-"))
+const session = "ses_budget_checks"
+const LIMIT = 1000
+const CEILING = (LIMIT * 3) / 4
+const ROW_TOKENS = 86 // one filler row, measured by `budget::estimate_tokens`
+
+const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+
+let buffer = ""
+const waiting: ((value: any) => void)[] = []
+const decoder = new TextDecoder()
+const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
+const pump = (async () => {
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return
+    buffer += decoder.decode(value, { stream: true })
+    for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, nl)
+      buffer = buffer.slice(nl + 1)
+      if (line.trim()) waiting.shift()?.(JSON.parse(line))
+    }
+  }
+})()
+
+function call(request: unknown): Promise<any> {
+  return new Promise((resolve) => {
+    waiting.push(resolve)
+    ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
+    ;(proc.stdin as any).flush?.()
+  })
+}
+
+const rows = (n: number) =>
+  Array.from({ length: n }, (_, i) => ({
+    id: `msg_${String(i).padStart(3, "0")}`,
+    role: i % 3 === 2 ? "assistant" : "user",
+    text: `message ${i} ${"lorem ipsum dolor sit amet ".repeat(12)}`,
+  }))
+
+let failures = 0
+function check(name: string, ok: boolean, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
+  if (!ok) failures++
+}
+
+// One turn: sync, commit any fold, and report what the request would have carried
+// (the plugin replaces its reply with the commit reply, so that is the projection
+// the model sees).
+async function turn(n: number) {
+  const synced = await call({ op: "sync", session, limit: LIMIT, rows: rows(n) })
+  let dispatched = synced
+  let folded = false
+  if (synced.fold) {
+    folded = true
+    dispatched = await call({
+      op: "commit",
+      session,
+      fold: synced.fold.id,
+      summary: `summary after ${n} messages`,
+      parent: synced.fold.parent,
+    })
+  }
+  return { synced, dispatched, folded }
+}
+
+const trace: { n: number; tokens: number; folded: boolean; parent: boolean }[] = []
+
+// 1. The fold is due as soon as the ceiling is crossed, not ten messages later.
+let first: { n: number; folded: boolean; tokens: number } | undefined
+for (let n = 3; n <= 9 && !first; n++) {
+  const { synced, dispatched, folded } = await turn(n)
+  trace.push({ n, tokens: dispatched.tokens, folded, parent: Boolean(synced.fold?.parent) })
+  if (folded) first = { n, folded, tokens: dispatched.tokens }
+}
+check("a fold is proposed before ten messages", Boolean(first) && first!.n <= 9, `first fold at n=${first?.n}`)
+
+// 2. What the request dispatches is under the ceiling after that fold.
+check(
+  "the folding request dispatches under the ceiling",
+  Boolean(first) && first!.tokens < CEILING,
+  `tokens=${first?.tokens} ceiling=${CEILING}`,
+)
+
+// 3. A later overshoot folds again — the projection is not left to grow.
+let second: { n: number; parent: boolean } | undefined
+for (let n = (first?.n ?? 9) + 1; n <= 24 && !second; n++) {
+  const { synced, dispatched, folded } = await turn(n)
+  trace.push({ n, tokens: dispatched.tokens, folded, parent: Boolean(synced.fold?.parent) })
+  if (folded) second = { n, parent: Boolean(synced.fold?.parent) }
+}
+check("an over-budget projection folds a second time", Boolean(second), `second fold at n=${second?.n}`)
+check("the second fold is a parent fold", Boolean(second?.parent))
+
+// 4. Bounded across the whole run: never more than the ceiling plus one row.
+const peak = Math.max(...trace.map((t) => t.tokens))
+check("the projection stays bounded", peak < CEILING + ROW_TOKENS, `peak=${peak} bound=${CEILING + ROW_TOKENS}`)
+
+// 5. Folds consume the standing block instead of stacking beside it.
+const status = await call({ op: "status", session })
+check("one block stands at a time", status.active_blocks === 1, `active=${status.active_blocks} total=${status.blocks} commits=${status.commit_rev}`)
+
+proc.kill()
+rmSync(dir, { recursive: true, force: true })
+await pump
+console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
+process.exit(failures === 0 ? 0 : 1)

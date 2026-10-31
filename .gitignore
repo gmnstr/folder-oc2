@@ -1,0 +1,10 @@
+# React and TypeScript build artifacts
+node_modules/
+tsconfig.tsbuildinfo
+
+# Rust build artifacts
+target/
+
+# Local run state
+*.log
+.state/
