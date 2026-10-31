@@ -53,7 +53,7 @@ interface Reply {
   readonly keep?: ReadonlyArray<string>
   readonly drop?: ReadonlyArray<string>
   readonly summary?: string | null
-  readonly fold?: { readonly id: number; readonly prompt: string } | null
+  readonly fold?: { readonly id: string; readonly prompt: string } | null
   /** Which way the daemon took a commit: a duplicate or a no-op is a successful
    * reply that changed nothing, and the shim says so. */
   readonly accept?: "committed" | "duplicate" | "noop"
@@ -387,11 +387,18 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
 
     const fold = reply.fold
     if (fold) {
-      const generated: any = await withTimeout(
-        Promise.resolve(ctx.generate.text({ prompt: fold.prompt, model: event.model })),
-        summaryTimeoutMs,
-        "the model did not answer",
-      )
+      let generated: any
+      try {
+        generated = await withTimeout(
+          Promise.resolve(ctx.generate.text({ prompt: fold.prompt, model: event.model })),
+          summaryTimeoutMs,
+          "the model did not answer",
+        )
+      } catch (error) {
+        try { await backend.call({ op: "abandon", session: sessionID, fold: fold.id }, callTimeoutMs) }
+        catch (cleanup) { log(`abandon failed: ${asError(cleanup).message}`) }
+        throw error
+      }
       const summary = typeof generated?.text === "string" ? generated.text.trim() : ""
       if (summary.length > 0) {
         reply = await backend.call(
@@ -403,6 +410,8 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
         if (reply.accept && reply.accept !== "committed") {
           info(`fold ${fold.id} was not committed: accept=${reply.accept}`)
         }
+      } else {
+        await backend.call({ op: "abandon", session: sessionID, fold: fold.id }, callTimeoutMs)
       }
     }
 

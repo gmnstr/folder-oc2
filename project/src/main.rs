@@ -26,14 +26,15 @@
 //! demand: [`render`] is the single place that decides what the model reads, so
 //! drift, excerpts and token accounting all see the same bytes.
 //!
-//! Nothing here is decided by a clock. The wall clock is used for one thing only:
-//! naming a stale journal aside when an operator asks for a `reset`.
+//! A monotonic lease bounds how long an abandoned in-memory proposal pins a session.
+//! The wall clock is only used to name a stale journal aside on operator reset.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use acp_txn::identity::RecoveryPoint;
 use acp_txn::history::{Authored, History};
@@ -78,6 +79,8 @@ const REPLAY_WORK_LIMIT: u128 = 50_000_000;
 /// Sessions kept resident at once. Past this the least recently used one is
 /// dropped; its state is on disk, so the next request reopens it.
 const SESSION_CAP: usize = 32;
+/// Longer than the shim's 120-second generation timeout, including transport slack.
+const FOLD_LEASE: Duration = Duration::from_secs(180);
 
 /// Marker left behind when a rewrite has started and the state it produces may
 /// not be recorded yet. A sync that finds it finishes the transition instead of
@@ -149,6 +152,7 @@ impl Daemon {
                 let result = match req.get("op").and_then(|v| v.as_str()) {
                     Some("sync") => self.sync(&req),
                     Some("commit") => self.commit(&req),
+                    Some("abandon") => self.abandon(&req),
                     Some("status") => self.status(&req),
                     // The only verb that may retire a journal. Recovery failures
                     // are reported, not repaired: a human decides to reset.
@@ -170,6 +174,26 @@ impl Daemon {
             .get("session")
             .and_then(|v| v.as_str())
             .ok_or_else(|| Failure::new("no_session", "request has no session"))?;
+        // Only the original, reversible filename namespace is accepted. Never map
+        // an unsafe ID onto an existing journal belonging to another session.
+        let legacy_digest_name = id.len() >= 17 && id.as_bytes()[id.len() - 17] == b'-'
+            && id.as_bytes()[id.len() - 16..].iter().all(|c| c.is_ascii_hexdigit());
+        if id.is_empty() || id.len() > NAME_LIMIT || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') || legacy_digest_name {
+            return Err(Failure::new("invalid_session", "session id is unsafe, too long, or ambiguous with a legacy mapped filename"));
+        }
+        if !self.sessions.contains_key(id) && self.sessions.len() >= SESSION_CAP {
+            // A client can disappear before sending abandonment. Expiry affects only
+            // ephemeral proposals, never a durable or already-accepted fold.
+            for session in self.sessions.values_mut() {
+                session.expire_pending();
+            }
+            let oldest = self.sessions.iter().filter(|(_, s)| s.pending.is_none())
+                .min_by_key(|(_, s)| s.last_used).map(|(id, _)| id.clone());
+            match oldest {
+                Some(id) => { self.sessions.remove(&id); }
+                None => return Err(Failure::new("session_capacity", "all resident sessions have pending folds")),
+            }
+        }
         let dir = self.dir.clone();
         let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(0);
         self.tick += 1;
@@ -181,32 +205,9 @@ impl Daemon {
                 .or_insert_with(|| Session::new(dir, id, limit));
             entry.last_used = tick;
         }
-        self.evict();
         self.sessions
             .get_mut(id)
             .ok_or_else(|| Failure::new("internal", "the session disappeared while it was being acquired"))
-    }
-
-    /// Hold at most [`SESSION_CAP`] sessions in memory.
-    ///
-    /// A resident session is a cache, not a source of truth: the journal, the
-    /// lineage and the floor are on disk, so evicting one costs a reopen on its next
-    /// request and loses nothing. Without a cap every id the shim ever mentions
-    /// would keep its history, id map and kernel for the life of the process.
-    fn evict(&mut self) {
-        while self.sessions.len() > SESSION_CAP {
-            let oldest = self
-                .sessions
-                .iter()
-                .min_by_key(|(_, session)| session.last_used)
-                .map(|(id, _)| id.clone());
-            match oldest {
-                Some(id) => {
-                    self.sessions.remove(&id);
-                }
-                None => break,
-            }
-        }
     }
 
     fn sync(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
@@ -226,8 +227,23 @@ impl Daemon {
             .get("summary")
             .and_then(|v| v.as_str())
             .ok_or_else(|| Failure::new("no_summary", "commit has no summary"))?;
-        let proposal = req.get("fold").and_then(|v| v.as_u64());
+        let proposal = req.get("fold").and_then(|v| v.as_str())
+            .ok_or_else(|| Failure::new("no_fold", "commit needs a fold token"))?;
         session.commit(summary, proposal)
+    }
+
+    fn abandon(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
+        let id = req.get("session").and_then(|v| v.as_str())
+            .ok_or_else(|| Failure::new("no_session", "request has no session"))?;
+        let token = req.get("fold").and_then(|v| v.as_str())
+            .ok_or_else(|| Failure::new("no_fold", "abandon needs a fold token"))?;
+        // Never create or evict a session merely to abandon an obsolete proposal.
+        if let Some(session) = self.sessions.get_mut(id) {
+            if session.pending.as_ref().is_some_and(|pending| pending.token == token) {
+                session.pending = None;
+            }
+        }
+        Ok(serde_json::json!({"op":"ok"}))
     }
 
     fn status(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
@@ -301,6 +317,8 @@ fn rows_of(req: &serde_json::Value) -> Result<Vec<Row>, Failure> {
 #[derive(Clone)]
 struct Pending {
     proposal: u64,
+    token: String,
+    issued: Instant,
     covered: Vec<String>,
     prompt: String,
     /// Set when the fold consumes a block that already stands at the head of the
@@ -355,6 +373,12 @@ struct Session {
 }
 
 impl Session {
+    fn expire_pending(&mut self) {
+        if self.pending.as_ref().is_some_and(|pending| pending.issued.elapsed() >= FOLD_LEASE) {
+            self.pending = None;
+        }
+    }
+
     fn new(dir: PathBuf, id: &str, limit: u64) -> Session {
         Session {
             dir,
@@ -1178,11 +1202,19 @@ impl Session {
             }
             None => String::new(),
         };
+        // Independent random wire token prevents late responses matching a new
+        // proposal after eviction or daemon restart, even if kernel IDs repeat.
+        let mut nonce = [0u8; 16];
+        fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut nonce))
+            .map_err(|e| Failure::new("entropy", &format!("cannot mint fold token: {e}")))?;
+        let token: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         let proposal = self.next_proposal;
         self.next_proposal += 1;
         let prompt = format!("{SUMMARY_INSTRUCTIONS}\n\nConversation section:{outset}{excerpt}");
         self.pending = Some(Pending {
             proposal,
+            token: token.clone(),
+            issued: Instant::now(),
             covered: covered.clone(),
             prompt: prompt.clone(),
             child: span.child.clone(),
@@ -1192,22 +1224,21 @@ impl Session {
         });
         self.fold_state = FoldState::Due;
         Ok(Some(serde_json::json!({
-            "id": proposal,
+            "id": token,
             "first_n": covered.len(),
             "parent": span.child.is_some(),
             "prompt": prompt,
         })))
     }
 
-    fn commit(&mut self, summary: &str, proposal: Option<u64>) -> Result<serde_json::Value, Failure> {
+    fn commit(&mut self, summary: &str, proposal: &str) -> Result<serde_json::Value, Failure> {
         if summary.trim().is_empty() {
             return Err(Failure::new("empty_summary", "a fold needs a non-empty summary"));
         }
+        self.expire_pending();
         let pending = self.pending.clone().ok_or_else(|| Failure::new("no_fold", "no fold is pending"))?;
-        if let Some(requested) = proposal {
-            if requested != pending.proposal {
-                return Err(Failure::new("stale_fold", "the requested fold is not the pending one"));
-            }
+        if proposal != pending.token {
+            return Err(Failure::new("stale_fold", "the requested fold is not the pending one"));
         }
         let covered: HashSet<String> = pending.covered.iter().cloned().collect();
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
@@ -1365,7 +1396,7 @@ impl Session {
             "history_rev": host.history.rev().0,
             "tokens": tokens,
             "headroom": ceiling(self.limit).saturating_sub(tokens),
-            "pending_fold": self.pending.as_ref().map(|p| p.proposal),
+            "pending_fold": self.pending.as_ref().map(|p| &p.token),
         }))
     }
 }
@@ -1900,7 +1931,11 @@ impl Lineage {
         // edit that keeps them consistent can still ask for unbounded work. The
         // bound is far above any session this daemon writes — a fold is committed
         // once every few turns, not once per message.
-        let work = mints as u128 + rewrites as u128 * self.items.len() as u128;
+        // Before the last rewrite every minted item is retained, even when the
+        // final lineage is empty. Count loop iterations as well as carried items.
+        let work = (mints as u128).saturating_add(rewrites as u128)
+            .saturating_add((rewrites.saturating_sub(1) as u128).saturating_mul(mints as u128))
+            .saturating_add(if rewrites > 0 { self.items.len() as u128 } else { 0 });
         if work > REPLAY_WORK_LIMIT {
             return Err(format!(
                 "a replay of {mints} appends and {rewrites} rewrites is past the {REPLAY_WORK_LIMIT}-step bound"
@@ -2049,5 +2084,44 @@ impl Failure {
 
     fn to_json(&self) -> String {
         serde_json::json!({ "op": "error", "kind": self.kind, "detail": self.detail }).to_string()
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    fn pending(token: &str, issued: Instant) -> Pending {
+        Pending { proposal: 1, token: token.into(), issued, covered: vec![], prompt: String::new(),
+            child: None, tier: 0, covered_ids: vec![], tokens: 0 }
+    }
+
+    #[test]
+    fn expired_proposal_releases_capacity_without_touching_live_proposals() {
+        let mut daemon = Daemon::new(PathBuf::from("unused"));
+        for i in 0..SESSION_CAP {
+            let id = format!("ses_{i}");
+            let mut session = Session::new(PathBuf::from("unused"), &id, 1000);
+            session.pending = Some(pending(&format!("token_{i}"), if i == 0 {
+                Instant::now() - FOLD_LEASE
+            } else { Instant::now() }));
+            daemon.sessions.insert(id, session);
+        }
+        assert!(daemon.session(&serde_json::json!({"session":"ses_new"})).is_ok());
+        assert!(!daemon.sessions.contains_key("ses_0"));
+        assert_eq!(daemon.sessions["ses_1"].pending.as_ref().unwrap().token, "token_1");
+        let stale = serde_json::json!({"session":"ses_1", "fold":"token_0"});
+        assert!(daemon.abandon(&stale).is_ok());
+        assert_eq!(daemon.sessions["ses_1"].pending.as_ref().unwrap().token, "token_1");
+    }
+
+    #[test]
+    fn expired_and_wrong_tokens_cannot_commit() {
+        let mut session = Session::new(PathBuf::from("unused"), "ses_test", 1000);
+        session.pending = Some(pending("new", Instant::now()));
+        assert_eq!(session.commit("summary", "old").unwrap_err().kind, "stale_fold");
+        assert!(session.pending.is_some());
+        session.pending.as_mut().unwrap().issued = Instant::now() - FOLD_LEASE;
+        assert_eq!(session.commit("summary", "new").unwrap_err().kind, "no_fold");
     }
 }

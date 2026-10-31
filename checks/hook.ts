@@ -103,7 +103,7 @@ const event = () => ({
 
 // (b) A model call that rejects leaves the request untouched and does not throw.
 {
-  const backend = scripted([{ op: "ok", drop: ["msg_a"], summary: "S", fold: { id: 1, prompt: "P" } }])
+  const backend = scripted([{ op: "ok", drop: ["msg_a"], summary: "S", fold: { id: "one", prompt: "P" } }, { op: "ok" }])
   const request = deps(backend, () => Promise.reject(new Error("model unavailable")))
   const ev = event()
   let threw = false
@@ -115,12 +115,12 @@ const event = () => ({
   check("a rejected model call does not throw", threw === false)
   check("a rejected model call leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
   check("a rejected model call leaves the system block untouched", ev.system.length === 0)
-  check("a rejected model call commits nothing", backend.calls.length === 1, String(backend.calls.length))
+  check("a rejected model call abandons its fold", backend.calls[1]?.request?.op === "abandon" && backend.calls[1]?.request?.fold === "one")
 }
 
 // (c) A model call that never settles is cut off by the summary timeout.
 {
-  const backend = scripted([{ op: "ok", drop: ["msg_a"], summary: "S", fold: { id: 2, prompt: "P" } }])
+  const backend = scripted([{ op: "ok", drop: ["msg_a"], summary: "S", fold: { id: "two", prompt: "P" } }, { op: "ok" }])
   const request = deps(backend, () => new Promise(() => {}), 25)
   const ev = event()
   const started = Date.now()
@@ -128,7 +128,14 @@ const event = () => ({
   const elapsed = Date.now() - started
   check("a hung model call is cut off", elapsed < 2_000, `${elapsed}ms`)
   check("a hung model call leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
-  check("a hung model call commits nothing", backend.calls.length === 1, String(backend.calls.length))
+  check("a hung model call abandons its fold", backend.calls[1]?.request?.op === "abandon" && backend.calls[1]?.request?.fold === "two")
+}
+
+// Empty output is also an abandoned proposal, not a commit.
+{
+  const backend = scripted([{ op: "ok", fold: { id: "empty", prompt: "P" } }, { op: "ok" }])
+  await handleContext(deps(backend, () => Promise.resolve({ text: "  " })), event())
+  check("an empty summary abandons its fold", backend.calls[1]?.request?.op === "abandon" && backend.calls[1]?.request?.fold === "empty")
 }
 
 // (d) An unsafe dispatch still applies its drop list.

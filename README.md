@@ -16,14 +16,14 @@ project/build.rs  refuses to build against another kernel revision
 project/acp-rust.rev  the kernel revision the checks were verified against
 plugin/         index.ts — the OC2 plugin shim (no dependencies)
 checks/         smoke, budget, limits, restart, recovery, drift, transport, preserve, hook, floor,
-                durability, pin, lossless, lineage, retry, hardening
+                durability, pin, lossless, lineage, retry, hardening, worktree-watch
 ```
 
 ## Build and check
 
 ```sh
 cd project && cargo build --offline          # needs the acp-rust checkout beside this one
-cd .. && for f in smoke budget limits restart recovery drift transport preserve hook floor durability pin lossless lineage retry hardening; do bun checks/$f.ts; done
+cd .. && for f in smoke budget limits restart recovery drift transport preserve hook floor durability pin lossless lineage retry hardening worktree-watch; do bun checks/$f.ts; done
 ```
 
 Every check speaks NDJSON to `project/target/debug/acp-oc2d` exactly as the plugin does,
@@ -66,13 +66,14 @@ both see the pinned revision, and the checks run in the copy. Remove the worktre
 
 One JSON object per line in, one per line out, in order. `sync` carries the current
 projection and returns what to fold; `commit` carries the model-written summary and
-applies it; `status` reads state without proposing; `reset` retires a damaged store and
-starts again.
+applies it; `abandon` releases a matching uncommitted fold; `status` reads state without
+proposing; `reset` retires a damaged store and starts again. Fold IDs are opaque strings;
+callers must return the exact ID on `commit` or `abandon`.
 
 ```jsonc
 {"op":"sync","session":"ses_…","limit":1500,"rows":[{"id":"msg_…","type":"assistant","raw":{…}}]}
-{"op":"ok","tokens":724,"budget":{…},"fold":{"id":1,"first_n":3,"parent":false,"prompt":"…"}}
-{"op":"commit","session":"ses_…","fold":1,"summary":"…"}
+{"op":"ok","tokens":724,"budget":{…},"fold":{"id":"4f8a…","first_n":3,"parent":false,"prompt":"…"}}
+{"op":"commit","session":"ses_…","fold":"4f8a…","summary":"…"}
 {"op":"ok","tokens":2898,"summary_gain":534,"drop":["…"],"keep":["…"],"accept":"committed"}
 {"op":"reset","session":"ses_…","rows":[…]}
 {"op":"ok","ok":true,"stale":"<state>/ses_….stale-1793…","messages":4}
@@ -159,14 +160,14 @@ files) — it is never silently rebuilt from the rows the host happens to report
 The file's own counts drive that replay, so they are checked rather than trusted: the
 revision has to be reachable from the ids and epochs it records (at most one per minted id
 plus one per rewrite, at least one per rewrite), and the work it implies — an append per id
-plus a rewrite over every item — has to stay under `REPLAY_WORK_LIMIT`. A lineage asking
-for four billion appends is refused from its numbers, without performing any of them.
+plus intermediate rewrites over all minted IDs — has to stay under `REPLAY_WORK_LIMIT`.
+A lineage asking for four billion appends is refused from its numbers, without performing
+any of them.
 
-A session's files are named from its id with everything outside `[A-Za-z0-9_-]` replaced
-by `_`. Since that mapping is many-to-one, an id that had to be altered — or that is longer
-than `NAME_LIMIT` — also carries an FNV-1a digest of the original, so two ids that collapse
-onto one readable name never share a journal. The collision it prevents is the one that
-would mix a conversation into another's history.
+Session IDs must be 1–96 ASCII letters, digits, `_` or `-`; names ending in a dash and
+16 hexadecimal digits are also refused because they may name a journal created by the
+older lossy mapping. Such legacy IDs need operator-directed migration; they are not
+silently mapped to a potentially different session's journal.
 
 ### Interrupted transitions
 
@@ -246,7 +247,8 @@ behaviour as a daemon that is not installed.
 | `lossless` | a tool result changed past the old 4 000-character cap is drift, reasoning changed is drift and counts toward `tokens`, an equal-count attachment swap is drift, and settled rows are not |
 | `lineage` | blocks, `commit_rev` and the active block survive a restart; folding resumes; shrink, reorder, replacement and append-after-deletion all reopen by replay and append after a deletion lands as appends, not a rewrite; a tampered lineage is refused as `kind:"recovery"` |
 | `retry` | a failed reconcile and a failed re-projection (`ACP_OC2_FAULT`) are repaired by the next daemon without `reset`: the rewrite is replayed, the re-projection commits, folding resumes and nothing is applied twice |
-| `hardening` | a lineage claiming billions of appends is refused from its own numbers without replaying them; two session ids that sanitise onto one name keep separate journals; a total drop leaves the summary alone and a partial drop keeps it ahead of the survivors; forty sessions leave at most `SESSION_CAP` resident and the evicted one reopens from disk |
+| `hardening` | bounded intermediate replay work, legacy filename collisions refused, pending folds protected under eviction pressure, summary placement, and inactive session reopening |
+| `worktree-watch` | linked worktree branch refs are watched in Git's common directory (requires `rustc` and Git) |
 
 Live evidence (10 OC2 turns, `contextLimit` 1500): 9 folds — one initial plus eight
 consecutive parent folds — 10/10 answers, zero `TokenReused`, projection oscillating
@@ -275,8 +277,12 @@ consecutive parent folds — 10/10 answers, zero `TokenReused`, projection oscil
   about the estimate, not about the provider's arithmetic.
 - A projection carries at most one summary; if the kernel ever renders two, `report` fails
   with `kind:"projection"` rather than silently keeping the last one.
-- At most `SESSION_CAP` (32) sessions stay resident; past that the least recently used one is
-  dropped from memory and reopens from its files on the next `sync`. `status` reports the
+- At most `SESSION_CAP` (32) sessions stay resident; past that the least recently used session
+  without a pending fold is dropped and reopens on the next `sync`. If every resident session
+  has a pending fold, a new session receives `session_capacity`. Failed, timed-out or empty
+  generation explicitly abandons its fold. As a fallback for a lost client, an uncommitted
+  fold expires after 180 seconds; late commits are rejected, and it can then be evicted.
+  `status` reports the
   count as `open`, so the bound is observable rather than inferred.
 - A summary is placed where the rows it replaced were: as the first message the request
   still carries, never in `event.system`, which belongs to OC2 and would read as standing

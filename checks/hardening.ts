@@ -7,12 +7,11 @@
 //
 // 1. A lineage file whose counters claim billions of appends is refused before any
 //    of them is performed, instead of replaying until the process is killed.
-// 2. Two session ids that collapse onto the same characters still name different
-//    state files, so one conversation cannot read another's history.
+// 2. Unsafe and ambiguous legacy session IDs are refused before accessing state.
 // 3. A request that drops every message keeps the summary and nothing else, so a
 //    fold is not undone by the safety net that refused to send an empty request.
-// 4. The daemon holds a bounded number of sessions, and the ones it drops reopen
-//    from disk on the next request.
+// 4. Pending folds survive eviction pressure; inactive sessions reopen from disk,
+//    and new sessions are refused when all resident sessions have pending folds.
 
 Bun.plugin({
   name: "stub-opencode-plugin",
@@ -117,31 +116,56 @@ const rows = (n: number) =>
   check("the refusal does not replay the claimed work", elapsed < 2_000, `${elapsed}ms`)
 }
 
-// (2) Two session ids that sanitise to the same characters keep separate files.
+// Intermediate rewrites carry all minted IDs, even when the final set is empty.
+{
+  const session = "ses_replay_intermediate"
+  writeFileSync(join(dir, `${session}.store`), "0".repeat(32))
+  writeFileSync(join(dir, `${session}.journal`), "")
+  writeFileSync(join(dir, `${session}.lineage`), JSON.stringify({next_id:100001, epoch:100000, rev:199999, items:[]}))
+  const one = daemon()
+  const reply = await Promise.race([one.call({op:"sync", session, limit:LIMIT, rows:rows(2)}), new Promise<any>(resolve => setTimeout(() => resolve({op:"timeout"}), 2000))])
+  check("intermediate replay work is bounded", reply.op === "error" && /bound/.test(String(reply.detail)), JSON.stringify(reply))
+  await one.stop()
+}
+
+// (2) Ambiguous legacy names fail closed before either can open shared state.
 {
   const a = "ses/a b"
-  const b = "ses_a_b"
+  const b = "ses_a_b-a34bdc5f8042feac"
   const one = daemon()
   const first = await one.call({ op: "sync", session: a, limit: LIMIT, rows: rows(3) })
   const second = await one.call({ op: "sync", session: b, limit: LIMIT, rows: rows(5) })
   await one.stop()
-  check("both colliding session ids sync", first.op === "ok" && second.op === "ok", JSON.stringify([first.op, second.op]))
-  const files = readdirSync(dir).filter((name) => name.endsWith(".journal"))
-  const own = files.filter((name) => name.startsWith("ses_a_b") || name.startsWith("ses_a_b-") || name.includes("ses_a_b"))
-  check(
-    "the colliding ids do not share a journal",
-    first.messages !== second.messages || own.length >= 2,
-    `journals=${JSON.stringify(files)} messages=${first.messages}/${second.messages}`,
-  )
-  const reopened = daemon()
-  // `status` answers about a session it has not opened yet as closed, so reopening
-  // means asking for the same rows again, which is what the plugin does after a
-  // restart.
-  const again = await reopened.call({ op: "sync", session: a, limit: LIMIT, rows: rows(3) })
-  const status = await reopened.call({ op: "status", session: a })
-  await reopened.stop()
-  check("a colliding id rereads its own rows after a restart", again.op === "ok" && again.keep.length === 3, JSON.stringify(again).slice(0, 300))
-  check("a colliding id still reopens its own session", status.op === "ok", JSON.stringify(status).slice(0, 300))
+  check("unsafe legacy id is refused", first.kind === "invalid_session", JSON.stringify(first))
+  check("ambiguous legacy filename is refused", second.kind === "invalid_session", JSON.stringify(second))
+  check("neither creates shared state", !readdirSync(dir).some(name => name.startsWith(b)), JSON.stringify(readdirSync(dir)))
+}
+
+// A pending fold must survive pressure from unrelated sessions.
+{
+  const one = daemon()
+  const session = "ses_pending_pressure"
+  const proposed = await one.call({op:"sync", session, limit:LIMIT, rows:rows(12)})
+  for (let i = 0; i < 40; i++) await one.call({op:"sync", session:`ses_pressure_${i}`, limit:LIMIT, rows:rows(2)})
+  const result = await one.call({op:"commit", session, fold:proposed.fold?.id, summary:"A short summary"})
+  check("pending fold survives eviction pressure", Boolean(proposed.fold) && result.op === "ok", JSON.stringify(result))
+  await one.stop()
+}
+
+{
+  const one = daemon()
+  let pending = true
+  let firstFold: string | undefined
+  for (let i = 0; i < 32; i++) {
+    const r = await one.call({op:"sync", session:`ses_pending_full_${i}`, limit:LIMIT, rows:rows(12)})
+    if (i === 0) firstFold = r.fold?.id
+    pending &&= Boolean(r.fold)
+  }
+  const overflow = await one.call({op:"sync", session:"ses_pending_overflow", limit:LIMIT, rows:rows(2)})
+  const committed = await one.call({op:"commit", session:"ses_pending_full_0", fold:firstFold, summary:"A short summary"})
+  check("capacity fails closed when every session has a pending fold", pending && overflow.kind === "session_capacity", JSON.stringify(overflow))
+  check("capacity refusal leaves existing pending fold intact", committed.op === "ok", JSON.stringify(committed))
+  await one.stop()
 }
 
 // (3) Dropping every row keeps the summary alone.

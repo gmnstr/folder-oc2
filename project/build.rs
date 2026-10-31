@@ -50,8 +50,13 @@ fn main() {
     // Watch the ref the sibling is checked out on, not only `acp-rust.rev`:
     // moving that checkout to another commit rewrites the ref file, and without
     // this cargo keeps the previous verdict until something else forces a rerun.
+    println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
     if let Some(reference) = sibling_ref(&git_dir) {
         println!("cargo:rerun-if-changed={}", reference.display());
+    }
+    // Refs may be packed, including in the common directory of a worktree.
+    if let Some(path) = git_path("packed-refs") {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
 
     // The ref file changes on checkout, not on edit, so also watch what an edit
@@ -181,7 +186,14 @@ fn sibling_ref(git_dir: &Path) -> Option<PathBuf> {
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
     match head.strip_prefix("ref: ") {
-        Some(reference) => Some(git_dir.join(reference)),
+        Some(reference) => git_path(reference),
         None => Some(git_dir.join("HEAD")),
     }
+}
+
+fn git_path(name: &str) -> Option<PathBuf> {
+    let output = Command::new("git").args(["-C", SIBLING, "rev-parse", "--path-format=absolute", "--git-path", name]).output().ok()?;
+    if !output.status.success() { return None; }
+    let path = String::from_utf8(output.stdout).ok()?;
+    Some(PathBuf::from(path.trim()))
 }
