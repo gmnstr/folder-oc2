@@ -1065,7 +1065,7 @@ impl Session {
                 "\n### {} ({})\n{}\n",
                 oc2,
                 kind_of(content),
-                clip(&render_content(content, false))
+                clip(&render_content(content))
             ));
         }
         if covered.is_empty() {
@@ -1359,10 +1359,10 @@ fn ceiling(limit: u64) -> u64 {
 
 /// Tokens the model reads for this projection.
 ///
-/// `budget::view_tokens` sizes raw history content, which now carries the row as
-/// OC2 stored it; counting that text would bill the metadata of every message and
-/// miss what actually renders. So each slot is rendered first, and a summary slot
-/// costs its summary alone.
+/// A message slot is billed from the row as it is stored, and a summary slot from
+/// its summary alone. Nothing is re-rendered for the count and nothing is clipped:
+/// the display caps exist for readers, and a budget built on them would call a
+/// request `safe` that the provider refuses.
 fn view_tokens(view: &RenderView) -> u64 {
     view.slots.iter().map(slot_tokens).sum()
 }
@@ -1372,14 +1372,23 @@ fn view_tokens(view: &RenderView) -> u64 {
 /// The display rendering clips long tool fields and reduces attachments to their
 /// count. The provider receives the row whole, so budgeting on the clipped text
 /// would bill a sixty-thousand-character tool result as its first four thousand and
-/// call a request `safe` that is already past the window. In `full` mode the row is
-/// therefore billed as the JSON it is stored as, and clipping stays a presentation
+/// call a request `safe` that is already past the window. The row is therefore
+/// billed as the characters it is stored as, and clipping stays a presentation
 /// concern.
 fn slot_tokens(slot: &RenderSlot) -> u64 {
     match slot {
-        RenderSlot::Message { msg } => budget::estimate_tokens(&render_content(&msg.content, true)),
+        RenderSlot::Message { msg } => budget::estimate_tokens(stored_text(&msg.content)),
         RenderSlot::Summary { summary, .. } => budget::estimate_tokens(summary),
     }
+}
+
+/// The row's text without the id the daemon wrote in front of it.
+///
+/// `estimate_tokens` counts characters, so billing the stored bytes needs no parse:
+/// re-serialising the parsed row would bill a value derived from the text rather
+/// than the text the provider receives.
+fn stored_text(content: &str) -> &str {
+    content.split_once(SEP).map(|(_, text)| text).unwrap_or(content)
 }
 
 /// Whether the projection no longer fits the ceiling it is measured against.
@@ -1424,18 +1433,12 @@ fn parse_raw(raw: &str) -> Option<serde_json::Value> {
 
 /// The text a reader sees for one stored message.
 ///
-/// A rendering for display and budgeting only: it is never written back, and
-/// nothing is decided on it — identity, drift and recovery all compare the source
-/// bytes — so clipping a field here cannot hide a change from drift detection.
-/// Reasoning is rendered rather than dropped, because it is part of what the model
-/// reads back and a budget that ignored it would understate the window.
-fn render(raw: &serde_json::Value, full: bool) -> String {
-    // The budget bills the stored row itself: the provider receives the whole
-    // message, and every selective arm below can leave a sibling field unbilled.
-    // Selection is a display concern, so only the display path takes it.
-    if full {
-        return raw.to_string();
-    }
+/// A rendering for display only: it is never written back, it never reaches the
+/// budget, and nothing is decided on it — identity, drift and recovery all compare
+/// the source bytes — so clipping a field here cannot hide a change from drift
+/// detection. Reasoning is rendered rather than dropped, because a reader following
+/// the conversation needs it as much as the answers.
+fn render(raw: &serde_json::Value) -> String {
     let kind = raw.get("type").and_then(|value| value.as_str()).unwrap_or("");
     match kind {
         "user" => {
@@ -1496,10 +1499,10 @@ fn render_part(part: &serde_json::Value) -> Option<String> {
 
 /// The rendered ordering of one stored message: what a prompt or a report shows
 /// for a content string the history holds.
-fn render_content(content: &str, full: bool) -> String {
+fn render_content(content: &str) -> String {
     let raw = decode(content);
     match parse_raw(&raw) {
-        Some(value) => render(&value, full),
+        Some(value) => render(&value),
         // A content string that is not JSON predates this format or was written by
         // hand; showing it as it stands is the honest answer.
         None => raw,
