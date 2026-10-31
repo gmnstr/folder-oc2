@@ -176,6 +176,9 @@ await big.stop()
 const small = daemon()
 const smallTokens = (await small.call({ op: "sync", session: BUDGET, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })).tokens
 await small.stop()
+// The threshold sits below the chars/4 expectation (~18 500 for 74 000 extra
+// characters) so the check tolerates a rounding change in the estimator and still
+// fails loudly if one is introduced that bills the displayed clip.
 check(
   "a tool result past the display cap is billed in full",
   typeof bigTokens === "number" && bigTokens - smallTokens > 16_000,
