@@ -589,13 +589,27 @@ impl Session {
     /// Record the history the kernel now holds. Called after every successful
     /// change to it — bootstrap, append, rewrite — and never in place of one: the
     /// file describes a state the journal already carries.
+    ///
+    /// The document is O(history), and the hook fires once per step over the same
+    /// rows, so an unchanged document is left on disk instead of being rewritten:
+    /// a repeated sync would otherwise pay a full atomic write for no new
+    /// information. A changed history still rewrites the whole file, which is the
+    /// price of being able to rebuild the identity map exactly; the README records
+    /// the measured cost.
     fn write_lineage(&self) -> Result<(), Failure> {
         let host = self
             .host
             .as_ref()
             .ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let lineage = Lineage::of(&host.history, self.next_id);
-        write_atomic(&self.lineage_path(), lineage.to_json().as_bytes())
+        let bytes = lineage.to_json();
+        let path = self.lineage_path();
+        if let Ok(existing) = fs::read_to_string(&path) {
+            if existing == bytes {
+                return Ok(());
+            }
+        }
+        write_atomic(&path, bytes.as_bytes())
     }
 
     /// Announce that a rewrite has begun. Present while the transition is partial:
@@ -1051,7 +1065,7 @@ impl Session {
                 "\n### {} ({})\n{}\n",
                 oc2,
                 kind_of(content),
-                clip(&render_content(content))
+                clip(&render_content(content, false))
             ));
         }
         if covered.is_empty() {
@@ -1353,9 +1367,16 @@ fn view_tokens(view: &RenderView) -> u64 {
     view.slots.iter().map(slot_tokens).sum()
 }
 
+/// Counts what the model actually reads, not what a report shows.
+///
+/// The display rendering clips long tool fields and reduces attachments to their
+/// count. The provider receives the row whole, so budgeting on the clipped text
+/// would bill a sixty-thousand-character tool result as its first four thousand and
+/// call a request `safe` that is already past the window. `full` therefore means
+/// "everything the row carries", and clipping stays a presentation concern.
 fn slot_tokens(slot: &RenderSlot) -> u64 {
     match slot {
-        RenderSlot::Message { msg } => budget::estimate_tokens(&render_content(&msg.content)),
+        RenderSlot::Message { msg } => budget::estimate_tokens(&render_content(&msg.content, true)),
         RenderSlot::Summary { summary, .. } => budget::estimate_tokens(summary),
     }
 }
@@ -1407,13 +1428,13 @@ fn parse_raw(raw: &str) -> Option<serde_json::Value> {
 /// bytes — so clipping a field here cannot hide a change from drift detection.
 /// Reasoning is rendered rather than dropped, because it is part of what the model
 /// reads back and a budget that ignored it would understate the window.
-fn render(raw: &serde_json::Value) -> String {
+fn render(raw: &serde_json::Value, full: bool) -> String {
     let kind = raw.get("type").and_then(|value| value.as_str()).unwrap_or("");
     match kind {
         "user" => {
             let mut out = field(raw, "text");
-            note(&mut out, "files", raw.get("files"));
-            note(&mut out, "skills", raw.get("skills"));
+            note(&mut out, "files", raw.get("files"), full);
+            note(&mut out, "skills", raw.get("skills"), full);
             out
         }
         "system" => field(raw, "text"),
@@ -1433,7 +1454,7 @@ fn render(raw: &serde_json::Value) -> String {
             .map(|parts| {
                 parts
                     .iter()
-                    .filter_map(render_part)
+                    .filter_map(|part| render_part(part, full))
                     .filter(|text| !text.is_empty())
                     .collect::<Vec<String>>()
                     .join("\n")
@@ -1443,7 +1464,7 @@ fn render(raw: &serde_json::Value) -> String {
     }
 }
 
-fn render_part(part: &serde_json::Value) -> Option<String> {
+fn render_part(part: &serde_json::Value, full: bool) -> Option<String> {
     match part.get("type").and_then(|value| value.as_str())? {
         "text" => Some(field(part, "text")),
         // Counted, not dropped: the model reads its own reasoning back on the next
@@ -1455,10 +1476,10 @@ fn render_part(part: &serde_json::Value) -> Option<String> {
                 .and_then(|state| state.get("status"))
                 .and_then(|value| value.as_str())
                 .unwrap_or("");
-            let input = state.and_then(|state| state.get("input")).map(clip_json).unwrap_or_default();
+            let input = state.and_then(|state| state.get("input")).map(|value| clip_json(value, full)).unwrap_or_default();
             let output = state
                 .and_then(|state| state.get("content").or_else(|| state.get("error")))
-                .map(clip_json)
+                .map(|value| clip_json(value, full))
                 .unwrap_or_default();
             Some(format!("[tool {} {status}] {input} {output}", field(part, "name")).trim_end().to_string())
         }
@@ -1468,10 +1489,10 @@ fn render_part(part: &serde_json::Value) -> Option<String> {
 
 /// The rendered ordering of one stored message: what a prompt or a report shows
 /// for a content string the history holds.
-fn render_content(content: &str) -> String {
+fn render_content(content: &str, full: bool) -> String {
     let raw = decode(content);
     match parse_raw(&raw) {
-        Some(value) => render(&value),
+        Some(value) => render(&value, full),
         // A content string that is not JSON predates this format or was written by
         // hand; showing it as it stands is the honest answer.
         None => raw,
@@ -1482,19 +1503,32 @@ fn field(value: &serde_json::Value, key: &str) -> String {
     value.get(key).and_then(|field| field.as_str()).unwrap_or("").to_string()
 }
 
-fn note(out: &mut String, label: &str, value: Option<&serde_json::Value>) {
+fn note(out: &mut String, label: &str, value: Option<&serde_json::Value>, full: bool) {
     if let Some(items) = value.and_then(|value| value.as_array()) {
-        if !items.is_empty() {
-            out.push_str(&format!("\n[{label}: {}]", items.len()));
+        if items.is_empty() {
+            return;
         }
+        if full {
+            // An attachment costs the window by what it carries, not by how many
+            // there are: a request with one large file is not a request with one
+            // small one.
+            let rendered = serde_json::to_string(items).unwrap_or_default();
+            out.push_str(&format!("\n[{label}: {rendered}]"));
+            return;
+        }
+        out.push_str(&format!("\n[{label}: {}]", items.len()));
     }
 }
 
-fn clip_json(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(text) => clip_field(text),
-        other => clip_field(&other.to_string()),
+fn clip_json(value: &serde_json::Value, full: bool) -> String {
+    let text = match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    if full {
+        return text;
     }
+    clip_field(&text)
 }
 
 /// A display cap on one field of a rendered result. The stored row keeps every

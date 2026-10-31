@@ -233,5 +233,10 @@ consecutive parent folds — 10/10 answers, zero `TokenReused`, projection oscil
   about the estimate, not about the provider's arithmetic.
 - A projection carries at most one summary; if the kernel ever renders two, `report` fails
   with `kind:"projection"` rather than silently keeping the last one.
+- The lineage is O(history) per changed sync and is written atomically, so a session with
+  large tool outputs pays a whole-file write per step: measured 40 rows of 50 KB each
+  produce a 2.0 MB lineage and a 700 ms sync, and a repeated identical sync (the common
+  case inside one turn) is skipped until the rows change. Budget accordingly; the journal
+  itself stays at the last committed state, not at the row count.
 - Fold boundaries are not yet guarded against splitting an assistant tool call from its
   result; a tool result whose call id is unknown is kept rather than dropped.

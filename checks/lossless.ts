@@ -163,6 +163,25 @@ const settled = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(c
 check("the settled rows are not drift again", settled.op === "ok" && !settled.rewrite, `rewrite=${JSON.stringify(settled.rewrite ?? null)}`)
 
 await one.stop()
+
+// The provider receives the tool result whole, so budgeting has to measure the whole
+// row. Measuring the display rendering instead would clip at 4 000 characters and bill
+// a 40 000-character output as a 4 000-character one, which is how a request that is
+// already past the window gets reported `safe`.
+const BUDGET = "ses_lossless_budget"
+const BIG = "B".repeat(40_000)
+const big = daemon()
+const bigTokens = (await big.call({ op: "sync", session: BUDGET, limit: LIMIT, rows: rows(BIG, THINKING, ["a.ts"]) })).tokens
+await big.stop()
+const small = daemon()
+const smallTokens = (await small.call({ op: "sync", session: BUDGET, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })).tokens
+await small.stop()
+check(
+  "a tool result past the display cap is billed in full",
+  typeof bigTokens === "number" && bigTokens - smallTokens > 8_000,
+  `tokens ${smallTokens} -> ${bigTokens} (a 4 000-character clip would show no difference)`,
+)
+
 rmSync(dir, { recursive: true, force: true })
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
 process.exit(failures === 0 ? 0 : 1)
