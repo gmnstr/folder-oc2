@@ -290,6 +290,10 @@ struct Session {
     /// no getter, so the adapter counts it: it is the one value the lineage file has
     /// to record to reopen a store without re-deriving ids the kernel never bound.
     next_id: u64,
+    /// Set when recovery found a marker whose transition was already recorded and
+    /// cleared it, so the first reply can say so instead of leaving the operator to
+    /// wonder why the store reopened without a rewrite.
+    cleared_transition: bool,
 }
 
 impl Session {
@@ -306,6 +310,7 @@ impl Session {
             fold_state: FoldState::Idle,
             summary_gain: None,
             next_id: 1,
+            cleared_transition: false,
         }
     }
 
@@ -351,6 +356,18 @@ impl Session {
             }
             if let Some(rewrite) = rewrite {
                 object.insert("rewrite".into(), rewrite);
+            }
+            // Recovery cleared a marker whose transition was already recorded, so
+            // the caller learns that this open finished an interrupted transition
+            // rather than replaying one.
+            if std::mem::replace(&mut self.cleared_transition, false) {
+                object.insert(
+                    "transition".into(),
+                    serde_json::json!({
+                        "marker": "cleared",
+                        "reason": "the journal and the lineage agree: the rewrite the marker announced is already recorded",
+                    }),
+                );
             }
         }
         Ok(out)
@@ -424,8 +441,10 @@ impl Session {
 
     /// Recover the durable host, or report the first step that refused. Every arm
     /// fails closed: nothing is deleted, renamed or rewritten, so the operator can
-    /// read the journal afterwards and decide.
-    fn try_recover(&self, store: StoreId, history: &History) -> Result<DurableHost, Failure> {
+    /// read the journal afterwards and decide. The one file that may be removed is
+    /// the `.inflight` marker, and only when the transition it announced is already
+    /// recorded — see the arm below.
+    fn try_recover(&mut self, store: StoreId, history: &History) -> Result<DurableHost, Failure> {
         let scan = acp_txn::store::Journal::read_latest(&self.journal_path(), store)
             .map_err(|e| Failure::new("recovery", &format!("journal unreadable: {e:?}")))?;
         let Some(state) = scan.state else {
@@ -445,7 +464,21 @@ impl Session {
         // again; a journal that does not describe a coherent history is still
         // refused, and the files are still left exactly as they were.
         let history = match kernel.check_binding(history) {
-            Ok(()) => history.clone(),
+            Ok(()) => {
+                // The journal and the lineage agree, so the transition whose marker
+                // is on disk finished: the rewrite it announced is the state the
+                // kernel is bound to. Keeping the marker would force the next sync
+                // through the rewrite path for rows that are already bound — an
+                // epoch, a journal commit and a re-projection bought for nothing —
+                // so the marker is cleared here, which is the transition's real end.
+                // A crash between the lineage write and this removal is exactly the
+                // case this arm is for.
+                if self.inflight_path().exists() {
+                    self.clear_inflight()?;
+                    self.cleared_transition = true;
+                }
+                history.clone()
+            }
             Err(mismatch) if self.inflight_path().exists() => {
                 let rebuilt = history_from_binding(&kernel.state().binding)?;
                 kernel.check_binding(&rebuilt).map_err(|error| {
@@ -1588,10 +1621,35 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     }
     fs::rename(&temp, path)
         .map_err(|e| Failure::new("io", &format!("cannot replace {}: {e}", path.display())))?;
-    if let Ok(directory) = fs::File::open(parent) {
-        // A failure here is a durability gap, not a lost write: the rename happened.
-        let _ = directory.sync_all();
+    if fault_once(&FAULT_DIRSYNC) {
+        return Err(Failure::new(
+            "durability",
+            &format!(
+                "injected fault: {} was replaced and its directory was not synced (ACP_OC2_FAULT=dirsync)",
+                path.display()
+            ),
+        ));
     }
+    // The rename is visible, but the name it created lives in the directory: until
+    // that directory is flushed the write is not durable, and a caller that took it
+    // as durable would build a journal on a name a crash can take back. Both steps
+    // are reported as the durability failures they are, distinct from the `io`
+    // failures above, which mean nothing was replaced at all.
+    let directory = fs::File::open(parent).map_err(|e| {
+        Failure::new(
+            "durability",
+            &format!(
+                "{} was replaced but its directory cannot be opened for sync: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    directory.sync_all().map_err(|e| {
+        Failure::new(
+            "durability",
+            &format!("{} was replaced but its directory cannot be synced: {e}", path.display()),
+        )
+    })?;
     Ok(())
 }
 
@@ -1825,11 +1883,12 @@ fn inflight_body() -> String {
 
 static FAULT_RECONCILE: AtomicBool = AtomicBool::new(false);
 static FAULT_REPROJECT: AtomicBool = AtomicBool::new(false);
+static FAULT_DIRSYNC: AtomicBool = AtomicBool::new(false);
 static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
 
 /// Test-only hook: make the named step fail exactly once.
 ///
-/// `ACP_OC2_FAULT=reconcile` or `ACP_OC2_FAULT=reproject` arms one failure, and the
+/// `ACP_OC2_FAULT=reconcile`, `reproject` or `dirsync` arms one failure, and the
 /// first attempt at that step returns before doing it. The flag is consumed by the
 /// attempt, so the replay that follows sees a clean run — which is what lets a
 /// check prove that a retry repairs the half-finished transition without `reset`.
@@ -1841,6 +1900,7 @@ fn fault_once(flag: &AtomicBool) -> bool {
             match part.trim() {
                 "reconcile" => FAULT_RECONCILE.store(true, Ordering::SeqCst),
                 "reproject" => FAULT_REPROJECT.store(true, Ordering::SeqCst),
+                "dirsync" => FAULT_DIRSYNC.store(true, Ordering::SeqCst),
                 _ => {}
             }
         }

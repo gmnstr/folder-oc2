@@ -16,14 +16,14 @@ project/build.rs  refuses to build against another kernel revision
 project/acp-rust.rev  the kernel revision the checks were verified against
 plugin/         index.ts — the OC2 plugin shim (no dependencies)
 checks/         smoke, budget, limits, restart, recovery, drift, transport, preserve, hook, floor,
-                pin, lossless, lineage, retry
+                durability, pin, lossless, lineage, retry
 ```
 
 ## Build and check
 
 ```sh
 cd project && cargo build --offline          # needs the acp-rust checkout beside this one
-cd .. && for f in smoke budget limits restart recovery drift transport preserve hook floor pin lossless lineage retry; do bun checks/$f.ts; done
+cd .. && for f in smoke budget limits restart recovery drift transport preserve hook floor durability pin lossless lineage retry; do bun checks/$f.ts; done
 ```
 
 Every check speaks NDJSON to `project/target/debug/acp-oc2d` exactly as the plugin does,
@@ -167,7 +167,16 @@ finds the lineage disagreeing with the journal rebuilds from the journal's own b
 journal is the newer record) and still holds the result to `Kernel::check_binding`. Either
 way the next daemon repairs the session without a `reset`.
 
-`ACP_OC2_FAULT=reconcile` and `ACP_OC2_FAULT=reproject` are test hooks: each fails exactly
+The marker's job ends with the transition, so a marker whose transition *is* recorded is not
+replayed. Recovery removes it when the lineage and the journal agree, and says so in the
+first reply (`{"transition":{"marker":"cleared",…}}`); a crash between the lineage write and
+the marker removal is exactly that case. Left in place, the marker would force the same rows
+through the rewrite path again — a new epoch and a journal commit for rows that are already
+bound. A marker whose lineage never caught up with the journal is the other case, and it is
+still replayed.
+
+`ACP_OC2_FAULT=reconcile`, `ACP_OC2_FAULT=reproject` and `ACP_OC2_FAULT=dirsync` are test
+hooks: each fails exactly
 one step in one daemon process, so `checks/retry.ts` can drive a half-recorded transition
 and prove the replay repairs it. The variable is read once per process; the plugin never sets
 it, and an unset or empty value arms nothing.
@@ -221,6 +230,7 @@ behaviour as a daemon that is not installed.
 | `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; `unsafe` still applies its drop list |
 | `pin` | the sibling `acp-rust` checkout is at `project/acp-rust.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `ACP_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
 | `floor` | a floor that cannot be written fails the call with `kind:"floor"`, says the commit or rewrite was applied, and leaves a session the next `sync` can still repair |
+| `durability` | a write whose directory cannot be synced fails with `kind:"durability"` while a clean run still opens the directory; a marker left by a completed transition is cleared instead of replaying the rewrite, and a marker whose lineage never caught up is still replayed |
 | `lossless` | a tool result changed past the old 4 000-character cap is drift, reasoning changed is drift and counts toward `tokens`, an equal-count attachment swap is drift, and settled rows are not |
 | `lineage` | blocks, `commit_rev` and the active block survive a restart; folding resumes; shrink, reorder, replacement and append-after-deletion all reopen by replay and append after a deletion lands as appends, not a rewrite; a tampered lineage is refused as `kind:"recovery"` |
 | `retry` | a failed reconcile and a failed re-projection (`ACP_OC2_FAULT`) are repaired by the next daemon without `reset`: the rewrite is replayed, the re-projection commits, folding resumes and nothing is applied twice |
