@@ -169,7 +169,7 @@ await one.stop()
 // a 40 000-character output as a 4 000-character one, which is how a request that is
 // already past the window gets reported `safe`.
 const BUDGET = "ses_lossless_budget"
-const BIG = "B".repeat(40_000)
+const BIG = "B".repeat(80_000)
 const big = daemon()
 const bigTokens = (await big.call({ op: "sync", session: BUDGET, limit: LIMIT, rows: rows(BIG, THINKING, ["a.ts"]) })).tokens
 await big.stop()
@@ -178,8 +178,28 @@ const smallTokens = (await small.call({ op: "sync", session: BUDGET, limit: LIMI
 await small.stop()
 check(
   "a tool result past the display cap is billed in full",
-  typeof bigTokens === "number" && bigTokens - smallTokens > 8_000,
+  typeof bigTokens === "number" && bigTokens - smallTokens > 16_000,
   `tokens ${smallTokens} -> ${bigTokens} (a 4 000-character clip would show no difference)`,
+)
+
+// A part the renderer does not know still reaches the provider, so billing it as
+// nothing would report `safe` for a request the provider refuses.
+const ODD = "O".repeat(80_000)
+const oddRow = {
+  id: "msg_odd",
+  type: "assistant",
+  raw: { type: "assistant", content: [{ type: "image", source: { data: ODD } }] },
+}
+const odd = daemon()
+const oddTokens = (await odd.call({ op: "sync", session: "ses_lossless_odd", limit: LIMIT, rows: [userRow, oddRow] })).tokens
+await odd.stop()
+const plain = daemon()
+const plainTokens = (await plain.call({ op: "sync", session: "ses_lossless_odd", limit: LIMIT, rows: [userRow, { id: "msg_odd", type: "assistant", raw: { type: "assistant", content: [] } }] })).tokens
+await plain.stop()
+check(
+  "a part the renderer does not know is still billed",
+  typeof oddTokens === "number" && oddTokens - plainTokens > 16_000,
+  `tokens ${plainTokens} -> ${oddTokens} (an unrendered part must not cost zero)`,
 )
 
 rmSync(dir, { recursive: true, force: true })

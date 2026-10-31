@@ -82,6 +82,12 @@ are kept, counted in the budget and rendered for the summary. That means a chang
 in a row, including past the fourth kilobyte of a tool result the shim used to cut at, is
 visible as drift.
 
+The budget bills what the provider will read, not what a report shows: a rendered field is
+clipped for display, but the accounting renders the row whole. Any row or part whose shape
+this daemon does not model is billed from its raw JSON rather than as nothing, because a
+shape it cannot read is still content the provider receives — billing it as zero is the one
+direction that would report `safe` for a request the provider refuses.
+
 Rows are compared on `(id, raw)` pairs, not ids alone. An unchanged prefix plus new
 trailing rows is a plain append; anything else — a rewritten payload under the same id,
 reordering, a shrink, a row that vanished — becomes a history rewrite:

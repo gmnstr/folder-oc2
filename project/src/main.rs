@@ -1439,15 +1439,15 @@ fn render(raw: &serde_json::Value, full: bool) -> String {
         }
         "system" => field(raw, "text"),
         "compaction" => format!("[checkpoint {}] {}", field(raw, "status"), field(raw, "summary")),
-        "shell" => format!(
-            "$ {} ({})\n{}",
-            field(raw, "command"),
-            field(raw, "status"),
-            raw.get("output")
+        "shell" => {
+            let output = raw.get("output");
+            let text = output
                 .and_then(|out| out.get("output"))
                 .and_then(|value| value.as_str())
-                .unwrap_or("")
-        ),
+                .map(|text| text.to_string())
+                .unwrap_or_else(|| output.map(|value| value.to_string()).unwrap_or_default());
+            format!("$ {} ({})\n{text}", field(raw, "command"), field(raw, "status"))
+        }
         "assistant" => raw
             .get("content")
             .and_then(|value| value.as_array())
@@ -1460,6 +1460,10 @@ fn render(raw: &serde_json::Value, full: bool) -> String {
                     .join("\n")
             })
             .unwrap_or_default(),
+        // A row this renderer does not know still costs the window by everything it
+        // carries: billing it as nothing would let `dispatch` call an over-window
+        // request safe, which is the one direction the accounting must never take.
+        _ if full => raw.to_string(),
         _ => String::new(),
     }
 }
@@ -1472,17 +1476,30 @@ fn render_part(part: &serde_json::Value, full: bool) -> Option<String> {
         "reasoning" => Some(field(part, "text")),
         "tool" => {
             let state = part.get("state");
+            if full {
+                // The provider receives the whole state — input, content, error,
+                // metadata, status — so budgeting serialises it rather than picking
+                // the one field a reader is shown.
+                return Some(
+                    format!("[tool {}] {}", field(part, "name"), state.map(|value| value.to_string()).unwrap_or_default())
+                        .trim_end()
+                        .to_string(),
+                );
+            }
             let status = state
                 .and_then(|state| state.get("status"))
                 .and_then(|value| value.as_str())
                 .unwrap_or("");
-            let input = state.and_then(|state| state.get("input")).map(|value| clip_json(value, full)).unwrap_or_default();
+            let input = state.and_then(|state| state.get("input")).map(clip_json).unwrap_or_default();
             let output = state
                 .and_then(|state| state.get("content").or_else(|| state.get("error")))
-                .map(|value| clip_json(value, full))
+                .map(clip_json)
                 .unwrap_or_default();
             Some(format!("[tool {} {status}] {input} {output}", field(part, "name")).trim_end().to_string())
         }
+        // An unrendered part is still content the model reads: serialise it rather
+        // than billing zero for it.
+        _ if full => Some(part.to_string()),
         _ => None,
     }
 }
@@ -1520,15 +1537,11 @@ fn note(out: &mut String, label: &str, value: Option<&serde_json::Value>, full: 
     }
 }
 
-fn clip_json(value: &serde_json::Value, full: bool) -> String {
-    let text = match value {
-        serde_json::Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
-    if full {
-        return text;
+fn clip_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => clip_field(text),
+        other => clip_field(&other.to_string()),
     }
-    clip_field(&text)
 }
 
 /// A display cap on one field of a rendered result. The stored row keeps every
