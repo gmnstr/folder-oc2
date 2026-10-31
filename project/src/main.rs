@@ -19,7 +19,7 @@
 //! host has — including that the row at that position is the same row.
 //!
 //! Nothing here is decided by a clock. The wall clock is used for one thing only:
-//! naming a stale journal aside when the session's history diverges.
+//! naming a stale journal aside when an operator asks for a `reset`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -27,13 +27,15 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use acp_txn::identity::RecoveryPoint;
-use acp_txn::history::History;
+use acp_txn::history::{Authored, History};
 use acp_txn::kernel::{
     AcceptOutcome, BlockRef, Disposition, FoldRange, Kernel, MsgRef, Op, ProposalDef, RangePoint,
-    Rendered, RenderSlot, RenderView,
+    Reconciliation, Rendered, RenderSlot, RenderView,
 };
 use acp_txn::store::{DurableHost, FloorFile};
-use acp_txn::{budget, policy, tiers, Incarnation, MsgId, ProposalId, RollbackSeq, StoreId};
+use acp_txn::{
+    budget, policy, tiers, GroupId, Incarnation, MsgId, ProposalId, StoreId,
+};
 
 /// Messages kept verbatim at the tail of every projection. The policy also
 /// refuses to cut a group, so this is the minimum, not the exact result.
@@ -111,6 +113,9 @@ impl Daemon {
                     Some("sync") => self.sync(&req),
                     Some("commit") => self.commit(&req),
                     Some("status") => self.status(&req),
+                    // The only verb that may retire a journal. Recovery failures
+                    // are reported, not repaired: a human decides to reset.
+                    Some("reset") => self.reset(&req),
                     Some(other) => Err(Failure::new("unknown_op", other)),
                     None => Err(Failure::new("no_op", "request has no op")),
                 };
@@ -160,6 +165,18 @@ impl Daemon {
     fn status(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
         let session = self.session(req)?;
         session.status()
+    }
+
+    /// Explicit reset: retire whatever journal is here and bootstrap a fresh store.
+    /// Rows are optional — a reset is usually asked for precisely when the state on
+    /// disk is suspect, so the caller need not have a projection to offer.
+    fn reset(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
+        let session = self.session(req)?;
+        let rows = match req.get("rows") {
+            Some(_) => rows_of(req)?,
+            None => Vec::new(),
+        };
+        session.reset(&rows)
     }
 }
 
@@ -264,7 +281,7 @@ impl Session {
 
     fn sync(&mut self, rows: &[Row]) -> Result<serde_json::Value, Failure> {
         self.ensure_open(rows)?;
-        self.reconcile(rows)?;
+        let rewrite = self.reconcile(rows)?;
         let report = self.report()?;
         let fold = self.maybe_propose()?;
         let mut out = report;
@@ -277,32 +294,57 @@ impl Session {
             if let Some(fold) = fold {
                 object.insert("fold".into(), fold);
             }
+            if let Some(rewrite) = rewrite {
+                object.insert("rewrite".into(), rewrite);
+            }
         }
         Ok(out)
     }
 
-    /// Open the durable host for this session, recovering the journal when the
-    /// bound prefix still matches the rows OpenCode reports and starting a fresh
-    /// store when it does not.
+    /// Open the durable host for this session.
+    ///
+    /// Nothing on disk and nothing recovered are different states, not two flavours
+    /// of "start again": only an absent journal bootstraps here. A journal that is
+    /// present but does not recover is a `recovery` failure naming the step that
+    /// refused, and it leaves the journal, the floor and the store id exactly as
+    /// they were — the files are the only copy of this session's blocks, and an
+    /// adapter that silently renamed them would destroy the evidence of what went
+    /// wrong. `reset` is the explicit way past a damaged store.
     fn ensure_open(&mut self, rows: &[Row]) -> Result<(), Failure> {
         if self.host.is_some() {
             return Ok(());
         }
         fs::create_dir_all(&self.dir).map_err(|e| Failure::new("io", &e.to_string()))?;
         let history = build_history(rows);
-        let path = self.journal_path();
-        if path.exists() {
-            let store = read_store(&self.meta_path()).unwrap_or_else(fresh_store);
-            if let Some(host) = self.try_recover(store, &history)? {
-                self.attach(host, store)?;
-                self.ids = rows.iter().map(|r| r.id.clone()).collect();
-                return Ok(());
-            }
-            self.retire(&path);
+        if self.journal_path().exists() {
+            let store = self.read_meta()?;
+            let host = self.try_recover(store, &history)?;
+            self.attach(host, store)?;
+            self.ids = rows.iter().map(|r| r.id.clone()).collect();
+            return Ok(());
         }
+        self.bootstrap(&history, rows)
+    }
+
+    /// The store namespace the journal belongs to. A journal without a readable
+    /// store id is a recovery failure, not an invitation to mint one: a fresh id
+    /// would make the journal unreadable to the store that wrote it, and the next
+    /// recovery would have no way to tell that from corruption.
+    fn read_meta(&self) -> Result<StoreId, Failure> {
+        let path = self.meta_path();
+        read_store(&path).ok_or_else(|| {
+            Failure::new(
+                "recovery",
+                &format!("identity missing while the journal exists: no store id in {}", path.display()),
+            )
+        })
+    }
+
+    fn bootstrap(&mut self, history: &History, rows: &[Row]) -> Result<(), Failure> {
+        let path = self.journal_path();
         let store = fresh_store();
         let incarnation = fresh_incarnation();
-        let host = DurableHost::bootstrap(&path, store, history, incarnation)
+        let host = DurableHost::bootstrap(&path, store, history.clone(), incarnation)
             .map_err(|e| Failure::new("bootstrap", &format!("{e:?}")))?;
         write_store(&self.meta_path(), store)?;
         self.attach(host, store)?;
@@ -310,26 +352,40 @@ impl Session {
         Ok(())
     }
 
-    fn try_recover(&self, store: StoreId, history: &History) -> Result<Option<DurableHost>, Failure> {
-        let scan = match acp_txn::store::Journal::read_latest(&self.journal_path(), store) {
-            Ok(scan) => scan,
-            Err(_) => return Ok(None),
+    /// Recover the durable host, or report the first step that refused. Every arm
+    /// fails closed: nothing is deleted, renamed or rewritten, so the operator can
+    /// read the journal afterwards and decide.
+    fn try_recover(&self, store: StoreId, history: &History) -> Result<DurableHost, Failure> {
+        let scan = acp_txn::store::Journal::read_latest(&self.journal_path(), store)
+            .map_err(|e| Failure::new("recovery", &format!("journal unreadable: {e:?}")))?;
+        let Some(state) = scan.state else {
+            return Err(Failure::new("recovery", "no committed state in the journal"));
         };
-        let Some(state) = scan.state else { return Ok(None) };
-        let Ok(kernel) = Kernel::from_state(state) else { return Ok(None) };
-        if kernel.check_binding(history).is_err() {
-            return Ok(None);
+        let kernel = Kernel::from_state(state)
+            .map_err(|e| Failure::new("recovery", &format!("committed state rejected: {e:?}")))?;
+        // A rewrite opens an epoch, and the kernel binds the epoch it accepted. The
+        // lineage rebuilt from the rows the host holds starts at the first epoch, so
+        // it has to catch up before the binding check or every session that ever
+        // drifted would refuse to reopen. Each pass carries the same identities and
+        // bytes in place — the rewrite the journal already recorded, with nothing to
+        // change — and only advances the epoch.
+        let mut history = history.clone();
+        let bound = kernel.state().binding.epoch;
+        while history.epoch().0 < bound.0 {
+            history
+                .rewrite(&history.carry_all())
+                .map_err(|e| Failure::new("recovery", &format!("lineage rebuild refused: {e:?}")))?;
+        }
+        if let Err(error) = kernel.check_binding(&history) {
+            return Err(Failure::new("recovery", &format!("binding mismatch: {error:?}")));
         }
         let floor = FloorFile::new(&self.floor_path(), store);
-        let position = match floor.read() {
-            Ok(value) => value,
-            Err(_) => return Ok(None),
-        };
+        let position = floor
+            .read()
+            .map_err(|e| Failure::new("recovery", &format!("floor unreadable: {e}")))?;
         let point = RecoveryPoint::new(store, position);
-        match DurableHost::recover(&self.journal_path(), point, history.clone(), fresh_incarnation()) {
-            Ok(host) => Ok(Some(host)),
-            Err(_) => Ok(None),
-        }
+        DurableHost::recover(&self.journal_path(), point, history, fresh_incarnation())
+            .map_err(|e| Failure::new("recovery", &format!("recover refused: {e:?}")))
     }
 
     fn attach(&mut self, host: DurableHost, store: StoreId) -> Result<(), Failure> {
@@ -344,47 +400,325 @@ impl Session {
         Ok(())
     }
 
-    /// Move an unmatched journal aside instead of deleting it: it is the only copy
-    /// of the blocks the session had, and a human may want to know why they were
-    /// dropped.
-    fn retire(&mut self, path: &Path) {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let aside = path.with_extension(format!("stale-{stamp}"));
-        let _ = fs::rename(path, aside);
-        let _ = fs::remove_file(self.floor_path());
-        let _ = fs::remove_file(self.meta_path());
+    /// Explicit reset: the one path that retires a journal.
+    ///
+    /// The old journal is moved aside rather than deleted — it is the only copy of
+    /// the blocks the session had, and a human may want to know why they went — and
+    /// the floor and store id that belonged to it are dropped, so the fresh store is
+    /// not fenced by another namespace's position. The reply names the side file.
+    fn reset(&mut self, rows: &[Row]) -> Result<serde_json::Value, Failure> {
+        fs::create_dir_all(&self.dir).map_err(|e| Failure::new("io", &e.to_string()))?;
+        let aside = self.retire(&self.journal_path())?;
+        let history = build_history(rows);
+        self.bootstrap(&history, rows)?;
+        Ok(serde_json::json!({
+            "op": "ok",
+            "ok": true,
+            "stale": aside.map(|path| path.display().to_string()),
+            "messages": rows.len(),
+        }))
+    }
+
+    /// Move an unmatched journal aside instead of deleting it, and drop the two
+    /// files that described the store it belonged to.
+    fn retire(&mut self, path: &Path) -> Result<Option<PathBuf>, Failure> {
+        let mut aside = None;
+        if path.exists() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let target = path.with_extension(format!("stale-{stamp}"));
+            if let Err(error) = fs::rename(path, &target) {
+                return Err(Failure::new(
+                    "io",
+                    &format!("cannot move {} aside: {error}", path.display()),
+                ));
+            }
+            aside = Some(target);
+        }
+        for side in [self.floor_path(), self.meta_path()] {
+            match fs::remove_file(&side) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Failure::new(
+                        "io",
+                        &format!("cannot drop {}: {error}", side.display()),
+                    ))
+                }
+            }
+        }
         self.host = None;
         self.floor = None;
         self.ids.clear();
+        self.pending = None;
+        self.summary_gain = None;
+        Ok(aside)
     }
 
-    /// Bring the kernel history up to what OpenCode reports. Appends are the only
-    /// extension; a shrink or a changed prefix can only mean a revert, a manual
-    /// compaction, or a different store, and none of those can be reconciled by
-    /// guessing — the session starts a new epoch with no blocks.
-    fn reconcile(&mut self, rows: &[Row]) -> Result<(), Failure> {
-        let mismatch = rows.len() < self.ids.len()
-            || rows.iter().zip(self.ids.iter()).any(|(row, id)| &row.id != id);
-        if mismatch {
-            let path = self.journal_path();
-            self.retire(&path);
-            self.ensure_open(rows)?;
-            return Ok(());
-        }
-        if rows.len() == self.ids.len() {
-            return Ok(());
-        }
+    /// Bring the kernel history up to what OpenCode reports.
+    ///
+    /// Identity is not enough to call two histories equal. OC2 rewrites an
+    /// assistant or tool row's text under the same `msg_…` id as the turn
+    /// progresses, and the kernel is bound to bytes: a summary written over stale
+    /// bytes describes a conversation that no longer exists, and `view_tokens`
+    /// sizes a request that is not the one being sent. The comparison is therefore
+    /// on `(oc2 id, text)` pairs, read from the kernel's own history.
+    ///
+    /// An unchanged prefix with new trailing rows is an append. Any other
+    /// difference — drift, reordering, shrink, a row that vanished — is a declared
+    /// rewrite: every row still present keeps its identity and takes its current
+    /// bytes, genuinely new rows are appended, ids the host no longer reports are
+    /// dropped, and the kernel invalidates exactly the blocks bound to changed
+    /// sources. Nothing here retires a journal.
+    fn reconcile(&mut self, rows: &[Row]) -> Result<Option<serde_json::Value>, Failure> {
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-        for row in &rows[self.ids.len()..] {
-            host.history.append(encode(&row.id, &row.text));
-            self.ids.push(row.id.clone());
+        let current: Vec<(String, String)> = host
+            .history
+            .items()
+            .iter()
+            .map(|message| (id_of(&message.content), decode(&message.content)))
+            .collect();
+        let incoming: Vec<(String, String)> =
+            rows.iter().map(|row| (row.id.clone(), row.text.clone())).collect();
+        let shared = current.len().min(incoming.len());
+        let appends_only = incoming.len() >= current.len() && incoming[..shared] == current[..shared];
+        if appends_only {
+            for row in &rows[current.len()..] {
+                host.history.append(encode(&row.id, &row.text));
+                self.ids.push(row.id.clone());
+            }
+            return Ok(None);
         }
-        Ok(())
+
+        // Carry every identity the kernel already knows, under its current text.
+        // An id-less row (an OC2 synthetic message) has nothing to carry and is
+        // appended fresh; a second occurrence of an id is appended fresh too,
+        // because the kernel refuses a duplicate carry.
+        let mut available: HashMap<String, (MsgId, Option<GroupId>, String)> = HashMap::new();
+        for message in host.history.items() {
+            let id = id_of(&message.content);
+            if id.is_empty() {
+                continue;
+            }
+            available
+                .entry(id)
+                .or_insert_with(|| (message.id, message.group, decode(&message.content)));
+        }
+        let mut authored: Vec<Authored> = Vec::with_capacity(rows.len());
+        let mut changed = 0usize;
+        let mut carried = 0usize;
+        for row in rows {
+            let content = encode(&row.id, &row.text);
+            let carry = if row.id.is_empty() { None } else { available.remove(&row.id) };
+            match carry {
+                Some((id, group, previous)) => {
+                    if previous != row.text {
+                        changed += 1;
+                    }
+                    carried += 1;
+                    authored.push(Authored { carry: Some(id), content, group });
+                }
+                None => authored.push(Authored { carry: None, content, group: None }),
+            }
+        }
+        let dropped = current.len().saturating_sub(carried);
+        let reproposal = self.next_proposal;
+
+        host.history.rewrite(&authored).map_err(|e| Failure::new("rewrite", &format!("{e:?}")))?;
+        let (outcome, commit_rev) =
+            host.reconcile().map_err(|e| Failure::new("reconcile", &format!("{e:?}")))?;
+        let (kept, invalidated, to) = match outcome {
+            Reconciliation::Reconciled { kept, invalidated, to, .. } => (kept, invalidated, to),
+            Reconciliation::Rejected(reject) => {
+                return Err(Failure::new("reconcile", &format!("rejected: {reject:?}")));
+            }
+        };
+        // The rollback floor may only advance once the state it describes is
+        // durable, so a floor that did not advance is a failed rewrite rather
+        // than a warning: a later rollback would otherwise replay a position
+        // the journal never reached. The repair below still has to run — the
+        // rewrite already invalidated blocks — so the failure is held and
+        // reported once the session is consistent again.
+        let mut floor_failure: Option<Failure> = None;
+        if let (Some(rev), Some(floor)) = (commit_rev, self.floor.as_ref()) {
+            if let Err(error) = host.persist_floor(floor) {
+                floor_failure = Some(Failure::new(
+                    "floor",
+                    &format!("floor not advanced after {rev:?}: {error}; the rewrite is applied and the floor lags it"),
+                ));
+            }
+        }
+        // An invalidated block leaves the rows it covered with no accepted
+        // disposition, and the kernel then refuses to render rather than present an
+        // incomplete view (`Unaccounted`). A rewrite also binds rows the kernel never
+        // accounted for: reconcile rebinds the whole history but keeps only the
+        // dispositions it already had. Re-account both cases in the same sync: carry
+        // every message still in history, which keeps the covers of surviving blocks
+        // and turns the orphaned rows back into plain retained ones. The proposal is
+        // an ordinary commit — `Kernel::accept` publishes an all-retain re-projection
+        // over an emptied accounting since `59b78bc`, so the kernel writes the rows
+        // back and folding resumes without a reset.
+        //
+        // A rewrite that drops the block which consumed a survivor cannot reach the
+        // re-projection with that survivor still in place: since `8c1187d` reconcile
+        // closes invalidation over the consumption edge and drops the retired child
+        // when the consumer goes, so what arrives here is a state every block of
+        // which the kernel still holds.
+        let gaps = Self::unaccounted_rows(host);
+        let mut reprojection: Option<serde_json::Value> = None;
+        if !invalidated.is_empty() || gaps > 0 {
+            let messages = host.history.items().len();
+            match Self::reproject(host, ProposalId(reproposal), self.floor.as_ref(), &mut floor_failure)? {
+                Some(rev) => {
+                    self.next_proposal = reproposal + 1;
+                    reprojection = Some(serde_json::json!({
+                        "messages": messages,
+                        "commit_rev": rev,
+                        "mode": "committed",
+                    }));
+                }
+                // Nothing was published, so the proposal token is still free.
+                // The kernel commits every re-projection it can (since
+                // `59b78bc` an all-retain re-projection over an emptied accounting
+                // is a commit, not a `NoOp`), so a `None` answer here means it
+                // accepted nothing while rows are still unaccounted. Serving a
+                // projection the kernel never accepted would hide that; fail instead.
+                None if Self::unaccounted(host) => {
+                    return Err(Failure::new(
+                        "reproject",
+                        "the kernel accepted no re-projection and the rows are still unaccounted",
+                    ));
+                }
+                // The kernel answered that the accounting already matched what
+                // the re-projection would write, so nothing needed committing.
+                None => {
+                    reprojection = Some(serde_json::json!({
+                        "messages": messages,
+                        "commit_rev": serde_json::Value::Null,
+                        "mode": "unchanged",
+                    }));
+                }
+            }
+        }
+        // Any fold proposed against the old bytes is gone with them. The id map is
+        // replaced only here, once the rewrite is recorded: an earlier failure leaves
+        // it pointing at the history the daemon still holds, which is exactly what the
+        // next sync compares the rows against.
+        self.ids = rows.iter().map(|row| row.id.clone()).collect();
+        self.pending = None;
+        self.summary_gain = None;
+        // The rewrite is recorded and the rows are re-accounted; a floor that could
+        // not be written is reported now rather than in the middle of the repair,
+        // where returning early would leave the kernel unaccounted and every later
+        // sync unable to render. `persist_floor` derives its value from the journal,
+        // so the next successful write catches the lagging file up.
+        if let Some(failure) = floor_failure {
+            return Err(failure);
+        }
+        let mut rewrite = serde_json::json!({
+            "changed": changed,
+            "dropped": dropped,
+            "blocks_dropped": invalidated.len(),
+            "blocks_kept": kept.len(),
+            "epoch": to.0,
+        });
+        if let (Some(object), Some(reprojection)) = (rewrite.as_object_mut(), reprojection) {
+            object.insert("reproject".into(), reprojection);
+        }
+        Ok(Some(rewrite))
     }
 
+    /// Re-account the rows a rewrite orphaned, in one commit.
+    ///
+    /// `Kernel::reconcile` drops a block whose sources changed and clears the
+    /// coverage of every row it held, leaving those rows with no accepted
+    /// disposition — the kernel refuses to render that rather than present an
+    /// incomplete view. Carrying every message in history is the smallest commit
+    /// that restores a complete accounting: rows still covered keep their cover,
+    /// the orphaned ones fall back to `retain`.
+    fn reproject(
+        host: &mut DurableHost,
+        proposal: ProposalId,
+        floor: Option<&FloorFile>,
+        floor_failure: &mut Option<Failure>,
+    ) -> Result<Option<u64>, Failure> {
+        let base = host
+            .kernel
+            .issue_view(&host.history)
+            .map_err(|e| Failure::new("view", &format!("{e:?}")))?;
+        let dispositions = host
+            .history
+            .items()
+            .iter()
+            .map(|message| Disposition::carry(message.id))
+            .collect();
+        let def = ProposalDef { id: proposal, base_view: base, ops: Vec::new(), dispositions };
+        let prepared = host
+            .kernel
+            .prepare(&host.history, def)
+            .map_err(|e| Failure::new("prepare", &format!("{e:?}")))?;
+        let (outcome, commit_rev) =
+            host.accept(&prepared).map_err(|e| Failure::new("accept", &format!("{e:?}")))?;
+        let committed = match outcome {
+            AcceptOutcome::Committed { .. } => commit_rev.map(|rev| rev.0),
+            AcceptOutcome::Duplicate { .. } | AcceptOutcome::NoOp => None,
+        };
+        if let (Some(rev), Some(floor)) = (commit_rev, floor) {
+            if let Err(error) = host.persist_floor(floor) {
+                // The re-projection is published; only the floor lagged. Report it
+                // through the caller so the reconcile that invoked us can finish its
+                // repair before returning the failure.
+                if floor_failure.is_none() {
+                    *floor_failure = Some(Failure::new(
+                        "floor",
+                        &format!("floor not advanced after {rev:?}: {error}; the re-projection is applied and the floor lags it"),
+                    ));
+                }
+            }
+        }
+        Ok(committed)
+    }
+
+    /// True when the kernel holds no accepted disposition for a history it has
+    /// already committed.
+    ///
+    /// `Kernel::accept` publishes an all-retain re-projection over an emptied
+    /// accounting since the kernel fix at `59b78bc`, so a rewrite normally leaves
+    /// `accounting` populated and `view` renders. If a re-projection is still
+    /// answered `NoOp` or `Duplicate`, the rows would be retained in fact but
+    /// unaccounted in the kernel and `view` would refuse to render; `sync` reports
+    /// that as a failure rather than present a projection the kernel never accepted.
+    fn unaccounted(host: &DurableHost) -> bool {
+        let state = host.kernel.state();
+        state.accounting.is_empty() && state.commit_rev.0 > 0 && !host.history.items().is_empty()
+    }
+
+    /// How many messages the committed binding holds without an accepted
+    /// disposition. `Kernel::reconcile` binds the whole rewritten history but only
+    /// keeps the accounting it had, so a rewrite that adds rows (or that runs after
+    /// every block was already dropped) leaves the tail unaccounted and `render`
+    /// then refuses with `Unaccounted`. A pristine history needs no accounting.
+    fn unaccounted_rows(host: &DurableHost) -> usize {
+        let state = host.kernel.state();
+        if state.commit_rev.0 == 0 {
+            return 0;
+        }
+        host.history
+            .items()
+            .iter()
+            .filter(|message| !state.accounting.contains_key(&message.id))
+            .count()
+    }
+
+    /// The committed projection.
+    ///
+    /// The kernel renders only a history whose every row has an accepted
+    /// disposition, and `sync` re-accounts in the same pass that a rewrite invalidates
+    /// blocks, so an incomplete accounting cannot outlive a sync. If it ever does,
+    /// the kernel's own refusal is the honest answer: the rows are there, but nothing
+    /// was accepted for them and inventing a fallback view would hide that.
     fn view(&mut self) -> Result<RenderView, Failure> {
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         host.kernel
@@ -473,8 +807,28 @@ impl Session {
         let mut covered = Vec::with_capacity(span.covered.len());
         let mut excerpt = String::new();
         for id in &span.covered {
-            let Some(position) = host.history.position(*id) else { continue };
-            let Some(oc2) = self.ids.get(position) else { continue };
+            // A span is planned from the history the view was issued for, so an
+            // entry that no longer maps to a host id means the id map and the
+            // history disagree. Summarising a shorter set than the model was shown
+            // would lose rows silently, so refuse the fold instead.
+            let Some(position) = host.history.position(*id) else {
+                return Err(Failure::new(
+                    "id_gap",
+                    &format!("history has no position for message {} in the planned span", id.0),
+                ));
+            };
+            let Some(oc2) = self.ids.get(position) else {
+                return Err(Failure::new(
+                    "id_gap",
+                    &format!("the host has no id for history position {position}"),
+                ));
+            };
+            if oc2.is_empty() {
+                return Err(Failure::new(
+                    "id_gap",
+                    &format!("history position {position} carries no host id, so the fold cannot be attributed"),
+                ));
+            }
             covered.push(oc2.clone());
             let text = decode(&host.history.items()[position].content);
             excerpt.push_str(&format!("\n### {} ({})\n{}\n", oc2, role_of(&host.history.items()[position].content), clip(&text)));
@@ -598,17 +952,34 @@ impl Session {
             .prepare(&host.history, def)
             .map_err(|e| Failure::new("prepare", &format!("{e:?}")))?;
         let (outcome, commit_rev) = host.accept(&prepared).map_err(|e| Failure::new("accept", &format!("{e:?}")))?;
-        match outcome {
-            AcceptOutcome::Committed { .. } | AcceptOutcome::Duplicate { .. } | AcceptOutcome::NoOp => {}
-        }
+        // A repeated proposal or one the kernel already holds is answered `ok`, but
+        // the caller is told which one it was: the shim logs anything that did not
+        // commit, and a silent duplicate would look like a successful fold.
+        let accept = match outcome {
+            AcceptOutcome::Committed { .. } => "committed",
+            AcceptOutcome::Duplicate { .. } => "duplicate",
+            AcceptOutcome::NoOp => "noop",
+        };
         if let (Some(rev), Some(floor)) = (commit_rev, self.floor.as_ref()) {
             if let Err(error) = host.persist_floor(floor) {
-                eprintln!("acp-oc2d: floor not advanced after {rev:?}: {error}");
+                // The fold is accepted and durable; only the rollback floor lagged.
+                // Drop the pending proposal so the spent token is never presented
+                // again, and say what was applied rather than reporting a plain
+                // failure for a commit that did take effect.
+                self.pending = None;
+                self.fold_state = FoldState::Idle;
+                return Err(Failure::new(
+                    "floor",
+                    &format!("floor not advanced after {rev:?}: {error}; the commit ({accept}) is applied and the floor lags it"),
+                ));
             }
         }
         self.pending = None;
         self.fold_state = FoldState::Idle;
         let mut reply = self.report()?;
+        if let Some(object) = reply.as_object_mut() {
+            object.insert("accept".into(), serde_json::Value::from(accept));
+        }
         if let Some(after) = reply.get("tokens").and_then(|value| value.as_u64()) {
             self.summary_gain = Some(pending.tokens as i64 - after as i64);
             if let Some(object) = reply.as_object_mut() {
@@ -655,6 +1026,7 @@ impl Session {
         let view = self.view()?;
         let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let state = host.kernel.state();
+        let tokens = budget::view_tokens(&view);
         Ok(serde_json::json!({
             "op": "ok",
             "messages": host.history.len(),
@@ -663,8 +1035,8 @@ impl Session {
             "epoch": state.epoch.0,
             "commit_rev": state.commit_rev.0,
             "history_rev": host.history.rev().0,
-            "tokens": budget::view_tokens(&view),
-            "headroom": ceiling(self.limit).saturating_sub(budget::view_tokens(&view)),
+            "tokens": tokens,
+            "headroom": ceiling(self.limit).saturating_sub(tokens),
             "pending_fold": self.pending.as_ref().map(|p| p.proposal),
         }))
     }
@@ -845,9 +1217,4 @@ impl Failure {
     fn to_json(&self) -> String {
         serde_json::json!({ "op": "error", "kind": self.kind, "detail": self.detail }).to_string()
     }
-}
-
-#[allow(dead_code)]
-fn _assert_rollback(seq: RollbackSeq) -> u64 {
-    seq.0
 }

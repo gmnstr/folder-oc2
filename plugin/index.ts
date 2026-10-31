@@ -54,6 +54,25 @@ interface Reply {
   readonly drop?: ReadonlyArray<string>
   readonly summary?: string | null
   readonly fold?: { readonly id: number; readonly prompt: string } | null
+  /** Which way the daemon took a commit: a duplicate or a no-op is a successful
+   * reply that changed nothing, and the shim says so. */
+  readonly accept?: "committed" | "duplicate" | "noop"
+  readonly budget?: { readonly dispatch?: string; readonly tokens?: number; readonly limit?: number; readonly note?: string; readonly fold?: string }
+  readonly detail?: string
+  readonly kind?: string
+}
+
+export interface ContextDeps {
+  /** Anything with the `Backend.call` shape — a stub in the checks. */
+  backend: { call(request: unknown, timeoutMs: number): Promise<Reply> }
+  ctx: {
+    session: { context(args: { sessionID: string }): Promise<unknown> }
+    generate: { text(args: { prompt: string; model: unknown }): unknown }
+  }
+  options: Options
+  windows: Map<string, number>
+  callTimeoutMs?: number
+  summaryTimeoutMs?: number
 }
 
 function log(message: string) {
@@ -64,28 +83,57 @@ function log(message: string) {
   }
 }
 
-function withTimeout<T>(value: Promise<T>, ms: number): Promise<T> {
+function info(message: string) {
+  try {
+    console.info(`[acp-oc2] ${message}`)
+  } catch {
+    // stdout may be closed; nothing to do
+  }
+}
+
+/** Race against a timer that is always cleared, so a settled promise never keeps
+ * the process alive and a late answer is not delivered twice. */
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, what: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms)
-    value.then(
-      (result) => {
+    const timer = setTimeout(() => reject(new Error(`${what} within ${timeoutMs}ms`)), timeoutMs)
+    promise.then(
+      (value) => {
         clearTimeout(timer)
-        resolve(result)
+        resolve(value)
       },
       (error) => {
         clearTimeout(timer)
-        reject(error)
+        reject(asError(error))
       },
     )
   })
 }
 
-class Backend {
-  private process: ReturnType<typeof Bun.spawn> | null = null
+type Child = ReturnType<typeof Bun.spawn>
+type Sink = NonNullable<Child["stdin"]>
+
+interface Waiter {
+  resolve(reply: unknown): void
+  reject(error: Error): void
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
+/** One NDJSON child, one request in flight.
+ *
+ * The protocol carries no request id, so a reply belongs to the request that is
+ * waiting when it arrives. That makes every transport fault fatal: a request
+ * that timed out leaves its waiter behind, and the daemon's late answer would be
+ * read as the next request's. Instead the child is dropped and the next `call`
+ * spawns a fresh one — a lost session in the daemon costs a cold start, an
+ * off-by-one reply costs a corrupted context. */
+export class Backend {
+  private process: Child | null = null
   private queue: Promise<unknown> = Promise.resolve()
   private buffer = ""
-  private ready: string[] = []
-  private waiters: ((line: string) => void)[] = []
+  private waiters: Waiter[] = []
 
   constructor(
     private readonly bin: string,
@@ -100,36 +148,88 @@ class Backend {
     return run
   }
 
+  /** Stop the child. Waiters are failed rather than left to hang on a reply that
+   * cannot arrive. */
   stop() {
-    try {
-      this.process?.kill()
-    } catch {
-      // already gone
-    }
-    this.process = null
+    this.fail(this.process, new Error("the backend was stopped"))
   }
 
   private async send(request: unknown, timeoutMs: number): Promise<Reply> {
     await this.ensure()
     const process = this.process
-    if (!process?.stdin) throw new Error("backend did not start")
-    process.stdin.write(`${JSON.stringify(request)}\n`)
-    await process.stdin.flush()
-    const parsed = JSON.parse(await withTimeout(this.nextLine(), timeoutMs))
+    const stdin = process?.stdin
+    if (!process || !stdin) throw new Error("the backend did not start")
+    const parsed = (await this.exchange(process, stdin, JSON.stringify(request), timeoutMs)) as {
+      op?: string
+      kind?: string
+      detail?: string
+    }
     if (parsed?.op === "error") throw new Error(`${parsed.kind}: ${parsed.detail}`)
     return parsed as Reply
   }
 
-  private nextLine(): Promise<string> {
-    const ready = this.ready.shift()
-    if (ready !== undefined) return Promise.resolve(ready)
-    return new Promise<string>((resolve) => this.waiters.push(resolve))
+  private exchange(process: Child, stdin: Sink, line: string, timeoutMs: number): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
+      let settled = false
+      // A timeout is fatal to the transport, never just to this request: the
+      // child will still write its answer, and a later request would read it.
+      const timer = setTimeout(
+        () => this.fail(process, new Error(`the backend did not answer within ${timeoutMs}ms`)),
+        timeoutMs,
+      )
+      this.waiters.push({
+        resolve: (reply) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve(reply)
+        },
+        reject: (error) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          reject(error)
+        },
+      })
+      try {
+        stdin.write(`${line}\n`)
+        const flushed = stdin.flush()
+        if (flushed instanceof Promise) void flushed.catch((error) => this.fail(process, asError(error)))
+      } catch (error) {
+        this.fail(process, asError(error))
+      }
+    })
   }
 
-  private deliver(line: string) {
-    const resolve = this.waiters.shift()
-    if (resolve) resolve(line)
-    else this.ready.push(line)
+  /** Drop the child, clear every queue and fail every waiter. `process` names the
+   * child the fault belongs to; a stale report for an already-replaced child is
+   * ignored so it cannot tear down its successor. */
+  private fail(process: Child | null, error: Error) {
+    if (process !== null && this.process !== process) return
+    const current = this.process
+    this.process = null
+    this.buffer = ""
+    const waiters = this.waiters
+    this.waiters = []
+    if (current) {
+      try {
+        current.kill()
+      } catch {
+        // already gone
+      }
+    }
+    for (const waiter of waiters) waiter.reject(error)
+  }
+
+  /** One reply per request: a line nobody is waiting for is a protocol fault,
+   * not something to buffer — buffering it would hand it to the next request. */
+  private deliver(reply: unknown) {
+    const waiter = this.waiters.shift()
+    if (waiter) {
+      waiter.resolve(reply)
+      return
+    }
+    this.fail(this.process, new Error("the backend wrote a reply that no request was waiting for"))
   }
 
   private async ensure(): Promise<void> {
@@ -140,25 +240,37 @@ class Backend {
       stderr: "inherit",
     })
     this.process = process
+    this.buffer = ""
     void this.pump(process)
-    void process.exited.then(() => {
-      if (this.process === process) this.process = null
+    void process.exited.then((code) => {
+      this.fail(process, new Error(`the backend exited with code ${code}`))
     })
   }
 
-  private async pump(process: ReturnType<typeof Bun.spawn>): Promise<void> {
+  private async pump(process: Child): Promise<void> {
     const reader = (process.stdout as ReadableStream<Uint8Array>).getReader()
     const decoder = new TextDecoder()
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
+      if (this.process !== process) return
       this.buffer += decoder.decode(value, { stream: true })
       for (;;) {
         const newline = this.buffer.indexOf("\n")
         if (newline === -1) break
-        const line = this.buffer.slice(0, newline)
+        const line = this.buffer.slice(0, newline).trim()
         this.buffer = this.buffer.slice(newline + 1)
-        if (line.trim()) this.deliver(line)
+        if (!line) continue
+        let reply: unknown
+        try {
+          reply = JSON.parse(line)
+        } catch {
+          // A line that is not JSON is a protocol error: it cannot be matched to
+          // a request, and leaving it in the stream would shift every later reply.
+          this.fail(process, new Error(`the backend wrote a line that is not JSON: ${line.slice(0, 120)}`))
+          return
+        }
+        this.deliver(reply)
       }
     }
   }
@@ -169,11 +281,14 @@ class Backend {
  * `toLLMMessages` splits one persisted assistant row into `[assistant, …tool
  * results]`: only the assistant carries the row id, the results carry the
  * tool-call id. Dropping the assistant while keeping its results leaves the
- * provider with an orphaned tool result, so a result follows its owner. Anything
- * the backend did not mention — the step-limit notice, a checkpoint, a message
- * appended after the rows were read — is kept: not dropping is always safe, and a
- * drop list is the only instruction that is acted on. */
-function applyDrop(messages: ReadonlyArray<Message>, drop: ReadonlySet<string>): Message[] {
+ * provider with an orphaned tool result, so a result follows the owner its call
+ * id names — and only that: a result whose call is unknown is kept.
+ *
+ * Everything else without an id is preserved. A checkpoint, a step-limit notice,
+ * a system message and a message appended after the rows were read are model
+ * input that the daemon never saw, so nothing attributes them to a dropped row
+ * and they stay: dropping model-visible content is the worse error. */
+export function applyDrop(messages: ReadonlyArray<Message>, drop: ReadonlySet<string>): Message[] {
   if (drop.size === 0) return messages as Message[]
   const owner = new Map<string, string>()
   for (const message of messages) {
@@ -183,11 +298,9 @@ function applyDrop(messages: ReadonlyArray<Message>, drop: ReadonlySet<string>):
     }
   }
   const out: Message[] = []
-  let inherited = true
   for (const message of messages) {
     if (message.id) {
-      inherited = !drop.has(message.id)
-      if (inherited) out.push(message)
+      if (!drop.has(message.id)) out.push(message)
       continue
     }
     if (message.role === "tool") {
@@ -195,11 +308,11 @@ function applyDrop(messages: ReadonlyArray<Message>, drop: ReadonlySet<string>):
         (part) => part?.type === "tool-result" && typeof part.id === "string",
       )
       const attributed = call ? owner.get(String(call.id)) : undefined
-      const kept = attributed === undefined ? inherited : !drop.has(attributed)
-      if (kept) out.push(message)
+      if (attributed !== undefined && drop.has(attributed)) continue
+      out.push(message)
       continue
     }
-    if (inherited) out.push(message)
+    out.push(message)
   }
   // Never hand the provider an empty conversation.
   return out.length > 0 ? out : (messages as Message[])
@@ -284,59 +397,77 @@ async function windowsOf(ctx: any): Promise<Map<string, number>> {
   return windows
 }
 
+/** The context hook, extracted so a check can drive it without a live session.
+ *
+ * It decides nothing: persisted rows go to the daemon, the model call the daemon
+ * asks for is made here, the text goes back, and the drop list and summary that
+ * come back are applied to the outgoing request. Every step fails open. */
+export async function handleContext(deps: ContextDeps, event: any): Promise<void> {
+  const { backend, ctx, options, windows } = deps
+  const callTimeoutMs = deps.callTimeoutMs ?? CALL_TIMEOUT_MS
+  const summaryTimeoutMs = deps.summaryTimeoutMs ?? SUMMARY_TIMEOUT_MS
+  try {
+    const sessionID = String(event.sessionID)
+    const rows = rowsOf(await ctx.session.context({ sessionID }))
+    if (rows.length === 0) return
+    const model = event.model ?? {}
+    const limit =
+      Number(options.contextLimit ?? 0) ||
+      windows.get(`${String(model.providerID ?? "")}/${String(model.id ?? "")}`) ||
+      0
+
+    let reply = await backend.call({ op: "sync", session: sessionID, limit, rows }, callTimeoutMs)
+
+    const fold = reply.fold
+    if (fold) {
+      const generated: any = await withTimeout(
+        Promise.resolve(ctx.generate.text({ prompt: fold.prompt, model: event.model })),
+        summaryTimeoutMs,
+        "the model did not answer",
+      )
+      const summary = typeof generated?.text === "string" ? generated.text.trim() : ""
+      if (summary.length > 0) {
+        reply = await backend.call(
+          { op: "commit", session: sessionID, fold: fold.id, summary },
+          callTimeoutMs,
+        )
+        // A duplicate or a no-op is a successful commit that changed nothing;
+        // say so rather than leaving it invisible in the log.
+        if (reply.accept && reply.accept !== "committed") {
+          info(`fold ${fold.id} was not committed: accept=${reply.accept}`)
+        }
+      }
+    }
+
+    if (reply.budget?.dispatch === "unsafe") {
+      log(
+        `dispatching ${reply.budget.tokens} tokens over a ${reply.budget.limit}-token window: ${
+          reply.budget.note ?? reply.budget.fold
+        }`,
+      )
+    }
+
+    const drop = new Set(reply.drop ?? [])
+    if (drop.size > 0) {
+      event.messages = applyDrop(event.messages as ReadonlyArray<Message>, drop) as typeof event.messages
+    }
+    if (typeof reply.summary === "string" && reply.summary.length > 0) {
+      event.system.push({ type: "text", text: reply.summary })
+    }
+  } catch (error) {
+    log(`left the request untouched: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
 export const ACPOpenCode = Plugin.define({
   id: "acp-oc2",
   async setup(ctx: any) {
     const options = (ctx.options ?? {}) as Options
     const backend = new Backend(options.backend ?? DEFAULT_BACKEND, options.stateDir ?? DEFAULT_STATE_DIR)
     const windows = await windowsOf(ctx)
+    const deps: ContextDeps = { backend, ctx, options, windows }
 
-    await ctx.session.hook("context", async (event: any) => {
-      try {
-        const sessionID = String(event.sessionID)
-        const rows = rowsOf(await ctx.session.context({ sessionID }))
-        if (rows.length === 0) return
-        const model = event.model ?? {}
-        const limit =
-          Number(options.contextLimit ?? 0) ||
-          windows.get(`${String(model.providerID ?? "")}/${String(model.id ?? "")}`) ||
-          0
-
-        let reply = await backend.call({ op: "sync", session: sessionID, limit, rows }, CALL_TIMEOUT_MS)
-
-        if (reply.fold) {
-          const generated = await withTimeout(
-            Promise.resolve(ctx.generate.text({ prompt: reply.fold.prompt, model: event.model })),
-            SUMMARY_TIMEOUT_MS,
-          )
-          const summary = typeof generated?.text === "string" ? generated.text.trim() : ""
-          if (summary.length > 0) {
-            reply = await backend.call(
-              { op: "commit", session: sessionID, fold: reply.fold.id, summary },
-              CALL_TIMEOUT_MS,
-            )
-          }
-        }
-
-        if (reply.budget?.dispatch === "unsafe") {
-          log(
-            `dispatching ${reply.budget.tokens} tokens over a ${reply.budget.limit}-token window: ${
-              reply.budget.note ?? reply.budget.fold
-            }`,
-          )
-        }
-
-        const drop = new Set(reply.drop ?? [])
-        if (drop.size > 0) {
-          event.messages = applyDrop(event.messages as ReadonlyArray<Message>, drop) as typeof event.messages
-        }
-        if (typeof reply.summary === "string" && reply.summary.length > 0) {
-          event.system.push({ type: "text", text: reply.summary })
-        }
-      } catch (error) {
-        log(`left the request untouched: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    })
+    await ctx.session.hook("context", (event: any) => handleContext(deps, event))
 
     return () => backend.stop()
   },
