@@ -52,12 +52,13 @@ function daemon(dir: string) {
   return { call, stop }
 }
 
+const row = (i: number, type: string, text: string) => ({
+  id: `msg_${String(i).padStart(3, "0")}`,
+  type,
+  raw: type === "assistant" ? { type, content: [{ type: "text", text }] } : { type, text },
+})
 const rows = (n: number) =>
-  Array.from({ length: n }, (_, i) => ({
-    id: `msg_${String(i).padStart(3, "0")}`,
-    role: i % 3 === 2 ? "assistant" : "user",
-    text: `turn ${i}: ${"detail ".repeat(20)}`,
-  }))
+  Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `turn ${i}: ${"detail ".repeat(20)}`))
 
 const sync = (call: (request: unknown) => Promise<any>, payload: unknown[]) =>
   call({ op: "sync", session, limit: LIMIT, rows: payload })

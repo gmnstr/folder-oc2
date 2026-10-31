@@ -14,9 +14,17 @@
 //!
 //! Row identity. Kernel message ids are minted by the kernel, so each stored
 //! message's content carries the OpenCode message id as its first field
-//! (`<oc2id>\u{1f}<text>`). Prefix comparison during recovery therefore checks the
-//! same thing the kernel checks — that the bytes it bound are still the bytes the
-//! host has — including that the row at that position is the same row.
+//! (`<oc2id>\u{1f}<raw_json>`). Prefix comparison during recovery therefore checks
+//! the same thing the kernel checks — that the bytes it bound are still the bytes
+//! the host has — including that the row at that position is the same row.
+//!
+//! What is stored is the row as OC2 holds it, not a rendering of it. The shim used
+//! to flatten each message into text before sending it, and that rendering lost
+//! most of a tool result to a 4 000-character cap and dropped reasoning entirely;
+//! a change past the cap was invisible to drift detection and cost budget that was
+//! never counted. The daemon now keeps the source JSON and renders from it on
+//! demand: [`render`] is the single place that decides what the model reads, so
+//! drift, excerpts and token accounting all see the same bytes.
 //!
 //! Nothing here is decided by a clock. The wall clock is used for one thing only:
 //! naming a stale journal aside when an operator asks for a `reset`.
@@ -25,12 +33,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use acp_txn::identity::RecoveryPoint;
 use acp_txn::history::{Authored, History};
 use acp_txn::kernel::{
-    AcceptOutcome, BlockRef, Disposition, FoldRange, Kernel, MsgRef, Op, ProposalDef, RangePoint,
-    Reconciliation, Rendered, RenderSlot, RenderView,
+    AcceptOutcome, Binding, BlockRef, Disposition, FoldRange, Kernel, MsgRef, Op, ProposalDef,
+    RangePoint, Reconciliation, Rendered, RenderSlot, RenderView,
 };
 use acp_txn::store::{DurableHost, FloorFile};
 use acp_txn::{
@@ -50,6 +59,18 @@ const CEILING_DEN: u64 = 4;
 /// Characters per message placed in a summary prompt. The kernel never reads the
 /// text, this is purely how much of the transcript the summariser sees.
 const EXCERPT_CHARS: usize = 2_000;
+
+/// Characters of any single field rendered into the turn. This is a display cap,
+/// not a transport cap: it bounds what one field can cost in a summary excerpt or
+/// a reported turn, while the stored row keeps every character, so a change past
+/// this point is still drift and still visible to the kernel's binding.
+const FIELD_CLIP: usize = 4_000;
+
+/// Marker left behind when a rewrite has started and the state it produces may
+/// not be recorded yet. A sync that finds it finishes the transition instead of
+/// trusting the append-only comparison, which would otherwise read the rows the
+/// crashed rewrite never bound as a plain append.
+const INFLIGHT_STAGE: &str = "rewrite";
 
 /// Field separator between the OpenCode row id and the row text inside a kernel
 /// message. Unit separator: never appears in ids, roles or model text.
@@ -180,12 +201,21 @@ impl Daemon {
     }
 }
 
-/// One OpenCode message as the plugin saw it: stable id, role, and the text the
-/// adapter may summarise. The plugin does no other interpretation of the row.
+/// One OpenCode message as OC2 holds it: stable id, the row type, and the row
+/// itself. The plugin forwards the row unchanged — it does not choose the text,
+/// clip it or drop a part — so identity, drift and rendering are all decided here.
 struct Row {
     id: String,
-    role: String,
-    text: String,
+    raw: serde_json::Value,
+}
+
+impl Row {
+    /// The bytes this row contributes to the kernel history: its id, then the row
+    /// as OC2 stored it. Comparing these bytes is drift detection; nothing about
+    /// the rendering can hide a change from it.
+    fn content(&self) -> String {
+        encode(&self.id, &raw_json(&self.raw))
+    }
 }
 
 fn rows_of(req: &serde_json::Value) -> Result<Vec<Row>, Failure> {
@@ -199,9 +229,16 @@ fn rows_of(req: &serde_json::Value) -> Result<Vec<Row>, Failure> {
             .get("id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| Failure::new("bad_row", &format!("row {index} has no id")))?;
-        let role = row.get("role").and_then(|v| v.as_str()).unwrap_or("unknown");
-        let text = row.get("text").and_then(|v| v.as_str()).unwrap_or("");
-        out.push(Row { id: id.to_string(), role: role.to_string(), text: text.to_string() });
+        let raw = row
+            .get("raw")
+            .ok_or_else(|| Failure::new("bad_row", &format!("row {index} has no raw message")))?;
+        if !raw.is_object() {
+            return Err(Failure::new("bad_row", &format!("row {index} raw is not an object")));
+        }
+        // The row type lives in the row itself, so nothing about it is carried
+        // beside the bytes the kernel binds: `render` and `kind_of` read it back
+        // out of the stored content.
+        out.push(Row { id: id.to_string(), raw: raw.clone() });
     }
     Ok(out)
 }
@@ -249,6 +286,10 @@ struct Session {
     /// Tokens before minus tokens after the last committed fold. Negative means
     /// the summary was larger than what it replaced.
     summary_gain: Option<i64>,
+    /// The id the kernel will mint next. `History` keeps this privately and exposes
+    /// no getter, so the adapter counts it: it is the one value the lineage file has
+    /// to record to reopen a store without re-deriving ids the kernel never bound.
+    next_id: u64,
 }
 
 impl Session {
@@ -264,6 +305,7 @@ impl Session {
             next_proposal: 1,
             fold_state: FoldState::Idle,
             summary_gain: None,
+            next_id: 1,
         }
     }
 
@@ -277,6 +319,19 @@ impl Session {
 
     fn meta_path(&self) -> PathBuf {
         self.dir.join(format!("{}.store", self.name))
+    }
+
+    /// The history the kernel bound, as the adapter built it: ids, order, epoch and
+    /// revision. The journal holds the kernel's view; this holds the lineage the
+    /// kernel's binding is compared against, which is not recoverable from rows once
+    /// a rewrite has renumbered or reordered them.
+    fn lineage_path(&self) -> PathBuf {
+        self.dir.join(format!("{}.lineage", self.name))
+    }
+
+    /// Present while a rewrite has begun and its state may not be recorded yet.
+    fn inflight_path(&self) -> PathBuf {
+        self.dir.join(format!("{}.inflight", self.name))
     }
 
     fn sync(&mut self, rows: &[Row]) -> Result<serde_json::Value, Failure> {
@@ -310,19 +365,28 @@ impl Session {
     /// they were — the files are the only copy of this session's blocks, and an
     /// adapter that silently renamed them would destroy the evidence of what went
     /// wrong. `reset` is the explicit way past a damaged store.
+    ///
+    /// The history handed to recovery is the lineage file, not a rebuild from the
+    /// rows the caller happens to be holding. Rows are content; the lineage is
+    /// identity. After a rewrite has reordered or renumbered the history, rebuilding
+    /// from rows produces a history the kernel never bound, and the only honest
+    /// answers are the recorded lineage or a refusal.
     fn ensure_open(&mut self, rows: &[Row]) -> Result<(), Failure> {
         if self.host.is_some() {
             return Ok(());
         }
         fs::create_dir_all(&self.dir).map_err(|e| Failure::new("io", &e.to_string()))?;
-        let history = build_history(rows);
         if self.journal_path().exists() {
             let store = self.read_meta()?;
+            let lineage = self.read_lineage()?;
+            let history = lineage.replay()?;
+            self.next_id = lineage.next_id;
+            self.ids = lineage.items.iter().map(|item| id_of(&item.content)).collect();
             let host = self.try_recover(store, &history)?;
             self.attach(host, store)?;
-            self.ids = rows.iter().map(|r| r.id.clone()).collect();
             return Ok(());
         }
+        let history = build_history(rows);
         self.bootstrap(&history, rows)
     }
 
@@ -344,12 +408,18 @@ impl Session {
         let path = self.journal_path();
         let store = fresh_store();
         let incarnation = fresh_incarnation();
+        self.next_id = history.len() as u64 + 1;
+        self.ids = rows.iter().map(|r| r.id.clone()).collect();
+        // The two files that make the journal interpretable are written before it
+        // exists: the lineage says which history the kernel will be bound to, and the
+        // store id says which namespace it belongs to. `Journal::create` leaves a
+        // preamble-only file behind if the process dies before the first pair is
+        // appended, and neither half of that file can be read back afterwards.
+        write_atomic(&self.lineage_path(), Lineage::of(history, self.next_id).to_json().as_bytes())?;
+        write_store(&self.meta_path(), store)?;
         let host = DurableHost::bootstrap(&path, store, history.clone(), incarnation)
             .map_err(|e| Failure::new("bootstrap", &format!("{e:?}")))?;
-        write_store(&self.meta_path(), store)?;
-        self.attach(host, store)?;
-        self.ids = rows.iter().map(|r| r.id.clone()).collect();
-        Ok(())
+        self.attach(host, store)
     }
 
     /// Recover the durable host, or report the first step that refused. Every arm
@@ -363,22 +433,44 @@ impl Session {
         };
         let kernel = Kernel::from_state(state)
             .map_err(|e| Failure::new("recovery", &format!("committed state rejected: {e:?}")))?;
-        // A rewrite opens an epoch, and the kernel binds the epoch it accepted. The
-        // lineage rebuilt from the rows the host holds starts at the first epoch, so
-        // it has to catch up before the binding check or every session that ever
-        // drifted would refuse to reopen. Each pass carries the same identities and
-        // bytes in place — the rewrite the journal already recorded, with nothing to
-        // change — and only advances the epoch.
-        let mut history = history.clone();
-        let bound = kernel.state().binding.epoch;
-        while history.epoch().0 < bound.0 {
-            history
-                .rewrite(&history.carry_all())
-                .map_err(|e| Failure::new("recovery", &format!("lineage rebuild refused: {e:?}")))?;
-        }
-        if let Err(error) = kernel.check_binding(&history) {
-            return Err(Failure::new("recovery", &format!("binding mismatch: {error:?}")));
-        }
+        // The lineage replay reproduces the ids, order, epoch and revision the
+        // kernel bound, so this is the same check the kernel makes on itself: any
+        // divergence is a mismatch between the two files, and neither is rewritten.
+        //
+        // The single exception is an unfinished transition. The `.inflight` marker
+        // says a rewrite started and did not finish recording: the journal may hold
+        // the state of a rewrite whose lineage write never happened, and then the
+        // lineage is stale rather than wrong. In that case, and only then, the
+        // history is rebuilt from the journal's own binding and the kernel is asked
+        // again; a journal that does not describe a coherent history is still
+        // refused, and the files are still left exactly as they were.
+        let history = match kernel.check_binding(history) {
+            Ok(()) => history.clone(),
+            Err(mismatch) if self.inflight_path().exists() => {
+                let rebuilt = history_from_binding(&kernel.state().binding)?;
+                kernel.check_binding(&rebuilt).map_err(|error| {
+                    Failure::new(
+                        "recovery",
+                        &format!(
+                            "binding mismatch after an interrupted transition: lineage says {mismatch:?}, the rebuilt history says {error:?} (lineage {} vs journal {})",
+                            self.lineage_path().display(),
+                            self.journal_path().display()
+                        ),
+                    )
+                })?;
+                rebuilt
+            }
+            Err(error) => {
+                return Err(Failure::new(
+                    "recovery",
+                    &format!(
+                        "binding mismatch: {error:?} (lineage {} vs journal {})",
+                        self.lineage_path().display(),
+                        self.journal_path().display()
+                    ),
+                ));
+            }
+        };
         let floor = FloorFile::new(&self.floor_path(), store);
         let position = floor
             .read()
@@ -396,6 +488,13 @@ impl Session {
         // after a restart would present a token the kernel has already seen.
         let applied = host.kernel.state().applied.keys().map(|id| id.0 + 1).max().unwrap_or(1);
         self.next_proposal = self.next_proposal.max(applied);
+        // The next id the kernel will mint is one past the highest it holds: ids are
+        // minted consecutively and never reused. The lineage says the same thing, but
+        // a transition that was interrupted after the journal recorded its rewrite
+        // leaves the lineage behind, and a stale counter would let a later replay
+        // renumber messages the journal already knows.
+        let next = host.history.items().iter().map(|message| message.id.0).max().unwrap_or(0) + 1;
+        self.next_id = self.next_id.max(next);
         self.host = Some(host);
         Ok(())
     }
@@ -437,7 +536,12 @@ impl Session {
             }
             aside = Some(target);
         }
-        for side in [self.floor_path(), self.meta_path()] {
+        for side in [
+            self.floor_path(),
+            self.meta_path(),
+            self.lineage_path(),
+            self.inflight_path(),
+        ] {
             match fs::remove_file(&side) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -454,7 +558,59 @@ impl Session {
         self.ids.clear();
         self.pending = None;
         self.summary_gain = None;
+        self.next_id = 1;
         Ok(aside)
+    }
+
+    /// Read the recorded lineage, or refuse.
+    ///
+    /// The journal's namespace is written before the journal and the lineage only
+    /// after the first bootstrap, so a journal without a lineage means either a
+    /// bootstrap that died between the two or a file someone removed. Both are
+    /// reported and neither is repaired by guessing: the history the kernel bound
+    /// cannot be reconstructed from rows once a rewrite has renumbered them.
+    fn read_lineage(&self) -> Result<Lineage, Failure> {
+        let path = self.lineage_path();
+        let text = fs::read_to_string(&path).map_err(|error| {
+            Failure::new(
+                "recovery",
+                &format!(
+                    "lineage missing while the journal exists: cannot read {}: {error}. \
+                     The journal holds a binding that rows cannot rebuild; reset is the explicit way past this",
+                    path.display()
+                ),
+            )
+        })?;
+        Lineage::parse(&text).map_err(|detail| {
+            Failure::new("recovery", &format!("lineage {} is not usable: {detail}", path.display()))
+        })
+    }
+
+    /// Record the history the kernel now holds. Called after every successful
+    /// change to it — bootstrap, append, rewrite — and never in place of one: the
+    /// file describes a state the journal already carries.
+    fn write_lineage(&self) -> Result<(), Failure> {
+        let host = self
+            .host
+            .as_ref()
+            .ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        let lineage = Lineage::of(&host.history, self.next_id);
+        write_atomic(&self.lineage_path(), lineage.to_json().as_bytes())
+    }
+
+    /// Announce that a rewrite has begun. Present while the transition is partial:
+    /// the kernel history in memory may have advanced while nothing has been
+    /// recorded, and an append-only comparison would then treat the rows the
+    /// rewrite never bound as plain appends.
+    fn clear_inflight(&self) -> Result<(), Failure> {
+        match fs::remove_file(self.inflight_path()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(Failure::new(
+                "io",
+                &format!("cannot clear {}: {error}", self.inflight_path().display()),
+            )),
+        }
     }
 
     /// Bring the kernel history up to what OpenCode reports.
@@ -473,6 +629,10 @@ impl Session {
     /// dropped, and the kernel invalidates exactly the blocks bound to changed
     /// sources. Nothing here retires a journal.
     fn reconcile(&mut self, rows: &[Row]) -> Result<Option<serde_json::Value>, Failure> {
+        // Paths are resolved before the host is borrowed: the marker and the lineage
+        // are written while the kernel history is being changed, and the borrow of
+        // the host lasts most of this function.
+        let inflight_path = self.inflight_path();
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let current: Vec<(String, String)> = host
             .history
@@ -480,16 +640,26 @@ impl Session {
             .iter()
             .map(|message| (id_of(&message.content), decode(&message.content)))
             .collect();
+        // Rows are compared as the bytes OC2 holds, not as a rendering of them. The
+        // shim no longer clips a tool result at 4 000 characters or drops reasoning,
+        // so a change past the old cap is drift like any other change.
         let incoming: Vec<(String, String)> =
-            rows.iter().map(|row| (row.id.clone(), row.text.clone())).collect();
+            rows.iter().map(|row| (row.id.clone(), raw_json(&row.raw))).collect();
+        // A marker from an unfinished rewrite means the history in memory may not be
+        // the one the journal holds: the rows have to go through the rewrite path
+        // again, because that is the path that records the state they describe.
+        let inflight = inflight_path.exists();
         let shared = current.len().min(incoming.len());
-        let appends_only = incoming.len() >= current.len() && incoming[..shared] == current[..shared];
+        let appends_only = !inflight
+            && incoming.len() >= current.len()
+            && incoming[..shared] == current[..shared];
         if appends_only {
             for row in &rows[current.len()..] {
-                host.history.append(encode(&row.id, &row.text));
+                let id = host.history.append(row.content());
+                self.next_id = id.0 + 1;
                 self.ids.push(row.id.clone());
             }
-            return Ok(None);
+            return self.write_lineage().map(|()| None);
         }
 
         // Carry every identity the kernel already knows, under its current text.
@@ -509,24 +679,42 @@ impl Session {
         let mut authored: Vec<Authored> = Vec::with_capacity(rows.len());
         let mut changed = 0usize;
         let mut carried = 0usize;
+        let mut fresh = 0usize;
         for row in rows {
-            let content = encode(&row.id, &row.text);
+            let content = row.content();
+            let raw = raw_json(&row.raw);
             let carry = if row.id.is_empty() { None } else { available.remove(&row.id) };
             match carry {
                 Some((id, group, previous)) => {
-                    if previous != row.text {
+                    if previous != raw {
                         changed += 1;
                     }
                     carried += 1;
                     authored.push(Authored { carry: Some(id), content, group });
                 }
-                None => authored.push(Authored { carry: None, content, group: None }),
+                None => {
+                    fresh += 1;
+                    authored.push(Authored { carry: None, content, group: None })
+                }
             }
         }
         let dropped = current.len().saturating_sub(carried);
         let reproposal = self.next_proposal;
 
+        // Durable before the first change: if the process dies between here and the
+        // lineage write, the next sync has to treat these rows as a rewrite rather
+        // than as an append whose bytes it never bound.
+        write_atomic(&inflight_path, inflight_body().as_bytes())?;
         host.history.rewrite(&authored).map_err(|e| Failure::new("rewrite", &format!("{e:?}")))?;
+        // Ids the rewrite minted are spent whether or not its state is ever recorded,
+        // so the counter moves with the history that mints them.
+        self.next_id += fresh as u64;
+        if fault_once(&FAULT_RECONCILE) {
+            return Err(Failure::new(
+                "reconcile",
+                "injected fault: the rewrite is in memory and nothing is recorded (ACP_OC2_FAULT=reconcile)",
+            ));
+        }
         let (outcome, commit_rev) =
             host.reconcile().map_err(|e| Failure::new("reconcile", &format!("{e:?}")))?;
         let (kept, invalidated, to) = match outcome {
@@ -570,6 +758,12 @@ impl Session {
         let mut reprojection: Option<serde_json::Value> = None;
         if !invalidated.is_empty() || gaps > 0 {
             let messages = host.history.items().len();
+            if fault_once(&FAULT_REPROJECT) {
+                return Err(Failure::new(
+                    "reproject",
+                    "injected fault: the blocks are invalidated and the rows are unaccounted (ACP_OC2_FAULT=reproject)",
+                ));
+            }
             match Self::reproject(host, ProposalId(reproposal), self.floor.as_ref(), &mut floor_failure)? {
                 Some(rev) => {
                     self.next_proposal = reproposal + 1;
@@ -609,6 +803,13 @@ impl Session {
         self.ids = rows.iter().map(|row| row.id.clone()).collect();
         self.pending = None;
         self.summary_gain = None;
+        // Record the history the kernel now holds before reporting anything. The
+        // rewrite is committed at this point, so the lineage is the file a reopen
+        // will be checked against; a lagging floor does not change it. Clearing the
+        // marker is the transition's end: until it is gone, a sync treats the same
+        // rows as a rewrite again.
+        self.write_lineage()?;
+        self.clear_inflight()?;
         // The rewrite is recorded and the rows are re-accounted; a floor that could
         // not be written is reported now rather than in the middle of the repair,
         // where returning early would leave the kernel unaccounted and every later
@@ -737,13 +938,28 @@ impl Session {
             .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
         let mut kept: HashSet<MsgId> = HashSet::new();
         let mut summary: Option<String> = None;
+        // At most one summary can render: a fold replaces the prefix it covered with
+        // a single block, and a second live block covering the same history would mean
+        // two covers over one row — which the kernel refuses when it renders. The
+        // count is kept (not just the last text) so a kernel that ever returned two
+        // is reported instead of silently losing the first one.
+        let mut summaries = 0usize;
         for item in rendered {
             match item {
                 Rendered::Message { msg, .. } => {
                     kept.insert(msg);
                 }
-                Rendered::Summary { summary: text, .. } => summary = Some(text),
+                Rendered::Summary { summary: text, .. } => {
+                    summaries += 1;
+                    summary = Some(text);
+                }
             }
+        }
+        if summaries > 1 {
+            return Err(Failure::new(
+                "projection",
+                &format!("the kernel rendered {summaries} summaries; a projection carries at most one"),
+            ));
         }
         let mut keep = Vec::new();
         let mut drop = Vec::new();
@@ -755,7 +971,7 @@ impl Session {
                 drop.push(oc2);
             }
         }
-        let tokens = budget::view_tokens(&view);
+        let tokens = view_tokens(&view);
         let mut out = serde_json::json!({
             "op": "ok",
             "keep": keep,
@@ -781,8 +997,8 @@ impl Session {
             return Ok(None);
         }
         let view = self.view()?;
-        let tokens = budget::view_tokens(&view);
-        if !budget::over_budget(&view, limit) {
+        let tokens = view_tokens(&view);
+        if !over_budget(&view, limit) {
             self.pending = None;
             return Ok(None);
         }
@@ -830,8 +1046,13 @@ impl Session {
                 ));
             }
             covered.push(oc2.clone());
-            let text = decode(&host.history.items()[position].content);
-            excerpt.push_str(&format!("\n### {} ({})\n{}\n", oc2, role_of(&host.history.items()[position].content), clip(&text)));
+            let content = &host.history.items()[position].content;
+            excerpt.push_str(&format!(
+                "\n### {} ({})\n{}\n",
+                oc2,
+                kind_of(content),
+                clip(&render_content(content))
+            ));
         }
         if covered.is_empty() {
             return Ok(None);
@@ -1015,6 +1236,7 @@ impl Session {
             "limit": self.limit,
             "ceiling": ceiling,
             "tokens": tokens,
+            "basis": "chars/4 estimate",
             "dispatch": dispatch,
             "fold": fold,
             "note": note,
@@ -1026,7 +1248,7 @@ impl Session {
         let view = self.view()?;
         let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let state = host.kernel.state();
-        let tokens = budget::view_tokens(&view);
+        let tokens = view_tokens(&view);
         Ok(serde_json::json!({
             "op": "ok",
             "messages": host.history.len(),
@@ -1051,13 +1273,7 @@ fn fit_keep(view: &RenderView, ceiling: u64) -> usize {
     let mut keep = KEEP_RECENT.min(len.saturating_sub(2));
     let target = (ceiling / 2).max(1);
     while keep > 2 {
-        let tail: u64 = view.slots[len - keep..]
-            .iter()
-            .map(|slot| match slot {
-                RenderSlot::Message { msg } => budget::estimate_tokens(&msg.content),
-                RenderSlot::Summary { summary, .. } => budget::estimate_tokens(summary),
-            })
-            .sum();
+        let tail: u64 = view.slots[len - keep..].iter().map(slot_tokens).sum();
         if tail <= target {
             break;
         }
@@ -1127,8 +1343,40 @@ fn ceiling(limit: u64) -> u64 {
     limit.saturating_mul(CEILING_NUM) / CEILING_DEN
 }
 
+/// Tokens the model reads for this projection.
+///
+/// `budget::view_tokens` sizes raw history content, which now carries the row as
+/// OC2 stored it; counting that text would bill the metadata of every message and
+/// miss what actually renders. So each slot is rendered first, and a summary slot
+/// costs its summary alone.
+fn view_tokens(view: &RenderView) -> u64 {
+    view.slots.iter().map(slot_tokens).sum()
+}
+
+fn slot_tokens(slot: &RenderSlot) -> u64 {
+    match slot {
+        RenderSlot::Message { msg } => budget::estimate_tokens(&render_content(&msg.content)),
+        RenderSlot::Summary { summary, .. } => budget::estimate_tokens(summary),
+    }
+}
+
+/// Whether the projection no longer fits the ceiling it is measured against.
+fn over_budget(view: &RenderView, limit: u64) -> bool {
+    view_tokens(view) > limit
+}
+
 fn encode(id: &str, text: &str) -> String {
     format!("{id}{SEP}{text}")
+}
+
+/// The row exactly as OC2 stores it, as one string.
+///
+/// Identity and drift compare these bytes, never a rendering: the shim used to
+/// hand over a clipped text, so a tool result that changed after its fourth
+/// thousand character looked unchanged. Serialising the whole object here is what
+/// makes that change visible.
+fn raw_json(raw: &serde_json::Value) -> String {
+    serde_json::to_string(raw).unwrap_or_else(|_| "null".to_string())
 }
 
 fn decode(content: &str) -> String {
@@ -1139,12 +1387,125 @@ fn id_of(content: &str) -> String {
     content.split_once(SEP).map(|(id, _)| id.to_string()).unwrap_or_default()
 }
 
-fn role_of(content: &str) -> String {
-    // Roles are not stored separately: the id prefix is the identity, and the role
-    // only matters for a human reading a summary prompt. Callers that need it keep
-    // it in the row text, so this is a display-only placeholder.
-    let _ = content;
-    "message".to_string()
+/// The row type stored inside a message's content: the role a human reads in a
+/// summary prompt. Read from the row rather than kept beside it, because the id
+/// prefix is the only identity the history has.
+fn kind_of(content: &str) -> String {
+    parse_raw(&decode(content))
+        .and_then(|raw| raw.get("type").and_then(|value| value.as_str()).map(|kind| kind.to_string()))
+        .unwrap_or_else(|| "message".to_string())
+}
+
+fn parse_raw(raw: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(raw).ok()
+}
+
+/// The text a reader sees for one stored message.
+///
+/// A rendering for display and budgeting only: it is never written back, and
+/// nothing is decided on it — identity, drift and recovery all compare the source
+/// bytes — so clipping a field here cannot hide a change from drift detection.
+/// Reasoning is rendered rather than dropped, because it is part of what the model
+/// reads back and a budget that ignored it would understate the window.
+fn render(raw: &serde_json::Value) -> String {
+    let kind = raw.get("type").and_then(|value| value.as_str()).unwrap_or("");
+    match kind {
+        "user" => {
+            let mut out = field(raw, "text");
+            note(&mut out, "files", raw.get("files"));
+            note(&mut out, "skills", raw.get("skills"));
+            out
+        }
+        "system" => field(raw, "text"),
+        "compaction" => format!("[checkpoint {}] {}", field(raw, "status"), field(raw, "summary")),
+        "shell" => format!(
+            "$ {} ({})\n{}",
+            field(raw, "command"),
+            field(raw, "status"),
+            raw.get("output")
+                .and_then(|out| out.get("output"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+        ),
+        "assistant" => raw
+            .get("content")
+            .and_then(|value| value.as_array())
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(render_part)
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<String>>()
+                    .join("\n")
+            })
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn render_part(part: &serde_json::Value) -> Option<String> {
+    match part.get("type").and_then(|value| value.as_str())? {
+        "text" => Some(field(part, "text")),
+        // Counted, not dropped: the model reads its own reasoning back on the next
+        // turn, so a projection that hides it bills the window wrongly.
+        "reasoning" => Some(field(part, "text")),
+        "tool" => {
+            let state = part.get("state");
+            let status = state
+                .and_then(|state| state.get("status"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let input = state.and_then(|state| state.get("input")).map(clip_json).unwrap_or_default();
+            let output = state
+                .and_then(|state| state.get("content").or_else(|| state.get("error")))
+                .map(clip_json)
+                .unwrap_or_default();
+            Some(format!("[tool {} {status}] {input} {output}", field(part, "name")).trim_end().to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The rendered ordering of one stored message: what a prompt or a report shows
+/// for a content string the history holds.
+fn render_content(content: &str) -> String {
+    let raw = decode(content);
+    match parse_raw(&raw) {
+        Some(value) => render(&value),
+        // A content string that is not JSON predates this format or was written by
+        // hand; showing it as it stands is the honest answer.
+        None => raw,
+    }
+}
+
+fn field(value: &serde_json::Value, key: &str) -> String {
+    value.get(key).and_then(|field| field.as_str()).unwrap_or("").to_string()
+}
+
+fn note(out: &mut String, label: &str, value: Option<&serde_json::Value>) {
+    if let Some(items) = value.and_then(|value| value.as_array()) {
+        if !items.is_empty() {
+            out.push_str(&format!("\n[{label}: {}]", items.len()));
+        }
+    }
+}
+
+fn clip_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => clip_field(text),
+        other => clip_field(&other.to_string()),
+    }
+}
+
+/// A display cap on one field of a rendered result. The stored row keeps every
+/// character; this only bounds what a prompt or a report shows.
+fn clip_field(text: &str) -> String {
+    if text.chars().count() <= FIELD_CLIP {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(FIELD_CLIP).collect();
+    out.push('…');
+    out
 }
 
 fn clip(text: &str) -> String {
@@ -1159,7 +1520,7 @@ fn clip(text: &str) -> String {
 fn build_history(rows: &[Row]) -> History {
     let mut history = History::new();
     for row in rows {
-        history.append(encode(&row.id, &row.text));
+        history.append(row.content());
     }
     history
 }
@@ -1173,8 +1534,286 @@ fn read_store(path: &Path) -> Option<StoreId> {
     u128::from_str_radix(text.trim(), 16).ok().map(StoreId)
 }
 
+/// Replace `path` with `bytes`, so a reader sees the previous file or the next one
+/// and never a half-written mixture.
+///
+/// The temporary is flushed before the rename and the directory is synced after
+/// it, because every one of these files exists for the crash that interrupts the
+/// write that follows: a marker that reached the page cache is not a marker.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| Failure::new("io", &format!("cannot create {}: {e}", parent.display())))?;
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        let mut file = fs::File::create(&temp)
+            .map_err(|e| Failure::new("io", &format!("cannot create {}: {e}", temp.display())))?;
+        file.write_all(bytes)
+            .map_err(|e| Failure::new("io", &format!("cannot write {}: {e}", temp.display())))?;
+        file.sync_all()
+            .map_err(|e| Failure::new("io", &format!("cannot flush {}: {e}", temp.display())))?;
+    }
+    fs::rename(&temp, path)
+        .map_err(|e| Failure::new("io", &format!("cannot replace {}: {e}", path.display())))?;
+    if let Ok(directory) = fs::File::open(parent) {
+        // A failure here is a durability gap, not a lost write: the rename happened.
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+/// Rebuild the history a journalled state was bound to.
+///
+/// Used only for an unfinished transition: the rewrite started, the kernel recorded
+/// its new state, and the process died before the lineage file described it. The
+/// lineage is then stale, and the journal's own binding is the only record of the
+/// ids, order and content the kernel now holds.
+///
+/// The kernel mints ids consecutively from 1 and never reuses one, so appending
+/// exactly the highest bound id recreates every identity, and `epoch - 1` rewrites
+/// reach the bound epoch — the last one carrying the bound items verbatim. The
+/// result is checked by `Kernel::check_binding` like any other history, so this is
+/// the journal being held to its own record, never a rebuild from rows and never a
+/// silent fresh start.
+fn history_from_binding(binding: &Binding) -> Result<History, Failure> {
+    let highest = binding.items.iter().map(|message| message.id.0).max().unwrap_or(0);
+    let mut history = History::new();
+    for _ in 0..highest {
+        history.append("");
+    }
+    let steps = binding.epoch.0.saturating_sub(1);
+    if steps == 0 {
+        return Err(Failure::new(
+            "recovery",
+            "the bound history is still in its first epoch, so it cannot differ from the lineage: refusing to rebuild",
+        ));
+    }
+    for step in 1..=steps {
+        let authored: Vec<Authored> = if step == steps {
+            binding
+                .items
+                .iter()
+                .map(|message| Authored {
+                    carry: Some(message.id),
+                    content: message.content.clone(),
+                    group: message.group,
+                })
+                .collect()
+        } else {
+            history.carry_all()
+        };
+        history
+            .rewrite(&authored)
+            .map_err(|e| Failure::new("recovery", &format!("cannot rebuild the bound history: {e:?}")))?;
+    }
+    Ok(history)
+}
+
+/// The history the kernel bound, recorded beside the journal.
+
+///
+/// The journal carries the kernel's state; this file carries the lineage that state
+/// is bound to. Ids, order and content are recorded because a rewrite renumbers and
+/// reorders messages: rows are content, and rebuilding the history from them after
+/// a rewrite hands the kernel a history it never bound. `Kernel::check_binding` is
+/// the judge of that — epoch equal, items equal to the bound prefix, revision not
+/// going backwards — and a replay that misses it is a refusal, not a fresh start.
+struct Lineage {
+    next_id: u64,
+    epoch: u64,
+    rev: u64,
+    items: Vec<LineageItem>,
+}
+
+struct LineageItem {
+    id: u64,
+    content: String,
+}
+
+impl Lineage {
+    fn of(history: &History, next_id: u64) -> Lineage {
+        Lineage {
+            next_id,
+            epoch: history.epoch().0,
+            rev: history.rev().0,
+            items: history
+                .items()
+                .iter()
+                .map(|message| LineageItem { id: message.id.0, content: message.content.clone() })
+                .collect(),
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let items: Vec<serde_json::Value> = self
+            .items
+            .iter()
+            .map(|item| serde_json::json!({ "id": item.id, "content": item.content }))
+            .collect();
+        serde_json::json!({
+            "next_id": self.next_id,
+            "epoch": self.epoch,
+            "rev": self.rev,
+            "items": items,
+        })
+        .to_string()
+    }
+
+    fn parse(text: &str) -> Result<Lineage, String> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|error| format!("not JSON: {error}"))?;
+        let number = |key: &str| -> Result<u64, String> {
+            value
+                .get(key)
+                .and_then(|field| field.as_u64())
+                .ok_or_else(|| format!("no {key}"))
+        };
+        let next_id = number("next_id")?;
+        let epoch = number("epoch")?;
+        let rev = number("rev")?;
+        let items = value
+            .get("items")
+            .and_then(|field| field.as_array())
+            .ok_or_else(|| "no items".to_string())?;
+        let mut recorded = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(|field| field.as_u64())
+                .ok_or_else(|| format!("item {index} has no id"))?;
+            let content = item
+                .get("content")
+                .and_then(|field| field.as_str())
+                .ok_or_else(|| format!("item {index} has no content"))?;
+            recorded.push(LineageItem { id, content: content.to_string() });
+        }
+        let lineage = Lineage { next_id, epoch, rev, items: recorded };
+        lineage.check()?;
+        Ok(lineage)
+    }
+
+    /// Ids are minted once and never reused, so they are unique, non-zero and below
+    /// `next_id`; an epoch counts from one.
+    fn check(&self) -> Result<(), String> {
+        if self.epoch == 0 {
+            return Err("epoch 0 was never recorded".to_string());
+        }
+        if self.next_id == 0 {
+            return Err("next_id 0 was never minted".to_string());
+        }
+        let mut seen = HashSet::new();
+        for item in &self.items {
+            if item.id == 0 {
+                return Err("message id 0 was never minted".to_string());
+            }
+            if item.id >= self.next_id {
+                return Err(format!("message id {} is not below next_id {}", item.id, self.next_id));
+            }
+            if !seen.insert(item.id) {
+                return Err(format!("message id {} is recorded twice", item.id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebuild the history the kernel was bound to.
+    ///
+    /// An append mints the next id and a rewrite opens an epoch, and neither is
+    /// settable from outside the kernel. So the replay performs the sequence the
+    /// writer performed: as many appends as there were mints, carrying the recorded
+    /// content where the id is already known, then the rewrites the epoch count
+    /// implies — the last of which carries every recorded id with its recorded
+    /// content in the recorded order. Ids, order and epoch come back as they were,
+    /// and `Kernel::check_binding` refuses anything this file misdescribes.
+    fn replay(&self) -> Result<History, Failure> {
+        let mut content_of: HashMap<u64, &str> = HashMap::new();
+        for item in &self.items {
+            content_of.insert(item.id, item.content.as_str());
+        }
+        let mut history = History::new();
+        for id in 1..self.next_id {
+            history.append(content_of.get(&id).copied().unwrap_or(""));
+        }
+        let rewrites = self.epoch.saturating_sub(1);
+        for step in 0..rewrites {
+            let authored: Vec<Authored> = if step + 1 == rewrites {
+                self.items
+                    .iter()
+                    .map(|item| Authored {
+                        carry: Some(MsgId(item.id)),
+                        content: item.content.clone(),
+                        group: None,
+                    })
+                    .collect()
+            } else {
+                history.carry_all()
+            };
+            history.rewrite(&authored).map_err(|error| {
+                Failure::new(
+                    "recovery",
+                    &format!("lineage replay refused at rewrite {}: {error:?}", step + 1),
+                )
+            })?;
+        }
+        if history.epoch().0 != self.epoch {
+            return Err(Failure::new(
+                "recovery",
+                &format!(
+                    "lineage replay reached epoch {} but the file records {}",
+                    history.epoch().0,
+                    self.epoch
+                ),
+            ));
+        }
+        if history.rev().0 < self.rev {
+            return Err(Failure::new(
+                "recovery",
+                &format!(
+                    "lineage replay reached revision {} but the file records {}",
+                    history.rev().0,
+                    self.rev
+                ),
+            ));
+        }
+        Ok(history)
+    }
+}
+
 fn write_store(path: &Path, store: StoreId) -> Result<(), Failure> {
-    fs::write(path, format!("{:032x}", store.0)).map_err(|e| Failure::new("io", &e.to_string()))
+    write_atomic(path, format!("{:032x}", store.0).as_bytes())
+}
+
+/// The body of the in-flight marker. Only the stage is recorded: what matters is
+/// that a rewrite was begun, not how far it got — an unfinished transition is
+/// replayed whole from the rows.
+fn inflight_body() -> String {
+    format!("{{\"stage\":\"{INFLIGHT_STAGE}\"}}")
+}
+
+static FAULT_RECONCILE: AtomicBool = AtomicBool::new(false);
+static FAULT_REPROJECT: AtomicBool = AtomicBool::new(false);
+static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
+
+/// Test-only hook: make the named step fail exactly once.
+///
+/// `ACP_OC2_FAULT=reconcile` or `ACP_OC2_FAULT=reproject` arms one failure, and the
+/// first attempt at that step returns before doing it. The flag is consumed by the
+/// attempt, so the replay that follows sees a clean run — which is what lets a
+/// check prove that a retry repairs the half-finished transition without `reset`.
+/// Nothing reads this variable outside a check.
+fn fault_once(flag: &AtomicBool) -> bool {
+    FAULT_ARMED.call_once(|| {
+        let armed = std::env::var("ACP_OC2_FAULT").unwrap_or_default();
+        for part in armed.split(',') {
+            match part.trim() {
+                "reconcile" => FAULT_RECONCILE.store(true, Ordering::SeqCst),
+                "reproject" => FAULT_REPROJECT.store(true, Ordering::SeqCst),
+                _ => {}
+            }
+        }
+    });
+    flag.swap(false, Ordering::SeqCst)
 }
 
 /// Entropy for the store namespace. Read from the OS, not derived from a counter:

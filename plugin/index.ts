@@ -318,64 +318,18 @@ export function applyDrop(messages: ReadonlyArray<Message>, drop: ReadonlySet<st
   return out.length > 0 ? out : (messages as Message[])
 }
 
-/** Plain row projection: exact ids, a role, and text for the summary prompt only.
- * What is sent to the model is never rebuilt from these strings. */
+/** Plain row projection: the id and the row exactly as OC2 holds it.
+ *
+ * Nothing is rendered, clipped or dropped here. A tool result is forwarded whole
+ * and reasoning is kept, so a change past any display cap still reaches the daemon
+ * as a change, and the kernel binds the bytes the host actually has. Rendering is
+ * the daemon's business: it reads the row back out of what it stored. */
 function rowsOf(messages: ReadonlyArray<any>) {
   return messages.map((message) => ({
     id: String(message?.id ?? ""),
-    role: String(message?.type ?? "unknown"),
-    text: textOf(message),
+    type: String(message?.type ?? "unknown"),
+    raw: message,
   }))
-}
-
-function textOf(message: any): string {
-  switch (message?.type) {
-    case "user":
-      return String(message.text ?? "") + note("files", message.files) + note("skills", message.skills)
-    case "system":
-      return String(message.text ?? "")
-    case "compaction":
-      return `[checkpoint ${String(message.status ?? "?")}] ${String(message.summary ?? "")}`
-    case "shell":
-      return `$ ${String(message.command ?? "")} (${String(message.status ?? "?")})\n${String(
-        message.output?.output ?? "",
-      )}`
-    case "assistant":
-      return (message.content ?? []).map(partOf).filter(Boolean).join("\n")
-    default:
-      return ""
-  }
-}
-
-function partOf(part: any): string {
-  switch (part?.type) {
-    case "text":
-      return String(part.text ?? "")
-    case "reasoning":
-      return ""
-    case "tool": {
-      const state = part.state ?? {}
-      return [`[tool ${String(part.name ?? "?")} ${String(state.status ?? "?")}]`, clip(state.input), clip(state.content ?? state.error)]
-        .filter(Boolean)
-        .join(" ")
-    }
-    default:
-      return ""
-  }
-}
-
-function clip(value: unknown): string {
-  if (value === undefined || value === null) return ""
-  try {
-    const text = JSON.stringify(value)
-    return text.length > 4_000 ? `${text.slice(0, 4_000)}…` : text
-  } catch {
-    return ""
-  }
-}
-
-function note(label: string, value: unknown): string {
-  return Array.isArray(value) && value.length > 0 ? `\n[${label}: ${value.length}]` : ""
 }
 
 /** Context windows, read once at load. A missing window is not an error: the

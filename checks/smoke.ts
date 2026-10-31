@@ -74,10 +74,12 @@ class Daemon {
 function rows(count: number) {
   const out = []
   for (let i = 0; i < count; i += 1) {
+    const type = i % 2 === 0 ? "user" : "assistant"
+    const text = `turn ${i}: ${"detail ".repeat(28)}`
     out.push({
       id: `msg_${String(i).padStart(5, "0")}`,
-      role: i % 2 === 0 ? "user" : "assistant",
-      text: `turn ${i}: ${"detail ".repeat(28)}`,
+      type,
+      raw: type === "assistant" ? { type, content: [{ type: "text", text }] } : { type, text },
     })
   }
   return out

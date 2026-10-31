@@ -49,8 +49,8 @@ function call(request: unknown): Promise<any> {
 const FILLER = "lorem ipsum dolor sit amet "
 const row = (id: string, paragraphs: number) => ({
   id,
-  role: "user",
-  text: `message ${id} ${FILLER.repeat(paragraphs)}`,
+  type: "user",
+  raw: { type: "user", text: `message ${id} ${FILLER.repeat(paragraphs)}` },
 })
 const rows = (n: number, paragraphs = 12) =>
   Array.from({ length: n }, (_, i) => row(`msg_${String(i).padStart(3, "0")}`, paragraphs))

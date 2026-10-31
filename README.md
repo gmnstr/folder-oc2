@@ -15,14 +15,15 @@ project/        acp-oc2d — the daemon (Rust, one dependency: serde_json)
 project/build.rs  refuses to build against another kernel revision
 project/acp-rust.rev  the kernel revision the checks were verified against
 plugin/         index.ts — the OC2 plugin shim (no dependencies)
-checks/         smoke, budget, limits, restart, recovery, drift, transport, preserve, hook, floor, pin
+checks/         smoke, budget, limits, restart, recovery, drift, transport, preserve, hook, floor,
+                pin, lossless, lineage, retry
 ```
 
 ## Build and check
 
 ```sh
 cd project && cargo build --offline          # needs the acp-rust checkout beside this one
-cd .. && for f in smoke budget limits restart recovery drift transport preserve hook floor pin; do bun checks/$f.ts; done
+cd .. && for f in smoke budget limits restart recovery drift transport preserve hook floor pin lossless lineage retry; do bun checks/$f.ts; done
 ```
 
 Every check speaks NDJSON to `project/target/debug/acp-oc2d` exactly as the plugin does,
@@ -32,14 +33,21 @@ the drop list directly; `pin` only runs `git rev-parse`.
 The kernel is a path dependency, so a build compiles whatever checkout sits beside this
 repository and the checks only mean what they say at one revision. `project/acp-rust.rev`
 records that revision, `project/build.rs` refuses to build when the sibling checkout is at
-another commit, and `checks/pin.ts` reports the same comparison from the check side:
+another commit **or carries tracked modifications**, and `checks/pin.ts` reports the same
+conditions from the check side:
 
 ```sh
 git -C ../acp-rust checkout $(cat project/acp-rust.rev)
 ```
 
-A consumer without the sibling checkout beside it still builds: `build.rs` warns instead of
-failing when there is nothing to compare against.
+Nothing warns-and-continues: a missing sibling (`no acp-rust checkout at ../../acp-rust`),
+a checkout that cannot be read, a revision mismatch or a dirty tree all stop the build, and
+`checks/pin.ts` fails on the same four conditions. A consumer without the sibling checkout
+beside it cannot build at all — that is the point, because a build without the source it
+compiled against proves nothing about the revision the checks describe. `ACP_OC2_ALLOW_DIRTY=1`
+downgrades *only* the tracked-modification condition (to a `cargo:warning` and a
+`pin: dirty … allowed by ACP_OC2_ALLOW_DIRTY=1` line), for working against a kernel branch;
+it never excuses a wrong or unreadable revision.
 
 ## Wire protocol
 
@@ -49,7 +57,7 @@ applies it; `status` reads state without proposing; `reset` retires a damaged st
 starts again.
 
 ```jsonc
-{"op":"sync","session":"ses_…","limit":1500,"rows":[{"id":"msg_…","text":"…"}]}
+{"op":"sync","session":"ses_…","limit":1500,"rows":[{"id":"msg_…","type":"assistant","raw":{…}}]}
 {"op":"ok","tokens":724,"budget":{…},"fold":{"id":1,"first_n":3,"parent":false,"prompt":"…"}}
 {"op":"commit","session":"ses_…","fold":1,"summary":"…"}
 {"op":"ok","tokens":2898,"summary_gain":534,"drop":["…"],"keep":["…"],"accept":"committed"}
@@ -57,13 +65,25 @@ starts again.
 {"op":"ok","ok":true,"stale":"<state>/ses_….stale-1793…","messages":4}
 ```
 
-`budget.dispatch` is the honest part of the reply: `safe` (within the working ceiling),
+`tokens` is an estimate `chars / 4` over the bytes the model will see (rendered rows and
+summaries), and `budget.basis` says so in the same reply (`"basis":"chars/4 estimate"`)
+rather than leaving the number to be mistaken for a provider count.
+
+`budget.dispatch` is the honest part of the reply: `safe` (the `chars/4` estimate is within
+the working ceiling — it is an estimate, so it is only as safe as the estimate),
 `soft` (over the ceiling, still inside the provider window), `unsafe` (over the window —
 the provider will refuse, because OC2's own overflow recovery is disabled alongside its
 compaction).
 
-Rows are compared on `(id, text)` pairs, not ids alone. An unchanged prefix plus new
-trailing rows is a plain append; anything else — rewritten text under the same id,
+Rows carry the OC2 message as it is (`raw`), not a rendering of it, and the daemon stores
+`{oc2id}\u{1f}{raw json}` so it can render, classify and compare from one copy. A tool
+result is forwarded whole — nothing is clipped at a field boundary — and reasoning parts
+are kept, counted in the budget and rendered for the summary. That means a change anywhere
+in a row, including past the fourth kilobyte of a tool result the shim used to cut at, is
+visible as drift.
+
+Rows are compared on `(id, raw)` pairs, not ids alone. An unchanged prefix plus new
+trailing rows is a plain append; anything else — a rewritten payload under the same id,
 reordering, a shrink, a row that vanished — becomes a history rewrite:
 
 ```jsonc
@@ -91,7 +111,7 @@ the reply either way.
 
 A state directory with no journal bootstraps on its own. Anything else must recover, and
 recovery **fails closed**: a corrupt journal, a journal without its `.store` identity, a
-binding mismatch against the rows the host reports, an unreadable floor or a refused
+lineage that disagrees with the journal's binding, an unreadable floor or a refused
 recover all return `{"op":"error","kind":"recovery","detail":…}` and touch nothing — the
 journal is not renamed, the floor and identity are not deleted. The daemon never decides
 on its own that a durable record is disposable; an operator who wants to start over says
@@ -104,6 +124,34 @@ so:
 `reset` moves the journal aside to `<session>.stale-<millis>`, drops the floor and the
 identity, bootstraps a fresh store from the supplied rows and reports the side file.
 Nothing else retires a journal.
+
+### The lineage sidecar
+
+Beside the journal the daemon keeps `<session>.lineage`:
+`{"next_id":N,"epoch":E,"rev":R,"items":[{"id":M,"content":"…"}]}`. It is written after every
+accepted state change — temp file, `sync_all`, rename, directory `sync_all` — and it exists
+because the kernel never exposes `next_id` and recovery needs the exact history the journal
+bound, not a plausible one. Replay appends ids `1..next_id`, re-opens the recorded number of
+epochs and rewrites the last one carrying the recorded ids, so the rebuilt history matches
+the kernel's `Binding` item for item before `DurableHost::recover` ever sees it. A lineage
+the journal never accepted is refused (`kind:"recovery"`, naming the mismatch and both
+files) — it is never silently rebuilt from the rows the host happens to report.
+
+### Interrupted transitions
+
+A rewrite is several recorded steps — marker, history, reconcile, re-projection, floor — and
+a crash between two of them leaves a state that neither the rows nor the lineage alone
+describes. Before the first step the daemon writes `<session>.inflight` (`{"stage":"rewrite"}`,
+atomically) and clears it only once the whole transition has been recorded. A `sync` that
+finds the marker skips the append-only fast path and finishes the transition; a reopen that
+finds the lineage disagreeing with the journal rebuilds from the journal's own binding (the
+journal is the newer record) and still holds the result to `Kernel::check_binding`. Either
+way the next daemon repairs the session without a `reset`.
+
+`ACP_OC2_FAULT=reconcile` and `ACP_OC2_FAULT=reproject` are test hooks: each fails exactly
+one step in one daemon process, so `checks/retry.ts` can drive a half-recorded transition
+and prove the replay repairs it. The variable is read once per process; the plugin never sets
+it, and an unset or empty value arms nothing.
 
 The rollback floor is written only after the state it describes is durable. If that write
 fails, the call returns `{"op":"error","kind":"floor",…}` that says which state was already
@@ -143,7 +191,7 @@ behaviour as a daemon that is not installed.
 
 | check | pins |
 |---|---|
-| `smoke` | refusal, duplicate, budget, fold apply, `{oc2id}\u{1f}{text}` content encoding |
+| `smoke` | refusal, duplicate, budget, fold apply, `{oc2id}\u{1f}{raw json}` content encoding |
 | `budget` | first fold at n=9, parent fold at n=14, peak 694 under the 836 bound |
 | `limits` | one message over the window → no fold, `unsafe`; non-reducing summary → `declined`, then retried |
 | `restart` | a daemon restart resumes the proposal counter, so no `TokenReused` |
@@ -152,8 +200,11 @@ behaviour as a daemon that is not installed.
 | `transport` | a timed-out call fails loudly and the next call gets its own reply; an exit and a non-JSON line fail the call and the following call respawns |
 | `preserve` | an id-less checkpoint, notice or unknown tool result survives a drop; only rows the daemon names and their tool results are dropped |
 | `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; `unsafe` still applies its drop list |
-| `pin` | the sibling `acp-rust` checkout is at `project/acp-rust.rev` (also enforced at build time by `project/build.rs`) |
+| `pin` | the sibling `acp-rust` checkout is at `project/acp-rust.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `ACP_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
 | `floor` | a floor that cannot be written fails the call with `kind:"floor"`, says the commit or rewrite was applied, and leaves a session the next `sync` can still repair |
+| `lossless` | a tool result changed past the old 4 000-character cap is drift, reasoning changed is drift and counts toward `tokens`, an equal-count attachment swap is drift, and settled rows are not |
+| `lineage` | blocks, `commit_rev` and the active block survive a restart; folding resumes; shrink, reorder, replacement and append-after-deletion all reopen by replay and append after a deletion lands as appends, not a rewrite; a tampered lineage is refused as `kind:"recovery"` |
+| `retry` | a failed reconcile and a failed re-projection (`ACP_OC2_FAULT`) are repaired by the next daemon without `reset`: the rewrite is replayed, the re-projection commits, folding resumes and nothing is applied twice |
 
 Live evidence (10 OC2 turns, `contextLimit` 1500): 9 folds — one initial plus eight
 consecutive parent folds — 10/10 answers, zero `TokenReused`, projection oscillating
@@ -171,10 +222,16 @@ consecutive parent folds — 10/10 answers, zero `TokenReused`, projection oscil
   consumed (`acp-rust` `8c1187d`), so a nested-retirement rewrite reconciles like any
   other: the survivors are re-projected, the projection renders, and folding resumes
   without a `reset`.
-- Recovery rebuilds the lineage from the rows the host reports and advances it to the
-  epoch the kernel bound, which is what lets a session that drifted reopen. Identities
-  are minted in order, so a rewrite that *dropped* rows (leaving gaps in the kernel's
-  message ids) would not rebuild exactly; the drift path drops blocks, not rows, and a
-  host that removed rows before reconnecting should be `reset`.
+- Recovery is exact or refused, never approximate: the history is rebuilt from the lineage
+  (ids, epoch, revision, contents) and held to `Kernel::check_binding` against the journal's
+  binding, so ids, order and content all have to agree. A missing or tampered lineage, or a
+  binding the rows cannot rebuild, is `kind:"recovery"` with both files named — the daemon
+  does not fall back to the rows the host reports. A host that genuinely removed rows before
+  reconnecting should be `reset`.
+- `tokens` is a `chars / 4` estimate over what the model will see (reported as
+  `budget.basis`), not a provider tokenizer count; `dispatch:"safe"` is therefore a claim
+  about the estimate, not about the provider's arithmetic.
+- A projection carries at most one summary; if the kernel ever renders two, `report` fails
+  with `kind:"projection"` rather than silently keeping the last one.
 - Fold boundaries are not yet guarded against splitting an assistant tool call from its
   result; a tool result whose call id is unknown is kept rather than dropped.

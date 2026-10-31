@@ -50,12 +50,13 @@ function daemon(dir: string) {
   return { call, stop }
 }
 
+const row = (i: number, type: string, text: string) => ({
+  id: `msg_${String(i).padStart(3, "0")}`,
+  type,
+  raw: type === "assistant" ? { type, content: [{ type: "text", text }] } : { type, text },
+})
 const rows = (n: number) =>
-  Array.from({ length: n }, (_, i) => ({
-    id: `msg_${String(i).padStart(3, "0")}`,
-    role: i % 3 === 2 ? "assistant" : "user",
-    text: `turn ${i}: ${"detail ".repeat(28)}`,
-  }))
+  Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `turn ${i}: ${"detail ".repeat(28)}`))
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
@@ -111,7 +112,7 @@ const rewriteSession = "ses_drift_rewrite"
   )
 
   const drifted = rows(28)
-  drifted[3] = { ...drifted[3], text: "turn 3: REWRITTEN BY THE HOST" }
+  drifted[3] = { ...drifted[3], raw: { ...drifted[3].raw, text: "turn 3: REWRITTEN BY THE HOST" } }
   const rewired = await d.call({ op: "sync", session: rewriteSession, limit: LIMIT, rows: drifted })
   const rewrite = rewired.rewrite
   check("a same-id text change is reported as a rewrite", rewired.op === "ok" && Boolean(rewrite), rewired.detail ?? "")
@@ -167,7 +168,7 @@ const orphanSession = "ses_drift_orphan"
   // `8c1187d` the parent that consumed it goes too — a retirement may not outlive
   // the block it names.
   const drifted = rows(24)
-  drifted[20] = { ...drifted[20], text: "turn 20: REWRITTEN AT THE FOOT" }
+  drifted[20] = { ...drifted[20], raw: { ...drifted[20].raw, text: "turn 20: REWRITTEN AT THE FOOT" } }
   const rewired = await d.call({ op: "sync", session: orphanSession, limit: LIMIT, rows: drifted })
   const rewrite = rewired.rewrite
   check("the foot rewrite is reported", rewired.op === "ok" && Boolean(rewrite), rewired.detail ?? "")

@@ -1,0 +1,168 @@
+// Lossless-transport checks for `acp-oc2d`.
+//
+// Run: bun checks/lossless.ts
+//
+// The shim used to flatten every row into text before sending it: a tool result was
+// `JSON.stringify`d and cut at 4 000 characters, reasoning parts rendered as the
+// empty string, and the file list became its length (`[files: 2]`). The daemon then
+// compared those renderings, so a change past the cap, a changed reasoning step or a
+// swap of one attachment for another was invisible: no rewrite, no invalidation, a
+// projection still served from bytes nobody had seen.
+//
+// This check sends the row as OC2 holds it and mutates it past the old cap, inside a
+// reasoning part, and in the files list at equal length. Each must be drift.
+
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const dir = mkdtempSync(join(tmpdir(), "acp-lossless-"))
+const session = "ses_lossless_checks"
+// Large enough that nothing folds: this check is about what drift sees, and a fold
+// would replace the rows under test with a summary.
+const LIMIT = 500_000
+
+function daemon() {
+  const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  let buffer = ""
+  const waiting: ((value: any) => void)[] = []
+  const decoder = new TextDecoder()
+  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
+  const pump = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      buffer += decoder.decode(value, { stream: true })
+      for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, nl)
+        buffer = buffer.slice(nl + 1)
+        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+      }
+    }
+  })()
+  const call = (request: unknown): Promise<any> =>
+    new Promise((resolve) => {
+      waiting.push(resolve)
+      ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
+      ;(proc.stdin as any).flush?.()
+    })
+  const stop = async () => {
+    proc.kill()
+    await pump
+  }
+  return { call, stop }
+}
+
+let failures = 0
+function check(name: string, ok: boolean, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
+  if (!ok) failures++
+}
+
+// A tool result of 6 000 characters: the old shim kept the first 4 000 and dropped
+// the rest, so everything from index 4 000 on was invisible to drift.
+const LONG = "A".repeat(6000)
+const PAYLOAD_CHANGED_AT = 5000
+
+const userRow = { id: "msg_user", type: "user", raw: { type: "user", text: "look at these" } }
+
+const filesRow = (files: string[]) => ({
+  id: "msg_files",
+  type: "user",
+  raw: { type: "user", text: "and these attachments", files },
+})
+
+const toolRow = (payload: string) => ({
+  id: "msg_tool",
+  type: "assistant",
+  raw: {
+    type: "assistant",
+    content: [
+      { type: "text", text: "reading the file" },
+      {
+        type: "tool",
+        name: "read",
+        state: { status: "completed", input: { path: "/src/a.ts" }, content: payload },
+      },
+    ],
+  },
+})
+
+const reasonRow = (thinking: string) => ({
+  id: "msg_reason",
+  type: "assistant",
+  raw: {
+    type: "assistant",
+    content: [
+      { type: "reasoning", text: thinking },
+      { type: "text", text: "done" },
+    ],
+  },
+})
+
+const THINKING = "consider the alternatives carefully. ".repeat(160)
+const rows = (tool: string, thinking: string, files: string[]) => [userRow, toolRow(tool), reasonRow(thinking), filesRow(files)]
+
+const one = daemon()
+const boot = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })
+check("the first sync bootstraps without a rewrite", boot.op === "ok" && !boot.rewrite, boot.detail ?? `op=${boot.op}`)
+
+const same = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })
+check("an unchanged resend is not drift", same.op === "ok" && !same.rewrite, `rewrite=${JSON.stringify(same.rewrite ?? null)}`)
+
+// One character past the old 4 000-character clip.
+const changedPayload = `${LONG.slice(0, PAYLOAD_CHANGED_AT)}B${LONG.slice(PAYLOAD_CHANGED_AT + 1)}`
+
+// Control: under the old transport both payloads rendered to the same 4 000-character
+// clip, so the row the daemon compared was byte-identical. The change was not missed by
+// the comparison — it never reached it.
+const clip = (value: unknown) => {
+  const text = JSON.stringify(value)
+  return text.length > 4000 ? `${text.slice(0, 4000)}…` : text
+}
+const clippedBefore = clip(LONG)
+const clippedAfter = clip(changedPayload)
+check(
+  "control: the old clipped rendering cannot tell the two payloads apart",
+  clippedBefore === clippedAfter,
+  `rendered ${clippedBefore.length} chars, change at ${PAYLOAD_CHANGED_AT}`,
+)
+const beyond = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(changedPayload, THINKING, ["a.ts"]) })
+check(
+  "a tool result changed past the old 4 000-character cap is drift",
+  beyond.op === "ok" && beyond.rewrite?.changed === 1,
+  `changed=${beyond.rewrite?.changed} epoch=${beyond.rewrite?.epoch} (was 0 with the clipped rendering)`,
+)
+
+// A reasoning part is content the model reads, so a change inside it is drift too —
+// and it costs budget, which the clipped transport never counted.
+const grownThinking = `${THINKING.slice(0, 4000)}REVISED THINKING${THINKING.slice(4000)}`
+const reasoned = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(changedPayload, grownThinking, ["a.ts"]) })
+check(
+  "a change inside a reasoning part is drift",
+  reasoned.op === "ok" && reasoned.rewrite?.changed === 1,
+  `changed=${reasoned.rewrite?.changed}`,
+)
+check(
+  "reasoning is counted in the token accounting",
+  typeof reasoned.tokens === "number" && reasoned.tokens > beyond.tokens,
+  `tokens ${beyond.tokens} -> ${reasoned.tokens}`,
+)
+
+// Same number of attachments, different attachment: the old `[files: 1]` note could
+// not tell these apart.
+const swapped = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(changedPayload, grownThinking, ["b.ts"]) })
+check(
+  "swapping one attachment for another at equal count is drift",
+  swapped.op === "ok" && swapped.rewrite?.changed === 1,
+  `changed=${swapped.rewrite?.changed}`,
+)
+
+const settled = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(changedPayload, grownThinking, ["b.ts"]) })
+check("the settled rows are not drift again", settled.op === "ok" && !settled.rewrite, `rewrite=${JSON.stringify(settled.rewrite ?? null)}`)
+
+await one.stop()
+rmSync(dir, { recursive: true, force: true })
+console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
+process.exit(failures === 0 ? 0 : 1)

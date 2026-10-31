@@ -51,12 +51,13 @@ function daemon(dir: string) {
   return { call, stop }
 }
 
+const row = (i: number, type: string, text: string) => ({
+  id: `msg_${String(i).padStart(3, "0")}`,
+  type,
+  raw: type === "assistant" ? { type, content: [{ type: "text", text }] } : { type, text },
+})
 const rows = (n: number) =>
-  Array.from({ length: n }, (_, i) => ({
-    id: `msg_${String(i).padStart(3, "0")}`,
-    role: i % 3 === 2 ? "assistant" : "user",
-    text: `message ${i} ${"lorem ipsum dolor sit amet ".repeat(12)}`,
-  }))
+  Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `message ${i} ${"lorem ipsum dolor sit amet ".repeat(12)}`))
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
@@ -136,7 +137,10 @@ function unblockFloor(dir: string, session: string) {
   }
 
   const changed = rows(12)
-  changed[3].text = `${changed[3].text} and one more sentence about the same message`
+  changed[3] = {
+    ...changed[3],
+    raw: { ...changed[3].raw, text: `${changed[3].raw.text} and one more sentence about the same message` },
+  }
   blockFloor(dir, session)
   const rewrite = await daemonTwo.call({ op: "sync", session, limit: LIMIT, rows: changed })
   check("a rewrite whose floor cannot be written fails", rewrite.op === "error", rewrite.detail ?? "")
