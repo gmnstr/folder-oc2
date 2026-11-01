@@ -15,15 +15,16 @@ project/        acp-oc2d — the daemon (Rust, one dependency: serde_json)
 project/build.rs  refuses to build against another kernel revision
 project/acp-rust.rev  the kernel revision the checks were verified against
 plugin/         index.ts — the OC2 plugin shim (no dependencies)
-checks/         smoke, budget, limits, restart, recovery, drift, transport, preserve, hook, floor,
-                durability, pin, lossless, lineage, retry, hardening, worktree-watch
+checks/         smoke, budget, limits, accounting, restart, recovery, drift, transport,
+                preserve, hook, floor, floor-retry, durability, pin, lossless, lineage, retry,
+                hardening, abandoned, worktree-watch
 ```
 
 ## Build and check
 
 ```sh
 cd project && cargo build --offline          # needs the acp-rust checkout beside this one
-cd .. && for f in smoke budget limits restart recovery drift transport preserve hook floor durability pin lossless lineage retry hardening worktree-watch; do bun checks/$f.ts; done
+cd .. && for f in smoke budget limits accounting restart recovery drift transport preserve hook floor floor-retry durability pin lossless lineage retry hardening abandoned worktree-watch; do bun checks/$f.ts; done
 ```
 
 Every check speaks NDJSON to `project/target/debug/acp-oc2d` exactly as the plugin does,
@@ -79,15 +80,60 @@ callers must return the exact ID on `commit` or `abandon`.
 {"op":"ok","ok":true,"stale":"<state>/ses_….stale-1793…","messages":4}
 ```
 
-`tokens` is an estimate `chars / 4` over the bytes the model will see (rendered rows and
+`tokens` is an estimate `chars / 4` over the rows this daemon holds (rendered rows and
 summaries), and `budget.basis` says so in the same reply (`"basis":"chars/4 estimate"`)
-rather than leaving the number to be mistaken for a provider count.
+rather than leaving the number to be mistaken for a provider count. `budget.scope` names
+what that number covers: `"hook-visible messages"` — the rows and the summary, not the whole
+request.
 
-`budget.dispatch` is the honest part of the reply: `safe` (the `chars/4` estimate is within
-the working ceiling — it is an estimate, so it is only as safe as the estimate),
-`soft` (over the ceiling, still inside the provider window), `unsafe` (over the window —
-the provider will refuse, because OC2's own overflow recovery is disabled alongside its
-compaction).
+`safe` is scoped the same way. Every reply carries `budget.request_safety` beside a
+`request_note`, because the host lowers the prompt and the tool schemas itself and the
+hook's JSON is not the wire: in the turn tabulated in
+`system/Meta/reports/acp-oc2-runtime-integration-20261031/evidence/EVIDENCE-frozen-k3732412.md`
+the hook carried 8592 characters of `system` against 8497 on the wire, and 13117
+characters of `tools` against 13813 (that file's prose quotes 8594 for the same turn — the
+prompt moved between the probe and the rerun, so treat the `system` pair as one measurement,
+not a constant). That is one measured turn, not a ratio. The two
+encodings differ in both directions (the hook is larger for `system`, smaller for `tools`),
+so neither bounds the other. `request_safety` is
+therefore `unsafe` or `soft` when the estimate is already past the window or the ceiling,
+`under` when it fits, and `unknown` when the turn reported no sizes — never `safe`.
+`safe` about the messages is not a promise about the request, and the two are separate
+fields so they cannot be read as one.
+
+`budget.dispatch` is the verdict over the messages the daemon can see: `safe` (the
+`chars/4` estimate is within the working ceiling — it is an estimate, so it is only as
+safe as the estimate), `soft` (over the ceiling, still inside the provider window),
+`unsafe` (over the window — the provider will refuse, because OC2's own overflow
+recovery is disabled alongside its compaction), `unknown` (no limit was reported).
+
+`budget.tokens` counts rows and `budget.dispatch_tokens` is what that verdict was
+computed on. `budget.observed` is the shim's measurement of the request it dispatched on
+the previous turn (`chars`, `tokens`, `messages`, `"taken":"previous turn"`) — the array
+the provider actually received for the messages, including id-less messages that survive
+a fold because they were never attributed to a dropped row. It is a floor, not a
+description of the current turn: the next request may differ, and a commit moves the
+history past it, so the observation is stamped with the commit revision and lapses when a
+fold lands. A report that claims no messages, or fewer tokens than its own `chars / 4`
+implies, is refused rather than believed, and a refused report leaves the previous
+observation standing. The shim measures after it applies the drop list and hands the
+number back on the next `sync`; that direction is the only one available — a previous-turn
+size can make a verdict more careful, never safer. The price is one turn: a fold that
+preserves an id-less message is dispatched before the daemon holds a measurement of it, so
+that turn's `dispatch` can still read `safe`; from the next turn the floor applies. And
+content that never had a row cannot be folded away — no verdict here makes it smaller, it
+only stops the reply from calling it small.
+
+`budget.overhead` is this turn's other half: the sizes of the `system` parts and the
+`tools` schemas the hook carried (`"taken":"this turn"`), counted by the shim and sent as
+three numbers — no prompt text and no schema ever crosses the boundary. It is evidence,
+not a constant: the host may hand a different tool set next turn, so an absent report
+means `unknown`, never a remembered number and never zero. `budget.request_tokens` is the
+`dispatch_tokens` floor plus `ceil(system/4)` plus `ceil(tools/4)`; that addition assumes
+the hook's `messages` and these bytes do not overlap (the wire carries the messages plus a
+separate system message built from `system`), so nothing is counted twice — an assumption
+about the host's lowering, not something this plugin observes. A report whose parts do not
+add up to its own total is refused like an unbelievable measurement.
 
 Rows carry the OC2 message as it is (`raw`), not a rendering of it, and the daemon stores
 `{oc2id}\u{1f}{raw json}` so it can render, classify and compare from one copy. A tool
@@ -96,11 +142,15 @@ are kept, counted in the budget and rendered for the summary. That means a chang
 in a row, including past the fourth kilobyte of a tool result the shim used to cut at, is
 visible as drift.
 
-The budget bills what the provider will read, not what a report shows: a rendered field is
-clipped for display, but the accounting renders the row whole. Any row or part whose shape
-this daemon does not model is billed from its raw JSON rather than as nothing, because a
-shape it cannot read is still content the provider receives — billing it as zero is the one
-direction that would report `safe` for a request the provider refuses.
+The budget bills what it can see: a rendered field is clipped for display, but the
+accounting renders the row whole, and any row or part whose shape this daemon does not model
+is billed from its raw JSON rather than as nothing, because a shape it cannot read is still
+content the provider receives — billing it as zero is the one direction that would report
+`safe` for a request the provider refuses. Content that never had a row is billed the same
+way: the drop list leaves an id-less message in place unless a tool-call id attributes it to
+a dropped row, and the shim's measurement is what tells the daemon how large that leaves the
+request; the prompt and the tool schemas are billed from the shim's same-turn sizes for the
+same reason.
 
 Rows are compared on `(id, raw)` pairs, not ids alone. An unchanged prefix plus new
 trailing rows is a plain append; anything else — a rewritten payload under the same id,
@@ -294,5 +344,8 @@ consecutive parent folds — 10/10 answers, zero `TokenReused`, projection oscil
   produce a 2.0 MB lineage and a 700 ms sync, and a repeated identical sync (the common
   case inside one turn) is skipped until the rows change. Budget accordingly; the journal
   itself stays at the last committed state, not at the row count.
-- Fold boundaries are not yet guarded against splitting an assistant tool call from its
-  result; a tool result whose call id is unknown is kept rather than dropped.
+- Fold boundaries are not guarded against splitting an assistant tool call from its
+  result. The kernel can refuse to cut a declared group (`policy::next_fold` returns
+  nothing when the span's last message belongs to a group that continues past it), but
+  this adapter declares none: every row it authors carries `group: None`, so that guard
+  never fires here. A tool result whose call id is unknown is kept rather than dropped.

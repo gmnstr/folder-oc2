@@ -57,9 +57,75 @@ interface Reply {
   /** Which way the daemon took a commit: a duplicate or a no-op is a successful
    * reply that changed nothing, and the shim says so. */
   readonly accept?: "committed" | "duplicate" | "noop"
-  readonly budget?: { readonly dispatch?: string; readonly tokens?: number; readonly limit?: number; readonly note?: string; readonly fold?: string }
+  readonly budget?: {
+    readonly dispatch?: string
+    readonly tokens?: number
+    readonly limit?: number
+    readonly note?: string
+    readonly fold?: string
+    readonly dispatch_tokens?: number
+    readonly request_tokens?: number | null
+    readonly request_safety?: string
+    readonly request_note?: string
+    readonly scope?: string
+    readonly observed?: { readonly chars: number; readonly tokens: number; readonly messages: number } | null
+    readonly overhead?: { readonly chars: number; readonly system: number; readonly tools: number } | null
+  }
   readonly detail?: string
   readonly kind?: string
+}
+
+/** The size of a request in the daemon's own basis: code points of the serialized
+ * message array over four, the same `chars / 4` the daemon bills with, so the two
+ * numbers can be compared without converting either. */
+export interface Measurement {
+  readonly chars: number
+  readonly tokens: number
+  readonly messages: number
+}
+
+/** Measure a message array the way the daemon would.
+ *
+ * This exists because the daemon counts the rows it was given and the request is
+ * not the rows: a drop list removes rows it names, and a message without an id —
+ * a checkpoint, a system notice, anything appended after the rows were read — is
+ * preserved because nothing can attribute it to a dropped row. Those bytes are
+ * dispatched and were never billed. Measuring the array after the drop is the
+ * only size the daemon cannot work out for itself. */
+export function measure(messages: ReadonlyArray<unknown>): Measurement {
+  const chars = Array.from(JSON.stringify(messages) ?? "").length
+  return { chars, tokens: Math.ceil(chars / 4), messages: messages.length }
+}
+
+/** The size of a value as JSON, in code points, or zero when it is absent. */
+function charsOf(value: unknown): number {
+  if (value === undefined || value === null) return 0
+  return Array.from(JSON.stringify(value) ?? "").length
+}
+
+export interface Overhead {
+  /** `system` + `tools`: the bytes a request carries outside its message list. */
+  readonly chars: number
+  readonly system: number
+  readonly tools: number
+}
+
+/** Size the parts of this turn's request that are not messages.
+ *
+ * The context hook receives `system` and `tools` for the turn it is handling, so
+ * this is same-turn evidence, unlike `measure`, which can only describe the turn
+ * before. Only sizes cross the boundary: the prompt text and the tool schemas are
+ * counted here and never sent to the daemon or written anywhere.
+ *
+ * It is an estimate on the hook's own JSON, not the provider's count. On the one
+ * measured turn the two encodings differed in both directions — the hook carried
+ * more `system` and less `tools` than the wire — so neither side bounds the other.
+ * The figures are in README and in the staged evidence
+ * (`EVIDENCE-frozen-k3732412.md`); they are one turn's, not constants. */
+export function overheadOf(event: any): Overhead {
+  const system = charsOf(event?.system)
+  const tools = charsOf(event?.tools)
+  return { chars: system + tools, system, tools }
 }
 
 export interface ContextDeps {
@@ -73,6 +139,15 @@ export interface ContextDeps {
   windows: Map<string, number>
   callTimeoutMs?: number
   summaryTimeoutMs?: number
+  /** Size of the request dispatched last turn, per session, handed back on the
+   * next sync. The daemon cannot see a preserved message that never had a row, so
+   * this is the only report it gets of what actually left here for the message
+   * list. It is a previous-turn floor, not a measurement of the current turn:
+   * messages change between turns. The prompt and the tool schemas are sized
+   * separately and in the same turn, by `overheadOf`; that separation is an
+   * assumption about how the host builds a request, not something this plugin
+   * can observe. */
+  measured?: Map<string, Measurement>
 }
 
 function log(message: string) {
@@ -383,7 +458,33 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       windows.get(`${String(model.providerID ?? "")}/${String(model.id ?? "")}`) ||
       0
 
-    let reply = await backend.call({ op: "sync", session: sessionID, limit, rows }, callTimeoutMs)
+    // What the last turn dispatched, if this plugin process measured one. Absent
+    // on the first turn and after a restart, which is a state the daemon has to
+    // read as unknown rather than as zero.
+    const measured = deps.measured?.get(sessionID)
+    // Same-turn sizes for the parts of the request that are not messages. Sending
+    // nothing when the host carries neither keeps absent distinct from zero, so
+    // the daemon reports `unknown` instead of a confident small number. A value
+    // that cannot be serialised is reported as no size at all: failing to size the
+    // turn is not a reason to leave the request untouched.
+    let overhead: Overhead | undefined
+    try {
+      const sized = overheadOf(event)
+      if (sized.chars > 0) overhead = sized
+    } catch (error) {
+      log(`overhead not measured: ${asError(error).message}`)
+    }
+    let reply = await backend.call(
+      {
+        op: "sync",
+        session: sessionID,
+        limit,
+        rows,
+        ...(measured ? { measured } : {}),
+        ...(overhead ? { overhead } : {}),
+      },
+      callTimeoutMs,
+    )
 
     const fold = reply.fold
     if (fold) {
@@ -416,8 +517,14 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
     }
 
     if (reply.budget?.dispatch === "unsafe") {
+      // The message verdict is the one a fold can act on; say so. The request
+      // verdict, when the turn reported sizes, is the one the provider judges.
+      const sized =
+        typeof reply.budget.request_safety === "string" && reply.budget.request_safety !== "unknown"
+          ? ` (request ~${reply.budget.request_tokens} tokens with this turn's prompt and tools: ${reply.budget.request_safety})`
+          : ""
       log(
-        `dispatching ${reply.budget.tokens} tokens over a ${reply.budget.limit}-token window: ${
+        `dispatching ${reply.budget.tokens} tokens over a ${reply.budget.limit}-token window${sized}: ${
           reply.budget.note ?? reply.budget.fold
         }`,
       )
@@ -435,6 +542,20 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
         drop,
         summary.length > 0 ? summary : undefined,
       ) as typeof event.messages
+    }
+
+    // Measure the array this hook is about to hand on, after the drop: what is
+    // here is the message list the provider will read. The daemon counts rows, and
+    // a preserved message that never had a row is not in that count — this number
+    // is, and it travels back on the next sync. It is a previous-turn floor: the
+    // list changes between turns, so it can make the daemon's verdict more careful,
+    // never exact. The prompt and the tool schemas travel with this turn's request
+    // as `overhead` instead, assuming they are not already in `messages` — an
+    // assumption about the host's lowering, not an observation of it.
+    try {
+      deps.measured?.set(sessionID, measure(event.messages as ReadonlyArray<Message>))
+    } catch (error) {
+      log(`request not measured: ${asError(error).message}`)
     }
   } catch (error) {
     log(`left the request untouched: ${error instanceof Error ? error.message : String(error)}`)

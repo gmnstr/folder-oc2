@@ -10,8 +10,10 @@
 // history, so the next sync compared the host's rows against rows that were no
 // longer there.
 //
-// The floor is made unwritable by replacing the file with a directory: the write
-// (or the rename onto it) fails, and nothing else in the daemon's state changes.
+// The floor is made unreadable by replacing the file with a directory: `advance`
+// reads the floor before it writes, so the read fails and nothing else in the
+// daemon's state changes. (The write step itself is injected in
+// `checks/floor-retry.ts` with a directory at the floor's temp path.)
 
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -65,8 +67,18 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) failures++
 }
 
-// A floor that cannot be written. `persist_floor` renames onto this path, and a
-// rename onto a directory fails on every platform this runs on.
+// A floor that cannot be read: `advance` reads it before writing, and a read of a
+// directory fails on every platform this runs on.
+// The two kernel revisions pinned by the trees here reject the directory at
+// different points of the same read: `f7c288a` reports the open/read error
+// (`floor read failed: IsADirectory`), `3732412` checks the length from the metadata
+// first (`floor has 4096 bytes, expected 40`). Both happen before `write_record`.
+function readSide(detail: unknown): boolean {
+  if (typeof detail !== "string") return false
+  const named = detail.includes("floor read failed") || /floor has \d+ bytes, expected \d+/.test(detail)
+  return named && !detail.includes("floor temp failed")
+}
+
 function blockFloor(dir: string, session: string) {
   const path = join(dir, `${session}.floor`)
   rmSync(path, { force: true })
@@ -102,8 +114,13 @@ function unblockFloor(dir: string, session: string) {
   const blocked = sync.fold
     ? await daemonOne.call({ op: "commit", session, fold: sync.fold.id, summary: "a second short summary" })
     : { op: "error" }
-  check("a commit whose floor cannot be written fails", blocked.op === "error", blocked.detail ?? "")
+  check("a commit whose floor cannot be read fails", blocked.op === "error", blocked.detail ?? "")
   check("the failure is reported as a floor failure", blocked.kind === "floor", `kind=${blocked.kind}`)
+  check(
+    "the failure is the read step, not the write",
+    readSide(blocked.detail),
+    blocked.detail ?? "",
+  )
   check(
     "the failure says the commit was applied",
     typeof blocked.detail === "string" && blocked.detail.includes("is applied"),
@@ -143,8 +160,13 @@ function unblockFloor(dir: string, session: string) {
   }
   blockFloor(dir, session)
   const rewrite = await daemonTwo.call({ op: "sync", session, limit: LIMIT, rows: changed })
-  check("a rewrite whose floor cannot be written fails", rewrite.op === "error", rewrite.detail ?? "")
+  check("a rewrite whose floor cannot be read fails", rewrite.op === "error", rewrite.detail ?? "")
   check("the rewrite failure is a floor failure", rewrite.kind === "floor", `kind=${rewrite.kind}`)
+  check(
+    "the rewrite failure is the read step, not the write",
+    readSide(rewrite.detail),
+    rewrite.detail ?? "",
+  )
 
   unblockFloor(dir, session)
   // The rewrite is applied, so replaying the same rows must not look like a second

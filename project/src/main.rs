@@ -218,7 +218,7 @@ impl Daemon {
             }
         }
         let rows = rows_of(req)?;
-        session.sync(&rows)
+        session.sync(&rows, req.get("measured"), req.get("overhead"))
     }
 
     fn commit(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
@@ -314,6 +314,25 @@ fn rows_of(req: &serde_json::Value) -> Result<Vec<Row>, Failure> {
     Ok(out)
 }
 
+/// Read the shim's report of the request it dispatched, if it is shaped like one.
+///
+/// The daemon bills rows; the shim can count the array it actually sends, which
+/// includes messages that never had a row. That count is a floor on the message
+/// list of the next request — the array changes between turns, so it cannot be
+/// this turn's size — and it is only ever used to make a verdict more careful.
+/// Nothing here trusts a number it cannot check: a report of no messages, or of
+/// fewer tokens than its own character count implies, is refused rather than
+/// believed.
+fn observation_of(measured: &serde_json::Value) -> Option<Observation> {
+    let chars = measured.get("chars")?.as_u64()?;
+    let tokens = measured.get("tokens")?.as_u64()?;
+    let messages = measured.get("messages")?.as_u64()?;
+    if messages == 0 || chars == 0 || tokens.saturating_mul(budget::CHARS_PER_TOKEN) < chars {
+        return None;
+    }
+    Some(Observation { chars, tokens, messages, rev: 0 })
+}
+
 #[derive(Clone)]
 struct Pending {
     proposal: u64,
@@ -346,6 +365,67 @@ enum FoldState {
     Declined(&'static str),
 }
 
+/// What the shim last measured on the wire: the size of the message array it
+/// actually dispatched, in the same `chars / 4` basis this daemon bills with.
+///
+/// This is a *previous-turn* observation and never a description of the current
+/// turn. The daemon bills the rows it stored; the shim dispatches the conversation
+/// after a drop, which keeps every message it cannot attribute to a dropped row —
+/// an id-less checkpoint, a system notice, anything appended after the rows were
+/// read — and those bytes were never in a row. The measurement is therefore used
+/// only as a floor: the request was at least this large when it was taken, and a
+/// floor can make a verdict more careful, never safer. `rev` is the commit
+/// revision it was taken at; a fold moves the revision, so an observation from
+/// before a commit describes a request that no longer exists and is dropped rather
+/// than aged into a claim about the current one.
+#[derive(Clone)]
+struct Observation {
+    chars: u64,
+    tokens: u64,
+    messages: u64,
+    rev: u64,
+}
+
+/// What this turn's request carries outside its message list, as the shim saw it.
+///
+/// Unlike `Observation` this is *same-turn* evidence: the context hook receives the
+/// turn's `system` prompt and `tools` schemas with the messages it forwards, so the
+/// shim can size them each time and the daemon never has to assume a constant. Only
+/// counts cross the boundary — no prompt text, no schema.
+///
+/// It is an estimate over the hook's JSON and not the provider's count. On the one
+/// measured turn the two encodings differed in both directions — the hook's
+/// `system` was larger and its `tools` smaller — so this prices a request without
+/// bounding it, and the verdict built on it never says `safe`. The figures are in
+/// README and in the staged evidence (`EVIDENCE-frozen-k3732412.md`); they are one
+/// turn's, not constants.
+///
+/// Adding them assumes, rather than proves, that they do not overlap: the hook
+/// hands over the messages it forwards plus `system`, and the wire carries those
+/// same messages plus a system message built from `system`. Nothing here
+/// observes the host's lowering, so if it folds prompt text into `messages` this
+/// double-counts that text. The assumption makes the estimate more careful, not
+/// exact.
+#[derive(Clone, Copy)]
+struct Overhead {
+    chars: u64,
+    system: u64,
+    tools: u64,
+}
+
+/// Read the shim's overhead report. A report that does not add up is refused
+/// rather than half-believed, and refusing it leaves the turn with no overhead
+/// evidence — which is reported as `unknown`, not as zero.
+fn overhead_of(reported: &serde_json::Value) -> Option<Overhead> {
+    let chars = reported.get("chars").and_then(|value| value.as_u64())?;
+    let system = reported.get("system").and_then(|value| value.as_u64())?;
+    let tools = reported.get("tools").and_then(|value| value.as_u64())?;
+    if chars == 0 || system.saturating_add(tools) > chars {
+        return None;
+    }
+    Some(Overhead { chars, system, tools })
+}
+
 struct Session {
     dir: PathBuf,
     name: String,
@@ -370,6 +450,15 @@ struct Session {
     /// Access stamp for the daemon's least-recently-used eviction. Not persisted:
     /// it orders in-memory entries only.
     last_used: u64,
+    /// The last size the shim reported for a request it dispatched, stamped with
+    /// the revision it was measured at. Cleared by `reset` and by any commit that
+    /// moves the revision. See [`Observation`] for why it is a floor and not a
+    /// count of the current request.
+    observed: Option<Observation>,
+    /// This turn's non-message bytes, as the hook reported them. Same-turn
+    /// evidence, so it is replaced on every sync rather than aged, and absent when
+    /// the host carried neither a prompt nor a schema.
+    overhead: Option<Overhead>,
 }
 
 impl Session {
@@ -394,6 +483,31 @@ impl Session {
             next_id: 1,
             cleared_transition: false,
             last_used: 0,
+            observed: None,
+            overhead: None,
+        }
+    }
+
+    /// The commit revision of the history a request would be built from. A commit
+    /// moves it, which is what makes an observation taken before that commit
+    /// describe a request that is no longer the one about to be sent.
+    fn commit_rev(&self) -> u64 {
+        self.host.as_ref().map(|host| host.kernel.state().commit_rev.0).unwrap_or(0)
+    }
+
+    /// Take the size the shim reported for the request it dispatched last turn.
+    ///
+    /// Stamped with the revision it arrives at, so a later commit — a fold or a
+    /// rewrite — invalidates it rather than letting a number about an older
+    /// conversation stand in for the current one. A report that does not describe
+    /// at least one message, or that claims fewer tokens than the `chars / 4` basis
+    /// itself implies, is refused: believing a size the daemon cannot check is the
+    /// same error as not counting the content at all, and a refused report leaves
+    /// the previous observation standing.
+    fn observe(&mut self, measured: Option<&serde_json::Value>) {
+        if let Some(observation) = measured.and_then(observation_of) {
+            let rev = self.commit_rev();
+            self.observed = Some(Observation { rev, ..observation });
         }
     }
 
@@ -422,8 +536,21 @@ impl Session {
         self.dir.join(format!("{}.inflight", self.name))
     }
 
-    fn sync(&mut self, rows: &[Row]) -> Result<serde_json::Value, Failure> {
+    fn sync(
+        &mut self,
+        rows: &[Row],
+        measured: Option<&serde_json::Value>,
+        overhead: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, Failure> {
         self.ensure_open(rows)?;
+        // Stamped before `reconcile`, which can commit a rewrite and move the
+        // revision: a size measured against a history that was rewritten since is a
+        // size of a request that no longer exists, and the revision stamp drops it.
+        self.observe(measured);
+        // Same-turn evidence, so it replaces the last report; a host that carries
+        // no prompt and no schema leaves it `None`, which the verdict reports as
+        // unknown rather than as zero bytes.
+        self.overhead = overhead.and_then(overhead_of);
         let rewrite = self.reconcile(rows)?;
         let report = self.report()?;
         let fold = self.maybe_propose()?;
@@ -622,6 +749,10 @@ impl Session {
     /// the floor and store id that belonged to it are dropped, so the fresh store is
     /// not fenced by another namespace's position. The reply names the side file.
     fn reset(&mut self, rows: &[Row]) -> Result<serde_json::Value, Failure> {
+        // A measurement of the request the old store dispatched says nothing about
+        // the one this reset bootstraps.
+        self.observed = None;
+        self.overhead = None;
         fs::create_dir_all(&self.dir).map_err(|e| Failure::new("io", &e.to_string()))?;
         let aside = self.retire(&self.journal_path())?;
         let history = build_history(rows);
@@ -1347,21 +1478,64 @@ impl Session {
         Ok(reply)
     }
 
-    /// How the projection stands against the window. `dispatch` names what the
-    /// request is about to do: `safe` under the soft ceiling, `soft` between the
+    /// How the numbers here relate to the window, and to each other.
+    ///
+    /// `tokens` is the projection: `chars / 4` over the rows this daemon stored and
+    /// the summary it holds. `dispatch` is the verdict for those bytes, which is
+    /// what the daemon can act on: `safe` under the soft ceiling, `soft` between the
     /// ceiling and the window (the margin is gone but the turn will go through),
-    /// `unsafe` past the window (the provider will refuse it, and OC2's own
-    /// overflow recovery is off while the plugin owns compaction).
+    /// `unsafe` past the window (the provider will refuse it, and OC2's own overflow
+    /// recovery is off while the plugin owns compaction).
+    ///
+    /// `observed` is the size the shim measured for the request *it* dispatched on
+    /// the previous turn — the conversation after the drop, which keeps every
+    /// message no row describes. It is a floor and not this turn's size, so it is
+    /// used only to make the verdict more careful: a request that was already over
+    /// the window is not called safe because the rows happen to be small. A commit
+    /// moves the revision and the observation goes with it, because then it
+    /// describes a request that is not the one about to be sent.
+    ///
+    /// `request_tokens` adds this turn's non-message bytes — the system prompt and
+    /// the tool schemas, as the shim counted them in the hook event the request
+    /// came from. That the two are disjoint from the message list is an
+    /// assumption, not an observation: the hook's `messages` and the wire's
+    /// messages-including-system are taken to be one list plus one built from
+    /// `system`, so the addition is meant to count each byte once, but nothing
+    /// here watches the host's lowering and a host that folds prompt text into
+    /// `messages` would be counted twice. It is still not the provider's count: the hook's
+    /// JSON and the provider's lowering differ in both directions (in the one
+    /// measured turn the hook's `system` was larger and its `tools` smaller), so
+    /// `request_safety` is never `safe` — it is `unsafe`/`soft` when the estimate is
+    /// already past the window or ceiling, `under` when it is not, and `unknown`
+    /// when the host reported no overhead at all or no limit is known.
     fn budget_json(&self, tokens: u64) -> serde_json::Value {
         let ceiling = ceiling(self.limit);
+        // An observation only says anything about the history it was taken from.
+        let observed = self
+            .observed
+            .as_ref()
+            .filter(|observation| observation.rev == self.commit_rev());
+        let dispatch_tokens =
+            observed.map_or(tokens, |observation| observation.tokens.max(tokens));
         let dispatch = if self.limit == 0 {
             "unknown"
-        } else if tokens > self.limit {
+        } else if dispatch_tokens > self.limit {
             "unsafe"
-        } else if tokens > ceiling {
+        } else if dispatch_tokens > ceiling {
             "soft"
         } else {
             "safe"
+        };
+        let request_tokens = self.overhead.map(|overhead| {
+            dispatch_tokens
+                + overhead.system.div_ceil(budget::CHARS_PER_TOKEN)
+                + overhead.tools.div_ceil(budget::CHARS_PER_TOKEN)
+        });
+        let request_safety = match (self.limit, request_tokens) {
+            (0, _) | (_, None) => "unknown",
+            (limit, Some(request)) if request > limit => "unsafe",
+            (_, Some(request)) if request > ceiling => "soft",
+            _ => "under",
         };
         let (fold, note) = match &self.fold_state {
             FoldState::Idle => ("none", serde_json::Value::Null),
@@ -1374,7 +1548,25 @@ impl Session {
             "ceiling": ceiling,
             "tokens": tokens,
             "basis": "chars/4 estimate",
+            "scope": "hook-visible messages",
             "dispatch": dispatch,
+            "dispatch_tokens": dispatch_tokens,
+            "observed": observed.map(|observation| serde_json::json!({
+                "chars": observation.chars,
+                "tokens": observation.tokens,
+                "messages": observation.messages,
+                "taken": "previous turn",
+            })),
+            "overhead": self.overhead.map(|overhead| serde_json::json!({
+                "chars": overhead.chars,
+                "system": overhead.system,
+                "tools": overhead.tools,
+                "tokens": overhead.chars.div_ceil(budget::CHARS_PER_TOKEN),
+                "taken": "this turn",
+            })),
+            "request_tokens": request_tokens,
+            "request_safety": request_safety,
+            "request_note": "the estimate prices the hook's system prompt and tool schemas, not the provider's lowering of them: the two differ in both directions, so `under` is not a promise and this verdict never says `safe`",
             "fold": fold,
             "note": note,
             "summary_gain": self.summary_gain,
