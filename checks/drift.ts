@@ -172,11 +172,14 @@ const orphanSession = "ses_drift_orphan"
     nested.fold?.parent === true,
     JSON.stringify(nested.fold ?? null),
   )
+  // A merge is bounded by a third of the window, so this summary is a label and
+  // nothing more: the parent fold this commits stands over a large body of rows
+  // in a narrow window.
   const two = await d.call({
     op: "commit",
     session: orphanSession,
     fold: nested.fold?.id,
-    summary: "SECOND-SUMMARY: the opening turns and the row after",
+    summary: "SECOND-SUMMARY",
   })
   check("the parent fold commits", two.op === "ok", two.detail ?? "")
 

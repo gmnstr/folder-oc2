@@ -2032,8 +2032,10 @@ impl Session {
                 // The trigger is the window's share, not the block's own
                 // provenance: a block is oversized because the request it sits in
                 // has shrunk, and the same block stays legal in a window that
-                // gives it room.
-                let bound = (limit / ROLLUP_DIVISOR).max(1);
+                // gives it room. It is the same number the commit path allows a
+                // merge to reach (`rollup_bound`), so a merge that lands inside
+                // the bound is never taken apart here and offered again.
+                let bound = rollup_bound(limit);
                 if size <= bound {
                     continue;
                 }
@@ -4048,7 +4050,7 @@ mod provenance_tests {
         // property the count relies on: no row is behind two blocks at once.
         let left_rows = bench.host.kernel.transitive_sources(copies[0]);
         let right_rows = bench.host.kernel.transitive_sources(copies[1]);
-        assert!(left_rows.is_disjoint(&right_rows), "legal provenance is disjoint");
+        assert!(left_rows.is_disjoint(&right_rows), "these two leaves stand for different rows");
         assert_eq!(left_rows.len() + right_rows.len(), 4);
         assert_eq!(bench.count(rebuilt), four, "two disjoint halves are the whole, not twice it");
     }
@@ -4118,7 +4120,10 @@ mod provenance_tests {
         }
         // The merge still stands for the four rows and nothing else.
         assert_eq!(bench.count(merged), bench.rows_tokens(0, 4));
-        let _ = right;
+        assert!(
+            !bench.host.kernel.transitive_sources(right).is_empty(),
+            "the right leaf is still a block with rows of its own"
+        );
     }
 
     /// The walk the count used before it was taken over the kernel's set: block

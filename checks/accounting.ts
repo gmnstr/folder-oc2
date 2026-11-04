@@ -291,7 +291,12 @@ try {
     op: "commit",
     session: "ses_accounting",
     fold: tight.fold?.id,
-    summary: "second pass, same rows",
+    // The bound here is a handful of tokens: this fold stands for a small
+    // section of a tight window, so the summary has to be as short as the label
+    // it carries. A longer one is refused as over bound, which is the behaviour
+    // `bound.ts` covers; this section is about what a commit does to a
+    // measurement, so it needs a commit to land.
+    summary: "second pass",
   })
   check("the second fold commits", afterFold.accept === "committed", String(afterFold.accept))
   check(

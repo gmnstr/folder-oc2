@@ -95,6 +95,16 @@ for (n = 12; n <= 60; n++) {
     merged = true
     check("a rollup is proposed once two leaves stand", leaves >= 2, `leaves=${leaves}`)
     check("the rollup does not read a row again", synced.fold.parent === true)
+    // The bound a merge is held to is the same number the splitter calls
+    // oversized: a third of the working window, not a third of the material. A
+    // merge accepted above it would be split on the next sync and offered again,
+    // so the two numbers are asserted here rather than only in the unit test.
+    const window = Number(synced.budget?.ceiling ?? Math.floor((BIG * 3) / 4))
+    check(
+      "the rollup's bound is the splitter's own threshold",
+      Number(synced.fold.bound) <= Math.floor(window / 3),
+      `bound=${synced.fold.bound} ceiling=${window}`,
+    )
     last = await call({ op: "commit", session, fold: synced.fold.id, summary: text(180) })
     check("the rollup is accepted", last.accept === "committed", String(last.accept))
     break
