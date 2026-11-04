@@ -200,5 +200,87 @@ const event = () => ({
   check("an unsafe dispatch applies the projection it was given", ev.messages.length === 1 && ev.messages[0].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
 }
 
+// (f) Budget enforcement: the hook measures the array it is about to dispatch and
+// refuses, with the size attached, when that array is over the window. Before this
+// the verdict was logged and the request sent anyway, so a turn the provider could
+// only reject still cost a round trip and a retry.
+{
+  const big = "x".repeat(4_000) // ~1_000 tokens a row
+  const bigMessages = () => [
+    { id: "msg_big_a", role: "user", content: [{ type: "text", text: big }] },
+    { id: "msg_big_b", role: "assistant", content: [{ type: "text", text: big }] },
+  ]
+  const bigDeps = (backend: Scripted, rows = bigMessages()): ContextDeps => ({
+    ...deps(backend, () => Promise.resolve({ text: "" })),
+    ctx: { session: { context: async () => rows }, generate: { text: () => ({ text: "" }) } } as any,
+  })
+
+  const backend = scripted([
+    {
+      op: "ok",
+      fold: null,
+      projection: null,
+      budget: { dispatch: "unsafe", tokens: 2_000, limit: 500, note: "a single message fills the window", fold: "none" },
+    },
+  ])
+  const ev: any = { ...event(), messages: bigMessages() }
+  let refused: Error | null = null
+  try {
+    await handleContext(bigDeps(backend), ev)
+  } catch (error) {
+    refused = error as Error
+  }
+  check("a request measured over the window is refused", refused instanceof Error, String(refused))
+  check(
+    "the refusal names the measured size and the window",
+    Boolean(refused && /against a 500-token window/.test(refused.message) && /after every move/.test(refused.message)),
+    refused?.message ?? "",
+  )
+  check("the refusal carries the daemon's reason", Boolean(refused && /a single message fills the window/.test(refused.message)), refused?.message ?? "")
+  check("the refused turn made no further backend call", backend.calls.length === 1 && backend.calls[0]?.request?.op === "sync", JSON.stringify(backend.calls.map((call) => call.request?.op)))
+
+  // The same request after a projection that fits: nothing is refused, and what is
+  // dispatched is the shrunken array the measurement saw.
+  const shrinking = scripted([
+    {
+      op: "ok",
+      fold: null,
+      projection: [
+        { kind: "summary", block: 1, text: "S", at: "msg_big_a", covers: ["msg_big_a", "msg_big_b"] },
+      ],
+      budget: { dispatch: "unsafe", tokens: 2_000, limit: 500, note: "over", fold: "none" },
+    },
+  ])
+  const shrunk: any = { ...event(), messages: bigMessages() }
+  let shrinkRefused: Error | null = null
+  try {
+    await handleContext(bigDeps(shrinking), shrunk)
+  } catch (error) {
+    shrinkRefused = error as Error
+  }
+  check("a projection that fits the window is not refused", shrinkRefused === null, String(shrinkRefused))
+  check("the shrunken request is what would be dispatched", shrunk.messages.length === 1 && shrunk.messages[0].role === "user", JSON.stringify(shrunk.messages.length))
+
+  // Unknown window: no refusal, because an estimate without a limit is not
+  // evidence of anything.
+  const unknown = scripted([
+    {
+      op: "ok",
+      fold: null,
+      projection: null,
+      budget: { dispatch: "unknown", tokens: 2_000, note: "no window was given", fold: "none" },
+    },
+  ])
+  const loose: any = { ...event(), messages: bigMessages() }
+  let unknownRefused: Error | null = null
+  try {
+    await handleContext(bigDeps(unknown), loose)
+  } catch (error) {
+    unknownRefused = error as Error
+  }
+  check("an unknown window never refuses", unknownRefused === null, String(unknownRefused))
+  check("an unknown window leaves the request as the host built it", loose.messages.length === 2, String(loose.messages.length))
+}
+
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
 process.exit(failures === 0 ? 0 : 1)

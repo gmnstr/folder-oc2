@@ -83,15 +83,21 @@ const FRONTIER_CAP: usize = 2;
 // keep — five shrinking candidates would leave the fifth for the next turn while the
 // report said nothing legal was left.
 
-/// Characters per message placed in a summary prompt. The kernel never reads the
-/// text, this is purely how much of the transcript the summariser sees.
-const EXCERPT_CHARS: usize = 2_000;
+/// The largest rendered row a summariser is given, in characters.
+///
+/// A fold replaces the rows it covers with its own words, so everything the
+/// summariser was not shown is gone from every later request with nothing in its
+/// place saying so. A row is therefore handed over in full or the fold is not
+/// proposed — a truncated excerpt is a silent loss of the very content the fold
+/// claims to stand for. The cap exists only so one pathological row cannot build
+/// a prompt nobody can pay for, and crossing it is reported as no fold rather
+/// than as a shorter fold.
+const EXCERPT_ROW_CHARS: usize = 40_000;
 
-/// Characters of any single field rendered into the turn. This is a display cap,
-/// not a transport cap: it bounds what one field can cost in a summary excerpt or
-/// a reported turn, while the stored row keeps every character, so a change past
-/// this point is still drift and still visible to the kernel's binding.
-const FIELD_CLIP: usize = 4_000;
+/// The largest body one summary call is given, in characters. Same rule as the
+/// row cap: over this the plan is not proposed, because the alternative is to
+/// leave part of the material out of the prompt that replaces it.
+const EXCERPT_TOTAL_CHARS: usize = 160_000;
 
 /// Longest session id kept verbatim in a file name. OpenCode ids are far shorter,
 /// so a longer one is capped rather than trusted to fit a file system.
@@ -1624,7 +1630,17 @@ impl Session {
         let replaced = plan.replaces(&view, host);
         let bound = plan.bound(limit, replaced);
         let parent = plan.parent();
-        let (shown, body) = self.excerpt(host, &plan)?;
+        let Some((shown, body)) = self.excerpt(host, &plan)? else {
+            // The material is larger than a prompt can carry in full. Proposing it
+            // anyway would summarise part of a row and delete the rest, so no fold
+            // is offered and the budget says so: the request stands as it is, which
+            // is the explicit failure the adapter is allowed to produce.
+            self.pending = None;
+            self.fold_state = FoldState::NoSpan(
+                "the rows this fold would cover are larger than a summary prompt can carry in full; they are left verbatim rather than half-read",
+            );
+            return Ok(None);
+        };
         // Independent random wire token prevents late responses matching a new
         // proposal after eviction or daemon restart, even if kernel IDs repeat.
         let mut nonce = [0u8; 16];
@@ -1662,7 +1678,11 @@ impl Session {
     /// summaries a rollup replaces. Each piece is labelled with the host id or the
     /// block the reader will see in its place, so the answer can be checked against
     /// the same rows afterwards.
-    fn excerpt(&self, host: &DurableHost, plan: &Plan) -> Result<(Vec<String>, String), Failure> {
+    ///
+    /// `None` means the material does not fit a prompt in full. The plan is then
+    /// not proposed at all: a summary built from part of a row would delete the
+    /// rest of it, and nothing downstream could tell that it had.
+    fn excerpt(&self, host: &DurableHost, plan: &Plan) -> Result<Option<(Vec<String>, String)>, Failure> {
         let mut shown = Vec::new();
         let mut body = String::new();
         match plan {
@@ -1692,26 +1712,35 @@ impl Session {
                     }
                     shown.push(oc2.clone());
                     let content = &host.history.items()[position].content;
-                    body.push_str(&format!(
-                        "\n### {} ({})\n{}\n",
-                        oc2,
-                        kind_of(content),
-                        clip(&render_content(content))
-                    ));
+                    let rendered = render_content(content);
+                    if rendered.chars().count() > EXCERPT_ROW_CHARS
+                        || body.chars().count().saturating_add(rendered.chars().count()) > EXCERPT_TOTAL_CHARS
+                    {
+                        return Ok(None);
+                    }
+                    body.push_str(&format!("\n### {} ({})\n{}\n", oc2, kind_of(content), rendered));
                 }
                 // A fold that consumes a block stands in for a summary the reader
                 // has already seen, so the summariser is given that text as well.
                 if let Some(child) = &span.child {
-                    body.push_str(&summary_section(host, child.block));
+                    let section = summary_section(host, child.block);
+                    if body.chars().count().saturating_add(section.chars().count()) > EXCERPT_TOTAL_CHARS {
+                        return Ok(None);
+                    }
+                    body.push_str(&section);
                 }
             }
             Plan::Rollup { rollup } => {
                 for block in &rollup.children {
-                    body.push_str(&summary_section(host, *block));
+                    let section = summary_section(host, *block);
+                    if body.chars().count().saturating_add(section.chars().count()) > EXCERPT_TOTAL_CHARS {
+                        return Ok(None);
+                    }
+                    body.push_str(&section);
                 }
             }
         }
-        Ok((shown, body))
+        Ok(Some((shown, body)))
     }
     fn commit(&mut self, summary: &str, proposal: &str) -> Result<serde_json::Value, Failure> {
         let text = summary.trim();
@@ -2347,12 +2376,11 @@ fn view_tokens(view: &RenderView) -> u64 {
 
 /// Counts what the model actually reads, not what a report shows.
 ///
-/// The display rendering clips long tool fields and reduces attachments to their
-/// count. The provider receives the row whole, so budgeting on the clipped text
-/// would bill a sixty-thousand-character tool result as its first four thousand and
-/// call a request `safe` that is already past the window. The row is therefore
-/// billed as the characters it is stored as, and clipping stays a presentation
-/// concern.
+/// The display rendering lists attachments by count rather than by content, and
+/// nothing else is shortened. The provider receives the row whole, so budgeting on
+/// the rendered text would bill an attached file as nothing and call a request
+/// `safe` that is already past the window. The row is therefore billed as the
+/// characters it is stored as, and the rendering stays a presentation concern.
 fn slot_tokens(slot: &RenderSlot) -> u64 {
     match slot {
         RenderSlot::Message { msg } => budget::estimate_tokens(stored_text(&msg.content)),
@@ -2413,9 +2441,10 @@ fn parse_raw(raw: &str) -> Option<serde_json::Value> {
 ///
 /// A rendering for display only: it is never written back, it never reaches the
 /// budget, and nothing is decided on it — identity, drift and recovery all compare
-/// the source bytes — so clipping a field here cannot hide a change from drift
-/// detection. Reasoning is rendered rather than dropped, because a reader following
-/// the conversation needs it as much as the answers.
+/// the source bytes — so the rendering cannot hide a change from drift detection.
+/// Reasoning is rendered rather than dropped, because a reader following the
+/// conversation needs it as much as the answers, and a summary prompt has to stand
+/// for it.
 fn render(raw: &serde_json::Value) -> String {
     let kind = raw.get("type").and_then(|value| value.as_str()).unwrap_or("");
     match kind {
@@ -2464,10 +2493,10 @@ fn render_part(part: &serde_json::Value) -> Option<String> {
                 .and_then(|state| state.get("status"))
                 .and_then(|value| value.as_str())
                 .unwrap_or("");
-            let input = state.and_then(|state| state.get("input")).map(clip_json).unwrap_or_default();
+            let input = state.and_then(|state| state.get("input")).map(json_text).unwrap_or_default();
             let output = state
                 .and_then(|state| state.get("content").or_else(|| state.get("error")))
-                .map(clip_json)
+                .map(json_text)
                 .unwrap_or_default();
             Some(format!("[tool {} {status}] {input} {output}", field(part, "name")).trim_end().to_string())
         }
@@ -2500,31 +2529,16 @@ fn note(out: &mut String, label: &str, value: Option<&serde_json::Value>) {
     }
 }
 
-fn clip_json(value: &serde_json::Value) -> String {
+/// A JSON value as the prompt shows it. No cap: a tool's output is often the
+/// largest thing in a conversation and the exact thing a summary has to stand
+/// for, so cutting it here would delete content the fold then claims to cover.
+/// The excerpt's own row and body caps decide when the material is too large to
+/// hand over at all; nothing is shortened to make it fit.
+fn json_text(value: &serde_json::Value) -> String {
     match value {
-        serde_json::Value::String(text) => clip_field(text),
-        other => clip_field(&other.to_string()),
+        serde_json::Value::String(text) => text.to_string(),
+        other => other.to_string(),
     }
-}
-
-/// A display cap on one field of a rendered result. The stored row keeps every
-/// character; this only bounds what a prompt or a report shows.
-fn clip_field(text: &str) -> String {
-    if text.chars().count() <= FIELD_CLIP {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(FIELD_CLIP).collect();
-    out.push('…');
-    out
-}
-
-fn clip(text: &str) -> String {
-    if text.chars().count() <= EXCERPT_CHARS {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(EXCERPT_CHARS).collect();
-    out.push_str("\n[...]");
-    out
 }
 
 fn build_history(rows: &[Row]) -> Result<History, Failure> {

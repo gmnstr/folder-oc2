@@ -227,6 +227,29 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   check("the stall is cleared once the projection fit", Boolean(retightened.fold), JSON.stringify(retightened.fold ?? null))
 }
 
+// 5. A fold whose material cannot be handed to a summariser in full is not
+// proposed at all. The cap exists because one pathological row could otherwise
+// build a prompt nobody can pay for; what it must never do is shorten the row and
+// let the summary delete the rest, so the answer here is "no fold", reported.
+{
+  const session = "ses_limits_excerpt"
+  const huge = "y".repeat(45_000) // over the per-row prompt cap
+  const incoming = [
+    { id: "msg_ex_0", type: "user", raw: { type: "user", text: huge } },
+    ...rows(3).map((entry: any) => ({ ...entry, id: entry.id.replace("msg_", "msg_ex_") })),
+  ]
+  const synced = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  const shown = (reply: any) => (reply.projection ?? []).filter((entry: any) => entry.kind === "message").map((entry: any) => entry.id)
+  check("a row too large to hand over proposes no fold", !synced.fold, JSON.stringify(synced.fold ?? null))
+  check("the daemon says the material did not fit", String(synced.budget?.note ?? "").includes("larger than a summary prompt can carry in full"), String(synced.budget?.note))
+  check("the fold verdict is none, not declined", synced.budget?.fold === "none", String(synced.budget?.fold))
+  check(
+    "the request still carries the row verbatim",
+    shown(synced).includes("msg_ex_0") && shown(synced).length === incoming.length,
+    `${shown(synced).length}`,
+  )
+}
+
 proc.kill()
 rmSync(dir, { recursive: true, force: true })
 await pump

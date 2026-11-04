@@ -386,13 +386,22 @@ async function windowsOf(ctx: any): Promise<Map<string, number>> {
 
 /** The context hook, extracted so a check can drive it without a live session.
  *
- * It decides nothing: persisted rows go to the daemon, the model call the daemon
- * asks for is made here, the text goes back, and the drop list and summary that
- * come back are applied to the outgoing request. Every step fails open. */
+ * It decides nothing about *what* to send: persisted rows go to the daemon, the
+ * model call the daemon asks for is made here, the text goes back, and the
+ * projection that comes back is applied to the outgoing request. Every step
+ * fails open — the request goes out as the host built it — with one exception:
+ * after every move the daemon could make, this hook can measure the exact array
+ * it is about to dispatch, and if that array is over the window the provider
+ * enforces, sending it costs a failed turn and a retry at best. That case is
+ * refused with an explicit error instead of dispatched hopefully. */
 export async function handleContext(deps: ContextDeps, event: any): Promise<void> {
   const { backend, ctx, options, windows } = deps
   const callTimeoutMs = deps.callTimeoutMs ?? CALL_TIMEOUT_MS
   const summaryTimeoutMs = deps.summaryTimeoutMs ?? SUMMARY_TIMEOUT_MS
+  // Set inside the guarded body, raised after it: the guards below must never
+  // turn a daemon fault into a thrown error, but a measured over-window request
+  // is not a fault, it is a decision, and it has to leave this function.
+  let refusal: Error | null = null
   try {
     const sessionID = String(event.sessionID)
     const rows = rowsOf(await ctx.session.context({ sessionID }))
@@ -467,13 +476,14 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
 
     if (reply.budget?.dispatch === "unsafe") {
       // The message verdict is the one a fold can act on; say so. The request
-      // verdict, when the turn reported sizes, is the one the provider judges.
+      // verdict, when the turn reported sizes, is the one the provider judges —
+      // and the measurement below is what this hook refuses on.
       const sized =
         typeof reply.budget.request_safety === "string" && reply.budget.request_safety !== "unknown"
           ? ` (request ~${reply.budget.request_tokens} tokens with this turn's prompt and tools: ${reply.budget.request_safety})`
           : ""
       log(
-        `dispatching ${reply.budget.tokens} tokens over a ${reply.budget.limit}-token window${sized}: ${
+        `the daemon reports ${reply.budget.tokens} tokens over a ${reply.budget.limit}-token window and has no further move${sized}: ${
           reply.budget.note ?? reply.budget.fold
         }`,
       )
@@ -502,21 +512,42 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       }
     }
 
-    // Measure the array this hook is about to hand on, after the drop: what is
-    // here is the message list the provider will read. The daemon counts rows, and
-    // a preserved message that never had a row is not in that count — this number
-    // is, and it travels back on the next sync. It is a previous-turn floor: the
-    // list changes between turns, so it can make the daemon's verdict more careful,
-    // never exact. The prompt and the tool schemas travel with this turn's request
-    // as `overhead` instead, assuming they are not already in `messages` — an
-    // assumption about the host's lowering, not an observation of it.
+    // Measure the array this hook is about to hand on, after the projection: what
+    // is here is the message list the provider will read. The daemon counts rows,
+    // and a preserved message that never had a row is not in that count — this
+    // number is, and it travels back on the next sync. It is a previous-turn
+    // floor: the list changes between turns, so it can make the daemon's verdict
+    // more careful, never exact. The prompt and the tool schemas travel with this
+    // turn's request as `overhead` instead, assuming they are not already in
+    // `messages` — an assumption about the host's lowering, not an observation.
+    let sent: ReturnType<typeof measure> | null = null
     try {
-      deps.measured?.set(sessionID, measure(event.messages as ReadonlyArray<Message>))
+      sent = measure(event.messages as ReadonlyArray<Message>)
+      deps.measured?.set(sessionID, sent)
     } catch (error) {
       log(`request not measured: ${asError(error).message}`)
     }
+
+    // The one decision this hook makes. The daemon has already taken every legal
+    // move it has; what is left is either under the window or over it, and this is
+    // the only place that can tell which, because it is the only place holding the
+    // array that will actually be sent. `budget.limit` is the provider's window,
+    // not the daemon's three-quarter ceiling, so the estimate's error has room
+    // before it decides to refuse.
+    const window = typeof reply.budget?.limit === "number" && reply.budget.limit > 0 ? reply.budget.limit : undefined
+    if (sent && window !== undefined && sent.tokens > window) {
+      refusal = new Error(
+        `the request is ${sent.tokens} tokens against a ${window}-token window after every move the daemon has; ` +
+          `sending it would be refused by the provider, so this turn is refused here with the size attached ` +
+          `(${reply.budget?.note ?? reply.budget?.fold ?? "no further move"})`,
+      )
+    }
   } catch (error) {
     log(`left the request untouched: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (refusal) {
+    log(refusal.message)
+    throw refusal
   }
 }
 

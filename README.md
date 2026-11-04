@@ -98,6 +98,16 @@ assume that the first cover is the earliest emission position. A summary without
 whose `at` row this request does not carry, is refused with the whole projection. `keep`
 and `drop` are still reported for diagnostics, and name the same rows.
 
+`fold.prompt` carries the rows a fold would cover, whole. A row is never shortened to
+make the prompt fit: the daemon renders each covered message in full, and if one row — or
+the body as a whole — would exceed what a summary prompt can carry (`EXCERPT_ROW_CHARS`
+per row, `EXCERPT_TOTAL_CHARS` over the prompt), no fold is offered at all and the
+budget says so (`fold:"none"` with the note `the rows this fold would cover are larger
+than a summary prompt can carry in full; they are left verbatim rather than half-read`).
+A truncated prompt would let the summary delete the part of the row the model never saw,
+and nothing downstream could tell that it had.
+
+
 The projection names rows; it never names a gap. A message that arrived without an id (a
 notice, a checkpoint, an unattributed tool result) is not addressed by the projection at
 all — the plugin carries it where it stood, because nothing could attribute it to a row a
@@ -155,14 +165,23 @@ the user or the assistant wrote, drop a row a block did not cover, or split a to
 exchange: those would trade a size problem for a correctness one.
 The verdicts describe what is left after that work — `safe`, `soft`, `unsafe` — and none
 of them is a promise that the provider will accept the request, because the provider's
-window and tokenizer cannot be measured from here. When no legal move remains and the
-request is still over the window, it is dispatched exactly as materialised: `dispatch`
-reads `unsafe`, the note says why (`a single message fills the window`, `no fold fits the
-window`), and the shim logs the dispatch before sending it. What happens then is the
-provider's answer — a refusal the user sees and can act on. OC2 does not truncate a row,
-drop a message's text, or cancel the turn to fit an estimate: a refusal after every
-in-scope move was taken and reported is recoverable, and a silently shortened
-conversation is not.
+window and tokenizer cannot be measured from here. What the daemon reports, the shim acts
+on: after applying the projection it measures the exact array it is about to dispatch, and
+if that array is over the window the daemon named it refuses the turn with an error that
+carries both sizes and the daemon's reason, instead of sending a request the provider can
+only reject. It refuses only on that evidence — its own measurement against a stated
+window — never on the daemon's estimate alone: an `unknown` window, a daemon that could not
+be reached, a model that failed, all still leave the request as the host built it and the
+turn running. That is the budget enforcement, and it is the one place this adapter is
+allowed to fail closed: a refusal the user sees costs one turn, and a provider rejection
+after a full dispatch costs the same turn plus the round trip.
+
+When the shim refuses, nothing else has happened: no projection is applied further, no
+commit is made, and the size it measured is what the next turn reports as `observed`, so
+the daemon sees the same number the provider would have. OC2 itself does not truncate a row,
+drop a message's text, or cancel a turn to fit an estimate: a refusal with every in-scope
+move taken and reported is recoverable, and a silently shortened conversation is not.
+
 
 `budget.tokens` counts rows and `budget.dispatch_tokens` is what that verdict was
 computed on. `budget.observed` is the shim's measurement of the request it dispatched on
@@ -199,8 +218,9 @@ are kept, counted in the budget and rendered for the summary. That means a chang
 in a row, including past the fourth kilobyte of a tool result the shim used to cut at, is
 visible as drift.
 
-The budget bills what it can see: a rendered field is clipped for display, but the
-accounting renders the row whole, and any row or part whose shape this daemon does not model
+The budget bills what it can see: the display rendering lists attachments by count and
+shortens no field, while the accounting renders the row whole, and any row or part whose
+shape this daemon does not model
 is billed from its raw JSON rather than as nothing, because a shape it cannot read is still
 content the provider receives — billing it as zero is the one direction that would report
 `safe` for a request the provider refuses. Content that never had a row is billed the same
@@ -351,7 +371,7 @@ behaviour as a daemon that is not installed.
 | `plugin` | the shim lands a summary at the position its rows held (never the head, never the system slot), carries id-less rows in their place without being told to, sends nothing the projection does not name, refuses whole any projection naming a row the request does not carry, an empty id, an id the request carries more than once, a summary anchored outside its own covers or at a row the request carries twice, or anchors that do not climb in arrival order, refuses a materialisation that would leave a tool result without its call (named or lowered, any of its result parts), lets a covered owner take its result with it, keeps a result whose call the request never carried, and restores the request when a projection would send nothing |
 | `smoke` | refusal, duplicate, budget, fold apply, `{oc2id}\u{1f}{raw json}` content encoding |
 | `budget` | first fold at n=9, the leaves merged by a rollup by n=30, peak under the ceiling plus one row, frontier `active_blocks <= 2` |
-| `limits` | one message over the window → no fold, `unsafe`; a summary larger than its material is refused before dispatch (`over_bound`) and offered again; a summary exactly as large as its material is accepted, recorded as `summary_gain: 0`, and the daemon then stops asking (`fold:"declined"`) instead of looping until new material arrives |
+| `limits` | one message over the window → no fold, `unsafe`; a summary larger than its material is refused before dispatch (`over_bound`) and offered again; a summary exactly as large as its material is accepted, recorded as `summary_gain: 0`, and the daemon then stops asking (`fold:"declined"`) instead of looping until new material arrives; a row too large to hand to a summariser in full proposes no fold and the note says so, with the row left verbatim in the request |
 | `projection` | the projection is every row in order when cold, a summary stands where its rows stood, message entries keep arrival order and identity, two blocks render two summaries in the order the kernel rendered them (with a materialised case where a row the host never named stands between them, and a shifted anchor that must move it), nothing is projected twice, a restart reproduces the same array, and a row the host never named is neither folded, excluded, nor named while the fold in front of it commits |
 | `groups` | a tool call and its result are folded together or not at all; a late result forces a rewrite instead of splitting the group; an oversized exchange is excluded whole (`rows: 2`) and not proposed twice; a request that is badly over gives up more than one exchange in the same sync (`moves: 2`), and six exchanges are all taken in the turn that needs them (`moves: 6`, no `exhausted`); an exchange spelled with `role` on one row and `type` on the other is still one exchange; a row naming two calls that other rows already own merges both exchanges into one (`rows: 5`); an exchange survives a daemon restart as one unit (no rewrite on the same rows, still excluded as a pair) |
 | `faults` | with `ACP_OC2_FAULT=floor` the exclusion lands but the floor does not, and the next exclusion still commits under a fresh proposal id; the same for a split; a proposal made before a structural move is not honoured afterwards |
@@ -363,7 +383,7 @@ behaviour as a daemon that is not installed.
 | `drift` | same-id text change → rewrite + re-projection, the covering block and its consumed child drop, the new bytes reach the summary; an append reports no rewrite; the nested-retirement rewrite commits, survives a daemon restart and folding resumes |
 | `transport` | a timed-out call fails loudly and the next call gets its own reply; an exit and a non-JSON line fail the call and the following call respawns |
 | `preserve` | an id-less checkpoint, notice or unknown tool result keeps its position in the projection; a projection that would orphan a tool result is refused whole rather than guessed at |
-| `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; an abandon the daemon refuses is logged rather than thrown; `unsafe` still materialises the projection |
+| `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; an abandon the daemon refuses is logged rather than thrown; `unsafe` still materialises the projection; a request the shim measures over the window is refused with both sizes and the daemon's reason (and makes no further backend call), while a projection that brings it under the window is dispatched and an `unknown` window never refuses |
 | `pin` | the sibling `acp-rust` checkout is at `project/acp-rust.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `ACP_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
 | `floor` | a floor that cannot be written fails the call with `kind:"floor"`, says the commit or rewrite was applied, and leaves a session the next `sync` can still repair |
 | `durability` | a write whose directory cannot be synced fails with `kind:"durability"` while a clean run still opens the directory; a marker left by a completed transition is cleared instead of replaying the rewrite, and a marker whose lineage never caught up is still replayed |
@@ -384,7 +404,12 @@ has too few rows behind it for a leaf of its own.
 ## Known limits
 
 - A single message larger than the window cannot be folded; the request is reported
-  `unsafe` rather than silently dispatched.
+  `unsafe`, and the shim refuses the turn when its own measurement confirms the request
+  is still over the window after every legal move — with both sizes in the error, never
+  by sending it and hoping.
+- A row too large to hand to a summariser in full (over `EXCERPT_ROW_CHARS`) is never
+  half-read: the fold is not proposed and the note says why. The material stays verbatim,
+  so the request stays large; folding cannot help that shape of conversation.
 - One writer per state directory. The kernel models fsync/rename ordering, not
   cross-process fencing.
 - The kernel is a moving dependency resolved by path. The checks are meaningful at the
