@@ -17,10 +17,10 @@ project/acp-rust.rev  the kernel revision the checks were verified against
 plugin/         index.ts — the OC2 plugin shim (no dependencies)
 plugin/projection.ts  the projection materialisation, kept apart from the runtime so
                 `checks/plugin.ts` can drive it without an OpenCode host
-checks/         plugin, smoke, budget, limits, projection, groups, structure, bound,
-                upgrade, accounting, restart, recovery, drift, transport, preserve,
-                hook, floor, floor-retry, durability, pin, lossless, lineage, retry,
-                hardening, abandoned, faults, worktree-watch
+checks/         plugin, smoke, budget, limits, projection, groups, spans, structure,
+                bound, upgrade, accounting, restart, recovery, drift, transport,
+                preserve, hook, floor, floor-retry, durability, pin, lossless, lineage,
+                retry, hardening, abandoned, faults, worktree-watch
 checks/fixtures/v1/  a journal, floor, lineage and store written by the previous
                 daemon, kept so `upgrade` can replay a real old store
 ```
@@ -29,7 +29,7 @@ checks/fixtures/v1/  a journal, floor, lineage and store written by the previous
 
 ```sh
 cd project && cargo build --offline          # needs the acp-rust checkout beside this one
-cd .. && for f in plugin smoke budget limits projection groups faults structure bound upgrade accounting restart recovery drift transport preserve hook floor floor-retry durability pin lossless lineage retry hardening abandoned worktree-watch; do bun checks/$f.ts; done
+cd .. && for f in plugin smoke budget limits projection groups spans faults structure bound upgrade accounting restart recovery drift transport preserve hook floor floor-retry durability pin lossless lineage retry hardening abandoned worktree-watch; do bun checks/$f.ts; done
 ```
 
 Every check speaks NDJSON to `project/target/debug/acp-oc2d` exactly as the plugin does,
@@ -377,6 +377,7 @@ behaviour as a daemon that is not installed.
 | `limits` | one message over the window → no fold, `unsafe`; a summary larger than its material is refused before dispatch (`over_bound`) and offered again; a summary exactly as large as its material is accepted, recorded as `summary_gain: 0`, and the daemon then stops asking (`fold:"declined"`) instead of looping until new material arrives; a row too large to hand to a summariser in full proposes no fold and the note says so, with the row left verbatim in the request |
 | `projection` | the projection is every row in order when cold, a summary stands where its rows stood, message entries keep arrival order and identity, two blocks render two summaries in the order the kernel rendered them (with a materialised case where a row the host never named stands between them, and a shifted anchor that must move it), nothing is projected twice, a restart reproduces the same array, and a row the host never named is neither folded, excluded, nor named while the fold in front of it commits |
 | `groups` | a tool call and its result are folded together or not at all; a late result forces a rewrite instead of splitting the group; an oversized exchange is excluded whole (`rows: 2`) and not proposed twice; the exclusion floor is half the working window in both directions (`floor-2` tokens kept, `floor` and `floor+2` taken, with the same row shape and the same over-budget turn in all three); a request that is badly over gives up more than one exchange in the same sync (`moves: 2`), and six exchanges are all taken in the turn that needs them (`moves: 6`, no `exhausted`); an exchange spelled with `role` on one row and `type` on the other is still one exchange; a row naming two calls that other rows already own merges both exchanges into one (`rows: 5`); an exchange survives a daemon restart as one unit (no rewrite on the same rows, still excluded as a pair) |
+| `spans` | a span never cuts an exchange whose members are not contiguous: a call inside the prefix with its result in the tail gives up rows from the end until the span is whole (`first_n: 2`, neither member summarised), the same shape with the result inside folds whole (the control), a block over a narrow window declines to take a call whose result stands outside the kept tail, and a run cut short by an id-less wall offers no span rather than folding half a call — every case over the window, so each refusal is a decision and not an under-budget pass |
 | `faults` | with `ACP_OC2_FAULT=floor` the exclusion lands but the floor does not, and the next exclusion still commits under a fresh proposal id; the same for a split; a proposal made before a structural move is not honoured afterwards |
 | `structure` | two leaves are merged by a rollup (`parent: true`), shrinking the window splits an oversized rollup back into its children (`kind:"decompose"`, `parts: 2`), a refused merge is not offered again, and the largest legal merge is not split a second time |
 | `bound` | a summary over the leaf bound is refused with `kind:"over_bound"`, the proposal is dropped, and the fold is offered again and accepted at a legal size; a single row larger than the window is reported `unsafe` and never excluded; with material several times the window the bound is the window's ceiling, not a quarter of the material |
@@ -486,6 +487,21 @@ has too few rows behind it for a leaf of its own.
   that cuts the exchange (`RangeError::BoundarySplitsGroup`). A result that arrives after
   the group was appended forces the rewrite path, because `History::append_grouped` will
   not grow a group that already exists.
+- Because an exchange is not necessarily contiguous, a span is checked against every
+  member of every group it touches, not only against its last row: a call may sit well
+  inside what looks like a prefix or a run of plain rows while its result stands beyond
+  it. A span that would cut one gives up rows from the end until it is whole, and a span
+  with nothing whole left in it is not proposed at all — proposing it would cost a model
+  call to have the kernel refuse the same range. The cost of that rule is opportunity, not
+  safety: a run that starts with a call whose result stands beyond the kept tail is given up
+  as a whole, so the plain rows behind the call wait until the boundary has moved over the
+  result (a later sync then offers them together). The turn is dispatched over its window
+  until then, which is the same outcome as a fold the kernel would have refused. The kernel's
+  own `policy::next_fold` applies the same test — a span that leaves a touched group outside
+  it, or that steps over a message the projection omits (the range would cover material the
+  proposal never dispositioned, `RangeError::NotContiguous`), is not offered at all — so the
+  policy and the daemon agree on which spans exist. The daemon keeps its own check because
+  `run_span` and `head_span` trim rows the policy never sees.
 - Grouping is derived from the rows the host forwards, not from a lifecycle event. A result
   whose call id is unknown, or whose call row is outside the window, keeps its own row and
   no group; the projection then refuses a materialisation that would orphan it rather than

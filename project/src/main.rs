@@ -2226,7 +2226,15 @@ fn next_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String
         // shim cannot be told to drop it: covering it would leave its text
         // verbatim *and* inside the summary. Such a row is a barrier, never a
         // fold member.
-        let foldable = candidate.covered.iter().all(|id| named(names, host, *id));
+        // A span may also not carry part of a group. The kernel refuses a range
+        // that cuts one, and a proposal it must refuse is a model call spent on
+        // nothing. `policy::next_fold` now applies that rule itself (every touched
+        // group lies wholly inside the span, and the span may not step over a row
+        // the projection omits), but the guard is kept here so the invariant holds
+        // for every span this module builds: `run_span` and `head_span` trim their
+        // own rows and never go through the policy.
+        let foldable = candidate.covered.iter().all(|id| named(names, host, *id))
+            && whole_groups(&host.history, &candidate.covered);
         if foldable {
             if let RangePoint::Msg(_) = candidate.end {
                 return Some(Span { covered: candidate.covered, child: None, tier: 0 });
@@ -2268,8 +2276,7 @@ fn named(names: &[String], host: &DurableHost, msg: MsgId) -> bool {
 fn head_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]) -> Option<Span> {
     let RenderSlot::Summary { block, covers, .. } = view.slots.first()? else { return None };
     let end_index = view.slots.len().checked_sub(keep)?;
-    let mut covered = covers.clone();
-    let mut last: Option<MsgRef> = None;
+    let mut added: Vec<MsgRef> = Vec::new();
     for slot in view.slots.iter().take(end_index).skip(1) {
         match slot {
             RenderSlot::Message { msg } => {
@@ -2277,15 +2284,28 @@ fn head_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String
                 if !named(names, host, msg.id) {
                     break;
                 }
-                covered.push(msg.id);
-                last = Some(msg.clone());
+                added.push(msg.clone());
             }
             // A second block would have to be named as a child too; stopping
             // keeps the span to one child and the next fold picks up the rest.
             RenderSlot::Summary { .. } => break,
         }
     }
-    last?;
+    // The rows join the block only when every group they touch is whole. A member
+    // whose partner stands in the kept tail may not be carried into the fold, and
+    // the kernel refuses a range that cuts the exchange, so the span gives up its
+    // last rows until it is whole. Rows are dropped from the end, never from the
+    // middle: a span is one run with no holes. Nothing left over means the block
+    // stands alone, and a block alone is already the leaf it would become.
+    let mut take = added.len();
+    let covered = loop {
+        let mut covered = covers.clone();
+        covered.extend(added[..take].iter().map(|msg| msg.id));
+        if whole_groups(&host.history, &covered) {
+            break covered;
+        }
+        take = take.checked_sub(1).filter(|take| *take > 0)?;
+    };
     let child_tier = host.kernel.state().blocks.get(&block.block).map(|inner| inner.tier).unwrap_or(0);
     Some(Span {
         covered,
@@ -2298,9 +2318,11 @@ fn head_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String
 ///
 /// A run is bounded by two summaries or by the tail, which is exactly the shape
 /// the kernel can replace with one block without disturbing either neighbour.
-/// The run is trimmed so it never ends inside a group: a tool call and its
-/// result are one indivisible exchange, and summarising the call while the
-/// result stays verbatim loses the pair the model needs to interpret both.
+/// The run is trimmed by `whole_run` so it never cuts a group: a tool call and
+/// its result are one indivisible exchange, and summarising the call while the
+/// result stays verbatim loses the pair the model needs to interpret both. The
+/// test is against every member of every group the run touches, not only its
+/// last row, because an exchange is not always contiguous.
 fn run_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]) -> Option<Span> {
     let end_index = view.slots.len().checked_sub(keep)?;
     let mut index = 0usize;
@@ -2324,15 +2346,7 @@ fn run_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]
             index += 1;
         }
         let run = &view.slots[start..index];
-        let mut take = run.len();
-        while take > 1 {
-            let RenderSlot::Message { msg } = &run[take - 1] else { break };
-            if splits_group(&host.history, msg.id) {
-                take -= 1;
-            } else {
-                break;
-            }
-        }
+        let take = whole_run(&host.history, run);
         if take < 2 {
             continue;
         }
@@ -2351,13 +2365,48 @@ fn run_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]
     None
 }
 
-/// Whether folding up to `id` would leave part of its group in the tail.
-fn splits_group(history: &History, id: MsgId) -> bool {
-    let Some(message) = history.get(id) else { return false };
-    match message.group {
-        Some(group) => history.members(group).iter().any(|member| member.seq.0 > message.seq.0),
-        None => false,
+/// How much of a run can be folded without cutting a group.
+///
+/// The rule is the kernel's (`RangeError::BoundarySplitsGroup`): every member of
+/// every group the span touches must lie inside it. Checking the span's last row
+/// alone is not that rule, because an exchange is not always contiguous — a row
+/// that joins two exchanges, a result that arrived after other rows, or a wall
+/// the run may not cross leaves a member inside the run whose partner stands
+/// beyond it. Such a span would be refused after the model had already answered
+/// it, and the next sync would propose it again. Giving up rows from the end
+/// until the run is whole keeps the span one unbroken run and never cuts an
+/// exchange in two; a run with fewer than two whole rows is not foldable here.
+fn whole_run(history: &History, run: &[RenderSlot]) -> usize {
+    let mut take = run.len();
+    while take > 1 {
+        let covered: Vec<MsgId> = run[..take]
+            .iter()
+            .filter_map(|slot| match slot {
+                RenderSlot::Message { msg } => Some(msg.id),
+                RenderSlot::Summary { .. } => None,
+            })
+            .collect();
+        if whole_groups(history, &covered) {
+            break;
+        }
+        take -= 1;
     }
+    take
+}
+
+/// Whether every group the span touches lies wholly inside it.
+///
+/// A group is atomic: a span that carries one member and leaves another outside
+/// would let the projection show half an exchange, so the kernel refuses the
+/// range. Every span builder asks this before offering the span, and the answer
+/// covers members on both sides — one that precedes the span as well as one that
+/// follows it.
+fn whole_groups(history: &History, covered: &[MsgId]) -> bool {
+    let inside: HashSet<MsgId> = covered.iter().copied().collect();
+    covered.iter().all(|id| match history.get(*id).and_then(|message| message.group) {
+        None => true,
+        Some(group) => history.members(group).iter().all(|member| inside.contains(&member.id)),
+    })
 }
 
 fn ceiling(limit: u64) -> u64 {
