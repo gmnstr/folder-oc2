@@ -272,6 +272,20 @@ const summary = (text: string, covers: string[], block = 1, at = covers[0]): Ent
     message("m3"),
   ])
   check("a summary that does not name its position is refused", unstated === (rows as unknown), `length ${unstated.length}`)
+
+  // The anchors must climb. A projection that names rows out of order, or names
+  // one position twice, cannot say which side an unnamed row falls on — and the
+  // unnamed rows are placed from these anchors, so a bad one is refused rather
+  // than guessed around.
+  const backwards = applyProjection(rows, [message("m3"), message("m1")])
+  check("a projection that names rows out of order is refused", backwards === (rows as unknown), `length ${backwards.length}`)
+  const doubled = applyProjection(rows, [
+    summary("A", ["m1"], 1, "m1"),
+    summary("B", ["m2"], 2, "m2"),
+    summary("C", ["m3"], 3, "m1"),
+    message("m4"),
+  ])
+  check("two entries at one position are refused", doubled === (rows as unknown), `length ${doubled.length}`)
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

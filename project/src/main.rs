@@ -692,7 +692,7 @@ impl Session {
             self.attach(host, store)?;
             return Ok(());
         }
-        let history = build_history(rows);
+        let history = build_history(rows)?;
         self.bootstrap(&history, rows)
     }
 
@@ -834,7 +834,7 @@ impl Session {
         self.overhead = None;
         fs::create_dir_all(&self.dir).map_err(|e| Failure::new("io", &e.to_string()))?;
         let aside = self.retire(&self.journal_path())?;
-        let history = build_history(rows);
+        let history = build_history(rows)?;
         self.bootstrap(&history, rows)?;
         Ok(serde_json::json!({
             "op": "ok",
@@ -2527,20 +2527,21 @@ fn clip(text: &str) -> String {
     out
 }
 
-fn build_history(rows: &[Row]) -> History {
+fn build_history(rows: &[Row]) -> Result<History, Failure> {
     let mut history = History::new();
     let groups = tool_groups(rows);
     let batch: Vec<(String, Option<GroupId>)> =
         rows.iter().zip(groups).map(|(row, group)| (row.content(), group)).collect();
-    // A fresh history holds no group yet, so the kernel has nothing to extend and
-    // the batch always lands. If it somehow does not, the rows matter more than
-    // the grouping: keep them, and a later rewrite can declare the groups.
-    if history.append_grouped(batch).is_err() {
-        for row in rows {
-            history.append(row.content());
-        }
-    }
+    // A fresh history holds no group yet, and `GroupError` has one variant —
+    // "this batch would extend a group history already holds" — so this cannot
+    // fail. It is still not swallowed: falling back to ungrouped appends would
+    // hand the kernel a history where a tool call and its result can be split,
+    // and the daemon's own fold guard reads exactly that grouping. A silent
+    // degradation of the safety property is worse than a refused session.
     history
+        .append_grouped(batch)
+        .map_err(|error| Failure::new("history", &format!("a fresh history refused its first batch: {error:?}; the rows would load without their tool groups")))?;
+    Ok(history)
 }
 
 /// The stable number that names one tool exchange, or any other string whose
@@ -2583,8 +2584,38 @@ fn role_of(raw: &serde_json::Value) -> &str {
 /// extends forces the rewrite path: `append_grouped` refuses to grow a group that
 /// history already holds.
 fn tool_groups(rows: &[Row]) -> Vec<Option<GroupId>> {
-    let mut groups: Vec<Option<GroupId>> = vec![None; rows.len()];
-    let mut open: HashMap<String, usize> = HashMap::new();
+    // Rows are joined, not labelled as they are read: a row may name a call that
+    // an earlier row already owns, and a row may name two calls owned by two
+    // different rows. Giving each row its own group would leave those owners in
+    // separate groups, and a fold could then land between two halves of one
+    // exchange — exactly what the group exists to forbid. So this pass records the
+    // joins only, and every row in a connected component gets one group derived
+    // from the component's earliest row.
+    fn find(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+    fn join(parent: &mut [usize], left: usize, right: usize) {
+        let (left, right) = (find(parent, left), find(parent, right));
+        if left != right {
+            // The smaller index stays the root, so a component is named by the
+            // earliest row that joined it and not by the order of the joins.
+            let (low, high) = if left < right { (left, right) } else { (right, left) };
+            parent[high] = low;
+        }
+    }
+
+    let mut parent: Vec<usize> = (0..rows.len()).collect();
+    let mut seeds: Vec<Option<String>> = vec![None; rows.len()];
+    // Every row that names a call, whichever side of the exchange it is. The
+    // joins are collected first and applied after, because a result may arrive
+    // before the call it answers — reading the rows once and joining as they go
+    // would leave that result in no exchange at all, and a fold could then land
+    // between it and its call.
+    let mut claims: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, row) in rows.iter().enumerate() {
         let Some(parts) = row.raw.get("content").and_then(|value| value.as_array()) else {
             continue;
@@ -2605,24 +2636,47 @@ fn tool_groups(rows: &[Row]) -> Vec<Option<GroupId>> {
             }
             // An id-less row is synthetic and can be replaced between turns, so
             // the call id names the exchange instead of the row.
-            let seed = if row.id.is_empty() { calls[0].clone() } else { row.id.clone() };
-            let group = GroupId(fingerprint(&seed));
-            groups[index] = Some(group);
+            seeds[index] = Some(if row.id.is_empty() { calls[0].clone() } else { row.id.clone() });
             for call in calls {
-                open.insert(call, index);
+                claims.entry(call).or_default().push(index);
             }
         } else if role == "tool" {
             for part in parts {
                 if part.get("type").and_then(|value| value.as_str()) != Some("tool-result") {
                     continue;
                 }
-                let Some(id) = part.get("id").and_then(|value| value.as_str()) else {
-                    continue;
-                };
-                if let Some(owner) = open.get(id) {
-                    groups[index] = groups[*owner];
+                if let Some(id) = part.get("id").and_then(|value| value.as_str()) {
+                    claims.entry(id.to_string()).or_default().push(index);
                 }
             }
+        }
+    }
+    for owners in claims.values() {
+        // Two rows claiming one call id is a host that reused an id; the safe
+        // reading is that they are one exchange. A fold that refuses is
+        // recoverable, a pair that splits is not.
+        for pair in owners.windows(2) {
+            join(&mut parent, pair[0], pair[1]);
+        }
+    }
+
+    // One group per component, named by the earliest row in it that carries a
+    // seed. A component whose earliest row is a result still takes its name from
+    // the call row it joined, and a row that joined nothing and owns nothing stays
+    // ungrouped: a result whose call this snapshot does not carry has no exchange
+    // to belong to.
+    let mut names: HashMap<usize, String> = HashMap::new();
+    for index in 0..rows.len() {
+        if let Some(seed) = seeds[index].clone() {
+            let root = find(&mut parent, index);
+            names.entry(root).or_insert(seed);
+        }
+    }
+    let mut groups: Vec<Option<GroupId>> = vec![None; rows.len()];
+    for index in 0..rows.len() {
+        let root = find(&mut parent, index);
+        if let Some(seed) = names.get(&root) {
+            groups[index] = Some(GroupId(fingerprint(seed)));
         }
     }
     groups
@@ -3140,6 +3194,145 @@ mod lease_tests {
         assert!(session.pending.is_some());
         session.pending.as_mut().unwrap().issued = Instant::now() - FOLD_LEASE;
         assert_eq!(session.commit("summary", "new").unwrap_err().kind, "no_fold");
+    }
+
+    fn row(id: &str, raw: serde_json::Value) -> Row {
+        Row { id: id.into(), raw }
+    }
+
+    fn call_row(id: &str, call: &str) -> Row {
+        row(
+            id,
+            serde_json::json!({
+                "type": "assistant",
+                "content": [{ "type": "tool-call", "id": call, "name": "read" }],
+            }),
+        )
+    }
+
+    fn result_row(id: &str, call: &str) -> Row {
+        row(
+            id,
+            serde_json::json!({
+                "type": "tool",
+                "content": [{ "type": "tool-result", "id": call, "result": { "output": "x" } }],
+            }),
+        )
+    }
+
+    fn calls_row(id: &str, calls: &[&str]) -> Row {
+        let content: Vec<serde_json::Value> = calls
+            .iter()
+            .map(|call| serde_json::json!({ "type": "tool-call", "id": call, "name": "read" }))
+            .collect();
+        row(id, serde_json::json!({ "type": "assistant", "content": content }))
+    }
+
+    #[test]
+    fn a_call_and_its_result_share_one_group() {
+        let rows = [call_row("msg_1", "call_x"), result_row("msg_2", "call_x")];
+        let groups = tool_groups(&rows);
+        assert!(groups[0].is_some());
+        assert_eq!(groups[0], groups[1]);
+    }
+
+    #[test]
+    fn two_rows_claiming_one_call_id_are_one_exchange() {
+        // A host that reuses a call id has broken the rule this map observes. The
+        // safe reading is that the rows are one exchange: merging groups can only
+        // make a fold refuse, while last-write-wins would leave the first call in a
+        // group of its own — a pair a fold may split.
+        let rows = [
+            call_row("msg_1", "call_x"),
+            call_row("msg_2", "call_x"),
+            result_row("msg_3", "call_x"),
+        ];
+        let groups = tool_groups(&rows);
+        assert!(groups[0].is_some());
+        assert_eq!(groups[0], groups[1], "a shared call id must not separate the rows");
+        assert_eq!(groups[2], groups[0], "the result joins the exchange its call names");
+    }
+
+    #[test]
+    fn a_bridge_row_merges_both_exchanges() {
+        // R1 owns call_a, R2 owns call_b, and R3 names both. If the bridge only
+        // rebound R3, R2 would keep a group of its own and a fold could land
+        // between R2 and R3 — the two halves of one exchange. The whole connected
+        // component must be one group.
+        let rows = [
+            call_row("msg_1", "call_a"),
+            call_row("msg_2", "call_b"),
+            calls_row("msg_3", &["call_a", "call_b"]),
+            result_row("msg_4", "call_a"),
+            result_row("msg_5", "call_b"),
+        ];
+        let groups = tool_groups(&rows);
+        assert!(groups[0].is_some(), "the bridge must produce a group");
+        for (index, group) in groups.iter().enumerate().skip(1) {
+            assert_eq!(*group, groups[0], "row {index} must join the bridged exchange");
+        }
+    }
+
+    #[test]
+    fn a_bridge_merges_exchanges_their_results_already_joined() {
+        // The harder shape: both halves already carry their results when the
+        // bridge arrives, so the merge has to reach rows that were grouped before
+        // it was read, not only the rows the bridge names.
+        let rows = [
+            call_row("msg_1", "call_a"),
+            result_row("msg_2", "call_a"),
+            call_row("msg_3", "call_b"),
+            result_row("msg_4", "call_b"),
+            calls_row("msg_5", &["call_a", "call_b"]),
+            result_row("msg_6", "call_b"),
+        ];
+        let groups = tool_groups(&rows);
+        assert!(groups[0].is_some(), "the bridge must produce a group");
+        for (index, group) in groups.iter().enumerate().skip(1) {
+            assert_eq!(*group, groups[0], "row {index} must join the bridged exchange");
+        }
+    }
+
+    #[test]
+    fn a_result_before_its_call_still_joins_the_exchange() {
+        // The host may hand the result in a snapshot that also contains the call,
+        // in either order. The group comes from the call row whichever is read
+        // first, so the pair cannot be split.
+        let rows = [result_row("msg_1", "call_a"), call_row("msg_2", "call_a")];
+        let groups = tool_groups(&rows);
+        assert!(groups[0].is_some(), "a result whose call is present belongs to it");
+        assert_eq!(groups[0], groups[1]);
+    }
+
+    #[test]
+    fn a_result_without_its_call_stays_ungrouped() {
+        // Nothing in this snapshot names the call, so there is no exchange to
+        // belong to; inventing a group would let a fold refuse for no reason.
+        let rows = [row("msg_1", serde_json::json!({ "type": "user", "text": "hi" })), result_row("msg_2", "call_absent")];
+        let groups = tool_groups(&rows);
+        assert!(groups[0].is_none());
+        assert!(groups[1].is_none(), "an unattributed result is not an exchange");
+    }
+
+    #[test]
+    fn build_history_loads_rows_with_their_groups() {
+        let rows = [
+            row(
+                "msg_0",
+                serde_json::json!({ "type": "user", "text": "please read it" }),
+            ),
+            call_row("msg_1", "call_x"),
+            result_row("msg_2", "call_x"),
+        ];
+        let history = match build_history(&rows) {
+            Ok(history) => history,
+            Err(error) => panic!("a fresh history accepts its first batch: {} {}", error.kind, error.detail),
+        };
+        let items = history.items();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].group, None);
+        assert!(items[1].group.is_some());
+        assert_eq!(items[1].group, items[2].group);
     }
 }
 impl Plan {

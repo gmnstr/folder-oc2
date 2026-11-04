@@ -20,7 +20,7 @@ plugin/projection.ts  the projection materialisation, kept apart from the runtim
 checks/         plugin, smoke, budget, limits, projection, groups, structure, bound,
                 upgrade, accounting, restart, recovery, drift, transport, preserve,
                 hook, floor, floor-retry, durability, pin, lossless, lineage, retry,
-                hardening, abandoned, worktree-watch
+                hardening, abandoned, faults, worktree-watch
 checks/fixtures/v1/  a journal, floor, lineage and store written by the previous
                 daemon, kept so `upgrade` can replay a real old store
 ```
@@ -353,7 +353,7 @@ behaviour as a daemon that is not installed.
 | `budget` | first fold at n=9, the leaves merged by a rollup by n=30, peak under the ceiling plus one row, frontier `active_blocks <= 2` |
 | `limits` | one message over the window → no fold, `unsafe`; a summary larger than its material is refused before dispatch (`over_bound`) and offered again; a summary exactly as large as its material is accepted, recorded as `summary_gain: 0`, and the daemon then stops asking (`fold:"declined"`) instead of looping until new material arrives |
 | `projection` | the projection is every row in order when cold, a summary stands where its rows stood, message entries keep arrival order and identity, two blocks render two summaries in the order the kernel rendered them (with a materialised case where a row the host never named stands between them, and a shifted anchor that must move it), nothing is projected twice, a restart reproduces the same array, and a row the host never named is neither folded, excluded, nor named while the fold in front of it commits |
-| `groups` | a tool call and its result are folded together or not at all; a late result forces a rewrite instead of splitting the group; an oversized exchange is excluded whole (`rows: 2`) and not proposed twice; a request that is badly over gives up more than one exchange in the same sync (`moves: 2`), and six exchanges are all taken in the turn that needs them (`moves: 6`, no `exhausted`); an exchange spelled with `role` on one row and `type` on the other is still one exchange; an exchange survives a daemon restart as one unit (no rewrite on the same rows, still excluded as a pair) |
+| `groups` | a tool call and its result are folded together or not at all; a late result forces a rewrite instead of splitting the group; an oversized exchange is excluded whole (`rows: 2`) and not proposed twice; a request that is badly over gives up more than one exchange in the same sync (`moves: 2`), and six exchanges are all taken in the turn that needs them (`moves: 6`, no `exhausted`); an exchange spelled with `role` on one row and `type` on the other is still one exchange; a row naming two calls that other rows already own merges both exchanges into one (`rows: 5`); an exchange survives a daemon restart as one unit (no rewrite on the same rows, still excluded as a pair) |
 | `faults` | with `ACP_OC2_FAULT=floor` the exclusion lands but the floor does not, and the next exclusion still commits under a fresh proposal id; the same for a split; a proposal made before a structural move is not honoured afterwards |
 | `structure` | two leaves are merged by a rollup (`parent: true`), shrinking the window splits an oversized rollup back into its children (`kind:"decompose"`, `parts: 2`), a refused merge is not offered again, and the largest legal merge is not split a second time |
 | `bound` | a summary over the leaf bound is refused with `kind:"over_bound"`, the proposal is dropped, and the fold is offered again and accepted at a legal size; a single row larger than the window is reported `unsafe` and never excluded; with material several times the window the bound is the window's ceiling, not a quarter of the material |
@@ -450,7 +450,10 @@ has too few rows behind it for a leaf of its own.
   itself stays at the last committed state, not at the row count.
 - A tool call and its result are one exchange. The adapter declares the group: an assistant
   row carrying `tool-call` parts seeds a `GroupId` from a hash of its own row id, and the
-  rows carrying the matching `tool-result` parts join it. The id is derived, never stored,
+  rows carrying the matching `tool-result` parts join it. When a row names two calls that
+  two other rows already own, the whole connected set becomes one exchange — a bridge that
+  only rebound the bridging row would leave the earlier owner in a group of its own and a
+  fold could land between two halves of the same exchange. The id is derived, never stored,
   so a restart or a rewrite reproduces it, and the kernel then refuses any fold boundary
   that cuts the exchange (`RangeError::BoundarySplitsGroup`). A result that arrives after
   the group was appended forces the rewrite path, because `History::append_grouped` will

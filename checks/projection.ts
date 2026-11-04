@@ -202,13 +202,12 @@ check(
   const withNotice = [
     ...first,
     { id: "", type: "notice", raw: { type: "notice", text: "BARRIER-NOTICE" } },
-    ...Array.from({ length: 8 }, (_, i) => row(10 + i, "user", `message ${10 + i} ${"lorem ipsum dolor sit amet ".repeat(12)}`)),
+    ...Array.from({ length: 16 }, (_, i) => row(10 + i, "user", `message ${10 + i} ${"lorem ipsum dolor sit amet ".repeat(12)}`)),
   ]
   let grown = await daemon.call({ op: "sync", session: barrierSession, limit: LIMIT, rows: withNotice })
-  for (let attempt = 0; attempt < 6 && summaries(grown).length < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 6 && summaries(grown).length < 3; attempt += 1) {
     if (!grown.fold) break
     grown = await daemon.call({ op: "commit", session: barrierSession, fold: grown.fold.id, summary: `BARRIER-${attempt + 2}` })
-    if (summaries(grown).length >= 2) break
     grown = await daemon.call({ op: "sync", session: barrierSession, limit: LIMIT, rows: withNotice })
   }
   const two = summaries(grown)
@@ -242,12 +241,30 @@ check(
     notice === anchoredBefore(grown.projection ?? []),
     `notice=${notice} expected=${anchoredBefore(grown.projection ?? [])}`,
   )
-  // Negative case: move every summary's anchor behind the notice, the way a
-  // hoisted projection would, and the same shim puts the notice in front of them
-  // instead of behind. The rule is sensitive to the anchors, not just to presence.
-  const last = String(withNotice[withNotice.length - 1].id)
+  // Negative case: re-anchor every summary to a row that is covered *behind* the
+  // notice, in the order the summaries already stand. The anchors still climb —
+  // two entries at one position are a projection the shim refuses outright
+  // (pinned in checks/plugin.ts) — and nothing about the rows changes, so a shim
+  // that reads the anchor carries the notice in front of all of them. A shim that
+  // assumed "the first cover is the position" would leave it where the rows put
+  // it, between the two blocks, which is what this case rejects.
+  const named = new Set(
+    (grown.projection ?? [])
+      .filter((entry: any) => entry.kind === "message")
+      .map((entry: any) => String(entry.id)),
+  )
+  const coveredAfter = withNotice
+    .slice(noticeAt + 1)
+    .filter((entry) => Boolean(entry.id) && !named.has(String(entry.id)))
+  const summaryCount = summaries(grown).length
+  check(
+    "every summary has a covered row behind the notice to be moved onto",
+    coveredAfter.length >= summaryCount,
+    `covered=${coveredAfter.length} summaries=${summaryCount}`,
+  )
+  let cursor = 0
   const shifted = (grown.projection ?? []).map((entry: any) =>
-    entry.kind === "summary" ? { ...entry, at: last } : entry,
+    entry.kind === "summary" && cursor < coveredAfter.length ? { ...entry, at: String(coveredAfter[cursor++].id) } : entry,
   )
   const shiftedTexts = applyProjection(
     withNotice.map((entry) => ({

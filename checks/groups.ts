@@ -64,6 +64,14 @@ const call_ = (id: string, callId: string, text: string) => ({
   type: "assistant",
   raw: { type: "assistant", content: [{ type: "tool-call", id: callId, name: "read", input: { path: text } }] },
 })
+const calls = (id: string, callIds: string[], text: string) => ({
+  id,
+  type: "assistant",
+  raw: {
+    type: "assistant",
+    content: callIds.map((callId) => ({ type: "tool-call", id: callId, name: "read", input: { path: text } })),
+  },
+})
 const result = (id: string, callId: string, text: string) => ({
   id,
   type: "tool",
@@ -323,6 +331,39 @@ check("exhaustion is not claimed when the moves ran out", wide.structural?.exhau
   )
   d.kill()
   rmSync(restartDir, { recursive: true, force: true })
+  // The daemon this section killed is the one `call` writes to, so it is
+  // replaced before the next section runs: a check that starts with a dead child
+  // would report a broken pipe instead of a behaviour.
+  d = start(dir)
+}
+
+// 9. A row that names two calls already owned by two different rows merges both
+// exchanges. If the bridge only rebound itself, the first owners would keep their
+// own groups and an exclusion could take one half of the exchange while leaving
+// the other in the request.
+{
+  const bridge = "ses_group_bridge"
+  const big = `payload ${filler.repeat(120)}`
+  const message = [
+    user("msg_br_0", `start ${filler.repeat(12)}`),
+    call_("msg_br_1", "call_a", big),
+    call_("msg_br_2", "call_b", big),
+    calls("msg_br_3", ["call_a", "call_b"], big),
+    result("msg_br_4", "call_a", big),
+    result("msg_br_5", "call_b", big),
+    ...rows(10).map((row) => ({ ...row, id: row.id.replace("msg_", "msg_br_s") })),
+  ]
+  const synced = await call({ op: "sync", session: bridge, limit: LIMIT, rows: message })
+  check(
+    "a bridge row makes one exchange of every row it joins",
+    synced.structural?.kind === "exclude" && synced.structural?.rows === 5,
+    JSON.stringify(synced.structural ?? null),
+  )
+  check(
+    "no half of a bridged exchange is still projected",
+    !ids(synced).some((id: string) => ["msg_br_1", "msg_br_2", "msg_br_3", "msg_br_4", "msg_br_5"].includes(id)),
+    JSON.stringify(ids(synced)),
+  )
 }
 
 proc.kill()

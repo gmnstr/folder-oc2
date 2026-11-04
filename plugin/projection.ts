@@ -41,8 +41,9 @@ export type ProjectionEntry =
  * bills as its own (`measure` in `index.ts`).
  *
  * An entry the request cannot satisfy — an empty id, an id no arriving message
- * carries, an id the request carries more than once, a blank summary, or a
- * summary whose rows this request does not carry — is not a projection this
+ * carries, an id the request carries more than once, a blank summary, a summary
+ * whose rows this request does not carry, or anchors that do not climb in arrival
+ * order — is not a projection this
  * adapter can serve. Half of it would be a conversation the daemon did not account
  * for, so the whole projection is refused and the request goes out as it arrived.
  *
@@ -108,6 +109,14 @@ export function applyProjection(
     if (!taken) return messages as Message[]
     out.push(taken)
     byId.delete(entry.id)
+  }
+  // The anchors climb: `at` is an arrival index and every entry in `out` stands
+  // at one. Two entries at the same index, or one that goes backwards, leave the
+  // id-less rows below with no true side to fall on — the shim would be choosing
+  // a neighbour rather than reading one — so the projection is refused instead of
+  // placed by guesswork.
+  for (let index = 1; index < out.length; index += 1) {
+    if (out[index].at <= out[index - 1].at) return messages as Message[]
   }
   // A message that never was a row keeps the place it arrived in: before the first
   // surviving message that came after it. The list is in arrival order, so each
