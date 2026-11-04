@@ -21,24 +21,33 @@ const session = "ses_group_checks"
 const LIMIT = 1000
 const CEILING = (LIMIT * 3) / 4
 
-const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+// Restarts are part of the contract these checks pin, so the child is held in a
+// variable `start` reassigns: `call` always writes to the process that is live.
+let proc: any
+proc = start(dir)
 
 let buffer = ""
-const waiting: ((value: any) => void)[] = []
+let waiting: ((value: any) => void)[] = []
 const decoder = new TextDecoder()
-const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
-void (async () => {
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) return
-    buffer += decoder.decode(value, { stream: true })
-    for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
-      const line = buffer.slice(0, nl)
-      buffer = buffer.slice(nl + 1)
-      if (line.trim()) waiting.shift()?.(JSON.parse(line))
+
+function start(at: string) {
+  const child = Bun.spawn([BIN, at], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
+  void (async () => {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      buffer += decoder.decode(value, { stream: true })
+      for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, nl)
+        buffer = buffer.slice(nl + 1)
+        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+      }
     }
-  }
-})()
+  })()
+  proc = child
+  return child
+}
 
 function call(request: unknown): Promise<any> {
   return new Promise((resolve) => {
@@ -114,14 +123,17 @@ const rewritten = await call({ op: "sync", session, limit: LIMIT_SAFE(), rows: l
 check("a late result forces a rewrite", Boolean(rewritten.rewrite), JSON.stringify(rewritten.rewrite?.changed ?? null))
 check("the rewrite does not fail the session", rewritten.op === "ok", String(rewritten.kind ?? ""))
 const projected = [...ids(rewritten), ...covers(rewritten)]
-if (projected.includes("msg_late")) {
-  const order = (rewritten.projection ?? []).map((entry: any) =>
-    entry.kind === "summary" ? "summary" : entry.id,
-  )
-  check("the late result is projected after its call's summary", order.indexOf("msg_late") > order.indexOf("summary"), order.join(","))
-} else {
-  check("the late result is either projected or superseded by its summary", true)
-}
+// Exactly one of two things must be true of the late result: it is projected
+// after the summary that stands in front of it, or a summary covers it. The
+// tolerant branch this replaces asserted neither and passed either way.
+const order = (rewritten.projection ?? []).map((entry: any) => (entry.kind === "summary" ? "summary" : entry.id))
+const shownVerbatim = order.indexOf("msg_late") > order.indexOf("summary")
+const coveredUp = covers(rewritten).includes("msg_late")
+check(
+  "the late result is projected after its summary or covered by one",
+  (shownVerbatim || coveredUp) && projected.length > 0,
+  `verbatim=${shownVerbatim} covered=${coveredUp} order=${order.join(",")}`,
+)
 
 // 3. An oversized exchange is excluded whole, in one transaction.
 const huge = "lorem ipsum dolor sit amet ".repeat(200)
@@ -270,6 +282,48 @@ check(
   ids(wide).join(","),
 )
 check("exhaustion is not claimed when the moves ran out", wide.structural?.exhausted === undefined, JSON.stringify(wide.structural ?? null))
+
+// 8. A restart must not lose an exchange. Grouping is what keeps a call and its
+// result one unit; a replay that rebuilt the history without it would hand the
+// kernel a history where the pair can be split, and the rows would compare
+// unequal to what the host sends — a rewrite on every turn that follows.
+{
+  const restartDir = mkdtempSync(join(tmpdir(), "acp-group-restart-"))
+  const keep = "ses_group_restart"
+  let d = start(restartDir)
+  const exchange = [
+    user("msg_r0", `opening ${filler.repeat(12)}`),
+    call_("msg_r1", "call_r", `read ${filler.repeat(4)}`),
+    result("msg_r2", "call_r", `payload ${filler.repeat(120)}`),
+    ...rows(10).map((row) => ({ ...row, id: row.id.replace("msg_", "msg_r") })),
+  ]
+  const beforeRestart = await call({ op: "sync", session: keep, limit: LIMIT, rows: exchange })
+  check("the restart fixture opens", beforeRestart.op === "ok", String(beforeRestart.kind ?? ""))
+  d.kill()
+  d = start(restartDir)
+  // A second exchange arrives after the restart. The first one is already
+  // excluded and stays excluded, so the only thing this turn can act on is the
+  // new pair: excluding one half of it and leaving the other is what a replay
+  // that lost the group would allow.
+  const second = [
+    user("msg_s0", `second opening ${filler.repeat(12)}`),
+    call_("msg_s1", "call_s", `read ${filler.repeat(4)}`),
+    result("msg_s2", "call_s", `payload ${filler.repeat(120)}`),
+    ...rows(10).map((row) => ({ ...row, id: row.id.replace("msg_", "msg_s") })),
+  ]
+  const afterRestart = await call({ op: "sync", session: keep, limit: LIMIT, rows: [...exchange, ...second] })
+  check("the recovered session answers", afterRestart.op === "ok", String(afterRestart.kind ?? ""))
+  check("a restart does not rewrite the same rows", afterRestart.rewrite === null || afterRestart.rewrite === undefined, JSON.stringify(afterRestart.rewrite ?? null))
+  check(
+    "the exchange that arrives after the restart is excluded as a pair",
+    afterRestart.structural?.kind === "exclude" &&
+      afterRestart.structural?.rows === 2 &&
+      String(afterRestart.structural?.id ?? "").startsWith("msg_s"),
+    JSON.stringify(afterRestart.structural ?? null),
+  )
+  d.kill()
+  rmSync(restartDir, { recursive: true, force: true })
+}
 
 proc.kill()
 rmSync(dir, { recursive: true, force: true })

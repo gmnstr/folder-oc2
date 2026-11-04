@@ -11,6 +11,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { applyProjection } from "../plugin/projection"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-projection-"))
@@ -141,13 +142,128 @@ for (let n = 13; n <= 26 && summaries(latest).length < 2; n++) {
   const synced = await daemon.call({ op: "sync", session, limit: LIMIT, rows: rows(n) })
   if (synced.fold) latest = await daemon.call({ op: "commit", session, fold: synced.fold.id, summary: `SUMMARY-${n}` })
 }
-const kinds = (latest.projection ?? []).map((entry: any) => entry.kind)
 check("two blocks project two summaries", summaries(latest).length >= 2, `summaries=${summaries(latest).length}`)
+// `kinds.indexOf("message") > 0` was all this used to assert, and the truthful
+// projection for a prefix of contiguous blocks is "summary,summary,message,…" —
+// the same shape a stack at the head produces. So it passed for the right reason
+// and would have passed for the wrong one. What actually has to hold is that the
+// summaries stand in the order the kernel rendered them and that no row is
+// carried across them.
+const emitted = rows(26).map((r) => r.id)
+const anchorAt = (id: string) => emitted.indexOf(id)
+const anchors = summaries(latest).map((entry: any) => String(entry.at))
 check(
-  "summaries sit at their own positions, not stacked at the head",
-  kinds.filter((kind: string) => kind === "summary").length === summaries(latest).length && kinds.indexOf("message") > 0,
-  kinds.join(","),
+  "each summary states a position the rows carry",
+  anchors.length === summaries(latest).length && anchors.every((id) => anchorAt(id) >= 0),
+  anchors.join(","),
 )
+check(
+  "each stated position is the first row it covers",
+  summaries(latest).every((entry: any) => entry.at === entry.covers?.[0]),
+  anchors.join(","),
+)
+check(
+  "the summaries stand in emission order",
+  anchors.every((id, i) => i === 0 || anchorAt(id) > anchorAt(anchors[i - 1])),
+  anchors.join(","),
+)
+const slots = (latest.projection ?? []).map((entry: any) => (entry.kind === "summary" ? `s:${entry.at}` : entry.id))
+const summarySlots = slots.map((slot: string, i: number) => (slot.startsWith("s:") ? i : -1)).filter((i: number) => i >= 0)
+check(
+  "the projection holds them in that same order",
+  summarySlots.length === anchors.length && summarySlots.every((slot, i) => i === 0 || slot > summarySlots[i - 1]),
+  slots.join(","),
+)
+// A row projected before a summary whose anchor precedes it is content moved
+// across a block: the summary belongs in front of that row, not behind it.
+check(
+  "no row is projected in front of a summary that starts before it",
+  (latest.projection ?? []).every((entry: any, index: number) => {
+    if (entry.kind !== "message") return true
+    const position = anchorAt(entry.id)
+    return summaries(latest).every(
+      (summary: any) => anchorAt(String(summary.at)) > position || slots.indexOf(`s:${summary.at}`) < index,
+    )
+  }),
+  slots.join(","),
+)
+
+// 4b. The discriminating case: an unnamed row between the two blocks. It is not
+// named by the projection at all, so the shim can only carry it in place — and
+// "in place" is between the summary in front of it and the one behind it. Stack
+// the summaries and the row lands on the wrong side of both.
+{
+  const barrierSession = "ses_projection_barrier"
+  const first = rows(9)
+  const cold = await daemon.call({ op: "sync", session: barrierSession, limit: LIMIT, rows: first })
+  await daemon.call({ op: "commit", session: barrierSession, fold: cold.fold.id, summary: "BARRIER-ONE" })
+  // Row 9 is a notice with no host id: a barrier the daemon can neither fold nor
+  // exclude, and a row the projection therefore cannot name.
+  const withNotice = [
+    ...first,
+    { id: "", type: "notice", raw: { type: "notice", text: "BARRIER-NOTICE" } },
+    ...Array.from({ length: 8 }, (_, i) => row(10 + i, "user", `message ${10 + i} ${"lorem ipsum dolor sit amet ".repeat(12)}`)),
+  ]
+  let grown = await daemon.call({ op: "sync", session: barrierSession, limit: LIMIT, rows: withNotice })
+  for (let attempt = 0; attempt < 6 && summaries(grown).length < 2; attempt += 1) {
+    if (!grown.fold) break
+    grown = await daemon.call({ op: "commit", session: barrierSession, fold: grown.fold.id, summary: `BARRIER-${attempt + 2}` })
+    if (summaries(grown).length >= 2) break
+    grown = await daemon.call({ op: "sync", session: barrierSession, limit: LIMIT, rows: withNotice })
+  }
+  const two = summaries(grown)
+  check("the barrier session grows a second block", two.length >= 2, `summaries=${two.length}`)
+  const request = applyProjection(
+    withNotice.map((entry) => ({
+      id: entry.id || undefined,
+      role: "user" as const,
+      content: [{ type: "text", text: (entry.raw as any).text }],
+    })),
+    grown.projection ?? [],
+  )
+  const texts = request.map((message) => String((message.content[0] as any)?.text ?? ""))
+  const notice = texts.indexOf("BARRIER-NOTICE")
+  check("the notice is carried, not dropped", notice >= 0, texts.join("|"))
+  // Where the notice belongs: after every entry anchored in front of it and
+  // before every entry anchored behind it. That is the whole point of `at` — the
+  // shim has no other way to know where an unnamed row stood. A projection that
+  // stacks its summaries at the head, or anchors one at the wrong row, changes
+  // this count.
+  const noticeAt = withNotice.findIndex((entry) => entry.id === "")
+  const emission = (id: string) => withNotice.findIndex((entry) => entry.id === id)
+  const anchoredBefore = (entries: any[]) =>
+    entries.filter((entry: any) =>
+      entry.kind === "summary"
+        ? emission(String(entry.at)) >= 0 && emission(String(entry.at)) < noticeAt
+        : emission(entry.id) >= 0 && emission(entry.id) < noticeAt,
+    ).length
+  check(
+    "the notice stands after exactly the entries anchored in front of it",
+    notice === anchoredBefore(grown.projection ?? []),
+    `notice=${notice} expected=${anchoredBefore(grown.projection ?? [])}`,
+  )
+  // Negative case: move every summary's anchor behind the notice, the way a
+  // hoisted projection would, and the same shim puts the notice in front of them
+  // instead of behind. The rule is sensitive to the anchors, not just to presence.
+  const last = String(withNotice[withNotice.length - 1].id)
+  const shifted = (grown.projection ?? []).map((entry: any) =>
+    entry.kind === "summary" ? { ...entry, at: last } : entry,
+  )
+  const shiftedTexts = applyProjection(
+    withNotice.map((entry) => ({
+      id: entry.id || undefined,
+      role: "user" as const,
+      content: [{ type: "text", text: (entry.raw as any).text }],
+    })),
+    shifted,
+  ).map((message) => String((message.content[0] as any)?.text ?? ""))
+  const shiftedNotice = shiftedTexts.indexOf("BARRIER-NOTICE")
+  check(
+    "an anchor moved behind the notice carries it across",
+    shiftedNotice === 0 && shiftedNotice < notice,
+    `notice=${notice} shifted=${shiftedNotice}`,
+  )
+}
 
 // 5. A restart reproduces the same projection.
 const settled = rows(26)

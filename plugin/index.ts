@@ -457,7 +457,11 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
           info(`fold ${fold.id} was not committed: accept=${reply.accept}`)
         }
       } else {
-        await backend.call({ op: "abandon", session: sessionID, fold: fold.id }, callTimeoutMs)
+        // The same tolerance the model-failure branch has: a daemon that cannot
+        // take the abandon must not turn "the model returned nothing" into a
+        // thrown error. The proposal lapses on its own lease either way.
+        try { await backend.call({ op: "abandon", session: sessionID, fold: fold.id }, callTimeoutMs) }
+        catch (cleanup) { log(`abandon failed: ${asError(cleanup).message}`) }
       }
     }
 

@@ -146,7 +146,27 @@ const event = () => ({
   check("an empty summary abandons its fold", backend.calls[1]?.request?.op === "abandon" && backend.calls[1]?.request?.fold === "empty")
 }
 
-// (d) An unsafe dispatch still applies its drop list.
+// An abandon the daemon refuses must not turn "the model returned nothing" into
+// a thrown hook: the proposal lapses on its own lease, and the request is still
+// the one the host built.
+{
+  const backend = scripted([{ op: "ok", fold: { id: "lapsed", prompt: "P" } }, new Error("abandon refused")])
+  const ev = event()
+  let threw = false
+  try {
+    await handleContext(deps(backend, () => Promise.resolve({ text: "" })), ev)
+  } catch {
+    threw = true
+  }
+  check("a refused abandon does not throw", threw === false)
+  check("a refused abandon leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
+  check(
+    "a refused abandon was attempted before giving up",
+    backend.calls[1]?.request?.op === "abandon" && backend.calls[1]?.request?.fold === "lapsed",
+  )
+  check("a refused abandon does not commit", backend.calls.every((call) => call.request?.op !== "commit"))
+}
+
 {
   const backend = scripted([
     {

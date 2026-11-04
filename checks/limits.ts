@@ -203,6 +203,30 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   check("new material clears the stall", Boolean(resumed.fold), JSON.stringify(resumed.fold ?? null))
 }
 
+// 4b. A stall is about the projection that stalled, not about the session. When
+// the window widens enough that the projection fits, the memory of the failed fold
+// must go: the next tightening is a new question with new room to answer it.
+{
+  const session = "ses_limits_stall_reset"
+  const smallLocal = (id: string) => row(id, 4) // about thirty tokens: below a quarter of the ceiling
+  const incoming = [smallLocal("msg_000"), smallLocal("msg_001"), smallLocal("msg_002"), row("msg_huge", 400), smallLocal("msg_003")]
+  const offered = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  check("a fold is offered beside an unfoldable row", Boolean(offered.fold), JSON.stringify(offered.fold ?? null))
+  const committed = await call({
+    op: "commit",
+    session,
+    fold: offered.fold?.id,
+    summary: "d".repeat(Math.max(1, Number(offered.fold?.bound ?? 1)) * 4),
+  })
+  check("the equal-size summary is accepted", committed.accept === "committed", JSON.stringify(committed.kind ?? committed.accept))
+  const stalled = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  check("the session stalls after gaining nothing", !stalled.fold, JSON.stringify(stalled.fold ?? null))
+  const wide = await call({ op: "sync", session, limit: 20_000, rows: incoming })
+  check("a widened window fits the projection", Boolean(wide.op === "ok") && !wide.fold, JSON.stringify(wide.fold ?? null))
+  const retightened = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  check("the stall is cleared once the projection fit", Boolean(retightened.fold), JSON.stringify(retightened.fold ?? null))
+}
+
 proc.kill()
 rmSync(dir, { recursive: true, force: true })
 await pump

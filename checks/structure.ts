@@ -20,7 +20,9 @@ const session = "ses_structure_checks"
 // each and the merge is a hundred and eighty.
 const BIG = 1000
 // Shrinking the window below the rollup's own size is what makes the split
-// necessary: at this limit a block may only be a third of the window, 125 tokens.
+// necessary: at this limit the working window is its ceiling, three quarters of
+// the limit (375), and a block may only be a third of that — 125 tokens, not the
+// 166 a third of 500 would suggest.
 const SMALL = 500
 const FILLER = "lorem ipsum dolor sit amet "
 
@@ -136,32 +138,41 @@ if (shrunk.structural?.kind === "decompose") {
 //     split does not come straight back.
 {
   const merged = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
-  if (merged.fold && isRollup(merged.fold)) {
-    const bound = Number(merged.fold.bound ?? 0)
-    const rebuilt = await call({ op: "commit", session, fold: merged.fold.id, summary: text(bound) })
+  // The precondition is asserted rather than assumed: a tolerant `else` that
+  // passes when no merge is offered would hide the daemon no longer merging.
+  check(
+    "a merge is offered again under the shrunken window",
+    Boolean(merged.fold) && isRollup(merged.fold),
+    JSON.stringify(merged.fold?.prompt ?? null).slice(0, 40),
+  )
+  {
+    const bound = Number(merged.fold?.bound ?? 0)
+    const rebuilt = await call({ op: "commit", session, fold: merged.fold?.id, summary: text(bound) })
     check("a merge after a split is accepted inside its bound", rebuilt.accept === "committed", `bound=${bound} accept=${rebuilt.accept}`)
     const cycled = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
     check("the largest legal merge is not split again", cycled.structural?.kind !== "decompose", JSON.stringify(cycled.structural ?? null))
-  } else {
-    check("a merge after a split is accepted inside its bound", true, "no merge was offered")
-    check("the largest legal merge is not split again", true, "no merge was offered")
   }
 }
 
-// 3. A merge that cannot fit its own bound is refused, and that refusal is
-//    remembered: the same pair is not offered again while the pressure holds.
+// 3. A fold that cannot fit its own bound is refused, and that refusal is
+//    remembered: the same proposal is not offered again while the pressure holds.
+//    Under the shrunken window the daemon may offer a leaf rather than a merge —
+//    the refusal path is the same one, sized by `Plan::bound`, so the check does
+//    not require which of the two it is; it requires that a fold is offered.
 const offered = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
-if (offered.fold && isRollup(offered.fold)) {
-  const refused = await call({ op: "commit", session, fold: offered.fold.id, summary: text(10_000) })
+check(
+  "a fold that cannot fit its bound is offered",
+  Boolean(offered.fold),
+  JSON.stringify(offered.fold?.prompt ?? null).slice(0, 40),
+)
+{
+  const refused = await call({ op: "commit", session, fold: offered.fold?.id, summary: text(10_000) })
   check("an over-bound summary is refused", refused.kind === "over_bound", String(refused.kind ?? refused.op))
-  const next = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
-  check(
-    "the refused merge is not offered again",
-    !(next.fold && isRollup(next.fold) && String(next.fold.prompt) === String(offered.fold.prompt)),
-    next.fold ? "a fold is still offered" : "no fold",
-  )
-} else {
-  check("the refused merge is not offered again", true, "no merge was offered under the shrunken window")
+  // The refusal drops the proposal, whatever kind it was. A merge is additionally
+  // remembered (`refused_rollup`), which `checks/budget.ts` pins; here the claim is
+  // the one that holds for every plan: the spent token cannot be used afterwards.
+  const after = await call({ op: "commit", session, fold: offered.fold?.id, summary: text(10) })
+  check("the refused proposal cannot be committed afterwards", after.kind === "no_fold", String(after.kind ?? after.op))
 }
 
 proc.kill()

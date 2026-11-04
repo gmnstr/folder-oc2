@@ -89,6 +89,18 @@ check("the new rows are the last two", JSON.stringify(ids(grown).slice(-2)) === 
 const afterAppend = await call({ op: "status", session })
 check("the append added messages and no block", afterAppend.messages === 14 && afterAppend.blocks === 1, JSON.stringify(afterAppend))
 
+// 2b. The lineage this store was recovered from was written before groups were
+// recorded, so it carries no group field at all. Recovering it must reproduce the
+// rows exactly — a replay that invented or dropped a grouping would make the very
+// next sync compare unequal and rewrite a history nobody changed.
+const replayAgain = await call({ op: "sync", session, limit: 1_000_000, rows: rows(14) })
+const afterReplay = await call({ op: "status", session })
+check(
+  "a lineage written before groups replays to the same rows",
+  replayAgain.op === "ok" && !replayAgain.rewrite && afterReplay.messages === 14,
+  JSON.stringify({ rewrite: replayAgain.rewrite ?? null, messages: afterReplay.messages }),
+)
+
 // 3. A fold committed after the upgrade joins the summary that was already
 //    there instead of replacing it — the old projection is a starting point,
 //    not something to be rewritten away.

@@ -712,8 +712,8 @@ impl Session {
 
     fn bootstrap(&mut self, history: &History, rows: &[Row]) -> Result<(), Failure> {
         let path = self.journal_path();
-        let store = fresh_store();
-        let incarnation = fresh_incarnation();
+        let store = fresh_store()?;
+        let incarnation = fresh_incarnation()?;
         self.next_id = history.len() as u64 + 1;
         self.ids = rows.iter().map(|r| r.id.clone()).collect();
         // The two files that make the journal interpretable are written before it
@@ -798,7 +798,7 @@ impl Session {
             .read()
             .map_err(|e| Failure::new("recovery", &format!("floor unreadable: {e}")))?;
         let point = RecoveryPoint::new(store, position);
-        DurableHost::recover(&self.journal_path(), point, history, fresh_incarnation())
+        DurableHost::recover(&self.journal_path(), point, history, fresh_incarnation()?)
             .map_err(|e| Failure::new("recovery", &format!("recover refused: {e:?}")))
     }
 
@@ -1590,6 +1590,10 @@ impl Session {
             // Pressure is gone, so a merge that was refused under it may be
             // asked for again later: refusing is about this episode, not forever.
             self.refused_rollup = None;
+            // So is a stall. The size it recorded described a projection that no
+            // longer exists; keeping it would refuse a fold the next time the
+            // window tightens, before any new material had a chance to gain.
+            self.stalled_at = None;
             return Ok(None);
         }
         // A fold whose summary was exactly as large as the rows it swallowed
@@ -1602,7 +1606,7 @@ impl Session {
         // New material clears the memory, because the next fold has rows the
         // failed one never saw.
         if self.summary_gain.map(|gain| gain <= 0).unwrap_or(false)
-            && self.stalled_at.map(|size| tokens <= size).unwrap_or(true)
+            && self.stalled_at.map(|size| tokens <= size).unwrap_or(false)
         {
             self.fold_state = FoldState::Declined("the last summary did not reduce the projection");
             return Ok(None);
@@ -1906,7 +1910,12 @@ impl Session {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
             self.oc2_id(host, payload[0])?
         };
+        // The id is burned before anything can fail. A proposal id names one
+        // proposal for the life of the store: reusing it after a commit whose floor
+        // lagged is refused by the kernel as `TokenReused`, and the counter would
+        // never advance again. A gap costs nothing; a reuse costs the session.
         let proposal = self.next_proposal;
+        self.next_proposal = proposal + 1;
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let base = host
             .kernel
@@ -1949,7 +1958,6 @@ impl Session {
         if let Some(rev) = commit_rev {
             self.advance(rev, &accept)?;
         }
-        self.next_proposal = proposal + 1;
         // A pending prompt described a projection this exclusion just changed; its
         // range may no longer exist.
         self.pending = None;
@@ -2026,7 +2034,10 @@ impl Session {
             over.first().map(|(_, id)| *id)
         };
         let Some(block_id) = target else { return Ok(None) };
+        // Burned here for the reason the exclusion burns its own: a reused id after
+        // a lagging floor is `TokenReused`, and the move could never be made again.
         let proposal = self.next_proposal;
+        self.next_proposal = proposal + 1;
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let base = host
             .kernel
@@ -2069,7 +2080,8 @@ impl Session {
         if let Some(rev) = commit_rev {
             self.advance(rev, &accept)?;
         }
-        self.next_proposal = proposal + 1;
+        // The split replaced a block the pending prompt may have referred to.
+        self.pending = None;
         Ok(Some(serde_json::json!({
             "kind": "decompose",
             "block": block_id.0,
@@ -2086,6 +2098,17 @@ impl Session {
     /// position the journal never reached.
     fn advance(&mut self, rev: CommitRev, accept: &str) -> Result<(), Failure> {
         let Some(floor) = self.floor.as_ref() else { return Ok(()) };
+        // The one failure the rest of the commit path cannot reach: the kernel has
+        // already accepted the proposal, so this is exactly the state a proposal id
+        // must survive. `ACP_OC2_FAULT=floor` arms it once, in a debug build only.
+        if fault_once(&FAULT_FLOOR) {
+            return Err(Failure::new(
+                "floor",
+                &format!(
+                    "injected fault: the floor was not advanced after {rev:?}; the commit ({accept}) is applied and the floor lags it (ACP_OC2_FAULT=floor)"
+                ),
+            ));
+        }
         let host = self
             .host
             .as_mut()
@@ -2749,6 +2772,10 @@ struct Lineage {
 struct LineageItem {
     id: u64,
     content: String,
+    /// The exchange this row belongs to, when it belongs to one. A tool call and
+    /// its result are only one exchange because this is recorded: a replay that
+    /// dropped it would hand the kernel a history where the pair can be split.
+    group: Option<u64>,
 }
 
 impl Lineage {
@@ -2760,7 +2787,11 @@ impl Lineage {
             items: history
                 .items()
                 .iter()
-                .map(|message| LineageItem { id: message.id.0, content: message.content.clone() })
+                .map(|message| LineageItem {
+                    id: message.id.0,
+                    content: message.content.clone(),
+                    group: message.group.map(|group| group.0),
+                })
                 .collect(),
         }
     }
@@ -2769,7 +2800,7 @@ impl Lineage {
         let items: Vec<serde_json::Value> = self
             .items
             .iter()
-            .map(|item| serde_json::json!({ "id": item.id, "content": item.content }))
+            .map(|item| serde_json::json!({ "id": item.id, "content": item.content, "group": item.group }))
             .collect();
         serde_json::json!({
             "next_id": self.next_id,
@@ -2806,7 +2837,10 @@ impl Lineage {
                 .get("content")
                 .and_then(|field| field.as_str())
                 .ok_or_else(|| format!("item {index} has no content"))?;
-            recorded.push(LineageItem { id, content: content.to_string() });
+            // Absent in a lineage written before groups were recorded; such a file
+            // replays exactly as it did then, with no exchange membership.
+            let group = item.get("group").and_then(|field| field.as_u64());
+            recorded.push(LineageItem { id, content: content.to_string(), group });
         }
         let lineage = Lineage { next_id, epoch, rev, items: recorded };
         lineage.check()?;
@@ -2875,14 +2909,26 @@ impl Lineage {
     /// content in the recorded order. Ids, order and epoch come back as they were,
     /// and `Kernel::check_binding` refuses anything this file misdescribes.
     fn replay(&self) -> Result<History, Failure> {
-        let mut content_of: HashMap<u64, &str> = HashMap::new();
+        let mut recorded: HashMap<u64, (&str, Option<GroupId>)> = HashMap::new();
         for item in &self.items {
-            content_of.insert(item.id, item.content.as_str());
+            recorded.insert(item.id, (item.content.as_str(), item.group.map(GroupId)));
         }
         let mut history = History::new();
-        for id in 1..self.next_id {
-            history.append(content_of.get(&id).copied().unwrap_or(""));
-        }
+        // One batch, not one append per id: a group may only be created and filled
+        // inside a single batch, so appending row by row would make the second half
+        // of every exchange an extension of a group history already holds.
+        let batch: Vec<(String, Option<GroupId>)> = (1..self.next_id)
+            .map(|id| match recorded.get(&id) {
+                Some((content, group)) => ((*content).to_string(), *group),
+                None => (String::new(), None),
+            })
+            .collect();
+        history.append_grouped(batch).map_err(|error| {
+            Failure::new(
+                "recovery",
+                &format!("lineage replay refused at the append: {error:?}"),
+            )
+        })?;
         let rewrites = self.epoch.saturating_sub(1);
         for step in 0..rewrites {
             let authored: Vec<Authored> = if step + 1 == rewrites {
@@ -2891,7 +2937,7 @@ impl Lineage {
                     .map(|item| Authored {
                         carry: Some(MsgId(item.id)),
                         content: item.content.clone(),
-                        group: None,
+                        group: item.group.map(GroupId),
                     })
                     .collect()
             } else {
@@ -2942,12 +2988,13 @@ fn inflight_body() -> String {
 static FAULT_RECONCILE: AtomicBool = AtomicBool::new(false);
 static FAULT_REPROJECT: AtomicBool = AtomicBool::new(false);
 static FAULT_DIRSYNC: AtomicBool = AtomicBool::new(false);
+static FAULT_FLOOR: AtomicBool = AtomicBool::new(false);
 #[cfg(debug_assertions)]
 static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
 
 /// Test-only hook: make the named step fail exactly once.
 ///
-/// `ACP_OC2_FAULT=reconcile`, `reproject` or `dirsync` arms one failure, and the
+/// `ACP_OC2_FAULT=reconcile`, `reproject`, `dirsync` or `floor` arms one failure, and the
 /// first attempt at that step returns before doing it. The flag is consumed by the
 /// attempt, so the replay that follows sees a clean run — which is what lets a
 /// check prove that a retry repairs the half-finished transition without `reset`.
@@ -2964,6 +3011,7 @@ fn fault_once(flag: &AtomicBool) -> bool {
                     "reconcile" => FAULT_RECONCILE.store(true, Ordering::SeqCst),
                     "reproject" => FAULT_REPROJECT.store(true, Ordering::SeqCst),
                     "dirsync" => FAULT_DIRSYNC.store(true, Ordering::SeqCst),
+                    "floor" => FAULT_FLOOR.store(true, Ordering::SeqCst),
                     _ => {}
                 }
             }
@@ -2978,30 +3026,32 @@ fn fault_once(flag: &AtomicBool) -> bool {
 }
 
 /// Entropy for the store namespace. Read from the OS, not derived from a counter:
-/// a store id that repeats would let two journals answer for each other.
-fn fresh_store() -> StoreId {
-    StoreId::new(fresh_entropy())
+/// a store id that repeats would let two journals answer for each other. There is
+/// no fallback: a host without `/dev/urandom` is refused with a named failure
+/// rather than given an identity built from a clock and a pid, because the whole
+/// point of this value is that it does not repeat.
+fn fresh_store() -> Result<StoreId, Failure> {
+    Ok(StoreId::new(fresh_entropy()?))
 }
 
 /// A fresh lifetime for every open. The kernel refuses to reuse a spent
 /// incarnation, and a persisted one is the one value that must never come back.
-fn fresh_incarnation() -> Incarnation {
-    Incarnation::new(fresh_entropy())
+fn fresh_incarnation() -> Result<Incarnation, Failure> {
+    Ok(Incarnation::new(fresh_entropy()?))
 }
 
-fn fresh_entropy() -> u128 {
+fn fresh_entropy() -> Result<u128, Failure> {
     use std::io::Read;
-    if let Ok(mut file) = fs::File::open("/dev/urandom") {
-        let mut bytes = [0u8; 16];
-        if file.read_exact(&mut bytes).is_ok() {
-            return u128::from_le_bytes(bytes);
-        }
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    nanos ^ ((std::process::id() as u128) << 64) ^ (&nanos as *const u128 as u128)
+    let mut file = fs::File::open("/dev/urandom").map_err(|error| {
+        Failure::new(
+            "entropy",
+            &format!("no /dev/urandom: {error}; the store identity is read from the OS and never guessed"),
+        )
+    })?;
+    let mut bytes = [0u8; 16];
+    file.read_exact(&mut bytes)
+        .map_err(|error| Failure::new("entropy", &format!("short read from /dev/urandom: {error}")))?;
+    Ok(u128::from_le_bytes(bytes))
 }
 
 struct Failure {
@@ -3232,8 +3282,9 @@ fn plan_for(
 }
 
 /// The rows one exclusion may take: a single visible row whose own text is at
-/// least half the window, or — when that row belongs to a tool exchange — every
-/// member of the exchange the projection still shows.
+/// least half the working window — the ceiling, three quarters of the limit, so
+/// three eighths of what the provider is told — or, when that row belongs to a
+/// tool exchange, every member of the exchange the projection still shows.
 ///
 /// A group is atomic in a fold, so it must be atomic here too. Excluding one
 /// member would leave a tool call whose result is gone (or the reverse), and a
