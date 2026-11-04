@@ -190,7 +190,7 @@ const rows = (n: number) =>
     { id: "msg_b", role: "assistant", content: [{ type: "text", text: "hi" }] },
   ]
   const dropped = applyProjection(messages as any, [
-    { kind: "summary", block: 1, text: "THE SUMMARY", covers: ["msg_a", "msg_b"] },
+    { kind: "summary", block: 1, text: "THE SUMMARY", at: "msg_a", covers: ["msg_a", "msg_b"] },
   ])
   check("a total drop leaves the summary alone", dropped.length === 1, String(dropped.length))
   check(
@@ -199,7 +199,7 @@ const rows = (n: number) =>
     JSON.stringify(dropped).slice(0, 200),
   )
   const kept = applyProjection(messages as any, [
-    { kind: "summary", block: 1, text: "THE SUMMARY", covers: ["msg_a"] },
+    { kind: "summary", block: 1, text: "THE SUMMARY", at: "msg_a", covers: ["msg_a"] },
     { kind: "message", id: "msg_b" },
   ])
   check(
@@ -209,7 +209,7 @@ const rows = (n: number) =>
   )
   const tail = applyProjection(messages as any, [
     { kind: "message", id: "msg_a" },
-    { kind: "summary", block: 1, text: "THE SUMMARY", covers: ["msg_b"] },
+    { kind: "summary", block: 1, text: "THE SUMMARY", at: "msg_b", covers: ["msg_b"] },
   ])
   check(
     "a summary covering the tail stands after the rows it did not cover",

@@ -85,7 +85,7 @@ const event = () => ({
       accept: "committed",
       fold: null,
       projection: [
-        { kind: "summary", block: 1, text: "COMMITTED TEXT", covers: ["msg_a"] },
+        { kind: "summary", block: 1, text: "COMMITTED TEXT", at: "msg_a", covers: ["msg_a"] },
         { kind: "message", id: "msg_b" },
       ],
     },

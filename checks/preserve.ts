@@ -28,7 +28,10 @@ function check(name: string, ok: boolean, detail = "") {
 const { applyProjection } = (await import("../plugin/index.ts")) as {
   applyProjection: (
     messages: ReadonlyArray<Record<string, any>>,
-    projection: ReadonlyArray<{ kind: "message"; id: string } | { kind: "summary"; block: number; text: string; covers: string[] }>,
+    projection: ReadonlyArray<
+      | { kind: "message"; id: string }
+      | { kind: "summary"; block: number; text: string; at?: string; covers: string[] }
+    >,
   ) => Record<string, any>[]
 }
 
@@ -56,7 +59,7 @@ const messages = [
 // arrived in — that is the only honest position for a message nothing attributed.
 const kept = applyProjection(messages, [
   { kind: "message", id: "msg_user" },
-  { kind: "summary", block: 1, text: "I will read it", covers: ["msg_assistant"] },
+  { kind: "summary", block: 1, text: "I will read it", at: "msg_assistant", covers: ["msg_assistant"] },
   { kind: "message", id: "msg_tail" },
 ])
 const has = (predicate: (message: Record<string, any>) => boolean) => kept.some(predicate)
@@ -103,7 +106,13 @@ check(
 )
 
 const all = applyProjection(messages, [
-  { kind: "summary", block: 1, text: "EVERYTHING", covers: messages.map((m) => m.id ?? "") },
+  {
+    kind: "summary",
+    block: 1,
+    text: "EVERYTHING",
+    at: String(messages.find((m) => m.id)?.id),
+    covers: messages.filter((m) => m.id).map((m) => String(m.id)),
+  },
 ])
 check("a summary of everything comes first", all[0] !== undefined && textOf(all[0]).includes("EVERYTHING"))
 check(

@@ -40,10 +40,11 @@ const result = (call: string, output: string): Message => ({
   content: [{ type: "tool-result", id: call, result: { output } }],
 })
 const message = (id: string): Entry => ({ kind: "message", id })
-const summary = (text: string, covers: string[], block = 1): Entry => ({
+const summary = (text: string, covers: string[], block = 1, at = covers[0]): Entry => ({
   kind: "summary",
   block,
   text,
+  at,
   covers,
 })
 
@@ -159,13 +160,13 @@ const summary = (text: string, covers: string[], block = 1): Entry => ({
   )
 }
 
-// 7. Blank summary text is a position, not a message: it is not sent and it does
-//    not shift the rows around it.
+// 7. Blank summary text is not a summary: the rows it covers would vanish without
+//    a trace, so the projection is refused and the request goes out as it arrived.
 {
   const rows = [user("m1", "one"), user("m2", "two")]
   const out = applyProjection(rows, [summary("   ", ["m1"]), message("m2")])
-  check("a blank summary is not sent", out.length === 1, `length ${out.length}`)
-  check("the row after it is still there", out[0]?.id === "m2", String(out[0]?.id))
+  check("a blank summary refuses the projection", out === (rows as unknown), `length ${out.length}`)
+  check("neither row is lost to it", out.map((m) => m.id).join(",") === "m1,m2", out.map((m) => m.id).join(","))
 }
 
 // 8. An entry naming a row this request does not carry is a projection half of
@@ -214,6 +215,63 @@ const summary = (text: string, covers: string[], block = 1): Entry => ({
   const out = applyProjection(rows, [summary("OLD", ["m1"]), summary("SUM", ["m2"])])
   check("an unnamed row is not removed by naming its neighbours", out.length === 3, `length ${out.length}`)
   check("it keeps its place between them", out[1]?.content?.[0]?.text === "checkpoint", JSON.stringify(out[1]))
+}
+
+// 13. A blank summary would drop the rows it covers without naming them: the
+// kernel refuses one at commit, so a blank entry means the wire is already
+// broken. Refuse the projection rather than lose the rows silently.
+{
+  const rows = [user("m1", "one"), user("m2", "two"), user("m3", "three")]
+  const out = applyProjection(rows, [summary("   ", ["m1", "m2"]), message("m3")])
+  check("a blank summary refuses the projection", out === (rows as unknown), `length ${out.length}`)
+  check("the rows it covered are still there", out.map((m) => m.content?.[0]?.text).join(",") === "one,two,three")
+}
+
+// 14. A summary stands at the block's first covered row. That row must be in the
+// request: if it is not, the true anchor is somewhere the request cannot show and
+// anchoring on a later row would move id-less material across the summary. A later
+// cover may be absent — a lowered checkpoint arrives without an id and cannot be
+// attributed — and the summary still stands where its first row stood.
+{
+  const rows = [user("m1", "one"), notice("checkpoint"), user("m2", "two"), user("m3", "three")]
+  const all = applyProjection(rows, [summary("OLD", ["m1", "m2"]), message("m3")])
+  check("a summary whose rows are all carried is served", all.length === 3, `length ${all.length}`)
+  check("the id-less row stays inside its range", all[1]?.content?.[0]?.text === "checkpoint", JSON.stringify(all[1]))
+
+  const missingTail = applyProjection(rows, [summary("OLD", ["m1", "gone"]), message("m3")])
+  check("a missing later cover still serves the summary", missingTail.length === 3, `length ${missingTail.length}`)
+  check("it stands at the first row this request carries", missingTail[0]?.content?.[0]?.text === "OLD", JSON.stringify(missingTail[0]))
+
+  const missingHead = applyProjection(rows, [summary("OLD", ["gone", "m2"]), message("m3")])
+  check("a missing earliest cover refuses the projection", missingHead === (rows as unknown), `length ${missingHead.length}`)
+
+  const noCovers = applyProjection(rows, [summary("OLD", []), message("m3")])
+  check("a summary with no rows at all refuses the projection", noCovers === (rows as unknown), `length ${noCovers.length}`)
+
+  // The place comes from `at`, not from the order of `covers`: a summary that
+  // names a later row as its position must stand there, even when an earlier row
+  // is also covered. Anchoring on `covers[0]` would satisfy every case above and
+  // fail this one.
+  const later = applyProjection(rows, [summary("OLD", ["m1", "m3"], 1, "m2"), message("m3")])
+  check("the summary stands at the row it names", later.length === 3, `length ${later.length}`)
+  check(
+    "not at the first row it covers",
+    (later[0] as Message | undefined)?.content?.[0]?.text === "checkpoint" &&
+      (later[1] as Message | undefined)?.content?.[0]?.text === "OLD",
+    JSON.stringify(later),
+  )
+  const earlier = applyProjection(rows, [summary("OLD", ["m1", "m3"], 1, "m1"), message("m3")])
+  check(
+    "the same covers placed at the earlier row move the summary in front of it",
+    (earlier[0] as Message | undefined)?.content?.[0]?.text === "OLD",
+    JSON.stringify(earlier),
+  )
+
+  const unstated = applyProjection(rows, [
+    { kind: "summary", block: 1, text: "OLD", covers: ["m1", "m2"] } as Entry,
+    message("m3"),
+  ])
+  check("a summary that does not name its position is refused", unstated === (rows as unknown), `length ${unstated.length}`)
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

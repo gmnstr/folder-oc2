@@ -7,7 +7,9 @@
 // smaller, not broken. These checks drive real round trips through the daemon and
 // assert that the group is folded whole, that a late result is absorbed by a
 // rewrite rather than by splitting the group, and that an oversized exchange is
-// excluded whole or not at all.
+// excluded whole or not at all — including a request that is over badly enough to
+// need several exclusions in one sync, which the daemon must take together rather
+// than spend one per turn and hand the provider a request it knows is too large.
 
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -215,8 +217,61 @@ check(
   ids(mixedReply).join(","),
 )
 
+// 7. A request that is badly over needs more than one exclusion. Each exclusion
+//    is bounded by the same policy that produces it — one whole exchange, outside
+//    the kept tail — so a turn that ships after the first one is refused by the
+//    provider with legal moves still available. The daemon keeps taking them
+//    until the projection fits or nothing legal is left, and says how many it took.
+const big = "lorem ipsum dolor sit amet ".repeat(120)
+const crowded = [
+  user("msg_pack_0", `opening ${filler.repeat(12)}`),
+  call_("msg_pack_1", "call_pack_a", big),
+  result("msg_pack_2", "call_pack_a", big),
+  user("msg_pack_3", `between ${filler.repeat(12)}`),
+  call_("msg_pack_4", "call_pack_b", big),
+  result("msg_pack_5", "call_pack_b", big),
+  ...rows(12).map((row) => ({ ...row, id: `msg_pack_${row.id}` })),
+]
+const packed = await call({ op: "sync", session: "ses_group_packed", limit: LIMIT, rows: crowded })
+check(
+  "a crowded request gives up more than one exchange in one turn",
+  packed.structural?.kind === "exclude" && packed.structural?.moves === 2,
+  JSON.stringify(packed.structural ?? null),
+)
+check(
+  "both exchanges are gone, not just the first",
+  !["msg_pack_1", "msg_pack_2", "msg_pack_4", "msg_pack_5"].some((id) => ids(packed).includes(id)),
+  ids(packed).join(","),
+)
+check("the request is smaller than the one that was sent", packed.tokens < CEILING + LIMIT, `tokens=${packed.tokens}`)
+
+// 8. The loop is bounded by the state, not by a constant. Six exchanges are all
+//    legal moves at once; a fixed cap of four would leave two behind while the
+//    report said nothing legal was left. The daemon must take all six and must
+//    not claim exhaustion it did not reach.
+const exchangeIds = Array.from({ length: 6 }, (_, i) => [`msg_wide_${i * 2 + 1}`, `msg_wide_${i * 2 + 2}`]).flat()
+const many = [
+  user("msg_wide_0", `opening ${filler.repeat(12)}`),
+  ...Array.from({ length: 6 }, (_, i) => [
+    call_(`msg_wide_${i * 2 + 1}`, `call_wide_${i}`, big),
+    result(`msg_wide_${i * 2 + 2}`, `call_wide_${i}`, big),
+  ]).flat(),
+  ...rows(12).map((row) => ({ ...row, id: `msg_wide_${row.id}` })),
+]
+const wide = await call({ op: "sync", session: "ses_group_wide", limit: LIMIT, rows: many })
+check(
+  "every legal move is taken in the turn that needs it",
+  wide.structural?.kind === "exclude" && wide.structural?.moves === 6,
+  JSON.stringify(wide.structural ?? null),
+)
+check(
+  "no exchange is left behind",
+  !ids(wide).some((id: string) => exchangeIds.includes(id)),
+  ids(wide).join(","),
+)
+check("exhaustion is not claimed when the moves ran out", wide.structural?.exhausted === undefined, JSON.stringify(wide.structural ?? null))
+
 proc.kill()
 rmSync(dir, { recursive: true, force: true })
-void CEILING
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
 process.exit(failures === 0 ? 0 : 1)

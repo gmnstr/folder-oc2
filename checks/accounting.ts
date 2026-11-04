@@ -144,6 +144,15 @@ try {
     request.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").includes("a.ts is b.ts"))),
     JSON.stringify(request),
   )
+  // The block covers two rows the request cannot name (the lowered checkpoint and
+  // shell output). Its stated position is still the named row in front of them,
+  // which is the row the kernel rendered it at — the anchor the shim uses.
+  check(
+    "the position it names is the first row it covers, which this request carries",
+    (commit.projection ?? []).filter((e: any) => e.kind === "summary")[0]?.at === "msg_u0" &&
+      (commit.projection ?? []).filter((e: any) => e.kind === "summary")[0]?.covers?.[0] === "msg_u0",
+    JSON.stringify((commit.projection ?? []).filter((e: any) => e.kind === "summary")[0]),
+  )
   check(
     "the projection is smaller than the request the shim dispatches",
     typeof commit.budget?.tokens === "number" && commit.budget.tokens < dispatched.tokens,
@@ -173,6 +182,27 @@ try {
     "an over-window request is called unsafe",
     budget?.dispatch === "unsafe",
     `dispatch=${budget?.dispatch} dispatch_tokens=${budget?.dispatch_tokens} limit=${budget?.limit}`,
+  )
+
+  // The verdict on the turn the fold landed had no measurement to work from, so it
+  // was sized on the daemon's own projection — an estimate over the rows it holds,
+  // not the request the provider received. That is the first-turn gap, and it is a
+  // gap in the advice, not a hard budget: nothing here refuses a dispatch, and the
+  // only hard limit is the provider's window, which this daemon cannot see.
+  check(
+    "the turn the fold landed had no measurement of the request",
+    (commit.budget?.observed ?? null) === null,
+    JSON.stringify(commit.budget?.observed),
+  )
+  check(
+    "that verdict measured the projection, not the request",
+    commit.budget?.dispatch_tokens === commit.budget?.tokens && dispatched.tokens > (commit.budget?.dispatch_tokens ?? 0),
+    `dispatch_tokens=${commit.budget?.dispatch_tokens} projection=${commit.budget?.tokens} request=${dispatched.tokens}`,
+  )
+  check(
+    "its scope says which of the two it counted",
+    commit.budget?.scope === "hook-visible messages" && commit.budget?.basis === "chars/4 estimate",
+    JSON.stringify({ scope: commit.budget?.scope, basis: commit.budget?.basis }),
   )
 
   // A measurement that is not a sane size is ignored, not guessed at: the last
@@ -330,7 +360,7 @@ const event = () => ({
 // The wire carries the ordered projection now: a block stands exactly where the
 // rows it covers stood, so a scripted reply names entries rather than a drop set.
 const FOLDED = [
-  { kind: "summary", block: 1, text: "S", covers: ["msg_a"] },
+  { kind: "summary", block: 1, text: "S", at: "msg_a", covers: ["msg_a"] },
   { kind: "message", id: "msg_b" },
 ]
 const WHOLE = [
@@ -442,7 +472,7 @@ const WHOLE = [
   const measured = new Map<string, any>()
   // The id-less checkpoint is carried automatically, in the place it arrived in,
   // so the projection names only the row the summary stands for.
-  const kept = [{ kind: "summary", block: 1, text: "S", covers: ["msg_a"] }]
+  const kept = [{ kind: "summary", block: 1, text: "S", at: "msg_a", covers: ["msg_a"] }]
   const reply = (extra: Record<string, unknown> = {}) => ({ op: "ok", projection: kept, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 }, ...extra })
   const backend = scripted([
     reply({ fold: { id: 1, prompt: "P" } }),

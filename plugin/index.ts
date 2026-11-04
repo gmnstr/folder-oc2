@@ -481,10 +481,21 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       // summary stands exactly where the rows it replaced stood. The system prompt
       // belongs to OC2, so no summary is ever placed there: a historical summary
       // in the system slot would read as standing instruction on every later turn.
-      event.messages = applyProjection(
+      const before = event.messages
+      const next = applyProjection(
         event.messages as ReadonlyArray<Message>,
         projection,
       ) as typeof event.messages
+      event.messages = next
+      if (next === before) {
+        // The adapter refuses a projection it cannot materialise without guessing:
+        // an unknown or ambiguous id, a blank summary, a summary whose rows this
+        // request does not carry, or a materialisation that would orphan a result.
+        // The request is then the host's own, which is larger than the daemon
+        // advised — say so, because the measurement below will be the first honest
+        // size the daemon sees of it.
+        log("the projection was not applied; dispatching the request as the host built it")
+      }
     }
 
     // Measure the array this hook is about to hand on, after the drop: what is

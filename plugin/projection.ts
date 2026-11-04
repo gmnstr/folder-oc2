@@ -24,7 +24,7 @@ export interface Message {
  * — the daemon, not this shim, decides what the conversation looks like. */
 export type ProjectionEntry =
   | { kind: "message"; id: string }
-  | { kind: "summary"; block: number; text: string; covers: string[] }
+  | { kind: "summary"; block: number; text: string; at?: string; covers: string[] }
 
 /** Materialise the daemon's ordered projection.
  *
@@ -41,7 +41,8 @@ export type ProjectionEntry =
  * bills as its own (`measure` in `index.ts`).
  *
  * An entry the request cannot satisfy — an empty id, an id no arriving message
- * carries, or an id the request carries more than once — is not a projection this
+ * carries, an id the request carries more than once, a blank summary, or a
+ * summary whose rows this request does not carry — is not a projection this
  * adapter can serve. Half of it would be a conversation the daemon did not account
  * for, so the whole projection is refused and the request goes out as it arrived.
  *
@@ -75,14 +76,25 @@ export function applyProjection(
   for (const entry of projection) {
     if (entry.kind === "summary") {
       const text = typeof entry.text === "string" ? entry.text.trim() : ""
-      if (text.length > 0) {
-        // The summary stands where the rows it replaced stood: the first of them
-        // that the request still knows about fixes its place in the order.
-        const covers = (entry.covers ?? []).map((id) => atOf.get(String(id)))
-        const known = covers.filter((at): at is number => at !== undefined)
-        const at = known.length > 0 ? Math.min(...known) : Number.POSITIVE_INFINITY
-        out.push({ message: { role: "user", content: [{ type: "text", text }] } as Message, at })
-      }
+      // A summary is the only entry that replaces content: the rows it covers are
+      // not named, so sending it blank would drop them without a trace. The kernel
+      // and the daemon both refuse a blank summary at commit, so a blank one means
+      // the wire is already broken — refuse instead of losing the rows quietly.
+      if (text.length === 0) return messages as Message[]
+      // The summary stands where the daemon says it stands: `at` is the row whose
+      // position the kernel rendered the block at, carried on the wire instead of
+      // inferred from `covers` order. Without it there is nothing to place the
+      // id-less messages around, and guessing from the first cover would be an
+      // assumption about the daemon's ordering that this shim cannot check — so a
+      // summary that does not name its position is refused with the rest. If the
+      // row it names is not in this request, the position cannot be shown at all.
+      const anchorId = typeof entry.at === "string" ? entry.at : ""
+      const anchor = anchorId.length === 0 ? undefined : atOf.get(anchorId)
+      if (anchor === undefined) return messages as Message[]
+      out.push({
+        message: { role: "user", content: [{ type: "text", text }] } as Message,
+        at: anchor,
+      })
       continue
     }
     if (!entry.id) return messages as Message[]

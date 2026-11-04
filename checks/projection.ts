@@ -98,6 +98,22 @@ check(
     first[0].covers.every((id: string) => nine.some((r) => r.id === id)),
   `covers=${JSON.stringify(first[0]?.covers)}`,
 )
+// `at` is the position the kernel rendered the block at. It must be the earliest
+// row the block covers, not merely one of them: the shim anchors id-less rows
+// against it, so a summary placed at a later cover would carry material across
+// itself. The daemon checks this before sending; this pins that it stays true of
+// what actually crosses the wire.
+check("the summary states its render position", typeof first[0]?.at === "string", String(first[0]?.at))
+check(
+  "the stated position is the first row it covers",
+  first[0]?.at === first[0]?.covers?.[0],
+  `at=${String(first[0]?.at)} covers=${JSON.stringify(first[0]?.covers?.[0])}`,
+)
+check(
+  "and that row is the earliest of them in emission order",
+  first[0]?.covers?.every((id: string) => nine.findIndex((r) => r.id === id) >= nine.findIndex((r) => r.id === first[0].at)),
+  `at=${String(first[0]?.at)}`,
+)
 
 // 3. Rows the projection does not cover keep their identity and their order.
 const twelve = rows(12)

@@ -76,6 +76,13 @@ const ROLLUP_DIVISOR: u64 = 3;
 /// for the projection to be describing the conversation in more than one place.
 const FRONTIER_CAP: usize = 2;
 
+// Structural moves one sync may take is not a constant: each move either omits rows
+// that can never render again or shrinks the projection, and both are bounded by the
+// rows and blocks the session holds, so `structure` counts its own bound out of the
+// state it starts from. A constant would be a claim about exhaustion the daemon cannot
+// keep — five shrinking candidates would leave the fifth for the next turn while the
+// report said nothing legal was left.
+
 /// Characters per message placed in a summary prompt. The kernel never reads the
 /// text, this is purely how much of the transcript the summariser sees.
 const EXCERPT_CHARS: usize = 2_000;
@@ -1329,7 +1336,8 @@ impl Session {
         let rendered = host
             .kernel
             .render(&host.history)
-            .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;        let mut kept: HashSet<MsgId> = HashSet::new();
+            .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
+        let mut kept: HashSet<MsgId> = HashSet::new();
         let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len());
         for item in rendered {
             match item {
@@ -1348,14 +1356,36 @@ impl Session {
                         "id": name,
                     }));
                 }
-                Rendered::Summary { block, summary, covers, .. } => {
+                Rendered::Summary { block, summary, covers, at, .. } => {
                     let mut ids: Vec<String> = Vec::with_capacity(covers.len());
                     for msg in covers.iter() {
                         ids.push(self.oc2_id(host, *msg)?);
                     }
+                    // The kernel names the slot it renders the summary at: the order
+                    // token of the earliest row the block covers. That token becomes
+                    // a row name here rather than a positional convention the shim
+                    // has to infer from `covers` order, and the two are checked
+                    // against each other — a summary whose stated position is not
+                    // the first row it covers would place id-less material on the
+                    // wrong side of it, so it is refused rather than reconciled.
+                    let slot = host.history.items().iter().find(|row| row.seq == at).map(|row| row.id);
+                    let Some(slot) = slot else {
+                        return Err(Failure::new(
+                            "projection",
+                            "the summary renders at an order token no row carries",
+                        ));
+                    };
+                    let place = self.oc2_id(host, slot)?;
+                    if ids.first() != Some(&place) {
+                        return Err(Failure::new(
+                            "projection",
+                            "the summary's render position is not the first row it covers",
+                        ));
+                    }
                     projection.push(serde_json::json!({
                         "kind": "summary",
                         "block": block.0,
+                        "at": place,
                         "text": summary,
                         "covers": ids,
                     }));
@@ -1802,14 +1832,67 @@ impl Session {
         if limit == 0 {
             return Ok(None);
         }
-        let view = self.view()?;
-        if !over_budget(&view, limit) {
+        let start = self.view()?;
+        if !over_budget(&start, limit) {
             return Ok(None);
         }
-        if let Some(reply) = self.exclude_payload(&view, limit)? {
-            return Ok(Some(reply));
+        // Termination is a property of the state, not a number picked here. A move
+        // either omits rows that can never render again — `Op::Exclude` is permanent,
+        // so an excluded row is not a candidate the next time round — or shrinks the
+        // projection, and the loop leaves as soon as a move does neither. The first
+        // can happen at most once per rendered slot, the second at most once per token
+        // the history holds, and a split adds blocks only by consuming one. So the
+        // loop is bounded by the rows and blocks the session starts with, counted
+        // below. If that bound is ever reached while the projection is still over, the
+        // reply says `exhausted`: the daemon stops either way, but it does not claim
+        // there was nothing left to do.
+        let blocks = self
+            .host
+            .as_ref()
+            .map(|host| host.kernel.state().blocks.len())
+            .unwrap_or(0);
+        let mut remaining = start.slots.len().saturating_add(blocks).saturating_add(1);
+        let mut moves = 0usize;
+        let mut last: Option<serde_json::Value> = None;
+        let mut exhausted = false;
+        loop {
+            if remaining == 0 {
+                let view = self.view()?;
+                exhausted = over_budget(&view, limit);
+                break;
+            }
+            let view = self.view()?;
+            if !over_budget(&view, limit) {
+                break;
+            }
+            let before = view_tokens(&view);
+            let moved = match self.exclude_payload(&view, limit)? {
+                Some(reply) => Some(reply),
+                None => self.split_rollup(limit)?,
+            };
+            let Some(reply) = moved else { break };
+            moves += 1;
+            remaining -= 1;
+            last = Some(reply);
+            let after = self.view().map(|view| view_tokens(&view)).unwrap_or(before);
+            if after >= before {
+                break;
+            }
         }
-        self.split_rollup(limit)
+        match last {
+            Some(mut reply) => {
+                if let Some(object) = reply.as_object_mut() {
+                    if moves > 1 {
+                        object.insert("moves".into(), serde_json::Value::from(moves));
+                    }
+                    if exhausted {
+                        object.insert("exhausted".into(), serde_json::Value::from(true));
+                    }
+                }
+                Ok(Some(reply))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Prohibit one uncovered payload row and drop it from the projection.

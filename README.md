@@ -81,29 +81,38 @@ callers must return the exact ID on `commit` or `abandon`.
 {"op":"sync","session":"ses_…","limit":1500,"rows":[{"id":"msg_…","type":"assistant","raw":{…}}]}
 {"op":"ok","tokens":724,"budget":{…},"fold":{"id":"4f8a…","first_n":3,"parent":false,"prompt":"…"}}
 {"op":"commit","session":"ses_…","fold":"4f8a…","summary":"…"}
-{"op":"ok","tokens":2898,"summary_gain":534,"accept":"committed","projection":[{"kind":"summary","block":1,"text":"…","covers":["msg_…"]},{"kind":"message","id":"msg_…"}]}
+{"op":"ok","tokens":2898,"summary_gain":534,"accept":"committed","projection":[{"kind":"summary","block":1,"at":"msg_…","text":"…","covers":["msg_…"]},{"kind":"message","id":"msg_…"}]}
 {"op":"reset","session":"ses_…","rows":[…]}
 {"op":"ok","ok":true,"stale":"<state>/ses_….stale-1793…","messages":4}
 ```
 
 `projection` is the request the plugin should send, in order. Each entry is either
 `{"kind":"message","id":…}` — the row with that id — or
-`{"kind":"summary","block":…,"text":…,"covers":[…]}`. A summary stands exactly where the
-rows it covers stood; it is never hoisted to the head and never placed in the system
-slot, because that would move what the model reads after them. The kernel renders one
-summary per standing block, so a projection may carry several. `keep` and `drop` are
-still reported for diagnostics, and name the same rows.
+`{"kind":"summary","block":…,"at":…,"text":…,"covers":[…]}`. A summary stands exactly
+where the rows it covers stood; it is never hoisted to the head and never placed in the
+system slot, because that would move what the model reads after them. The kernel renders
+one summary per standing block, so a projection may carry several. `at` is the row the
+kernel rendered the block at — the earliest row the block covers — and the daemon checks
+it against `covers[0]` before sending: the shim places the summary there and never has to
+assume that the first cover is the earliest emission position. A summary without `at`, or
+whose `at` row this request does not carry, is refused with the whole projection. `keep`
+and `drop` are still reported for diagnostics, and name the same rows.
 
 The projection names rows; it never names a gap. A message that arrived without an id (a
 notice, a checkpoint, an unattributed tool result) is not addressed by the projection at
 all — the plugin carries it where it stood, because nothing could attribute it to a row a
 block covered, and dropping content on a guess is the one thing a projection may not do.
-An id the request does not carry, an empty id, an id the request carries more than once,
-or a materialisation that would strip a tool result of the call it answers refuses the
-whole projection: the request is sent as the host built it. On the daemon side a projected
-row with no host id, two rows answering to one host id, or an id map that has drifted from
-the rows is a hard failure (`kind:"id_gap"`), not an empty name — the shim would have to
-guess which copy an entry meant, and a projection is the one place guessing is not allowed.
+An id the request does not carry, an empty id, an id the request carries more than once, a
+blank summary, a summary none of whose rows this request carries, or a materialisation
+that would strip a tool result of the call it answers refuses the whole projection: the
+request is sent as the host built it, and the shim logs that it did. A summary is the only
+entry that replaces content, so a summary the adapter cannot place would either drop the
+rows it covers without saying so or put a historical summary where the newest content
+belongs — both are guesses about a conversation the daemon was meant to describe. On the
+daemon side a projected row with no host id, two rows answering to one host id, or an id
+map that has drifted from the rows is a hard failure (`kind:"id_gap"`), not an empty name —
+the shim would have to guess which copy an entry meant, and a projection is the one place
+guessing is not allowed.
 
 `tokens` is an estimate `chars / 4` over the rows this daemon holds (rendered rows and
 summaries), and `budget.basis` says so in the same reply (`"basis":"chars/4 estimate"`)
@@ -131,6 +140,29 @@ fields so they cannot be read as one.
 safe as the estimate), `soft` (over the ceiling, still inside the provider window),
 `unsafe` (over the window — the provider will refuse, because OC2's own overflow
 recovery is disabled alongside its compaction), `unknown` (no limit was reported).
+
+The verdicts are not the enforcement; the moves are. OC2 enforces a budget by acting
+on it: while the projection is over its ceiling it takes legal, text-free moves —
+exclude a tool payload outside the kept tail, split an oversized block back into its
+children — and in one sync it keeps taking them. The loop is bounded by the state rather
+than by a constant: every move that lets it continue either omits rows that can never
+render again (an exclusion is permanent) or shrinks the projection, and the loop leaves
+whenever a move does neither, so it runs at most once per rendered row plus once per
+block. If that bound is reached with the projection still over, the reply carries
+`exhausted: true` and the daemon stops there — it does not claim it had no moves left
+when it merely ran out of bound. What it will not do is make a move that changes what
+the user or the assistant wrote, drop a row a block did not cover, or split a tool
+exchange: those would trade a size problem for a correctness one.
+The verdicts describe what is left after that work — `safe`, `soft`, `unsafe` — and none
+of them is a promise that the provider will accept the request, because the provider's
+window and tokenizer cannot be measured from here. When no legal move remains and the
+request is still over the window, it is dispatched exactly as materialised: `dispatch`
+reads `unsafe`, the note says why (`a single message fills the window`, `no fold fits the
+window`), and the shim logs the dispatch before sending it. What happens then is the
+provider's answer — a refusal the user sees and can act on. OC2 does not truncate a row,
+drop a message's text, or cancel the turn to fit an estimate: a refusal after every
+in-scope move was taken and reported is recoverable, and a silently shortened
+conversation is not.
 
 `budget.tokens` counts rows and `budget.dispatch_tokens` is what that verdict was
 computed on. `budget.observed` is the shim's measurement of the request it dispatched on
@@ -321,7 +353,7 @@ behaviour as a daemon that is not installed.
 | `budget` | first fold at n=9, the leaves merged by a rollup by n=30, peak under the ceiling plus one row, frontier `active_blocks <= 2` |
 | `limits` | one message over the window → no fold, `unsafe`; a summary larger than its material is refused before dispatch (`over_bound`) and offered again; a summary exactly as large as its material is accepted, recorded as `summary_gain: 0`, and the daemon then stops asking (`fold:"declined"`) instead of looping until new material arrives |
 | `projection` | the projection is every row in order when cold, a summary stands where its rows stood, message entries keep arrival order and identity, two blocks render two summaries, nothing is projected twice, and a restart reproduces the same array, and a row the host never named is neither folded, excluded, nor named while the fold in front of it commits |
-| `groups` | a tool call and its result are folded together or not at all; a late result forces a rewrite instead of splitting the group; an oversized exchange is excluded whole (`rows: 2`) and not proposed twice; an exchange spelled with `role` on one row and `type` on the other is still one exchange |
+| `groups` | a tool call and its result are folded together or not at all; a late result forces a rewrite instead of splitting the group; an oversized exchange is excluded whole (`rows: 2`) and not proposed twice; a request that is badly over gives up more than one exchange in the same sync (`moves: 2`), and six exchanges are all taken in the turn that needs them (`moves: 6`, no `exhausted`); an exchange spelled with `role` on one row and `type` on the other is still one exchange |
 | `structure` | two leaves are merged by a rollup (`parent: true`), shrinking the window splits an oversized rollup back into its children (`kind:"decompose"`, `parts: 2`), a refused merge is not offered again, and the largest legal merge is not split a second time |
 | `bound` | a summary over the leaf bound is refused with `kind:"over_bound"`, the proposal is dropped, and the fold is offered again and accepted at a legal size; a single row larger than the window is reported `unsafe` and never excluded; with material several times the window the bound is the window's ceiling, not a quarter of the material |
 | `upgrade` | a journal, floor, lineage and store written by the previous daemon still open; its summary renders where its rows stood; new rows append; a fold after the upgrade joins the old summary instead of replacing it |
