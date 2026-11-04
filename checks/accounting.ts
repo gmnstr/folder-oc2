@@ -2,7 +2,7 @@
 //
 // Run: bun checks/accounting.ts
 //
-// A fold drops the rows a block covers, but `applyDrop` keeps an id-less lowered
+// A fold drops the rows a block covers, but `applyProjection` keeps an id-less lowered
 // message: a checkpoint and a shell output become `system` messages with no row
 // id, so nothing attributes them to a dropped row and they stay in the request.
 // The daemon bills the rows it stored, so the projection counts that content as
@@ -82,7 +82,7 @@ Bun.plugin({
   },
 })
 
-const { applyDrop, handleContext, measure, overheadOf } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
+const { applyProjection, handleContext, measure, overheadOf } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 
 // --- (1) the daemon sizes its verdict by the shim's measurement -------------
 
@@ -121,16 +121,27 @@ try {
   check("the first sync proposes a fold", Boolean(first.fold), JSON.stringify(first.fold))
   check("nothing has been measured yet", (first.budget?.observed ?? null) === null, JSON.stringify(first.budget?.observed))
 
-  const summary = "SUMMARY: tidied the tree; earlier a.ts was renamed to b.ts."
+  const summary = "tidied up; a.ts is b.ts"
   const commit = await call({ op: "commit", session: "ses_accounting", fold: first.fold?.id, summary })
   const drop = new Set<string>(commit.drop ?? [])
-  const request = applyDrop(messages as any, drop, summary) as typeof messages
+  const request = applyProjection(messages as any, commit.projection ?? []) as typeof messages
   const dispatched = sizeOf(request)
 
   check("the drop list names the folded rows", drop.has("msg_u0") && drop.has("msg_cp"), JSON.stringify([...drop]))
+  // The old drop-list projection kept an id-less lowered row because nothing
+  // attributed it to a dropped id, so the request carried content the daemon
+  // had already counted as folded. An ordered projection names every row it
+  // keeps; a shadow the daemon covered has no entry, so it is not dispatched a
+  // second time — the summary stands where it stood.
   check(
-    "preservation keeps the id-less shadows",
-    request.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").startsWith("CHECKPOINT-TEXT"))),
+    "a covered shadow is not dispatched twice",
+    !request.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").startsWith("CHECKPOINT-TEXT"))),
+    JSON.stringify(request),
+  )
+  check(
+    "the summary stands where the shadows stood",
+    request.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").includes("a.ts is b.ts"))),
+    JSON.stringify(request),
   )
   check(
     "the projection is smaller than the request the shim dispatches",
@@ -249,7 +260,7 @@ try {
     op: "commit",
     session: "ses_accounting",
     fold: tight.fold?.id,
-    summary: "SUMMARY: a second pass over the same rows.",
+    summary: "second pass, same rows",
   })
   check("the second fold commits", afterFold.accept === "committed", String(afterFold.accept))
   check(
@@ -315,12 +326,23 @@ const event = () => ({
   tools: { read: { description: "read a file", parameters: { path: "string" } } },
 })
 
+// The wire carries the ordered projection now: a block stands exactly where the
+// rows it covers stood, so a scripted reply names entries rather than a drop set.
+const FOLDED = [
+  { kind: "summary", block: 1, text: "S", covers: ["msg_a"] },
+  { kind: "message", id: "msg_b" },
+]
+const WHOLE = [
+  { kind: "message", id: "msg_a" },
+  { kind: "message", id: "msg_b" },
+]
+
 {
   const measured = new Map<string, any>()
   const backend = scripted([
-    { op: "ok", drop: ["msg_a"], summary: "S", fold: { id: 1, prompt: "P" } },
-    { op: "ok", accept: "committed", drop: ["msg_a"], summary: "S", fold: null },
-    { op: "ok", drop: [], summary: null, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } },
+    { op: "ok", projection: FOLDED, fold: { id: 1, prompt: "P" } },
+    { op: "ok", accept: "committed", projection: FOLDED, fold: null },
+    { op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } },
   ])
   const first = event()
   await handleContext(deps(backend, measured), first)
@@ -354,7 +376,7 @@ const event = () => ({
 
 {
   // A caller that keeps no measurement sends no size: the field is optional.
-  const backend = scripted([{ op: "ok", drop: [], summary: null, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
+  const backend = scripted([{ op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
   await handleContext(deps(backend), event())
   check("a caller without a measurement map behaves as before", backend.calls.length === 1 && backend.calls[0]?.request?.measured === undefined)
 }
@@ -372,7 +394,7 @@ const event = () => ({
     JSON.stringify(sizes),
   )
 
-  const backend = scripted([{ op: "ok", drop: [], summary: null, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
+  const backend = scripted([{ op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
   await handleContext(deps(backend), withParts as any)
   check(
     "the sizes cross the boundary, not the bytes",
@@ -384,7 +406,7 @@ const event = () => ({
   // The tool set is built per turn and the prompt can change with it: a later
   // turn must report its own sizes, never inherit the previous turn's.
   const grownTools = { ...event(), system: prompt, tools: { ...tools, write: { description: "write a file".repeat(80) } } }
-  const growing = scripted([{ op: "ok", drop: [], summary: null, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
+  const growing = scripted([{ op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
   await handleContext(deps(growing), grownTools as any)
   const grownSizes = overheadOf(grownTools as any)
   check(
@@ -395,7 +417,7 @@ const event = () => ({
 
   // A host that carries neither part sends nothing, so the daemon can say unknown.
   const bare = { ...event(), system: undefined, tools: undefined }
-  const bareBackend = scripted([{ op: "ok", drop: [], summary: null, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
+  const bareBackend = scripted([{ op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
   await handleContext(deps(bareBackend), bare as any)
   check(
     "a hook with neither part reports nothing rather than zero",
@@ -417,7 +439,13 @@ const event = () => ({
   ]
   let current = idless(10)
   const measured = new Map<string, any>()
-  const reply = (extra: Record<string, unknown> = {}) => ({ op: "ok", drop: ["msg_a"], summary: "S", fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 }, ...extra })
+  // The id-less checkpoint keeps its place by position, so the projection names
+  // it with an empty id rather than a drop set.
+  const kept = [
+    { kind: "summary", block: 1, text: "S", covers: ["msg_a"] },
+    { kind: "message", id: "" },
+  ]
+  const reply = (extra: Record<string, unknown> = {}) => ({ op: "ok", projection: kept, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 }, ...extra })
   const backend = scripted([
     reply({ fold: { id: 1, prompt: "P" } }),
     reply({ accept: "committed" }),

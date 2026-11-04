@@ -4,10 +4,10 @@
 //
 // `budget.ts` asserts that a foldable projection keeps being folded. These
 // assert what happens when nothing can be folded at all: a single message larger
-// than the window, and a summary that does not reduce what it replaced. The
-// daemon may dispatch over its soft ceiling in those cases — that is a lost
-// margin — but it has to say so, and it has to say when it is past the window
-// itself, because OC2's own overflow recovery is off while the plugin owns
+// than the window, and a summary that is not smaller than the rows it would
+// stand for. The daemon may dispatch over its soft ceiling in those cases — that
+// is a lost margin — but it has to say so, and it has to say when it is past the
+// window itself, because OC2's own overflow recovery is off while the plugin owns
 // compaction.
 
 import { mkdtempSync, rmSync } from "node:fs"
@@ -89,42 +89,52 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   check("dispatch past the window is reported unsafe", synced.budget?.dispatch === "unsafe", `tokens=${synced.tokens} limit=${LIMIT}`)
 }
 
-// 2. A summary that does not reduce the projection. While the request still fits
-// the window the daemon stops paying for model calls; once it does not fit, it
-// tries again rather than dispatching blind.
+// 2. A summary that is not smaller than what it replaces. It is refused before
+// anything is dispatched, so the rows stay and the projection keeps the size it
+// had — the request is still reported, never silently trimmed.
 {
   const session = "ses_limits_gain"
   let incoming = rows(9)
-  let result = await turn(session, incoming, "x".repeat(2000)) // ~500 tokens: larger than the 5 rows it replaces
-  check("the first fold is proposed", result.folded)
+  const first = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  check("the first fold is proposed", Boolean(first.fold), `tokens=${first.tokens}`)
+  const replaces = Number(first.fold?.replaces ?? 0)
+  check("the proposal says how much history it stands for", replaces > 0, `replaces=${replaces}`)
+
+  const refused = await call({
+    op: "commit",
+    session,
+    fold: first.fold?.id,
+    summary: "x".repeat(2000), // ~500 tokens: not smaller than the rows it would replace
+    parent: first.fold?.parent,
+  })
   check(
-    "a non-reducing summary is reported",
-    (result.dispatched?.budget?.summary_gain ?? 0) <= 0,
-    `gain=${result.dispatched?.budget?.summary_gain}`,
+    "a summary that does not reduce is refused before dispatch",
+    refused.kind === "over_bound",
+    `kind=${refused.kind} detail=${JSON.stringify(refused.detail)}`,
   )
   check(
-    "the projection is still over the soft ceiling",
-    result.dispatched?.budget?.dispatch === "soft" || result.dispatched?.budget?.dispatch === "unsafe",
-    `dispatch=${result.dispatched?.budget?.dispatch} tokens=${result.dispatched?.tokens}`,
+    "the refusal names the limit that applied",
+    /tokens; this proposal allowed \d+/.test(String(refused.detail ?? "")),
+    `detail=${JSON.stringify(refused.detail)}`,
   )
 
-  // Grow one row at a time while the request still fits: no more fold proposals.
-  let declined = false
-  for (let n = 10; n <= 16; n++) {
-    incoming = rows(n)
-    const synced = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
-    if (synced.budget?.dispatch === "unsafe") break
-    if (synced.budget?.fold === "declined") {
-      declined = true
-      check("a lost margin is not paid for twice", !synced.fold, `n=${n}`)
-      check(
-        "the decline says why",
-        synced.budget?.note === "the last summary did not reduce the projection",
-        `note=${JSON.stringify(synced.budget?.note)}`,
-      )
-    }
-  }
-  check("the daemon stops folding while the turn still fits", declined)
+  const kept = await call({ op: "status", session })
+  check("the rows the fold would have covered are untouched", kept.blocks === 0 && kept.messages === 9, `blocks=${kept.blocks} messages=${kept.messages}`)
+  check(
+    "the projection is still over the soft ceiling",
+    first.budget?.dispatch === "soft" || first.budget?.dispatch === "unsafe",
+    `dispatch=${first.budget?.dispatch} tokens=${first.tokens}`,
+  )
+
+  // Nothing was committed, so the next turn must ask again rather than treat the
+  // refusal as an answer.
+  const again = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  check("the same fold is offered again after a refusal", Boolean(again.fold), `n=${incoming.length}`)
+  check(
+    "the second proposal stands for the same history",
+    Number(again.fold?.replaces ?? 0) === replaces,
+    `replaces=${again.fold?.replaces} was=${replaces}`,
+  )
 
   // Cross the window: trying again is cheaper than dispatching a request the
   // provider will refuse.
@@ -137,6 +147,60 @@ async function turn(session: string, incoming: unknown[], summary: string) {
     check("past the window a fold is attempted again", retried, `n=${n} tokens=${synced.tokens}`)
   }
   check("the projection eventually crosses the window", retried)
+}
+
+// 4. A summary that is exactly as large as the rows it replaces buys nothing.
+//    The bound permits that size when the material is small — refusing it would
+//    leave the rows unfolded for no gain — so the daemon has to notice that the
+//    projection did not move and stop asking. Otherwise every turn would spend a
+//    model call to arrive at the same request.
+{
+  const session = "ses_limits_stall"
+  const small = (id: string) => row(id, 4) // about thirty tokens: below a quarter of the ceiling
+  const incoming = [small("msg_000"), small("msg_001"), small("msg_002"), row("msg_huge", 400), small("msg_003")]
+  const first = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  const fold = first.fold
+  check("a fold is offered beside a message that cannot be folded", Boolean(fold), JSON.stringify(fold?.replaces ?? null))
+  check(
+    "the bound equals the material this fold replaces",
+    Number(fold?.bound) === Number(fold?.replaces),
+    `bound=${fold?.bound} replaces=${fold?.replaces}`,
+  )
+  const exact = ("word ".repeat(Number(fold?.bound ?? 0) + 1)).slice(0, Number(fold?.bound ?? 0) * 4)
+  const equal = await call({ op: "commit", session, fold: fold?.id, summary: exact, parent: fold?.parent })
+  check("a summary exactly the size of its material is accepted", equal.accept === "committed", String(equal.accept ?? equal.kind))
+  check(
+    "the fold is recorded as having gained nothing",
+    Number(equal.budget?.summary_gain ?? 1) <= 0,
+    `summary_gain=${equal.budget?.summary_gain}`,
+  )
+
+  const stalled = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  check("the daemon stops asking after a fold that gained nothing", !stalled.fold, JSON.stringify(stalled.fold ?? null))
+  check(
+    "the stop is reported, not silent",
+    stalled.budget?.fold === "declined" && stalled.budget?.note === "the last summary did not reduce the projection",
+    `fold=${JSON.stringify(stalled.budget?.fold)} note=${JSON.stringify(stalled.budget?.note)}`,
+  )
+  check(
+    "the request is still reported as it stands",
+    stalled.budget?.dispatch === "unsafe" && stalled.tokens > LIMIT,
+    `dispatch=${stalled.budget?.dispatch} tokens=${stalled.tokens}`,
+  )
+
+  let repeats = 0
+  let tokens = stalled.tokens
+  for (let i = 0; i < 3; i++) {
+    const again = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+    if (again.fold) repeats++
+    if (again.tokens !== tokens) repeats++
+    tokens = again.tokens
+  }
+  check("the stall does not loop or grow the request", repeats === 0, `repeats=${repeats} tokens=${tokens}`)
+
+  const grown = [...incoming, small("msg_004"), small("msg_005")]
+  const resumed = await call({ op: "sync", session, limit: LIMIT, rows: grown })
+  check("new material clears the stall", Boolean(resumed.fold), JSON.stringify(resumed.fold ?? null))
 }
 
 proc.kill()

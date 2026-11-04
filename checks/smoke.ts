@@ -89,13 +89,24 @@ const dir = `/tmp/work/acp-oc2-smoke-${process.pid}`
 const session = "ses_smoke"
 const all = rows(12)
 
+/** The projection's message ids, in the order the shim would send them. */
+const ids = (reply: any): string[] =>
+  (reply.projection ?? []).filter((entry: any) => entry.kind === "message").map((entry: any) => String(entry.id))
+/** The projection's summary texts, in order. */
+const texts = (reply: any): string[] =>
+  (reply.projection ?? []).filter((entry: any) => entry.kind === "summary").map((entry: any) => String(entry.text))
+
 // 1. Cold start, generous window: nothing is due.
 {
   const daemon = new Daemon(dir)
   const reply = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: all })
   check("cold sync ok", reply.op === "ok", reply)
   check("cold sync keeps everything", reply.drop.length === 0 && reply.keep.length === 12, reply)
-  check("cold sync has no summary", reply.summary === null, reply)
+  check(
+    "cold projection is every row in order",
+    ids(reply).join(",") === all.map((row: any) => row.id).join(",") && texts(reply).length === 0,
+    { ids: ids(reply), texts: texts(reply) },
+  )
   daemon.stop()
 }
 
@@ -117,7 +128,16 @@ let foldID = 0
     drop: committed.drop.length,
   })
   check("folded prefix is the oldest rows", committed.drop[0] === "msg_00000", committed.drop)
-  check("summary survives into the projection", committed.summary === "SUMMARY-OF-TURNS", committed.summary)
+  check(
+    "the summary stands where its rows stood",
+    committed.projection?.[0]?.kind === "summary" && texts(committed)[0] === "SUMMARY-OF-TURNS",
+    committed.projection?.slice(0, 2),
+  )
+  check(
+    "the rows after the summary are the ones it did not cover",
+    ids(committed)[0] === `msg_${String(12 - ids(committed).length).padStart(5, "0")}`,
+    ids(committed),
+  )
   check("no second fold is proposed at once", committed.fold === null || committed.fold === undefined, committed.fold)
   daemon.stop()
 }
@@ -127,10 +147,11 @@ let foldID = 0
 {
   const daemon = new Daemon(dir)
   const reply = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: all })
-  check("durable projection after restart", reply.summary === "SUMMARY-OF-TURNS" && reply.drop.length > 0, {
-    summary: reply.summary,
-    drop: reply.drop.length,
-  })
+  check(
+    "durable projection after restart",
+    texts(reply).includes("SUMMARY-OF-TURNS") && reply.drop.length > 0,
+    { texts: texts(reply), drop: reply.drop.length },
+  )
   const status = await daemon.send({ op: "status", session, limit: 1_000_000 })
   check("status reports a block", status.blocks >= 1, status)
   check("status reports one commit", status.commit_rev >= 1, status)
@@ -140,7 +161,7 @@ let foldID = 0
   const shrunk = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: all.slice(0, 5) })
   check("shrink is absorbed", shrunk.op === "ok", shrunk)
   check("shrink resets the projection", shrunk.drop.length === 0 && shrunk.keep.length === 5, shrunk)
-  check("shrink drops the old summary", shrunk.summary === null, shrunk.summary)
+  check("shrink drops the old summary", texts(shrunk).length === 0, texts(shrunk))
 
   const grown = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: all })
   check("regrowth after reset appends", grown.keep.length === 12 && grown.drop.length === 0, grown)

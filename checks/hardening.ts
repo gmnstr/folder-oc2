@@ -168,28 +168,58 @@ const rows = (n: number) =>
   await one.stop()
 }
 
-// (3) Dropping every row keeps the summary alone.
+// (3) The projection is the request: order and identity survive materialisation.
 {
-  const { applyDrop } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
+  const { applyProjection } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
   const messages = [
     { id: "msg_a", role: "user", content: [{ type: "text", text: "hello" }] },
     { id: "msg_b", role: "assistant", content: [{ type: "text", text: "hi" }] },
   ]
-  const dropped = applyDrop(messages as any, new Set(["msg_a", "msg_b"]), "THE SUMMARY")
+  const dropped = applyProjection(messages as any, [
+    { kind: "summary", block: 1, text: "THE SUMMARY", covers: ["msg_a", "msg_b"] },
+  ])
   check("a total drop leaves the summary alone", dropped.length === 1, String(dropped.length))
   check(
     "the summary takes the place the rows had",
     dropped[0]?.role === "user" && (dropped[0] as any).content?.[0]?.text === "THE SUMMARY",
     JSON.stringify(dropped).slice(0, 200),
   )
-  const kept = applyDrop(messages as any, new Set(["msg_a"]), "THE SUMMARY")
+  const kept = applyProjection(messages as any, [
+    { kind: "summary", block: 1, text: "THE SUMMARY", covers: ["msg_a"] },
+    { kind: "message", id: "msg_b" },
+  ])
   check(
-    "a partial drop keeps the summary ahead of the survivors",
+    "a partial projection keeps the summary where the rows it covers stood",
     kept.length === 2 && (kept[0] as any).content?.[0]?.text === "THE SUMMARY" && (kept[1] as any).id === "msg_b",
     JSON.stringify(kept.map((message: any) => message.id ?? "summary")),
   )
-  const none = applyDrop(messages as any, new Set(), undefined)
-  check("an empty drop list is the identity", none.length === 2 && (none[0] as any).id === "msg_a")
+  const tail = applyProjection(messages as any, [
+    { kind: "message", id: "msg_a" },
+    { kind: "summary", block: 1, text: "THE SUMMARY", covers: ["msg_b"] },
+  ])
+  check(
+    "a summary covering the tail stands after the rows it did not cover",
+    tail.length === 2 && (tail[0] as any).id === "msg_a" && (tail[1] as any).content?.[0]?.text === "THE SUMMARY",
+    JSON.stringify(tail.map((message: any) => message.id ?? "summary")),
+  )
+  const none = applyProjection(messages as any, [
+    { kind: "message", id: "msg_a" },
+    { kind: "message", id: "msg_b" },
+  ])
+  check("an all-message projection is the identity", none.length === 2 && (none[0] as any).id === "msg_a")
+  const withNotice = applyProjection(
+    [
+      { id: "msg_a", role: "user", content: [{ type: "text", text: "hello" }] },
+      { role: "user", content: [{ type: "text", text: "a notice" }] },
+      { id: "msg_b", role: "assistant", content: [{ type: "text", text: "hi" }] },
+    ] as any,
+    [{ kind: "message", id: "msg_a" }, { kind: "message", id: "" }, { kind: "message", id: "msg_b" }],
+  )
+  check(
+    "an id-less notice keeps its place between named rows",
+    withNotice.length === 3 && (withNotice[1] as any).content?.[0]?.text === "a notice",
+    JSON.stringify(withNotice).slice(0, 200),
+  )
 }
 
 // (4) The daemon holds a bounded number of sessions and reopens what it drops.

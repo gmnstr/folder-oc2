@@ -79,8 +79,16 @@ const event = () => ({
 // (a) A fold is summarised, committed with the fold id, and applied.
 {
   const backend = scripted([
-    { op: "ok", drop: ["msg_a"], summary: "SUMMARY TEXT", fold: { id: 7, prompt: "PLEASE SUMMARISE" } },
-    { op: "ok", accept: "committed", drop: ["msg_a"], summary: "COMMITTED TEXT", fold: null },
+    { op: "ok", fold: { id: 7, prompt: "PLEASE SUMMARISE" } },
+    {
+      op: "ok",
+      accept: "committed",
+      fold: null,
+      projection: [
+        { kind: "summary", block: 1, text: "COMMITTED TEXT", covers: ["msg_a"] },
+        { kind: "message", id: "msg_b" },
+      ],
+    },
   ])
   let prompt = ""
   const request = deps(backend, (args) => {
@@ -92,7 +100,7 @@ const event = () => ({
   check("the summary prompt is the one the daemon sent", prompt === "PLEASE SUMMARISE", prompt)
   check("the commit carries the fold id", backend.calls[1]?.request?.fold === 7, JSON.stringify(backend.calls[1]?.request))
   check("the commit carries the trimmed summary", backend.calls[1]?.request?.summary === "the summary", String(backend.calls[1]?.request?.summary))
-  check("the drop list is applied", ev.messages.length === 2 && ev.messages[1].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
+  check("the projection is applied", ev.messages.length === 2 && ev.messages[1].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
   check("the summary is not pushed into the system block", ev.system.length === 0, JSON.stringify(ev.system))
   check(
     "the summary takes the position the dropped rows had",
@@ -103,7 +111,7 @@ const event = () => ({
 
 // (b) A model call that rejects leaves the request untouched and does not throw.
 {
-  const backend = scripted([{ op: "ok", drop: ["msg_a"], summary: "S", fold: { id: "one", prompt: "P" } }, { op: "ok" }])
+  const backend = scripted([{ op: "ok", fold: { id: "one", prompt: "P" } }, { op: "ok" }])
   const request = deps(backend, () => Promise.reject(new Error("model unavailable")))
   const ev = event()
   let threw = false
@@ -120,7 +128,7 @@ const event = () => ({
 
 // (c) A model call that never settles is cut off by the summary timeout.
 {
-  const backend = scripted([{ op: "ok", drop: ["msg_a"], summary: "S", fold: { id: "two", prompt: "P" } }, { op: "ok" }])
+  const backend = scripted([{ op: "ok", fold: { id: "two", prompt: "P" } }, { op: "ok" }])
   const request = deps(backend, () => new Promise(() => {}), 25)
   const ev = event()
   const started = Date.now()
@@ -143,8 +151,6 @@ const event = () => ({
   const backend = scripted([
     {
       op: "ok",
-      drop: ["msg_a", "msg_b"],
-      summary: null,
       fold: null,
       budget: { dispatch: "unsafe", tokens: 900, limit: 500, note: "over", fold: null },
     },
@@ -163,16 +169,15 @@ const event = () => ({
   const backend = scripted([
     {
       op: "ok",
-      drop: ["msg_a"],
-      summary: null,
       fold: null,
+      projection: [{ kind: "message", id: "msg_b" }],
       budget: { dispatch: "unsafe", tokens: 900, limit: 500, note: "over", fold: null },
     },
   ])
   const request = deps(backend, () => Promise.resolve({ text: "unused" }))
   const ev = event()
   await handleContext(request, ev)
-  check("an unsafe dispatch drops the named row", ev.messages.length === 1 && ev.messages[0].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
+  check("an unsafe dispatch applies the projection it was given", ev.messages.length === 1 && ev.messages[0].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

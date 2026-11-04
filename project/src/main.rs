@@ -39,12 +39,15 @@ use std::time::{Duration, Instant};
 use acp_txn::identity::RecoveryPoint;
 use acp_txn::history::{Authored, History};
 use acp_txn::kernel::{
-    AcceptOutcome, Binding, BlockRef, Disposition, FoldRange, Kernel, MsgRef, Op, ProposalDef,
-    RangePoint, Reconciliation, Rendered, RenderSlot, RenderView,
+    AcceptOutcome, Binding, BlockRef, Disposition, FoldRange, FrontierPart, Kernel, MsgRef,
+    OmitReason, Op, Prepared, ProposalDef, RangePoint, Reconciliation, Rendered, RenderSlot,
+    RenderView,
 };
+use acp_txn::selection::{Rollup, RollupPolicy};
 use acp_txn::store::{DurableHost, FloorFile};
 use acp_txn::{
-    budget, policy, tiers, GroupId, Incarnation, MsgId, ProposalId, StoreId,
+    budget, policy, selection, tiers, BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId,
+    StoreId, ViewId,
 };
 
 /// Messages kept verbatim at the tail of every projection. The policy also
@@ -56,6 +59,22 @@ const KEEP_RECENT: usize = 8;
 /// adapter has to stay clear of the limit rather than react to it.
 const CEILING_NUM: u64 = 3;
 const CEILING_DEN: u64 = 4;
+
+/// Share of the window a block standing for rows may use. A summary that can grow
+/// to the whole ceiling stops being an excerpt and becomes a second copy of the
+/// conversation with none of its order.
+const LEAF_DIVISOR: u64 = 4;
+
+/// Share of the window a block standing for other blocks may use. Looser than a
+/// leaf, because restating several summaries costs more than restating rows.
+const ROLLUP_DIVISOR: u64 = 3;
+
+/// How many blocks may stand in a projection before the next proposal merges
+/// them instead of covering more rows. A frontier that keeps growing is a row of
+/// blocks, each charged in full on every request; the merge is the only step that
+/// retires one, and it reads summaries rather than rows. Two leaves are enough
+/// for the projection to be describing the conversation in more than one place.
+const FRONTIER_CAP: usize = 2;
 
 /// Characters per message placed in a summary prompt. The kernel never reads the
 /// text, this is purely how much of the transcript the summariser sees.
@@ -98,6 +117,13 @@ identifiers, exact values and error text, what was tried and failed, and what re
 pleasantries, repeated status, and output that was already consumed. Write dense bullets under short \
 headings. Do not address the reader, do not add commentary about summarising, and do not invent facts \
 that are not in the text.";
+
+const ROLLUP_INSTRUCTIONS: &str = "Merge the conversation summaries below into one document for a later \
+reader who will see it in place of all of them. Everything load-bearing in any input must survive: \
+decisions and their reasons, file paths and identifiers, exact values and error text, what was tried and \
+failed, and what remains open. Where two inputs disagree, keep both readings and say which is older. Drop \
+narrative and repetition, keep the chronology. Write dense bullets under short headings. Do not address \
+the reader, do not add commentary about summarising, and do not invent facts that are not in the text.";
 
 fn main() {
     let state_dir = std::env::args()
@@ -338,21 +364,30 @@ struct Pending {
     proposal: u64,
     token: String,
     issued: Instant,
-    covered: Vec<String>,
-    prompt: String,
-    /// Set when the fold consumes a block that already stands at the head of the
-    /// projection. The new block becomes its parent, so the projection keeps one
-    /// summary instead of growing a row of them.
-    child: Option<BlockRef>,
-    /// Tier of the new block: one rung below a child's, zero for a plain fold.
-    tier: u8,
-    /// The kernel messages the op covers, in history order. Needed because a
-    /// parent fold also covers the child block's sources, which are not rows the
-    /// plugin ever saw.
-    covered_ids: Vec<MsgId>,
-    /// Tokens the projection held when the fold was proposed, so the commit can
-    /// say whether the summary it received actually reduced anything.
+    /// What the commit will ask the kernel to do. The plugin only carries text
+    /// back, so the shape of the transaction is decided here, before the model
+    /// call, and the commit path has no policy left in it.
+    plan: Plan,
+    /// Tokens the projection held when the proposal was made, so the commit can
+    /// say whether the text it received actually reduced anything.
     tokens: u64,
+    /// Ceiling, in `chars / 4` tokens, on the summary this proposal asks for.
+    /// A plan that needs more than this is refused at commit instead of quietly
+    /// making the projection worse than the one it replaced.
+    bound: u64,
+}
+
+/// The transaction a proposal will commit: exactly the moves that need text from
+/// the model. Structural moves that carry no text — excluding a payload row,
+/// splitting an oversized rollup — are committed inline by [`Session::structure`]
+/// and never reach a pending proposal.
+#[derive(Clone)]
+enum Plan {
+    /// Fold a run of rows, optionally consuming the block that heads it.
+    Fold { span: Span },
+    /// Merge adjacent blocks into one rollup. No rows are shown to the model,
+    /// because the children already hold the text it would be summarising.
+    Rollup { rollup: Rollup },
 }
 
 /// What the last budget decision was. The plugin acts on `due` alone; the other
@@ -439,6 +474,11 @@ struct Session {
     /// Tokens before minus tokens after the last committed fold. Negative means
     /// the summary was larger than what it replaced.
     summary_gain: Option<i64>,
+    /// Projection size right after the last fold that gained nothing. While the
+    /// projection is no larger than this, folding again would buy another model
+    /// call and the same request; once a turn makes it larger there is new
+    /// material to try on.
+    stalled_at: Option<u64>,
     /// The id the kernel will mint next. `History` keeps this privately and exposes
     /// no getter, so the adapter counts it: it is the one value the lineage file has
     /// to record to reopen a store without re-deriving ids the kernel never bound.
@@ -459,6 +499,11 @@ struct Session {
     /// evidence, so it is replaced on every sync rather than aged, and absent when
     /// the host carried neither a prompt nor a schema.
     overhead: Option<Overhead>,
+    /// Children of a rollup whose merged text the model returned over its bound.
+    /// Refusing one answer must not turn into offering the same merge again on the
+    /// next sync — that loop never terminates and burns a model call per turn —
+    /// so the proposal records the set it refused and `plan_for` skips it.
+    refused_rollup: Option<Vec<BlockId>>,
 }
 
 impl Session {
@@ -480,11 +525,13 @@ impl Session {
             next_proposal: 1,
             fold_state: FoldState::Idle,
             summary_gain: None,
+            stalled_at: None,
             next_id: 1,
             cleared_transition: false,
             last_used: 0,
             observed: None,
             overhead: None,
+            refused_rollup: None,
         }
     }
 
@@ -552,6 +599,11 @@ impl Session {
         // unknown rather than as zero bytes.
         self.overhead = overhead.and_then(overhead_of);
         let rewrite = self.reconcile(rows)?;
+        // Structural moves that need no text happen before the projection is read,
+        // so the report describes the state the request will actually be built
+        // from: one exclusion or one split per sync, at most, and only while the
+        // projection is over budget.
+        let structural = self.structure()?;
         let report = self.report()?;
         let fold = self.maybe_propose()?;
         let mut out = report;
@@ -566,6 +618,9 @@ impl Session {
             }
             if let Some(rewrite) = rewrite {
                 object.insert("rewrite".into(), rewrite);
+            }
+            if let Some(structural) = structural {
+                object.insert("structural".into(), structural);
             }
             // Recovery cleared a marker whose transition was already recorded, so
             // the caller learns that this open finished an interrupted transition
@@ -911,13 +966,34 @@ impl Session {
         // again, because that is the path that records the state they describe.
         let inflight = inflight_path.exists();
         let shared = current.len().min(incoming.len());
+        // Groups are computed over the whole snapshot, because a tool result can
+        // pair with a call that arrived in an earlier turn.
+        let groups = tool_groups(rows);
+        // A new row that belongs to a group history already holds cannot be
+        // appended: the kernel builds a group once and refuses to extend it, so
+        // the exchange has to be re-authored through the rewrite path instead.
+        let extends_group = incoming.len() >= current.len()
+            && groups[current.len()..].iter().flatten().any(|group| {
+                host.history.items().iter().any(|message| message.group == Some(*group))
+            });
         let appends_only = !inflight
+            && !extends_group
             && incoming.len() >= current.len()
             && incoming[..shared] == current[..shared];
         if appends_only {
-            for row in &rows[current.len()..] {
-                let id = host.history.append(row.content());
+            let batch: Vec<(String, Option<GroupId>)> = rows[current.len()..]
+                .iter()
+                .zip(&groups[current.len()..])
+                .map(|(row, group)| (row.content(), *group))
+                .collect();
+            let appended = host
+                .history
+                .append_grouped(batch)
+                .map_err(|error| Failure::new("reconcile", &format!("the new rows could not be appended: {error:?}")))?;
+            if let Some(id) = appended.last() {
                 self.next_id = id.0 + 1;
+            }
+            for row in &rows[current.len()..] {
                 self.ids.push(row.id.clone());
             }
             return self.write_lineage().map(|()| None);
@@ -941,12 +1017,13 @@ impl Session {
         let mut changed = 0usize;
         let mut carried = 0usize;
         let mut fresh = 0usize;
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
             let content = row.content();
             let raw = raw_json(&row.raw);
+            let group = groups[index];
             let carry = if row.id.is_empty() { None } else { available.remove(&row.id) };
             match carry {
-                Some((id, group, previous)) => {
+                Some((id, _, previous)) => {
                     if previous != raw {
                         changed += 1;
                     }
@@ -955,7 +1032,7 @@ impl Session {
                 }
                 None => {
                     fresh += 1;
-                    authored.push(Authored { carry: None, content, group: None })
+                    authored.push(Authored { carry: None, content, group })
                 }
             }
         }
@@ -1188,8 +1265,19 @@ impl Session {
             .map_err(|e| Failure::new("projection", &format!("{e:?}")))
     }
 
-    /// The keep/drop answer plus the summary the model should see, derived from the
-    /// committed projection rather than from any local guess about what was folded.
+    /// The ordered projection the model should see, derived from the committed
+    /// kernel rendering rather than from any local guess about what was folded.
+    ///
+    /// A projection is a sequence, not a prefix plus one blob. The kernel renders
+    /// each block at the position of the earliest row it covers and leaves the
+    /// rest verbatim, so the reply carries that sequence as it came: `message`
+    /// entries naming a host id, `summary` entries carrying a block's text and the
+    /// ids it stands in for. The shim splices them back together in order.
+    ///
+    /// An earlier version refused a rendering with more than one summary. That
+    /// threw away exactly the ordering the kernel had computed, and it made a
+    /// projection that had blocks on both sides of a live run unrepresentable, so
+    /// the policy could only ever extend the head block.
     fn report(&mut self) -> Result<serde_json::Value, Failure> {
         let view = self.view()?;
         let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
@@ -1198,29 +1286,26 @@ impl Session {
             .render(&host.history)
             .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
         let mut kept: HashSet<MsgId> = HashSet::new();
-        let mut summary: Option<String> = None;
-        // At most one summary can render: a fold replaces the prefix it covered with
-        // a single block, and a second live block covering the same history would mean
-        // two covers over one row — which the kernel refuses when it renders. The
-        // count is kept (not just the last text) so a kernel that ever returned two
-        // is reported instead of silently losing the first one.
-        let mut summaries = 0usize;
+        let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len());
         for item in rendered {
             match item {
                 Rendered::Message { msg, .. } => {
                     kept.insert(msg);
+                    projection.push(serde_json::json!({
+                        "kind": "message",
+                        "id": self.oc2_id(host, msg),
+                    }));
                 }
-                Rendered::Summary { summary: text, .. } => {
-                    summaries += 1;
-                    summary = Some(text);
+                Rendered::Summary { block, summary, covers, .. } => {
+                    let ids: Vec<String> = covers.iter().map(|msg| self.oc2_id(host, *msg)).collect();
+                    projection.push(serde_json::json!({
+                        "kind": "summary",
+                        "block": block.0,
+                        "text": summary,
+                        "covers": ids,
+                    }));
                 }
             }
-        }
-        if summaries > 1 {
-            return Err(Failure::new(
-                "projection",
-                &format!("the kernel rendered {summaries} summaries; a projection carries at most one"),
-            ));
         }
         let mut keep = Vec::new();
         let mut drop = Vec::new();
@@ -1235,11 +1320,11 @@ impl Session {
         let tokens = view_tokens(&view);
         let mut out = serde_json::json!({
             "op": "ok",
+            "projection": projection,
             "keep": keep,
             "drop": drop,
             "tokens": tokens,
             "headroom": ceiling(self.limit).saturating_sub(tokens),
-            "summary": summary,
             "budget": self.budget_json(tokens),
         });
         if let Some(object) = out.as_object_mut() {
@@ -1248,235 +1333,6 @@ impl Session {
         Ok(out)
     }
 
-    /// Ask the policy whether a fold is due and, if it is, hand the plugin a prompt
-    /// to run. The plugin's model call is transport; the decision and the text are
-    /// here.
-    fn maybe_propose(&mut self) -> Result<Option<serde_json::Value>, Failure> {
-        self.fold_state = FoldState::Idle;
-        let limit = ceiling(self.limit);
-        if limit == 0 {
-            return Ok(None);
-        }
-        let view = self.view()?;
-        let tokens = view_tokens(&view);
-        if !over_budget(&view, limit) {
-            self.pending = None;
-            return Ok(None);
-        }
-        // A summary that is no larger than what it replaced cannot bring the
-        // projection back under the ceiling. While the request still fits the
-        // window that is only a lost margin, so stop paying for model calls; once
-        // it no longer fits, trying again is cheaper than failing the turn.
-        if self.summary_gain.map(|gain| gain <= 0).unwrap_or(false) && tokens <= self.limit {
-            self.fold_state = FoldState::Declined("the last summary did not reduce the projection");
-            return Ok(None);
-        }
-        let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-        // Keep the recent tail, but never so much of it that no fold is possible,
-        // and never so much that the tail alone is over half the ceiling: with a
-        // small window the tail is itself the reason the projection cannot come
-        // back under budget.
-        let keep = fit_keep(&view, limit);
-        let Some(span) = next_span(host, &view, keep) else {
-            self.fold_state = FoldState::NoSpan(no_span_reason(&view));
-            return Ok(None);
-        };
-        let mut covered = Vec::with_capacity(span.covered.len());
-        let mut excerpt = String::new();
-        for id in &span.covered {
-            // A span is planned from the history the view was issued for, so an
-            // entry that no longer maps to a host id means the id map and the
-            // history disagree. Summarising a shorter set than the model was shown
-            // would lose rows silently, so refuse the fold instead.
-            let Some(position) = host.history.position(*id) else {
-                return Err(Failure::new(
-                    "id_gap",
-                    &format!("history has no position for message {} in the planned span", id.0),
-                ));
-            };
-            let Some(oc2) = self.ids.get(position) else {
-                return Err(Failure::new(
-                    "id_gap",
-                    &format!("the host has no id for history position {position}"),
-                ));
-            };
-            if oc2.is_empty() {
-                return Err(Failure::new(
-                    "id_gap",
-                    &format!("history position {position} carries no host id, so the fold cannot be attributed"),
-                ));
-            }
-            covered.push(oc2.clone());
-            let content = &host.history.items()[position].content;
-            excerpt.push_str(&format!(
-                "\n### {} ({})\n{}\n",
-                oc2,
-                kind_of(content),
-                clip(&render_content(content))
-            ));
-        }
-        if covered.is_empty() {
-            return Ok(None);
-        }
-        // A parent fold stands in for a summary the reader has already seen, so the
-        // summariser has to be given that text as well as the new rows.
-        let outset = match &span.child {
-            Some(child) => {
-                let text = host
-                    .kernel
-                    .state()
-                    .blocks
-                    .get(&child.block)
-                    .map(|block| block.summary.clone())
-                    .unwrap_or_default();
-                format!("\n### earlier summary (block {})\n{}\n", child.block.0, text)
-            }
-            None => String::new(),
-        };
-        // Independent random wire token prevents late responses matching a new
-        // proposal after eviction or daemon restart, even if kernel IDs repeat.
-        let mut nonce = [0u8; 16];
-        fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut nonce))
-            .map_err(|e| Failure::new("entropy", &format!("cannot mint fold token: {e}")))?;
-        let token: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let proposal = self.next_proposal;
-        self.next_proposal += 1;
-        let prompt = format!("{SUMMARY_INSTRUCTIONS}\n\nConversation section:{outset}{excerpt}");
-        self.pending = Some(Pending {
-            proposal,
-            token: token.clone(),
-            issued: Instant::now(),
-            covered: covered.clone(),
-            prompt: prompt.clone(),
-            child: span.child.clone(),
-            tier: span.tier,
-            covered_ids: span.covered.clone(),
-            tokens,
-        });
-        self.fold_state = FoldState::Due;
-        Ok(Some(serde_json::json!({
-            "id": token,
-            "first_n": covered.len(),
-            "parent": span.child.is_some(),
-            "prompt": prompt,
-        })))
-    }
-
-    fn commit(&mut self, summary: &str, proposal: &str) -> Result<serde_json::Value, Failure> {
-        if summary.trim().is_empty() {
-            return Err(Failure::new("empty_summary", "a fold needs a non-empty summary"));
-        }
-        self.expire_pending();
-        let pending = self.pending.clone().ok_or_else(|| Failure::new("no_fold", "no fold is pending"))?;
-        if proposal != pending.token {
-            return Err(Failure::new("stale_fold", "the requested fold is not the pending one"));
-        }
-        let covered: HashSet<String> = pending.covered.iter().cloned().collect();
-        let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-
-        // `prepare` resolves `base_view` against an issued view, not against the
-        // render view the budget was measured on, so the commit issues its own.
-        let base = host.kernel.issue_view(&host.history).map_err(|e| Failure::new("view", &format!("{e:?}")))?;
-
-        // Every covered row must still be present in this view.
-        let (start, end) = {
-            let view = host
-                .kernel
-                .view(base)
-                .ok_or_else(|| Failure::new("view", "the issued view is missing"))?;
-            let mut start: Option<MsgRef> = None;
-            let mut end: Option<MsgRef> = None;
-            for item in &view.items {
-                let position = host.history.position(item.id);
-                let oc2 = position.and_then(|p| self.ids.get(p));
-                match oc2 {
-                    Some(oc2) if covered.contains(oc2) => {
-                        if let Some(reference) = view.msg_ref(item.id) {
-                            if start.is_none() {
-                                start = Some(reference.clone());
-                            }
-                            end = Some(reference);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            (start, end)
-        };
-        let (Some(start), Some(end)) = (start, end) else {
-            return Err(Failure::new("range_gone", "the fold range is no longer present"));
-        };
-
-        let dispositions = host
-            .history
-            .items()
-            .iter()
-            .map(|message| {
-                if pending.covered_ids.contains(&message.id) {
-                    Disposition::cover(message.id, 0)
-                } else {
-                    Disposition::retain(message.id)
-                }
-            })
-            .collect();
-
-        let children: Vec<_> = pending.child.iter().map(|child| child.block).collect();
-        let start = match pending.child.clone() {
-            Some(child) => RangePoint::Block(child),
-            None => RangePoint::Msg(start),
-        };
-        let def = ProposalDef {
-            id: ProposalId(pending.proposal),
-            base_view: base,
-            ops: vec![Op::FoldRange {
-                range: FoldRange { start, end: RangePoint::Msg(end) },
-                children,
-                summary: summary.to_string(),
-                tier: pending.tier,
-            }],
-            dispositions,
-        };
-        let prepared = host
-            .kernel
-            .prepare(&host.history, def)
-            .map_err(|e| Failure::new("prepare", &format!("{e:?}")))?;
-        let (outcome, commit_rev) = host.accept(&prepared).map_err(|e| Failure::new("accept", &format!("{e:?}")))?;
-        // A repeated proposal or one the kernel already holds is answered `ok`, but
-        // the caller is told which one it was: the shim logs anything that did not
-        // commit, and a silent duplicate would look like a successful fold.
-        let accept = match outcome {
-            AcceptOutcome::Committed { .. } => "committed",
-            AcceptOutcome::Duplicate { .. } => "duplicate",
-            AcceptOutcome::NoOp => "noop",
-        };
-        if let (Some(rev), Some(floor)) = (commit_rev, self.floor.as_ref()) {
-            if let Err(error) = host.persist_floor(floor) {
-                // The fold is accepted and durable; only the rollback floor lagged.
-                // Drop the pending proposal so the spent token is never presented
-                // again, and say what was applied rather than reporting a plain
-                // failure for a commit that did take effect.
-                self.pending = None;
-                self.fold_state = FoldState::Idle;
-                return Err(Failure::new(
-                    "floor",
-                    &format!("floor not advanced after {rev:?}: {error}; the commit ({accept}) is applied and the floor lags it"),
-                ));
-            }
-        }
-        self.pending = None;
-        self.fold_state = FoldState::Idle;
-        let mut reply = self.report()?;
-        if let Some(object) = reply.as_object_mut() {
-            object.insert("accept".into(), serde_json::Value::from(accept));
-        }
-        if let Some(after) = reply.get("tokens").and_then(|value| value.as_u64()) {
-            self.summary_gain = Some(pending.tokens as i64 - after as i64);
-            if let Some(object) = reply.as_object_mut() {
-                object.insert("budget".into(), self.budget_json(after));
-            }
-        }
-        Ok(reply)
-    }
 
     /// How the numbers here relate to the window, and to each other.
     ///
@@ -1591,6 +1447,516 @@ impl Session {
             "pending_fold": self.pending.as_ref().map(|p| &p.token),
         }))
     }
+
+    /// The host id for a kernel message, or the empty string when the two
+    /// disagree. Rendering reads history the id map was built for, so a miss here
+    /// would mean the map is stale; the shim drops unknown ids rather than
+    /// guessing, and a silent gap is the honest answer.
+    fn oc2_id(&self, host: &DurableHost, msg: MsgId) -> String {
+        host.history
+            .position(msg)
+            .and_then(|position| self.ids.get(position))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Ask the policy whether anything is due and, if it is, hand the plugin a
+    /// prompt to run. The plugin's model call is transport; the decision and the
+    /// text are here.
+    ///
+    /// The ladder is: cover rows, then merge two blocks. Structural moves that
+    /// carry no text — excluding a payload row, splitting an oversized rollup —
+    /// run in [`Self::structure`] before the budget is reported, because charging
+    /// the model for text those ops never carry would be a transaction the kernel
+    /// cannot check.
+    fn maybe_propose(&mut self) -> Result<Option<serde_json::Value>, Failure> {
+        self.fold_state = FoldState::Idle;
+        let limit = ceiling(self.limit);
+        if limit == 0 {
+            return Ok(None);
+        }
+        let view = self.view()?;
+        let tokens = view_tokens(&view);
+        if !over_budget(&view, limit) {
+            self.pending = None;
+            // Pressure is gone, so a merge that was refused under it may be
+            // asked for again later: refusing is about this episode, not forever.
+            self.refused_rollup = None;
+            return Ok(None);
+        }
+        // A fold whose summary was exactly as large as the rows it swallowed
+        // leaves the projection the same size. Folding more rows cannot help:
+        // the next bound is that material's own share, so the next summary is
+        // again allowed to be as large as what it replaces. Trying anyway would
+        // spend a model call per turn and never move the request — a loop, not a
+        // recovery. The daemon stops and says so, and the budget report carries
+        // the request as it stands: an explicit `unsafe`, not a silent retry.
+        // New material clears the memory, because the next fold has rows the
+        // failed one never saw.
+        if self.summary_gain.map(|gain| gain <= 0).unwrap_or(false)
+            && self.stalled_at.map(|size| tokens <= size).unwrap_or(true)
+        {
+            self.fold_state = FoldState::Declined("the last summary did not reduce the projection");
+            return Ok(None);
+        }
+        let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        // Keep the recent tail, but never so much of it that no fold is possible,
+        // and never so much that the tail alone is over half the ceiling: with a
+        // small window the tail is itself the reason the projection cannot come
+        // back under budget.
+        let keep = fit_keep(&view, limit);
+        let Some(plan) = plan_for(host, &view, keep, self.refused_rollup.as_ref()) else {
+            self.fold_state = FoldState::NoSpan(no_span_reason(&view));
+            return Ok(None);
+        };
+        let replaced = plan.replaces(&view, host);
+        let bound = plan.bound(limit, replaced);
+        let parent = plan.parent();
+        let (shown, body) = self.excerpt(host, &plan)?;
+        // Independent random wire token prevents late responses matching a new
+        // proposal after eviction or daemon restart, even if kernel IDs repeat.
+        let mut nonce = [0u8; 16];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut nonce))
+            .map_err(|e| Failure::new("entropy", &format!("cannot mint fold token: {e}")))?;
+        let token: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let proposal = self.next_proposal;
+        self.next_proposal += 1;
+        let prompt = format!(
+            "{}\n\nWrite at most {bound} tokens: this fold stands for {replaced} tokens of history, and a longer summary is refused, leaving the rows as they are.\n\n{}",
+            plan.instructions(),
+            body
+        );
+        self.pending = Some(Pending {
+            proposal,
+            token: token.clone(),
+            issued: Instant::now(),
+            plan,
+            tokens,
+            bound,
+        });
+        self.fold_state = FoldState::Due;
+        Ok(Some(serde_json::json!({
+            "id": token,
+            "first_n": shown.len(),
+            "parent": parent,
+            "bound": bound,
+            "replaces": replaced,
+            "prompt": prompt,
+        })))
+    }
+
+    /// The text the summariser reads for this plan: the rows a fold covers, or the
+    /// summaries a rollup replaces. Each piece is labelled with the host id or the
+    /// block the reader will see in its place, so the answer can be checked against
+    /// the same rows afterwards.
+    fn excerpt(&self, host: &DurableHost, plan: &Plan) -> Result<(Vec<String>, String), Failure> {
+        let mut shown = Vec::new();
+        let mut body = String::new();
+        match plan {
+            Plan::Fold { span } => {
+                for id in &span.covered {
+                    // A span is planned from the history the view was issued for, so
+                    // an entry that no longer maps to a host id means the id map and
+                    // the history disagree. Summarising a shorter set than the model
+                    // was shown would lose rows silently, so refuse the fold instead.
+                    let Some(position) = host.history.position(*id) else {
+                        return Err(Failure::new(
+                            "id_gap",
+                            &format!("history has no position for message {} in the planned span", id.0),
+                        ));
+                    };
+                    let Some(oc2) = self.ids.get(position) else {
+                        return Err(Failure::new(
+                            "id_gap",
+                            &format!("the host has no id for history position {position}"),
+                        ));
+                    };
+                    if oc2.is_empty() {
+                        return Err(Failure::new(
+                            "id_gap",
+                            &format!("history position {position} carries no host id, so the fold cannot be attributed"),
+                        ));
+                    }
+                    shown.push(oc2.clone());
+                    let content = &host.history.items()[position].content;
+                    body.push_str(&format!(
+                        "\n### {} ({})\n{}\n",
+                        oc2,
+                        kind_of(content),
+                        clip(&render_content(content))
+                    ));
+                }
+                // A fold that consumes a block stands in for a summary the reader
+                // has already seen, so the summariser is given that text as well.
+                if let Some(child) = &span.child {
+                    body.push_str(&summary_section(host, child.block));
+                }
+            }
+            Plan::Rollup { rollup } => {
+                for block in &rollup.children {
+                    body.push_str(&summary_section(host, *block));
+                }
+            }
+        }
+        Ok((shown, body))
+    }
+    fn commit(&mut self, summary: &str, proposal: &str) -> Result<serde_json::Value, Failure> {
+        let text = summary.trim();
+        if text.is_empty() {
+            return Err(Failure::new("empty_summary", "a fold needs a non-empty summary"));
+        }
+        self.expire_pending();
+        let pending = self.pending.clone().ok_or_else(|| Failure::new("no_fold", "no fold is pending"))?;
+        if proposal != pending.token {
+            return Err(Failure::new("stale_fold", "the requested fold is not the pending one"));
+        }
+        // A summary past the bound the proposal was issued with makes the
+        // projection worse than the one it was meant to fix. Refusing here leaves
+        // the projection exactly as it was and the next sync proposes again; a
+        // wrong answer never becomes state.
+        let size = budget::estimate_tokens(text);
+        if size > pending.bound {
+            self.pending = None;
+            self.fold_state = FoldState::Idle;
+            if let Plan::Rollup { rollup } = &pending.plan {
+                self.refused_rollup = Some(rollup.children.clone());
+            }
+            return Err(Failure::new(
+                "over_bound",
+                &format!("the summary is {size} tokens; this proposal allowed {}", pending.bound),
+            ));
+        }
+        let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        // `prepare` resolves `base_view` against an issued view, not against the
+        // render view the budget was measured on, so the commit issues its own.
+        let base = host
+            .kernel
+            .issue_view(&host.history)
+            .map_err(|e| Failure::new("view", &format!("{e:?}")))?;
+        let def = match &pending.plan {
+            Plan::Fold { span } => {
+                let (start, end) = covered_range(host, base, &span.covered)?;
+                let covered: HashSet<MsgId> = span.covered.iter().copied().collect();
+                // Everything the span does not fold is *carried*, not retained:
+                // a projection can hold more than one block now, and `retain` on
+                // a row another block still stands for would withdraw its
+                // coverage while the block kept naming it — the same bytes
+                // rendered once verbatim and once inside a summary.
+                let dispositions = host
+                    .history
+                    .items()
+                    .iter()
+                    .map(|message| {
+                        if covered.contains(&message.id) {
+                            Disposition::cover(message.id, 0)
+                        } else {
+                            Disposition::carry(message.id)
+                        }
+                    })
+                    .collect();
+                let children: Vec<BlockId> = span.child.iter().map(|child| child.block).collect();
+                let start = match &span.child {
+                    Some(child) => RangePoint::Block(*child),
+                    None => RangePoint::Msg(start),
+                };
+                ProposalDef {
+                    id: ProposalId(pending.proposal),
+                    base_view: base,
+                    ops: vec![Op::FoldRange {
+                        range: FoldRange { start, end: RangePoint::Msg(end) },
+                        children,
+                        summary: text.to_string(),
+                        tier: span.tier,
+                    }],
+                    dispositions,
+                }
+            }
+            Plan::Rollup { rollup } => rollup
+                .proposal(&host.kernel, &host.history, ProposalId(pending.proposal), base, text)
+                .map_err(|e| Failure::new("prepare", &format!("{e}")))?,
+        };
+        let prepared = host
+            .kernel
+            .prepare(&host.history, def)
+            .map_err(|e| Failure::new("prepare", &format!("{e:?}")))?;
+        let (accept, commit_rev) = apply(host, prepared)?;
+        // Drop the pending proposal before the floor is moved: the commit is
+        // already durable, so the spent token must never be presented again, and a
+        // floor that fails to advance must not resurrect it.
+        self.pending = None;
+        self.fold_state = FoldState::Idle;
+        if let Some(rev) = commit_rev {
+            self.advance(rev, &accept)?;
+        }
+        // The refusal record outlives a successful commit: it names a merge the
+        // model could not bring under its bound, and the same pair would be
+        // offered again on the next sync — one wasted call per turn, forever —
+        // while the projection is still over budget. It is cleared only when the
+        // projection fits again (see `maybe_propose`).
+        let mut reply = self.report()?;
+        if let Some(object) = reply.as_object_mut() {
+            object.insert("accept".into(), serde_json::Value::from(accept));
+        }
+        if let Some(after) = reply.get("tokens").and_then(|value| value.as_u64()) {
+            let gain = pending.tokens as i64 - after as i64;
+            self.summary_gain = Some(gain);
+            self.stalled_at = if gain <= 0 { Some(after) } else { None };
+            if let Some(object) = reply.as_object_mut() {
+                object.insert("budget".into(), self.budget_json(after));
+            }
+        }
+        Ok(reply)
+    }
+
+    /// Structural moves that carry no text, run before the budget is reported.
+    ///
+    /// Two things belong here. A row that is visible, uncovered and large enough to
+    /// be the reason the projection does not fit is prohibited from projection
+    /// (`Op::Exclude`) and withdrawn from this projection in the same transaction
+    /// (`OmitReason::PolicyBudget`) — the only pair the kernel accepts for that
+    /// condition. And a rollup whose text outgrew its bound is split back into the
+    /// children it was made of, which is a formal undo of the merge and needs no
+    /// model call. Neither op charges for text the kernel never sees, which is why
+    /// they cannot be proposals the shim has to summarise.
+    fn structure(&mut self) -> Result<Option<serde_json::Value>, Failure> {
+        let limit = ceiling(self.limit);
+        if limit == 0 {
+            return Ok(None);
+        }
+        let view = self.view()?;
+        if !over_budget(&view, limit) {
+            return Ok(None);
+        }
+        if let Some(reply) = self.exclude_payload(&view, limit)? {
+            return Ok(Some(reply));
+        }
+        self.split_rollup(limit)
+    }
+
+    /// Prohibit one uncovered payload row and drop it from the projection.
+    fn exclude_payload(&mut self, view: &RenderView, limit: u64) -> Result<Option<serde_json::Value>, Failure> {
+        let payload = {
+            let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+            payload_exchange(view, &host.history, limit, fit_keep(view, limit))
+        };
+        let Some(payload) = payload else { return Ok(None) };
+        let label = {
+            let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+            self.oc2_id(host, payload[0])
+        };
+        let proposal = self.next_proposal;
+        let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        let base = host
+            .kernel
+            .issue_view(&host.history)
+            .map_err(|e| Failure::new("view", &format!("{e:?}")))?;
+        // The row must still be in this view: the kernel builds refs from the view
+        // it is given, and an exclusion naming a row this view does not carry is a
+        // capability that does not exist.
+        let Some(issued) = host.kernel.view(base) else {
+            return Ok(None);
+        };
+        let mut references = Vec::with_capacity(payload.len());
+        for id in &payload {
+            let Some(reference) = issued.msg_ref(*id) else { return Ok(None) };
+            references.push(reference);
+        }
+        let dispositions = host
+            .history
+            .items()
+            .iter()
+            .map(|message| {
+                if payload.contains(&message.id) {
+                    Disposition::omit(message.id, OmitReason::PolicyBudget)
+                } else {
+                    Disposition::carry(message.id)
+                }
+            })
+            .collect();
+        let def = ProposalDef {
+            id: ProposalId(proposal),
+            base_view: base,
+            ops: references.into_iter().map(|message| Op::Exclude { message }).collect(),
+            dispositions,
+        };
+        let prepared = host
+            .kernel
+            .prepare(&host.history, def)
+            .map_err(|e| Failure::new("prepare", &format!("{e:?}")))?;
+        let (accept, commit_rev) = apply(host, prepared)?;
+        if let Some(rev) = commit_rev {
+            self.advance(rev, &accept)?;
+        }
+        self.next_proposal = proposal + 1;
+        // A pending prompt described a projection this exclusion just changed; its
+        // range may no longer exist.
+        self.pending = None;
+        self.fold_state = FoldState::Idle;
+        Ok(Some(serde_json::json!({
+            "kind": "exclude",
+            "id": label,
+            "rows": payload.len(),
+            "accept": accept,
+        })))
+    }
+
+    /// Split an oversized rollup back into copies of its children.
+    ///
+    /// A copy part stands in for a child without re-consuming it, so the split
+    /// restates nothing and retires nothing: the same material stays summarised,
+    /// one bounded block per child instead of one block over its bound. The
+    /// children were consumed by the merge, so they are retired; a copy part may
+    /// name a retired member of the frontier, which is the whole reason the split
+    /// is expressible without reading a row or calling the model. Only a
+    /// rollup whose children would each still be accepted at their own size is
+    /// eligible, because a split that hands the oversize down would trade one
+    /// violation for several. "Their own size" is the rows they stand for, not
+    /// the window: a child that summarised nine hundred tokens into a hundred is
+    /// legal in a window too small for that hundred, and the split is the only
+    /// way out of it.
+    ///
+    /// A split cannot oscillate with the merge that would recreate it: the commit
+    /// path refuses any summary larger than the block's own bound and remembers
+    /// the pair it refused until the projection fits again, so the second merge
+    /// either lands inside the bound — a legal state that no split will touch —
+    /// or costs one refused proposal and stops being offered.
+    fn split_rollup(&mut self, limit: u64) -> Result<Option<serde_json::Value>, Failure> {
+        let target = {
+            let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+            let blocks = &host.kernel.state().blocks;
+            let mut over: Vec<(u64, BlockId)> = Vec::new();
+            for (id, block) in blocks {
+                if !block.is_active() || block.children.is_empty() {
+                    continue;
+                }
+                let size = budget::estimate_tokens(&block.summary);
+                // The trigger is the window's share, not the block's own
+                // provenance: a block is oversized because the request it sits in
+                // has shrunk, and the same block stays legal in a window that
+                // gives it room.
+                let bound = (limit / ROLLUP_DIVISOR).max(1);
+                if size <= bound {
+                    continue;
+                }
+                // A child is splittable when it is a legal leaf today: either it
+                // fits this window's share, or it is no larger than the material
+                // it stands for. The second arm is what keeps a split possible
+                // after the window shrinks — a hundred-token summary of four
+                // hundred tokens of rows is still a summary, even when the
+                // window has become too small to say that in a hundred tokens —
+                // while the first keeps a block that would be refused as a leaf
+                // from being handed down as several.
+                let fits = block.children.iter().all(|child| {
+                    blocks
+                        .get(child)
+                        .map(|inner| {
+                            let owned = provenance_tokens(host, inner);
+                            let size = budget::estimate_tokens(&inner.summary);
+                            size <= leaf_bound(limit, owned) || size <= owned
+                        })
+                        .unwrap_or(false)
+                });
+                if fits {
+                    over.push((size - bound, *id));
+                }
+            }
+            over.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            over.first().map(|(_, id)| *id)
+        };
+        let Some(block_id) = target else { return Ok(None) };
+        let proposal = self.next_proposal;
+        let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        let base = host
+            .kernel
+            .issue_view(&host.history)
+            .map_err(|e| Failure::new("view", &format!("{e:?}")))?;
+        let reference = block_ref(host, block_id)?;
+        let children = host
+            .kernel
+            .state()
+            .blocks
+            .get(&block_id)
+            .map(|block| block.children.clone())
+            .unwrap_or_default();
+        let mut parts = Vec::with_capacity(children.len());
+        for child in children {
+            let Some(block) = host.kernel.state().blocks.get(&child) else { return Ok(None) };
+            parts.push(FrontierPart {
+                sources: Vec::new(),
+                children: Vec::new(),
+                copy_of: Some(child),
+                summary: block.summary.clone(),
+                tier: block.tier,
+            });
+        }
+        if parts.len() < 2 {
+            return Ok(None);
+        }
+        let count = parts.len();
+        let def = ProposalDef {
+            id: ProposalId(proposal),
+            base_view: base,
+            ops: vec![Op::Decompose { block: reference, parts }],
+            dispositions: host.history.items().iter().map(|message| Disposition::carry(message.id)).collect(),
+        };
+        let prepared = host
+            .kernel
+            .prepare(&host.history, def)
+            .map_err(|e| Failure::new("prepare", &format!("{e:?}")))?;
+        let (accept, commit_rev) = apply(host, prepared)?;
+        if let Some(rev) = commit_rev {
+            self.advance(rev, &accept)?;
+        }
+        self.next_proposal = proposal + 1;
+        Ok(Some(serde_json::json!({
+            "kind": "decompose",
+            "block": block_id.0,
+            "parts": count,
+            "accept": accept,
+        })))
+    }
+
+    /// Move the durably-committed floor to the position just published.
+    ///
+    /// The floor may only advance once the state it describes is on disk; a floor
+    /// that could not be moved is reported as a failure naming what was applied,
+    /// because the commit stands and a later rollback would otherwise replay a
+    /// position the journal never reached.
+    fn advance(&mut self, rev: CommitRev, accept: &str) -> Result<(), Failure> {
+        let Some(floor) = self.floor.as_ref() else { return Ok(()) };
+        let host = self
+            .host
+            .as_mut()
+            .ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        host.persist_floor(floor)
+            .map(|_| ())
+            .map_err(|error| {
+                Failure::new(
+                    "floor",
+                    &format!(
+                        "floor not advanced after {rev:?}: {error}; the commit ({accept}) is applied and the floor lags it"
+                    ),
+                )
+            })
+    }
+}
+
+/// Accept one prepared proposal and name what the kernel did with it.
+///
+/// The kernel answers three ways and only one of them publishes: an identical
+/// proposal is a duplicate, a proposal that would change nothing is a no-op, and
+/// neither carries a commit revision for the floor to follow.
+fn apply(host: &mut DurableHost, prepared: Prepared) -> Result<(String, Option<CommitRev>), Failure> {
+    let (outcome, commit_rev) = host
+        .accept(&prepared)
+        .map_err(|e| Failure::new("accept", &format!("{e:?}")))?;
+    let accept = match outcome {
+        AcceptOutcome::Committed { .. } => "committed",
+        AcceptOutcome::Duplicate { .. } => "duplicate",
+        AcceptOutcome::NoOp => "noop",
+    };
+    Ok((accept.to_string(), commit_rev))
 }
 
 /// How much of the tail stays verbatim. `KEEP_RECENT` is the floor for a normal
@@ -1624,13 +1990,18 @@ fn no_span_reason(view: &RenderView) -> &'static str {
     }
 }
 
-/// The span the next fold should cover. The policy supplies it while the
-/// projection still starts with plain messages; once a summary stands at the
-/// head, the next fold has to consume that block as its child, or the projection
-/// can only ever grow.
+/// The span the next fold should cover.
+///
+/// The policy supplies the oldest coverable prefix while the projection still
+/// starts with plain messages. A projection is a sequence, though: once a block
+/// stands anywhere in it, the rows after that block are still coverable, and a
+/// policy that only ever appends to the head leaves them verbatim for good. So
+/// after the prefix this looks for the oldest run of plain messages. A standing
+/// block is never folded together with the rows behind it: it is already a
+/// bounded leaf, and re-summarising it costs a model call to gain less than the
+/// rollup that merges it once there are leaves to merge.
+#[derive(Clone)]
 struct Span {
-    start: RangePoint,
-    end: MsgRef,
     covered: Vec<MsgId>,
     child: Option<BlockRef>,
     tier: u8,
@@ -1638,9 +2009,29 @@ struct Span {
 
 fn next_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span> {
     if let Some(candidate) = policy::next_fold(&host.history, view, keep) {
-        let RangePoint::Msg(end) = candidate.end else { return None };
-        return Some(Span { start: candidate.start, end, covered: candidate.covered, child: None, tier: 0 });
+        if let RangePoint::Msg(_) = candidate.end {
+            return Some(Span { covered: candidate.covered, child: None, tier: 0 });
+        }
     }
+    // A run that starts after a standing block becomes its own leaf, so blocks
+    // accumulate as bounded leaves instead of every fold swallowing the one
+    // before it. Merging them is the rollup's job, and it costs one summary of
+    // summaries rather than a second read of the rows.
+    if let Some(span) = run_span(host, view, keep) {
+        return Some(span);
+    }
+    // Last resort before the merge: a standing block followed by too few rows to
+    // be a leaf of their own. They have nowhere else to go — the rows behind a
+    // block cannot be folded without it in the same span, because a span may not
+    // start in the middle of a block's coverage — so they join it and the result
+    // is a deeper block. This is a parent fold, and it is the only kind that
+    // costs a re-read of an existing summary; it fires only when no leaf and no
+    // merge is available, so it cannot pre-empt the ladder above.
+    head_span(host, view, keep)
+}
+
+/// A standing block plus the rows behind it that are too few to fold alone.
+fn head_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span> {
     let RenderSlot::Summary { block, covers, .. } = view.slots.first()? else { return None };
     let end_index = view.slots.len().checked_sub(keep)?;
     let mut covered = covers.clone();
@@ -1651,21 +2042,74 @@ fn next_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span>
                 covered.push(msg.id);
                 last = Some(msg.clone());
             }
-            // A second block in the same span would have to be named as a child
-            // too; stopping keeps the span to one child and the next fold picks
-            // up the remainder.
+            // A second block would have to be named as a child too; stopping
+            // keeps the span to one child and the next fold picks up the rest.
             RenderSlot::Summary { .. } => break,
         }
     }
-    let end = last?;
-    let child_tier = host.kernel.state().blocks.get(&block.block).map(|b| b.tier).unwrap_or(0);
+    last?;
+    let child_tier = host.kernel.state().blocks.get(&block.block).map(|inner| inner.tier).unwrap_or(0);
     Some(Span {
-        start: RangePoint::Block(block.clone()),
-        end,
         covered,
         child: Some(block.clone()),
         tier: tiers::deeper(child_tier),
     })
+}
+
+/// The oldest run of plain messages that lies wholly outside the kept tail.
+///
+/// A run is bounded by two summaries or by the tail, which is exactly the shape
+/// the kernel can replace with one block without disturbing either neighbour.
+/// The run is trimmed so it never ends inside a group: a tool call and its
+/// result are one indivisible exchange, and summarising the call while the
+/// result stays verbatim loses the pair the model needs to interpret both.
+fn run_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span> {
+    let end_index = view.slots.len().checked_sub(keep)?;
+    let mut index = 0usize;
+    while index < end_index {
+        if !matches!(&view.slots[index], RenderSlot::Message { .. }) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < end_index && matches!(&view.slots[index], RenderSlot::Message { .. }) {
+            index += 1;
+        }
+        let run = &view.slots[start..index];
+        let mut take = run.len();
+        while take > 1 {
+            let RenderSlot::Message { msg } = &run[take - 1] else { break };
+            if splits_group(&host.history, msg.id) {
+                take -= 1;
+            } else {
+                break;
+            }
+        }
+        if take < 2 {
+            continue;
+        }
+        let mut covered = Vec::with_capacity(take);
+        let mut end = None;
+        for slot in &run[..take] {
+            let RenderSlot::Message { msg } = slot else { break };
+            covered.push(msg.id);
+            end = Some(msg.clone());
+        }
+        if end.is_none() {
+            continue;
+        }
+        return Some(Span { covered, child: None, tier: 0 });
+    }
+    None
+}
+
+/// Whether folding up to `id` would leave part of its group in the tail.
+fn splits_group(history: &History, id: MsgId) -> bool {
+    let Some(message) = history.get(id) else { return false };
+    match message.group {
+        Some(group) => history.members(group).iter().any(|member| member.seq.0 > message.seq.0),
+        None => false,
+    }
 }
 
 fn ceiling(limit: u64) -> u64 {
@@ -1866,10 +2310,103 @@ fn clip(text: &str) -> String {
 
 fn build_history(rows: &[Row]) -> History {
     let mut history = History::new();
-    for row in rows {
-        history.append(row.content());
+    let groups = tool_groups(rows);
+    let batch: Vec<(String, Option<GroupId>)> =
+        rows.iter().zip(groups).map(|(row, group)| (row.content(), group)).collect();
+    // A fresh history holds no group yet, so the kernel has nothing to extend and
+    // the batch always lands. If it somehow does not, the rows matter more than
+    // the grouping: keep them, and a later rewrite can declare the groups.
+    if history.append_grouped(batch).is_err() {
+        for row in rows {
+            history.append(row.content());
+        }
     }
     history
+}
+
+/// The stable number that names one tool exchange, or any other string whose
+/// value should not be readable in the id it produces.
+fn fingerprint(text: &str) -> u64 {
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        digest ^= *byte as u64;
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    digest
+}
+
+/// The role a stored row declares.
+///
+/// The shim writes `role`; some producers — the checks among them — write `type`
+/// instead, which is also the field the daemon trusts when it asks whether a row
+/// printed tool output. Reading both keeps grouping from depending on which of
+/// the two a producer happened to write, and a row whose role cannot be read is
+/// grouped with nothing rather than guessed at.
+fn role_of(raw: &serde_json::Value) -> &str {
+    raw.get("role")
+        .or_else(|| raw.get("type"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+}
+
+/// The group each row belongs to, when the row is part of a tool exchange.
+///
+/// A group is a promise the kernel keeps: a fold never lands inside it, so an
+/// assistant turn that asked for a tool and the row carrying the result are
+/// either both in the projection or both replaced by one summary. This adapter
+/// used to declare no groups at all, which let a fold cut a call from its result;
+/// the sequence the provider then sees is illegal, so the request that fold was
+/// supposed to shrink fails instead.
+///
+/// The id is derived from the assistant row's own identity, never stored, so the
+/// same rows produce the same groups after a restart or a rewrite. A result
+/// usually arrives a turn or more after its call, which is why a group a new row
+/// extends forces the rewrite path: `append_grouped` refuses to grow a group that
+/// history already holds.
+fn tool_groups(rows: &[Row]) -> Vec<Option<GroupId>> {
+    let mut groups: Vec<Option<GroupId>> = vec![None; rows.len()];
+    let mut open: HashMap<String, usize> = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let Some(parts) = row.raw.get("content").and_then(|value| value.as_array()) else {
+            continue;
+        };
+        let role = role_of(&row.raw);
+        if role == "assistant" {
+            let mut calls: Vec<String> = Vec::new();
+            for part in parts {
+                if part.get("type").and_then(|value| value.as_str()) != Some("tool-call") {
+                    continue;
+                }
+                if let Some(id) = part.get("id").and_then(|value| value.as_str()) {
+                    calls.push(id.to_string());
+                }
+            }
+            if calls.is_empty() {
+                continue;
+            }
+            // An id-less row is synthetic and can be replaced between turns, so
+            // the call id names the exchange instead of the row.
+            let seed = if row.id.is_empty() { calls[0].clone() } else { row.id.clone() };
+            let group = GroupId(fingerprint(&seed));
+            groups[index] = Some(group);
+            for call in calls {
+                open.insert(call, index);
+            }
+        } else if role == "tool" {
+            for part in parts {
+                if part.get("type").and_then(|value| value.as_str()) != Some("tool-result") {
+                    continue;
+                }
+                let Some(id) = part.get("id").and_then(|value| value.as_str()) else {
+                    continue;
+                };
+                if let Some(owner) = open.get(id) {
+                    groups[index] = groups[*owner];
+                }
+            }
+        }
+    }
+    groups
 }
 
 /// The name every state file for one session is built from.
@@ -1886,11 +2423,7 @@ fn sanitize(id: &str) -> String {
     if mapped == id && mapped.len() <= NAME_LIMIT {
         return mapped;
     }
-    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in id.as_bytes() {
-        digest ^= *byte as u64;
-        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+    let digest = fingerprint(id);
     let head: String = mapped.chars().take(NAME_LIMIT).collect();
     format!("{head}-{digest:016x}")
 }
@@ -2284,8 +2817,19 @@ mod lease_tests {
     use super::*;
 
     fn pending(token: &str, issued: Instant) -> Pending {
-        Pending { proposal: 1, token: token.into(), issued, covered: vec![], prompt: String::new(),
-            child: None, tier: 0, covered_ids: vec![], tokens: 0 }
+        Pending {
+            proposal: 1,
+            token: token.into(),
+            issued,
+            plan: Plan::Rollup { rollup: acp_txn::selection::Rollup {
+                children: vec![],
+                covered: vec![],
+                versions: vec![],
+                tier: 0,
+            } },
+            tokens: 0,
+            bound: u64::MAX,
+        }
     }
 
     #[test]
@@ -2316,4 +2860,310 @@ mod lease_tests {
         session.pending.as_mut().unwrap().issued = Instant::now() - FOLD_LEASE;
         assert_eq!(session.commit("summary", "new").unwrap_err().kind, "no_fold");
     }
+}
+impl Plan {
+    /// Ceiling on the summary this plan asks for and accepts, in `chars / 4`
+    /// tokens.
+    ///
+    /// Two conditions have to hold at once, and each one alone is wrong:
+    ///
+    /// - *No growth*: the summary may not be larger than the material it
+    ///   replaces. A fold whose summary outweighs its rows makes the projection
+    ///   bigger and costs a model call. It may be exactly that size: a two-row
+    ///   span of six tokens cannot be said in fewer tokens, and refusing it
+    ///   would leave the rows unfolded and the request over budget for no gain.
+    /// - *Share*: it must stay inside this plan's share of the material it
+    ///   replaces (`leaf_bound` / `rollup_bound`), so a long conversation cannot
+    ///   be collapsed into a summary as large as the rows it swallowed. Without
+    ///   this, "no larger than the material" alone would let a nine-hundred-token
+    ///   fold keep nine hundred tokens and the frontier would only ever grow.
+    /// - *Window*: it must also stay inside the ceiling of the window it will be
+    ///   charged into (`limit`, which callers pass already reduced by
+    ///   `ceiling`). The share alone is not enough: `replaced / 4` grows
+    ///   without limit as the material grows, so a fold of a hundred thousand
+    ///   tokens would be allowed a summary of twenty-five thousand — a block no
+    ///   request in this window could ever hold, and one that would make the
+    ///   projection larger rather than smaller.
+    ///
+    /// Together they give the property the design asks for: the summary is never
+    /// larger than the window's ceiling; when the material is the smaller of the
+    /// two it is never larger than a quarter (leaf) or a third (rollup) of that
+    /// material; and when the window is the smaller of the two it is at most
+    /// that fraction of the window's replacement, capped absolutely by the
+    /// ceiling.
+    ///
+    /// The share is taken against whichever is larger, the window or the
+    /// replaced material: sizing it on the window alone made every leaf bound
+    /// seven tokens at a forty-token window, which no honest summary meets, and
+    /// the fold could never be built at all.
+    fn bound(&self, limit: u64, replaced: u64) -> u64 {
+        let share = match self {
+            // A parent fold restates the child block as well as the rows behind
+            // it, so its output replaces summaries too and is bounded like a
+            // rollup rather than like a leaf of rows.
+            Plan::Fold { span } if span.child.is_some() => rollup_bound(limit, replaced),
+            Plan::Fold { .. } => leaf_bound(limit, replaced),
+            Plan::Rollup { .. } => rollup_bound(limit, replaced),
+        };
+        share.min(replaced).min(limit)
+    }
+
+    /// Tokens this plan would take out of the projection: the rows a fold covers,
+    /// the summary of the block it consumes, or the summaries a rollup restates.
+    fn replaces(&self, view: &RenderView, host: &DurableHost) -> u64 {
+        match self {
+            Plan::Fold { span } => {
+                let covered: HashSet<MsgId> = span.covered.iter().copied().collect();
+                let rows = view
+                    .slots
+                    .iter()
+                    .filter(|slot| match slot {
+                        RenderSlot::Message { msg } => covered.contains(&msg.id),
+                        RenderSlot::Summary { .. } => false,
+                    })
+                    .map(slot_tokens)
+                    .fold(0u64, u64::saturating_add);
+                let child = span.child.as_ref().map_or(0, |child| {
+                    host.kernel
+                        .state()
+                        .blocks
+                        .get(&child.block)
+                        .map(|block| budget::estimate_tokens(&block.summary))
+                        .unwrap_or(0)
+                });
+                rows.saturating_add(child)
+            }
+            Plan::Rollup { rollup } => {
+                let state = host.kernel.state();
+                rollup
+                    .children
+                    .iter()
+                    .filter_map(|child| state.blocks.get(child))
+                    .map(|block| budget::estimate_tokens(&block.summary))
+                    .fold(0u64, u64::saturating_add)
+            }
+        }
+    }
+
+    fn instructions(&self) -> &'static str {
+        match self {
+            Plan::Fold { .. } => SUMMARY_INSTRUCTIONS,
+            Plan::Rollup { .. } => ROLLUP_INSTRUCTIONS,
+        }
+    }
+
+    /// Whether the text the summariser sees is other summaries rather than rows.
+    /// A rollup always is; a fold is only when it consumes the block that heads
+    /// the projection.
+    fn parent(&self) -> bool {
+        match self {
+            Plan::Fold { span } => span.child.is_some(),
+            Plan::Rollup { .. } => true,
+        }
+    }
+}
+
+/// The next thing the policy wants done, in the order it prefers.
+///
+/// Merging comes first once the frontier has grown to `FRONTIER_CAP`, even when a
+/// run of rows is still foldable: covering rows forever leaves the blocks that
+/// already stand for the older conversation in the projection side by side, and
+/// nothing else retires them. Below the cap, covering rows is preferred because it
+/// releases the most — one block replaces the rows it stands for with one text.
+/// Either way a merge that was just refused for producing an oversized summary is
+/// not offered again, or the model would be asked the same impossible question
+/// every turn.
+fn plan_for(
+    host: &DurableHost,
+    view: &RenderView,
+    keep: usize,
+    refused: Option<&Vec<BlockId>>,
+) -> Option<Plan> {
+    let merged = selection::rollup(&host.kernel, &host.history, &RollupPolicy { max_children: 2 })
+        .filter(|rollup| refused != Some(&rollup.children));
+    let standing = host
+        .kernel
+        .state()
+        .blocks
+        .values()
+        .filter(|block| block.is_active())
+        .count();
+    if standing >= FRONTIER_CAP {
+        if let Some(rollup) = merged {
+            return Some(Plan::Rollup { rollup });
+        }
+    }
+    if let Some(span) = next_span(host, view, keep) {
+        return Some(Plan::Fold { span });
+    }
+    merged.map(|rollup| Plan::Rollup { rollup })
+}
+
+/// The rows one exclusion may take: a single visible row whose own text is at
+/// least half the window, or — when that row belongs to a tool exchange — every
+/// member of the exchange the projection still shows.
+///
+/// A group is atomic in a fold, so it must be atomic here too. Excluding one
+/// member would leave a tool call whose result is gone (or the reverse), and a
+/// provider refuses that sequence; excluding the whole exchange removes a legal
+/// step instead of corrupting one. A group with a member inside a summary block
+/// is not a candidate at all: the covered part cannot be omitted by this
+/// proposal, so the exchange could only be half-excluded.
+///
+/// Only rows outside the kept tail are candidates, and never the last two rows.
+/// Exclusion is permanent, and the tail is what the request is actually about: a
+/// single conspicuous row there is a reason to report the request as unsafe, not
+/// a reason to stop showing the turn that caused it. `keep` is a budget
+/// heuristic and collapses to zero on a one- or two-row projection, so the floor
+/// of two is applied here rather than trusted from the caller. The payload must
+/// also carry tool output: exclusion is for what a tool printed, not for what a
+/// person wrote.
+fn payload_exchange(
+    view: &RenderView,
+    history: &History,
+    limit: u64,
+    keep: usize,
+) -> Option<Vec<MsgId>> {
+    let floor = (limit / 2).max(1);
+    let end_index = view.slots.len().saturating_sub(keep.max(2));
+    let visible: Vec<MsgId> = view.slots[..end_index]
+        .iter()
+        .filter_map(|slot| match slot {
+            RenderSlot::Message { msg } => Some(msg.id),
+            RenderSlot::Summary { .. } => None,
+        })
+        .collect();
+    for slot in &view.slots[..end_index] {
+        let RenderSlot::Message { msg } = slot else { continue };
+        if slot_tokens(slot) < floor {
+            continue;
+        }
+        match history.get(msg.id).and_then(|message| message.group) {
+            None => {
+                if carries_tool_output(&msg.content) {
+                    return Some(vec![msg.id]);
+                }
+            }
+            Some(group) => {
+                let members: Vec<&acp_txn::history::Message> = history.members(group);
+                let ids: Vec<MsgId> = members.iter().map(|message| message.id).collect();
+                // A grouped exchange qualifies through its result, not through
+                // whichever member happens to be large.
+                if ids.iter().all(|id| visible.contains(id))
+                    && members.iter().any(|message| carries_tool_output(&message.content))
+                {
+                    return Some(ids);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether a stored row carries tool output.
+///
+/// Permanent exclusion is for payload — a tool result too large to summarise —
+/// and not for prose. Dropping something the user or the assistant wrote would
+/// answer a different question while looking like housekeeping, so a large
+/// prose row is reported as unsafe instead of being excluded.
+fn carries_tool_output(content: &str) -> bool {
+    let raw = parse_raw(stored_text(content));
+    let Some(raw) = raw else { return false };
+    if role_of(&raw) == "tool" {
+        return true;
+    }
+    raw.get("content")
+        .and_then(|value| value.as_array())
+        .map(|parts| {
+            parts.iter().any(|part| {
+                part.get("type").and_then(|value| value.as_str()) == Some("tool-result")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// The first and last reference the issued view holds for these messages.
+fn covered_range(host: &DurableHost, base: ViewId, covered: &[MsgId]) -> Result<(MsgRef, MsgRef), Failure> {
+    let view = host.kernel.view(base).ok_or_else(|| Failure::new("view", "the issued view is missing"))?;
+    let mut start: Option<MsgRef> = None;
+    let mut end: Option<MsgRef> = None;
+    for item in &view.items {
+        if !covered.contains(&item.id) {
+            continue;
+        }
+        if let Some(reference) = view.msg_ref(item.id) {
+            if start.is_none() {
+                start = Some(reference.clone());
+            }
+            end = Some(reference);
+        }
+    }
+    match (start, end) {
+        (Some(start), Some(end)) => Ok((start, end)),
+        _ => Err(Failure::new("range_gone", "the fold range is no longer present")),
+    }
+}
+
+/// A capability over one committed block, taken from the projection that renders
+/// it. The reference carries the block's anchor and summary generation, so a block
+/// that moved or was refolded between the plan and the commit is refused by the
+/// kernel rather than silently overwritten.
+fn block_ref(host: &mut DurableHost, block: BlockId) -> Result<BlockRef, Failure> {
+    let view = host
+        .kernel
+        .issue_render_view(&host.history)
+        .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
+    view.slots
+        .iter()
+        .find_map(|slot| match slot {
+            RenderSlot::Summary { block: reference, .. } if reference.block == block => Some(*reference),
+            _ => None,
+        })
+        .ok_or_else(|| Failure::new("block_gone", &format!("block {} is not in the projection", block.0)))
+}
+
+fn summary_section(host: &DurableHost, block: BlockId) -> String {
+    let text = host.kernel.state().blocks.get(&block).map(|block| block.summary.clone()).unwrap_or_default();
+    format!("\n### earlier summary (block {})\n{}\n", block.0, text)
+}
+
+/// Tokens of the rows a block stands for, following children as well as sources.
+///
+/// A block built by a merge owns no rows: its provenance is the rows of the
+/// blocks it consumed. A bound sized by the window alone would refuse a summary
+/// that is exactly the right answer to the window it sits in, so the bound is
+/// measured against this.
+fn provenance_tokens(host: &DurableHost, block: &acp_txn::kernel::Block) -> u64 {
+    let state = host.kernel.state();
+    let mut seen: HashSet<BlockId> = HashSet::new();
+    let mut stack: Vec<BlockId> = vec![block.id];
+    let mut total = 0u64;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(inner) = state.blocks.get(&id) else { continue };
+        for source in &inner.sources {
+            total = total.saturating_add(budget::estimate_tokens(&source.content));
+        }
+        stack.extend(inner.children.iter().copied());
+    }
+    total
+}
+
+/// Ceiling on a block that stands for rows.
+///
+/// A summary that can grow to the whole ceiling stops being an excerpt and
+/// becomes a second copy of the conversation with none of its order, so the
+/// bound is a quarter of what the fold replaces — never more than the window,
+/// and never less than the material deserves. At a forty-token window that is
+/// still room for a two-hundred-token summary of nine hundred tokens of turns.
+fn leaf_bound(limit: u64, replaced: u64) -> u64 {
+    (limit.max(replaced) / LEAF_DIVISOR).max(1)
+}
+
+/// Ceiling on a block that stands for other blocks. Looser, because it restates
+/// what several summaries already said.
+fn rollup_bound(limit: u64, replaced: u64) -> u64 {
+    (limit.max(replaced) / ROLLUP_DIVISOR).max(1)
 }

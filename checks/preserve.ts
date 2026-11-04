@@ -1,13 +1,13 @@
-// Preservation checks for the drop list in `plugin/index.ts`.
+// Preservation checks for the projection in `plugin/index.ts`.
 //
 // Run: bun checks/preserve.ts
 //
-// `applyDrop` used to inherit the fate of the row in front of it: an id-less
-// message was kept only while the last id it had seen was kept. A checkpoint, a
-// step-limit notice or a system message that follows a dropped row therefore
-// vanished from the request — content the daemon never saw and never asked to
-// remove. Preservation is the default now: an id-less message is kept unless it
-// is positively attributed to a dropped row through its tool-call id.
+// The projection names rows, so a message is model input only when the daemon
+// asked for it — that is the point of the change, and it is what lets a summary
+// stand where its rows stood instead of at the head of the request. What must
+// still hold is that an id-less row (a checkpoint, a step-limit notice, a tool
+// result the host appended) is placed by position rather than lost, and that a
+// tool result whose call did not survive is never handed to the provider.
 
 const stub = Bun.plugin({
   name: "stub-opencode-plugin",
@@ -25,8 +25,11 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) failures++
 }
 
-const { applyDrop } = (await import("../plugin/index.ts")) as {
-  applyDrop: (messages: ReadonlyArray<Record<string, any>>, drop: ReadonlySet<string>) => Record<string, any>[]
+const { applyProjection } = (await import("../plugin/index.ts")) as {
+  applyProjection: (
+    messages: ReadonlyArray<Record<string, any>>,
+    projection: ReadonlyArray<{ kind: "message"; id: string } | { kind: "summary"; block: number; text: string; covers: string[] }>,
+  ) => Record<string, any>[]
 }
 
 // One assistant row with a tool call, its result, then the messages the harness
@@ -48,36 +51,75 @@ const messages = [
   { role: "tool", content: [{ type: "tool-result", id: "call_unknown", result: "other" }] },
 ]
 
-const kept = applyDrop(messages, new Set(["msg_assistant"]))
+// The daemon folded the assistant row into a summary and named the id-less rows
+// it still wants, in the order it wants them.
+const kept = applyProjection(messages, [
+  { kind: "message", id: "msg_user" },
+  { kind: "summary", block: 1, text: "I will read it", covers: ["msg_assistant"] },
+  { kind: "message", id: "" },
+  { kind: "message", id: "" },
+  { kind: "message", id: "" },
+  { kind: "message", id: "msg_tail" },
+  { kind: "message", id: "" },
+])
 const has = (predicate: (message: Record<string, any>) => boolean) => kept.some(predicate)
 const textOf = (message: Record<string, any>) =>
   (message.content ?? []).map((part: Record<string, any>) => String(part.text ?? "")).join(" ")
+const shape = kept.map((message) => message.id ?? (message.role === "tool" ? "tool" : textOf(message)))
 
-check("the dropped assistant row goes", !has((m) => m.id === "msg_assistant"))
+check("the summarised row goes", !has((m) => m.id === "msg_assistant"))
 check("an unrelated row stays", has((m) => m.id === "msg_user") && has((m) => m.id === "msg_tail"))
 check(
-  "the tool result of the dropped row goes with it",
+  "the tool result of the summarised row goes with it",
   !kept.some((m) => m.role === "tool" && (m.content ?? []).some((p: any) => p.id === "call_kept_by_drop")),
 )
 check(
-  "a checkpoint after a dropped row survives",
+  "a checkpoint keeps its place",
   has((m) => m.role === "system" && textOf(m).includes("checkpoint")),
 )
-check(
-  "a step-limit notice after a dropped row survives",
-  has((m) => textOf(m).includes("step limit reached")),
-)
+check("a step-limit notice keeps its place", has((m) => textOf(m).includes("step limit reached")))
 check(
   "a tool result with an unknown call id survives",
   kept.some((m) => m.role === "tool" && (m.content ?? []).some((p: any) => p.id === "call_unknown")),
 )
-check("no message is duplicated or reordered", kept.length === messages.length - 2, `kept=${kept.length}`)
-
-const untouched = applyDrop(messages, new Set())
-check("an empty drop list keeps every message", untouched.length === messages.length, `kept=${untouched.length}`)
 check(
-  "an empty drop list keeps the same objects",
+  "the order is the projection's order",
+  shape[0] === "msg_user" &&
+    shape[1] === "I will read it" &&
+    shape[2] === "checkpoint: 2 of 7 steps" &&
+    shape[3] === "step limit reached" &&
+    shape[4] === "msg_tail" &&
+    shape[5] === "tool",
+  JSON.stringify(shape),
+)
+
+const untouched = applyProjection(
+  messages,
+  messages.map((message) => ({ kind: "message" as const, id: String(message.id ?? "") })),
+)
+check("an all-message projection keeps every message", untouched.length === messages.length, `kept=${untouched.length}`)
+check(
+  "an all-message projection keeps the same objects",
   untouched.every((message, index) => message === messages[index]),
+)
+
+const all = applyProjection(messages, [
+  { kind: "summary", block: 1, text: "EVERYTHING", covers: messages.map((m) => m.id ?? "") },
+])
+check("a projection that only summarises is one message", all.length === 1 && textOf(all[0]).includes("EVERYTHING"))
+
+// A projection that keeps a tool result while removing the row that made the
+// call, without any summary standing for that row, cannot be served: dropping the
+// result would change the input on a guess. The request goes out as it arrived.
+const wouldOrphan = applyProjection(messages, [
+  { kind: "message", id: "msg_user" },
+  { kind: "message", id: "" },
+  { kind: "message", id: "msg_tail" },
+])
+check(
+  "a projection that would orphan a tool result is refused whole",
+  wouldOrphan.length === messages.length && wouldOrphan.every((message, index) => message === messages[index]),
+  `kept=${wouldOrphan.length}`,
 )
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

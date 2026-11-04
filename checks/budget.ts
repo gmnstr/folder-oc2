@@ -80,6 +80,11 @@ async function turn(n: number) {
 
 const trace: { n: number; tokens: number; folded: boolean; parent: boolean }[] = []
 
+// A rollup is a merge of summaries; the daemon asks for one with its own prompt,
+// so the text of the prompt is what tells the two proposals apart.
+const isRollup = (synced: any) =>
+  String(synced?.fold?.prompt ?? "").startsWith("Merge the conversation summaries below")
+
 // 1. The fold is due as soon as the ceiling is crossed, not ten messages later.
 let first: { n: number; folded: boolean; tokens: number } | undefined
 for (let n = 3; n <= 9 && !first; n++) {
@@ -97,22 +102,29 @@ check(
 )
 
 // 3. A later overshoot folds again — the projection is not left to grow.
-let second: { n: number; parent: boolean } | undefined
-for (let n = (first?.n ?? 9) + 1; n <= 24 && !second; n++) {
+let second: { n: number; parent: boolean; rollup: boolean } | undefined
+let rollups = 0
+for (let n = (first?.n ?? 9) + 1; n <= 30 && !(second && rollups > 0); n++) {
   const { synced, dispatched, folded } = await turn(n)
+  const rollup = isRollup(synced)
   trace.push({ n, tokens: dispatched.tokens, folded, parent: Boolean(synced.fold?.parent) })
-  if (folded) second = { n, parent: Boolean(synced.fold?.parent) }
+  if (rollup) rollups++
+  if (folded && second === undefined) second = { n, parent: Boolean(synced.fold?.parent), rollup }
 }
 check("an over-budget projection folds a second time", Boolean(second), `second fold at n=${second?.n}`)
-check("the second fold is a parent fold", Boolean(second?.parent))
+// Blocks accumulate as bounded leaves; once the rows between them are gone the
+// only way to keep shrinking is to merge the leaves, and that read is summaries.
+check("the leaves are merged by a rollup, not swallowed by a parent fold", rollups > 0, `rollups=${rollups}`)
 
 // 4. Bounded across the whole run: never more than the ceiling plus one row.
 const peak = Math.max(...trace.map((t) => t.tokens))
 check("the projection stays bounded", peak < CEILING + ROW_TOKENS, `peak=${peak} bound=${CEILING + ROW_TOKENS}`)
 
-// 5. Folds consume the standing block instead of stacking beside it.
+// 5. Rollups retire their children, so the visible block count stays small even
+//    though the history accumulated more than one leaf.
 const status = await call({ op: "status", session })
-check("one block stands at a time", status.active_blocks === 1, `active=${status.active_blocks} total=${status.blocks} commits=${status.commit_rev}`)
+check("the standing frontier stays small", status.active_blocks <= 2, `active=${status.active_blocks} total=${status.blocks} commits=${status.commit_rev}`)
+check("more than one block was built", status.blocks > status.active_blocks, `total=${status.blocks} active=${status.active_blocks}`)
 
 proc.kill()
 rmSync(dir, { recursive: true, force: true })

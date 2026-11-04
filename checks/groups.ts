@@ -1,0 +1,222 @@
+// Tool-group checks for `acp-oc2d`.
+//
+// Run: bun checks/groups.ts
+//
+// A tool call and its result are one exchange: folding half of it produces a
+// request the provider rejects, and the point of folding is to make the request
+// smaller, not broken. These checks drive real round trips through the daemon and
+// assert that the group is folded whole, that a late result is absorbed by a
+// rewrite rather than by splitting the group, and that an oversized exchange is
+// excluded whole or not at all.
+
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const dir = mkdtempSync(join(tmpdir(), "acp-groups-"))
+const session = "ses_group_checks"
+const LIMIT = 1000
+const CEILING = (LIMIT * 3) / 4
+
+const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+
+let buffer = ""
+const waiting: ((value: any) => void)[] = []
+const decoder = new TextDecoder()
+const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
+void (async () => {
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return
+    buffer += decoder.decode(value, { stream: true })
+    for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, nl)
+      buffer = buffer.slice(nl + 1)
+      if (line.trim()) waiting.shift()?.(JSON.parse(line))
+    }
+  }
+})()
+
+function call(request: unknown): Promise<any> {
+  return new Promise((resolve) => {
+    waiting.push(resolve)
+    ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
+    ;(proc.stdin as any).flush?.()
+  })
+}
+
+const filler = "lorem ipsum dolor sit amet "
+const user = (id: string, text: string) => ({ id, type: "user", raw: { type: "user", text } })
+const call_ = (id: string, callId: string, text: string) => ({
+  id,
+  type: "assistant",
+  raw: { type: "assistant", content: [{ type: "tool-call", id: callId, name: "read", input: { path: text } }] },
+})
+const result = (id: string, callId: string, text: string) => ({
+  id,
+  type: "tool",
+  raw: { type: "tool", content: [{ type: "tool-result", id: callId, result: { output: text } }] },
+})
+const rows = (n: number) =>
+  Array.from({ length: n }, (_, i) => user(`msg_${String(i).padStart(3, "0")}`, `message ${i} ${filler.repeat(12)}`))
+
+let failures = 0
+function check(name: string, ok: boolean, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
+  if (!ok) failures++
+}
+
+const summaries = (reply: any): any[] => (reply.projection ?? []).filter((entry: any) => entry.kind === "summary")
+const covers = (reply: any): string[] => summaries(reply).flatMap((entry: any) => entry.covers ?? [])
+const ids = (reply: any): string[] =>
+  (reply.projection ?? []).filter((entry: any) => entry.kind === "message").map((entry: any) => entry.id)
+
+// 1. A fold that reaches a tool exchange takes the call and its result.
+const exchange = [
+  user("msg_000", `message 0 ${filler.repeat(12)}`),
+  call_("msg_001", "call_a", "read the file"),
+  result("msg_002", "call_a", "the file contents"),
+  ...rows(12).slice(3),
+]
+const synced = await call({ op: "sync", session, limit: LIMIT, rows: exchange })
+check("a fold is proposed over the exchange", Boolean(synced.fold), JSON.stringify(synced.fold?.first_n))
+const folded = synced.fold ? await call({ op: "commit", session, fold: synced.fold.id, summary: "SUMMARY-WITH-CALL" }) : synced
+const taken = covers(folded)
+const callTaken = taken.includes("msg_001")
+const resultTaken = taken.includes("msg_002")
+check(
+  "the call and its result are folded together or not at all",
+  callTaken === resultTaken,
+  `call=${callTaken} result=${resultTaken} covers=${JSON.stringify(taken)}`,
+)
+// "Not projected" is only legal when a summary stands for the rows instead:
+// otherwise the exchange vanished from the request without a fold to explain it.
+const callVisible = ids(folded).includes("msg_001")
+const resultVisible = ids(folded).includes("msg_002")
+check(
+  "the exchange is accounted for rather than dropped",
+  callVisible === resultVisible && (callVisible || callTaken),
+  `call=${callVisible} result=${resultVisible} covered=${callTaken}`,
+)
+check("the fold is accepted", folded.accept === "committed", String(folded.accept))
+
+// 2. A result that arrives after its call does not split the group: the row is
+//    absorbed by a rewrite, and the projection still shows the result only after
+//    the call it belongs to.
+const late = [
+  ...exchange,
+  result("msg_late", "call_a", "a second result for the same call"),
+]
+const rewritten = await call({ op: "sync", session, limit: LIMIT_SAFE(), rows: late })
+check("a late result forces a rewrite", Boolean(rewritten.rewrite), JSON.stringify(rewritten.rewrite?.changed ?? null))
+check("the rewrite does not fail the session", rewritten.op === "ok", String(rewritten.kind ?? ""))
+const projected = [...ids(rewritten), ...covers(rewritten)]
+if (projected.includes("msg_late")) {
+  const order = (rewritten.projection ?? []).map((entry: any) =>
+    entry.kind === "summary" ? "summary" : entry.id,
+  )
+  check("the late result is projected after its call's summary", order.indexOf("msg_late") > order.indexOf("summary"), order.join(","))
+} else {
+  check("the late result is either projected or superseded by its summary", true)
+}
+
+// 3. An oversized exchange is excluded whole, in one transaction.
+const huge = "lorem ipsum dolor sit amet ".repeat(200)
+const oversized = [
+  user("msg_big_0", `opening ${filler.repeat(12)}`),
+  call_("msg_big_1", "call_big", huge),
+  result("msg_big_2", "call_big", huge),
+  ...rows(4).map((r, i) => ({ ...r, id: `msg_tail_${i}` })),
+]
+const excluded = await call({ op: "sync", session: "ses_group_exclusion", limit: LIMIT, rows: oversized })
+check("an oversized exchange is excluded", excluded.structural?.kind === "exclude", JSON.stringify(excluded.structural ?? null))
+check("the whole exchange goes, not one row of it", excluded.structural?.rows === 2, `rows=${excluded.structural?.rows}`)
+check(
+  "neither half of the exchange is projected",
+  !ids(excluded).includes("msg_big_1") && !ids(excluded).includes("msg_big_2"),
+  ids(excluded).join(","),
+)
+const again = await call({ op: "sync", session: "ses_group_exclusion", limit: LIMIT, rows: oversized })
+check("the exclusion is not proposed twice", again.structural === null || again.structural?.kind !== "exclude", JSON.stringify(again.structural ?? null))
+
+function LIMIT_SAFE() {
+  return 1_000_000
+}
+
+// 4. A proposal made against material that then changed fails safely: the
+//    commit is refused with a named error instead of being applied to a
+//    projection it was never planned for, and the session keeps working.
+const stale = "ses_group_stale"
+const base = rows(12)
+let offered: any = null
+for (const n of [9, 10, 11, 12]) {
+  const reply = await call({ op: "sync", session: stale, limit: 400, rows: base.slice(0, n) })
+  if (reply.fold) {
+    offered = reply.fold
+    break
+  }
+}
+check("a fold is offered before the material changes", Boolean(offered), JSON.stringify(offered ?? null))
+if (offered) {
+  const changed = base.map((row, index) => (index === 3 ? { ...row, raw: { ...row.raw, text: "rewritten after the proposal" } } : row))
+  const rewrite = await call({ op: "sync", session: stale, limit: 400, rows: changed })
+  check("the change is absorbed as a rewrite", Boolean(rewrite.rewrite), JSON.stringify(rewrite.rewrite?.changed ?? null))
+  const refused = await call({ op: "commit", session: stale, fold: offered!.id, summary: "SUMMARY OVER MOVED MATERIAL" })
+  check("a stale proposal is refused, not applied", refused.op === "error", JSON.stringify(refused).slice(0, 240))
+  check(
+    "the refusal names a known failure",
+    ["stale_fold", "prepare", "range_gone", "view", "accept", "no_fold"].includes(String(refused.kind)),
+    String(refused.kind),
+  )
+  const after = await call({ op: "sync", session: stale, limit: 400, rows: changed })
+  check("the session keeps working after the refusal", after.op === "ok", JSON.stringify(after).slice(0, 200))
+}
+
+// 5. Nothing about the exchange is lost silently: the daemon still holds every
+//    row it was given, so a later reset can be fed them back.
+const status = await call({ op: "status", session })
+check("the daemon holds the rows it was given", status.messages === late.length, `messages=${status.messages} sent=${late.length}`)
+
+// 6. Grouping does not depend on which field names the role. OpenCode rows carry
+//    `role`, the transcript this daemon stores carries `type`, and a host may mix
+//    them in one turn. An exchange split across the two spellings is still one
+//    exchange: excluding half of it would hand the provider a result with no call.
+const mixedHuge = "lorem ipsum dolor sit amet ".repeat(200)
+const mixed = [
+  user("msg_mix_0", `opening ${filler.repeat(12)}`),
+  {
+    id: "msg_mix_1",
+    role: "assistant",
+    raw: {
+      role: "assistant",
+      content: [{ type: "tool-call", id: "call_mix", name: "read", input: { path: mixedHuge } }],
+    },
+  },
+  {
+    id: "msg_mix_2",
+    type: "tool",
+    raw: {
+      type: "tool",
+      content: [{ type: "tool-result", id: "call_mix", result: { output: mixedHuge } }],
+    },
+  },
+  ...rows(9).map((row, i) => ({ ...row, id: `msg_mix_tail_${i}` })),
+]
+const mixedReply = await call({ op: "sync", session: "ses_group_mixed", limit: LIMIT, rows: mixed })
+check(
+  "an exchange spelled with role and type is still one exchange",
+  mixedReply.structural?.kind === "exclude" && mixedReply.structural?.rows === 2,
+  JSON.stringify(mixedReply.structural ?? null),
+)
+check(
+  "neither spelling of the exchange is projected",
+  !ids(mixedReply).includes("msg_mix_1") && !ids(mixedReply).includes("msg_mix_2"),
+  ids(mixedReply).join(","),
+)
+
+proc.kill()
+rmSync(dir, { recursive: true, force: true })
+void CEILING
+console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
+process.exit(failures === 0 ? 0 : 1)

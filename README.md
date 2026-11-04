@@ -15,21 +15,27 @@ project/        acp-oc2d — the daemon (Rust, one dependency: serde_json)
 project/build.rs  refuses to build against another kernel revision
 project/acp-rust.rev  the kernel revision the checks were verified against
 plugin/         index.ts — the OC2 plugin shim (no dependencies)
-checks/         smoke, budget, limits, accounting, restart, recovery, drift, transport,
-                preserve, hook, floor, floor-retry, durability, pin, lossless, lineage, retry,
+plugin/projection.ts  the projection materialisation, kept apart from the runtime so
+                `checks/plugin.ts` can drive it without an OpenCode host
+checks/         plugin, smoke, budget, limits, projection, groups, structure, bound,
+                upgrade, accounting, restart, recovery, drift, transport, preserve,
+                hook, floor, floor-retry, durability, pin, lossless, lineage, retry,
                 hardening, abandoned, worktree-watch
+checks/fixtures/v1/  a journal, floor, lineage and store written by the previous
+                daemon, kept so `upgrade` can replay a real old store
 ```
 
 ## Build and check
 
 ```sh
 cd project && cargo build --offline          # needs the acp-rust checkout beside this one
-cd .. && for f in smoke budget limits accounting restart recovery drift transport preserve hook floor floor-retry durability pin lossless lineage retry hardening abandoned worktree-watch; do bun checks/$f.ts; done
+cd .. && for f in plugin smoke budget limits projection groups structure bound upgrade accounting restart recovery drift transport preserve hook floor floor-retry durability pin lossless lineage retry hardening abandoned worktree-watch; do bun checks/$f.ts; done
 ```
 
 Every check speaks NDJSON to `project/target/debug/acp-oc2d` exactly as the plugin does,
-except `transport`, `preserve` and `hook`, which drive the shim against a stub backend and
-the drop list directly; `pin` only runs `git rev-parse`.
+except `plugin`, which needs no backend at all, and `transport`, `preserve` and `hook`,
+which drive the shim against a stub backend and its projection directly; `pin` only runs
+`git rev-parse`.
 
 The kernel is a path dependency, so a build compiles whatever checkout sits beside this
 repository and the checks only mean what they say at one revision. `project/acp-rust.rev`
@@ -75,10 +81,19 @@ callers must return the exact ID on `commit` or `abandon`.
 {"op":"sync","session":"ses_…","limit":1500,"rows":[{"id":"msg_…","type":"assistant","raw":{…}}]}
 {"op":"ok","tokens":724,"budget":{…},"fold":{"id":"4f8a…","first_n":3,"parent":false,"prompt":"…"}}
 {"op":"commit","session":"ses_…","fold":"4f8a…","summary":"…"}
-{"op":"ok","tokens":2898,"summary_gain":534,"drop":["…"],"keep":["…"],"accept":"committed"}
+{"op":"ok","tokens":2898,"summary_gain":534,"accept":"committed","projection":[{"kind":"summary","block":1,"text":"…","covers":["msg_…"]},{"kind":"message","id":"msg_…"}]}
 {"op":"reset","session":"ses_…","rows":[…]}
 {"op":"ok","ok":true,"stale":"<state>/ses_….stale-1793…","messages":4}
 ```
+
+`projection` is the request the plugin should send, in order. Each entry is either
+`{"kind":"message","id":…}` — the row with that id, or, when the id is empty, the next
+row that arrived without one (a notice, a checkpoint, an unattributed tool result) — or
+`{"kind":"summary","block":…,"text":…,"covers":[…]}`. A summary stands exactly where the
+rows it covers stood; it is never hoisted to the head and never placed in the system
+slot, because that would move what the model reads after them. The kernel renders one
+summary per standing block, so a projection may carry several. `keep` and `drop` are
+still reported for diagnostics, and name the same rows.
 
 `tokens` is an estimate `chars / 4` over the rows this daemon holds (rendered rows and
 summaries), and `budget.basis` says so in the same reply (`"basis":"chars/4 estimate"`)
@@ -116,7 +131,7 @@ description of the current turn: the next request may differ, and a commit moves
 history past it, so the observation is stamped with the commit revision and lapses when a
 fold lands. A report that claims no messages, or fewer tokens than its own `chars / 4`
 implies, is refused rather than believed, and a refused report leaves the previous
-observation standing. The shim measures after it applies the drop list and hands the
+observation standing. The shim measures after it applies the projection and hands the
 number back on the next `sync`; that direction is the only one available — a previous-turn
 size can make a verdict more careful, never safer. The price is one turn: a fold that
 preserves an id-less message is dispatched before the daemon holds a measurement of it, so
@@ -147,8 +162,8 @@ accounting renders the row whole, and any row or part whose shape this daemon do
 is billed from its raw JSON rather than as nothing, because a shape it cannot read is still
 content the provider receives — billing it as zero is the one direction that would report
 `safe` for a request the provider refuses. Content that never had a row is billed the same
-way: the drop list leaves an id-less message in place unless a tool-call id attributes it to
-a dropped row, and the shim's measurement is what tells the daemon how large that leaves the
+way: the projection leaves an id-less message in place unless the summary that replaced its
+owner is named in `covers`, and the shim's measurement is what tells the daemon how large that leaves the
 request; the prompt and the tool schemas are billed from the shim's same-turn sizes for the
 same reason.
 
@@ -282,15 +297,21 @@ behaviour as a daemon that is not installed.
 
 | check | pins |
 |---|---|
+| `plugin` | the shim lands a summary at the position its rows held (never the head, never the system slot), keeps id-less rows in order, sends nothing the projection does not name, refuses a materialisation that would orphan a tool result whole, lets a covered owner take its result with it, and restores the request when a projection would send nothing |
 | `smoke` | refusal, duplicate, budget, fold apply, `{oc2id}\u{1f}{raw json}` content encoding |
-| `budget` | first fold at n=9, parent fold at n=14, peak 694 under the 836 bound |
-| `limits` | one message over the window → no fold, `unsafe`; non-reducing summary → `declined`, then retried |
+| `budget` | first fold at n=9, the leaves merged by a rollup by n=30, peak under the ceiling plus one row, frontier `active_blocks <= 2` |
+| `limits` | one message over the window → no fold, `unsafe`; a summary larger than its material is refused before dispatch (`over_bound`) and offered again; a summary exactly as large as its material is accepted, recorded as `summary_gain: 0`, and the daemon then stops asking (`fold:"declined"`) instead of looping until new material arrives |
+| `projection` | the projection is every row in order when cold, a summary stands where its rows stood, message entries keep arrival order and identity, two blocks render two summaries, nothing is projected twice, and a restart reproduces the same array |
+| `groups` | a tool call and its result are folded together or not at all; a late result forces a rewrite instead of splitting the group; an oversized exchange is excluded whole (`rows: 2`) and not proposed twice; an exchange spelled with `role` on one row and `type` on the other is still one exchange |
+| `structure` | two leaves are merged by a rollup (`parent: true`), shrinking the window splits an oversized rollup back into its children (`kind:"decompose"`, `parts: 2`), a refused merge is not offered again, and the largest legal merge is not split a second time |
+| `bound` | a summary over the leaf bound is refused with `kind:"over_bound"`, the proposal is dropped, and the fold is offered again and accepted at a legal size; a single row larger than the window is reported `unsafe` and never excluded; with material several times the window the bound is the window's ceiling, not a quarter of the material |
+| `upgrade` | a journal, floor, lineage and store written by the previous daemon still open; its summary renders where its rows stood; new rows append; a fold after the upgrade joins the old summary instead of replacing it |
 | `restart` | a daemon restart resumes the proposal counter, so no `TokenReused` |
 | `recovery` | a corrupt journal and a missing identity fail closed with `kind:"recovery"` and leave the files alone; only `reset` retires a journal; the session works after it |
 | `drift` | same-id text change → rewrite + re-projection, the covering block and its consumed child drop, the new bytes reach the summary; an append reports no rewrite; the nested-retirement rewrite commits, survives a daemon restart and folding resumes |
 | `transport` | a timed-out call fails loudly and the next call gets its own reply; an exit and a non-JSON line fail the call and the following call respawns |
-| `preserve` | an id-less checkpoint, notice or unknown tool result survives a drop; only rows the daemon names and their tool results are dropped |
-| `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; `unsafe` still applies its drop list |
+| `preserve` | an id-less checkpoint, notice or unknown tool result keeps its position in the projection; a projection that would orphan a tool result is refused whole rather than guessed at |
+| `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; `unsafe` still materialises the projection |
 | `pin` | the sibling `acp-rust` checkout is at `project/acp-rust.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `ACP_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
 | `floor` | a floor that cannot be written fails the call with `kind:"floor"`, says the commit or rewrite was applied, and leaves a session the next `sync` can still repair |
 | `durability` | a write whose directory cannot be synced fails with `kind:"durability"` while a clean run still opens the directory; a marker left by a completed transition is cleared instead of replaying the rewrite, and a marker whose lineage never caught up is still replayed |
@@ -300,9 +321,13 @@ behaviour as a daemon that is not installed.
 | `hardening` | bounded intermediate replay work, legacy filename collisions refused, pending folds protected under eviction pressure, summary placement, and inactive session reopening |
 | `worktree-watch` | linked worktree branch refs are watched in Git's common directory (requires `rustc` and Git) |
 
-Live evidence (10 OC2 turns, `contextLimit` 1500): 9 folds — one initial plus eight
-consecutive parent folds — 10/10 answers, zero `TokenReused`, projection oscillating
-918–1010 after each fold and ~1700 before the next.
+Live evidence from the prefix-only projection, kept because it is what the checks replaced
+(10 OC2 turns, `contextLimit` 1500): 9 folds — one initial plus eight consecutive parent
+folds, because that projection could hold one summary and the only way to fold again was to
+re-summarise it — 10/10 answers, zero `TokenReused`, projection oscillating 918–1010 after
+each fold and ~1700 before the next. The ordered projection no longer builds that chain: a
+leaf covers rows, a rollup merges leaves, and a parent fold is the last resort when a block
+has too few rows behind it for a leaf of its own.
 
 ## Known limits
 
@@ -325,8 +350,36 @@ consecutive parent folds — 10/10 answers, zero `TokenReused`, projection oscil
 - `tokens` is a `chars / 4` estimate over what the model will see (reported as
   `budget.basis`), not a provider tokenizer count; `dispatch:"safe"` is therefore a claim
   about the estimate, not about the provider's arithmetic.
-- A projection carries at most one summary; if the kernel ever renders two, `report` fails
-  with `kind:"projection"` rather than silently keeping the last one.
+- A projection carries one summary per standing block. Blocks are built as bounded leaves
+  and merged by rollups, measured against the material they replace: the prompt asks for a
+  quarter of it (a leaf) or a third (a rollup), and the commit enforces three limits a
+  summary cannot break (`kind:"over_bound"` otherwise) — it may not be larger than the
+  material it replaces, may not exceed that quarter or third of the material, and may never
+  exceed the window's own ceiling. The third limit is what keeps the bound absolute: a
+  quarter of a hundred-thousand-token fold is twenty-five thousand tokens, a block no
+  request in a thousand-token window could hold. The share is measured against whichever is
+  larger, the window or the material, because a forty-token window with nine hundred tokens
+  of history behind it still admits a useful summary, which a bare `limit / 4` did not. Once
+  two blocks stand, a merge is preferred over covering more rows: nothing else retires a
+  block, and every block left standing is charged in full on every request. A refused merge
+  is remembered until the projection fits again, so it is not re-offered on every turn.
+- An oversized rollup is split back into its children instead of being unfolded into rows:
+  the move is `Op::Decompose` over copy parts, each copying one child's provenance, summary
+  and tier, so it costs no model call and invents no text. An exclusion that would land on
+  one half of a tool exchange excludes the whole exchange in the same transaction, or does
+  not happen at all.
+- A fold that gains nothing is not retried in a loop. When a summary is exactly as large as
+  the material it replaces (legal only while that material is small), the projection does not
+  move; the daemon records the size it stalled at, reports `fold:"declined"` with the reason,
+  and keeps reporting the request as it stands — `unsafe`, never a silent retry. The memory
+  clears on the next turn that makes the projection larger, because that fold has rows the
+  failed one never saw.
+- Exclusion is for payload, not prose: only rows that carry tool output are candidates, only
+  outside the kept tail and never in the last two rows. A large row the user or the assistant
+  wrote is never removed — the projection is left intact and the budget reports
+  `dispatch:"unsafe"` with the note that says why. That is the deliberate safe failure: a
+  request that is too large is recoverable, a request that silently omits the turn which
+  caused it is not.
 - At most `SESSION_CAP` (32) sessions stay resident; past that the least recently used session
   without a pending fold is dropped and reopens on the next `sync`. If every resident session
   has a pending fold, a new session receives `session_capacity`. Failed, timed-out or empty
@@ -334,18 +387,23 @@ consecutive parent folds — 10/10 answers, zero `TokenReused`, projection oscil
   fold expires after 180 seconds; late commits are rejected, and it can then be evicted.
   `status` reports the
   count as `open`, so the bound is observable rather than inferred.
-- A summary is placed where the rows it replaced were: as the first message the request
-  still carries, never in `event.system`, which belongs to OC2 and would read as standing
-  instruction on every later turn. When a fold covers the whole request the summary is the
-  request rather than the original rows being restored — restoring them would undo the fold
-  the daemon just committed.
+- A summary is placed where the rows it replaced were, and never in `event.system`, which
+  belongs to OC2 and would read as standing instruction on every later turn. When a fold
+  covers the whole request the summary is the request rather than the original rows being
+  restored — restoring them would undo the fold the daemon just committed.
 - The lineage is O(history) per changed sync and is written atomically, so a session with
   large tool outputs pays a whole-file write per step: measured 40 rows of 50 KB each
   produce a 2.0 MB lineage and a 700 ms sync, and a repeated identical sync (the common
   case inside one turn) is skipped until the rows change. Budget accordingly; the journal
   itself stays at the last committed state, not at the row count.
-- Fold boundaries are not guarded against splitting an assistant tool call from its
-  result. The kernel can refuse to cut a declared group (`policy::next_fold` returns
-  nothing when the span's last message belongs to a group that continues past it), but
-  this adapter declares none: every row it authors carries `group: None`, so that guard
-  never fires here. A tool result whose call id is unknown is kept rather than dropped.
+- A tool call and its result are one exchange. The adapter declares the group: an assistant
+  row carrying `tool-call` parts seeds a `GroupId` from a hash of its own row id, and the
+  rows carrying the matching `tool-result` parts join it. The id is derived, never stored,
+  so a restart or a rewrite reproduces it, and the kernel then refuses any fold boundary
+  that cuts the exchange (`RangeError::BoundarySplitsGroup`). A result that arrives after
+  the group was appended forces the rewrite path, because `History::append_grouped` will
+  not grow a group that already exists.
+- Grouping is derived from the rows the host forwards, not from a lifecycle event. A result
+  whose call id is unknown, or whose call row is outside the window, keeps its own row and
+  no group; the projection then refuses a materialisation that would orphan it rather than
+  dropping it on a guess.

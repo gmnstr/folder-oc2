@@ -24,6 +24,11 @@
  *     fold is tokens; the cost of a broken request is the session.
  */
 import { Plugin } from "@opencode/plugin"
+import { applyProjection } from "./projection"
+import type { Message, ProjectionEntry } from "./projection"
+
+export { applyProjection } from "./projection"
+export type { Message, ProjectionEntry } from "./projection"
 
 const DEFAULT_BACKEND = "acp-oc2d"
 const DEFAULT_STATE_DIR = ".acp-oc2"
@@ -39,20 +44,14 @@ interface Options {
   contextLimit?: number
 }
 
-/** The lowered request message. `id` is optional and only present on messages that
- * came from a persisted row; tool results derived from a row carry the tool-call
- * id instead. */
-interface Message {
-  readonly id?: string
-  readonly role: "system" | "user" | "assistant" | "tool"
-  readonly content: ReadonlyArray<Record<string, unknown>>
-}
-
 interface Reply {
   readonly op: "ok"
   readonly keep?: ReadonlyArray<string>
   readonly drop?: ReadonlyArray<string>
-  readonly summary?: string | null
+  /** The request, in order: what to carry and where each summary stands. The
+   * shim no longer reads a single top-level summary, because a projection may
+   * hold several and their order is part of the answer. */
+  readonly projection?: ReadonlyArray<ProjectionEntry>
   readonly fold?: { readonly id: string; readonly prompt: string } | null
   /** Which way the daemon took a commit: a duplicate or a no-op is a successful
    * reply that changed nothing, and the shim says so. */
@@ -351,61 +350,6 @@ export class Backend {
   }
 }
 
-/** Apply the backend's drop list.
- *
- * `toLLMMessages` splits one persisted assistant row into `[assistant, …tool
- * results]`: only the assistant carries the row id, the results carry the
- * tool-call id. Dropping the assistant while keeping its results leaves the
- * provider with an orphaned tool result, so a result follows the owner its call
- * id names — and only that: a result whose call is unknown is kept.
- *
- * Everything else without an id is preserved. A checkpoint, a step-limit notice,
- * a system message and a message appended after the rows were read are model
- * input that the daemon never saw, so nothing attributes them to a dropped row
- * and they stay: dropping model-visible content is the worse error. */
-export function applyDrop(
-  messages: ReadonlyArray<Message>,
-  drop: ReadonlySet<string>,
-  summary?: string,
-): Message[] {
-  if (drop.size === 0) {
-    if (!summary) return messages as Message[]
-    return [{ role: "user", content: [{ type: "text", text: summary }] } as Message, ...messages]
-  }
-  const owner = new Map<string, string>()
-  for (const message of messages) {
-    if (!message.id) continue
-    for (const part of message.content ?? []) {
-      if (part?.type === "tool-call" && typeof part.id === "string") owner.set(part.id, message.id)
-    }
-  }
-  const out: Message[] = []
-  for (const message of messages) {
-    if (message.id) {
-      if (!drop.has(message.id)) out.push(message)
-      continue
-    }
-    if (message.role === "tool") {
-      const call = (message.content ?? []).find(
-        (part) => part?.type === "tool-result" && typeof part.id === "string",
-      )
-      const attributed = call ? owner.get(String(call.id)) : undefined
-      if (attributed !== undefined && drop.has(attributed)) continue
-      out.push(message)
-      continue
-    }
-    out.push(message)
-  }
-  // The summary stands where the rows it replaced stood. Restoring the whole
-  // request because the drop set covered every row would undo the fold the daemon
-  // just committed, and hand the provider the summary *and* everything it
-  // summarised. An empty conversation is only possible when there is no summary
-  // to stand in for the rows, and that case is refused rather than papered over.
-  if (out.length === 0 && !summary) return messages as Message[]
-  if (summary) out.unshift({ role: "user", content: [{ type: "text", text: summary }] } as Message)
-  return out
-}
-
 /** Plain row projection: the id and the row exactly as OC2 holds it.
  *
  * Nothing is rendered, clipped or dropped here. A tool result is forwarded whole
@@ -530,17 +474,15 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       )
     }
 
-    const drop = new Set(reply.drop ?? [])
-    const summary = typeof reply.summary === "string" ? reply.summary.trim() : ""
-    if (drop.size > 0 || summary.length > 0) {
-      // The summary replaces the rows it covers in the conversation itself. The
-      // system prompt belongs to OC2: a historical summary placed there would read
-      // as standing instruction on every later turn and would sit outside the
-      // position the folded rows occupied.
-      event.messages = applyDrop(
+    const projection = reply.projection
+    if (projection && projection.length > 0) {
+      // The projection is the request: rows it does not name are not sent, and a
+      // summary stands exactly where the rows it replaced stood. The system prompt
+      // belongs to OC2, so no summary is ever placed there: a historical summary
+      // in the system slot would read as standing instruction on every later turn.
+      event.messages = applyProjection(
         event.messages as ReadonlyArray<Message>,
-        drop,
-        summary.length > 0 ? summary : undefined,
+        projection,
       ) as typeof event.messages
     }
 
