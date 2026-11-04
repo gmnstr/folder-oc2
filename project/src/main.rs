@@ -2376,6 +2376,11 @@ fn run_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]
 /// it, and the next sync would propose it again. Giving up rows from the end
 /// until the run is whole keeps the span one unbroken run and never cuts an
 /// exchange in two; a run with fewer than two whole rows is not foldable here.
+///
+/// A run of one row is returned as it is and never proposed: `run_span` asks for
+/// at least two rows, so a single-row result only ever means "no span here". That
+/// row is still checked by nothing beyond its own group being complete, which is
+/// exactly right for a span that is never offered.
 fn whole_run(history: &History, run: &[RenderSlot]) -> usize {
     let mut take = run.len();
     while take > 1 {
@@ -3447,13 +3452,13 @@ impl Plan {
     ///   projection larger rather than smaller.
     ///
     /// Together they give the property the design asks for: the summary is never
-    /// larger than the window's ceiling; when the material is the smaller of the
-    /// two it is never larger than a quarter (leaf) or a third (rollup) of that
-    /// material; and when the window is the smaller of the two it is at most
-    /// that fraction of the window's replacement, capped absolutely by the
-    /// ceiling.
+    /// larger than the window's ceiling; a leaf is never larger than a quarter
+    /// of whichever is larger, the material or the window; and a rollup is never
+    /// larger than a third of the window, which is also the size at which
+    /// `split_rollup` calls a block oversized, so a merge cannot create the block
+    /// the splitter would take apart on the next sync.
     ///
-    /// The share is taken against whichever is larger, the window or the
+    /// The leaf share is taken against whichever is larger, the window or the
     /// replaced material: sizing it on the window alone made every leaf bound
     /// seven tokens at a forty-token window, which no honest summary meets, and
     /// the fold could never be built at all.
@@ -3461,10 +3466,11 @@ impl Plan {
         let share = match self {
             // A parent fold restates the child block as well as the rows behind
             // it, so its output replaces summaries too and is bounded like a
-            // rollup rather than like a leaf of rows.
-            Plan::Fold { span } if span.child.is_some() => rollup_bound(limit, replaced),
+            // rollup rather than like a leaf of rows — and, like a rollup, it may
+            // not create a block the splitter would immediately take apart.
+            Plan::Fold { span } if span.child.is_some() => rollup_bound(limit),
             Plan::Fold { .. } => leaf_bound(limit, replaced),
-            Plan::Rollup { .. } => rollup_bound(limit, replaced),
+            Plan::Rollup { .. } => rollup_bound(limit),
         };
         share.min(replaced).min(limit)
     }
@@ -3721,6 +3727,13 @@ fn summary_section(host: &DurableHost, block: BlockId) -> String {
 /// the coverage given to the frontier has to be disjoint. So the difference is
 /// reachable, and the walk has to deduplicate rows, not blocks.
 ///
+/// Each row is priced as the projection charges it: the stored text without the
+/// id the daemon wrote in front of it, exactly what `slot_tokens` bills. The id
+/// is a handle the kernel hands out, not material the provider reads, and pricing
+/// it here would inflate the bound by a few tokens per row — a permissive error,
+/// but one measured against a different quantity from the window it is compared
+/// to.
+///
 /// Each row is priced from the block that holds it rather than looked up in the
 /// history. A surviving block's sources are bound to the history byte for byte
 /// by reconciliation — a block whose row was rewritten or withdrawn is dropped,
@@ -3747,7 +3760,7 @@ fn provenance_tokens(host: &DurableHost, block: &acp_txn::kernel::Block) -> u64 
         };
         for source in &inner.sources {
             if seen_rows.insert(source.id) {
-                total = total.saturating_add(budget::estimate_tokens(&source.content));
+                total = total.saturating_add(budget::estimate_tokens(stored_text(&source.content)));
             }
         }
         stack.extend(inner.children.iter().copied());
@@ -3767,11 +3780,75 @@ fn leaf_bound(limit: u64, replaced: u64) -> u64 {
     (limit.max(replaced) / LEAF_DIVISOR).max(1)
 }
 
-/// Ceiling on a block that stands for other blocks. Looser, because it restates
-/// what several summaries already said.
-fn rollup_bound(limit: u64, replaced: u64) -> u64 {
-    (limit.max(replaced) / ROLLUP_DIVISOR).max(1)
+/// Ceiling on a block that stands for other blocks: a third of the window.
+///
+/// It is a third of the window and not a third of whichever of the window and
+/// the replaced material is larger, because the larger of the two is always at
+/// least the window: sizing on it let a merge of a large body of rows come back
+/// with a summary up to the whole window, while `split_rollup` calls a block
+/// oversized as soon as its summary passes a third of the window. A merge
+/// accepted inside that band was split on the next sync and then offered again —
+/// one model call per turn, with the projection never settling. Bounding the
+/// merge by the share the splitter enforces closes the loop: an accepted rollup
+/// is never immediately oversized, and a block only reaches the splitter because
+/// the window shrank under it. Material smaller than a third of the window is
+/// still capped by `replaced` in `Plan::bound`, so a small body of rows is never
+/// given more room than it stands for.
+fn rollup_bound(limit: u64) -> u64 {
+    (limit / ROLLUP_DIVISOR).max(1)
 }
+// A merge's bound and the splitter's trigger are the same number.
+//
+// If they disagree, a merge can be accepted at a size `split_rollup` calls
+// oversized: the next over-budget sync takes the block apart, the parts are
+// small enough to merge again, and the projection never settles — one model call
+// per turn, each undoing the last.
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    fn merge() -> Plan {
+        Plan::Rollup {
+            rollup: Rollup {
+                children: Vec::new(),
+                covered: Vec::new(),
+                versions: Vec::new(),
+                tier: tiers::ROLLUP,
+            },
+        }
+    }
+
+    /// The size `split_rollup` treats as oversized.
+    fn splitter(limit: u64) -> u64 {
+        (limit / ROLLUP_DIVISOR).max(1)
+    }
+
+    #[test]
+    fn a_merge_is_never_accepted_above_the_share_the_splitter_enforces() {
+        for limit in [40u64, 100, 750, 4_000] {
+            for replaced in [1u64, 5, limit / 3, limit, limit * 2, 100_000] {
+                let bound = merge().bound(limit, replaced);
+                assert!(
+                    bound <= splitter(limit),
+                    "limit {limit} replaced {replaced}: a merge could be committed at {bound}, \
+                     and the splitter calls anything above {} oversized",
+                    splitter(limit)
+                );
+            }
+        }
+    }
+
+    /// Bounding the merge by the window share does not hand small material more
+    /// room than it stands for: `replaced` still caps it.
+    #[test]
+    fn a_merge_of_small_material_is_still_capped_by_what_it_replaces() {
+        assert_eq!(merge().bound(750, 20), 20);
+        assert_eq!(merge().bound(750, 250), 250);
+        assert_eq!(merge().bound(750, 9_000), 250);
+    }
+}
+
 // What a block stands for, and what a row costs.
 //
 // `provenance_tokens` feeds `split_rollup`'s leaf bound, so a count that grows
@@ -3903,7 +3980,7 @@ mod provenance_tests {
         fn rows_tokens(&self, from: usize, to: usize) -> u64 {
             self.host.history.items()[from..to]
                 .iter()
-                .map(|message| budget::estimate_tokens(&message.content))
+                .map(|message| budget::estimate_tokens(stored_text(&message.content)))
                 .fold(0u64, u64::saturating_add)
         }
 
@@ -4019,14 +4096,26 @@ mod provenance_tests {
                 dispositions,
             },
         );
-        let error = match refused {
+        let refusal = match refused {
             Ok(_) => panic!("a part that restates another part's rows is not a legal split"),
-            Err(error) => format!("{error:?}"),
+            Err(error) => error,
         };
-        assert!(
-            error.contains("Overlap") || error.contains("Covered") || error.contains("Provenance"),
-            "expected a coverage-overlap refusal, got {error}"
-        );
+        // The refusal is about coverage, so it names the row handed to both parts
+        // and the two part indices that wanted it. Matching the defect rather than
+        // its wording keeps the test from passing on an unrelated refusal that
+        // happens to mention a cover or a provenance.
+        match refusal {
+            acp_txn::kernel::Fault::Defect(acp_txn::kernel::Defect::FrontierOverlap {
+                msg,
+                first,
+                second,
+            }) => {
+                assert_eq!(msg, bench.host.history.items()[0].id);
+                assert_ne!(first, second);
+                assert!(first < 2 && second < 2);
+            }
+            other => panic!("expected a coverage-overlap refusal, got {other:?}"),
+        }
         // The merge still stands for the four rows and nothing else.
         assert_eq!(bench.count(merged), bench.rows_tokens(0, 4));
         let _ = right;
@@ -4047,7 +4136,8 @@ mod provenance_tests {
                 continue;
             };
             for source in &inner.sources {
-                total = total.saturating_add(budget::estimate_tokens(&source.content));
+                total =
+                    total.saturating_add(budget::estimate_tokens(stored_text(&source.content)));
             }
             stack.extend(inner.children.iter().copied());
             stack.extend(inner.copied.iter().copied());

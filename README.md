@@ -438,9 +438,12 @@ has too few rows behind it for a leaf of its own.
   material it replaces, may not exceed that quarter or third of the material, and may never
   exceed the window's own ceiling. The third limit is what keeps the bound absolute: a
   quarter of a hundred-thousand-token fold is twenty-five thousand tokens, a block no
-  request in a thousand-token window could hold. The share is measured against whichever is
-  larger, the window or the material, because a forty-token window with nine hundred tokens
-  of history behind it still admits a useful summary, which a bare `limit / 4` did not. Once
+  request in a thousand-token window could hold. A leaf's share is measured against whichever
+  is larger, the window or the material, because a forty-token window with nine hundred tokens
+  of history behind it still admits a useful summary, which a bare `limit / 4` did not. A
+  rollup's share is a third of the window and nothing wider: the same number at which the
+  splitter calls a block oversized, so an accepted merge is never taken apart on the next
+  sync and offered again. Once
   two blocks stand, a merge is preferred over covering more rows: nothing else retires a
   block, and every block left standing is charged in full on every request. A refused merge
   is remembered until the projection fits again, so it is not re-offered on every turn.
