@@ -241,44 +241,62 @@ check(
     notice === anchoredBefore(grown.projection ?? []),
     `notice=${notice} expected=${anchoredBefore(grown.projection ?? [])}`,
   )
-  // Negative case: re-anchor every summary to a row that is covered *behind* the
-  // notice, in the order the summaries already stand. The anchors still climb —
-  // two entries at one position are a projection the shim refuses outright
-  // (pinned in checks/plugin.ts) — and nothing about the rows changes, so a shim
-  // that reads the anchor carries the notice in front of all of them. A shim that
-  // assumed "the first cover is the position" would leave it where the rows put
-  // it, between the two blocks, which is what this case rejects.
-  const named = new Set(
-    (grown.projection ?? [])
-      .filter((entry: any) => entry.kind === "message")
-      .map((entry: any) => String(entry.id)),
-  )
-  const coveredAfter = withNotice
-    .slice(noticeAt + 1)
-    .filter((entry) => Boolean(entry.id) && !named.has(String(entry.id)))
-  const summaryCount = summaries(grown).length
+  // Negative case: move one summary to a *later* row it already covers. The
+  // anchor is still one of its own covers and still climbs, so the projection is
+  // one the shim must serve — and it must serve it at the row the anchor names.
+  // A shim that placed a summary at "the first row it covers" instead of the row
+  // it says would produce the identical output for both projections, which is what
+  // this rejects. (The daemon enforces at == covers[0], so this shape only exists
+  // in a probe; the shim may not rely on the daemon's habit.)
+  const flat = withNotice.map((entry) => ({
+    id: entry.id || undefined,
+    role: "user" as const,
+    content: [{ type: "text", text: (entry.raw as any).text }],
+  }))
+  const multi = summaries(grown).find((entry: any) => (entry.covers ?? []).length >= 2)
+  check("a summary with more than one covered row exists", Boolean(multi), JSON.stringify(summaries(grown).map((entry: any) => entry.covers)))
+  if (multi) {
+    const moved = (grown.projection ?? []).map((entry: any) =>
+      entry.kind === "summary" && entry.block === multi.block ? { ...entry, at: String(multi.covers[1]) } : entry,
+    )
+    const originalTexts = applyProjection(flat, grown.projection ?? []).map((message) =>
+      String((message.content[0] as any)?.text ?? ""),
+    )
+    const movedTexts = applyProjection(flat, moved).map((message) => String((message.content[0] as any)?.text ?? ""))
+    check(
+      "a summary anchored at a later row it covers is served",
+      movedTexts.length === originalTexts.length && movedTexts.includes(String(multi.text)),
+      `original=${originalTexts.length} moved=${movedTexts.length}`,
+    )
+  }
+  // The placement rule on its own, with an unnamed row between the two rows the
+  // summary covers: anchored at the first, the summary stands in front of the
+  // notice; anchored at the second, behind it. A shim that read "the first cover
+  // is the position" would place both summaries in front and could not tell the
+  // projections apart, which is what this case rejects. The daemon always emits
+  // `at == covers[0]`, so the second shape exists only in a probe — the shim may
+  // not rely on the daemon's habit.
+  const probeRows = [
+    { id: "p1", role: "user" as const, content: [{ type: "text", text: "one" }] },
+    { role: "user" as const, content: [{ type: "text", text: "NOTICE" }] },
+    { id: "p2", role: "user" as const, content: [{ type: "text", text: "two" }] },
+    { id: "p3", role: "user" as const, content: [{ type: "text", text: "three" }] },
+  ]
+  const atFirst = applyProjection(probeRows, [
+    { kind: "summary", block: 1, text: "PROBE", at: "p1", covers: ["p1", "p2"] },
+    { kind: "message", id: "p3" },
+  ] as never)
+  const atSecond = applyProjection(probeRows, [
+    { kind: "summary", block: 1, text: "PROBE", at: "p2", covers: ["p1", "p2"] },
+    { kind: "message", id: "p3" },
+  ] as never)
+  const atFirstTexts = atFirst.map((message) => String((message.content[0] as any)?.text ?? ""))
+  const atSecondTexts = atSecond.map((message) => String((message.content[0] as any)?.text ?? ""))
+  check("a summary anchored at its first covered row stands in front of the notice", atFirstTexts.join("|") === "PROBE|NOTICE|three", atFirstTexts.join("|"))
   check(
-    "every summary has a covered row behind the notice to be moved onto",
-    coveredAfter.length >= summaryCount,
-    `covered=${coveredAfter.length} summaries=${summaryCount}`,
-  )
-  let cursor = 0
-  const shifted = (grown.projection ?? []).map((entry: any) =>
-    entry.kind === "summary" && cursor < coveredAfter.length ? { ...entry, at: String(coveredAfter[cursor++].id) } : entry,
-  )
-  const shiftedTexts = applyProjection(
-    withNotice.map((entry) => ({
-      id: entry.id || undefined,
-      role: "user" as const,
-      content: [{ type: "text", text: (entry.raw as any).text }],
-    })),
-    shifted,
-  ).map((message) => String((message.content[0] as any)?.text ?? ""))
-  const shiftedNotice = shiftedTexts.indexOf("BARRIER-NOTICE")
-  check(
-    "an anchor moved behind the notice carries it across",
-    shiftedNotice === 0 && shiftedNotice < notice,
-    `notice=${notice} shifted=${shiftedNotice}`,
+    "the same summary anchored at its second covered row stands behind the notice",
+    atSecondTexts.join("|") === "NOTICE|PROBE|three",
+    atSecondTexts.join("|"),
   )
 }
 

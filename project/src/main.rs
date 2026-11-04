@@ -3315,6 +3315,30 @@ mod lease_tests {
     }
 
     #[test]
+    fn results_that_share_a_missing_call_stay_ungrouped() {
+        // Two results naming one call this snapshot does not carry are joined to
+        // each other and to nothing else. The component has no seed, so it gets
+        // no group id: there is no call row whose identity could name it, and a
+        // fold may split two orphaned results without losing a call/result pair.
+        let rows = [result_row("msg_1", "call_absent"), result_row("msg_2", "call_absent")];
+        let groups = tool_groups(&rows);
+        assert!(groups[0].is_none());
+        assert!(groups[1].is_none(), "a component with no call row has no name");
+    }
+
+    #[test]
+    fn an_empty_call_id_merges_rather_than_splits() {
+        // A producer that writes an empty call id gives the exchange no name. The
+        // safe reading is that the rows belong together: merging can only make a
+        // fold refuse, while splitting a real pair is a request the provider
+        // rejects. The cost is availability on a malformed snapshot, not safety.
+        let rows = [call_row("msg_1", ""), result_row("msg_2", "")];
+        let groups = tool_groups(&rows);
+        assert!(groups[0].is_some());
+        assert_eq!(groups[1], groups[0], "the result joins the call it names");
+    }
+
+    #[test]
     fn build_history_loads_rows_with_their_groups() {
         let rows = [
             row(

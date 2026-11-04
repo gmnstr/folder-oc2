@@ -135,7 +135,14 @@ const projected = [...ids(rewritten), ...covers(rewritten)]
 // after the summary that stands in front of it, or a summary covers it. The
 // tolerant branch this replaces asserted neither and passed either way.
 const order = (rewritten.projection ?? []).map((entry: any) => (entry.kind === "summary" ? "summary" : entry.id))
-const shownVerbatim = order.indexOf("msg_late") > order.indexOf("summary")
+// `indexOf` returns -1 when nothing matched, and -1 makes "after the summary"
+// true for every position: a check written that way passes on a projection with
+// no summary at all. When a summary stands in front of the row the result must
+// come after it; when none does — a rewrite of the folded rows drops the block
+// that stood for them, so this is the ordinary case — the result must simply be
+// present, exactly once.
+const summaryAt = order.indexOf("summary")
+const shownVerbatim = order.includes("msg_late") && (summaryAt < 0 || order.indexOf("msg_late") > summaryAt)
 const coveredUp = covers(rewritten).includes("msg_late")
 check(
   "the late result is projected after its summary or covered by one",
@@ -160,7 +167,14 @@ check(
   ids(excluded).join(","),
 )
 const again = await call({ op: "sync", session: "ses_group_exclusion", limit: LIMIT, rows: oversized })
-check("the exclusion is not proposed twice", again.structural === null || again.structural?.kind !== "exclude", JSON.stringify(again.structural ?? null))
+// "Not twice" has to mean the rows are still gone *and* no second exclusion is
+// offered: a check that only compared the reply's kind passed on a daemon that
+// had re-offered a different structural move over the same request.
+check(
+  "the exclusion is not proposed twice",
+  again.structural?.kind !== "exclude" && !ids(again).includes("msg_big_1") && !ids(again).includes("msg_big_2"),
+  JSON.stringify(again.structural ?? null),
+)
 
 function LIMIT_SAFE() {
   return 1_000_000

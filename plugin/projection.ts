@@ -42,17 +42,22 @@ export type ProjectionEntry =
  *
  * An entry the request cannot satisfy — an empty id, an id no arriving message
  * carries, an id the request carries more than once, a blank summary, a summary
- * whose rows this request does not carry, or anchors that do not climb in arrival
- * order — is not a projection this
- * adapter can serve. Half of it would be a conversation the daemon did not account
- * for, so the whole projection is refused and the request goes out as it arrived.
+ * anchored at a row it does not say it covers, a duplicate or absent anchor, or
+ * anchors that do not climb in arrival order — is not a projection this adapter
+ * can serve. Half of it would be a conversation the daemon did not account for,
+ * so the whole projection is refused and the request goes out as it arrived.
  *
  * Two safety nets stay here because they are about the provider's grammar, not
- * about policy: a tool result whose call is no longer present is refused whole
- * unless the exchange's owner was replaced by a summary (an orphaned result is
- * rejected outright), and a projection that would empty a non-empty conversation
- * restores the original messages — a request the provider refuses is worse than
- * one that is merely large. */
+ * about policy. The first: a result whose call this request no longer carries is
+ * a request the provider rejects, so if the daemon knows the row that owned the
+ * call and a summary stands for it, the result goes with its owner; if the owner
+ * is known and *not* covered, the pairing is broken and the projection is refused
+ * whole. A call id nobody in the request claims is different — that is a request
+ * the host already had, and the shim keeps it rather than guess at a removal. The
+ * rule looks at every result part of every row, named or not. The second: a
+ * projection that would empty a non-empty conversation restores the original
+ * messages — a request the provider refuses is worse than one that is merely
+ * large. */
 export function applyProjection(
   messages: ReadonlyArray<Message>,
   projection: ReadonlyArray<ProjectionEntry>,
@@ -60,11 +65,9 @@ export function applyProjection(
   if (projection.length === 0) return messages as Message[]
   type Placed = { readonly message: Message; readonly at: number }
   const byId = new Map<string, Placed[]>()
-  const atOf = new Map<string, number>()
   const idless: Placed[] = []
   messages.forEach((message, at) => {
     if (message.id) {
-      if (!atOf.has(message.id)) atOf.set(message.id, at)
       const placed = { message, at }
       const list = byId.get(message.id)
       if (list) list.push(placed)
@@ -90,8 +93,18 @@ export function applyProjection(
       // summary that does not name its position is refused with the rest. If the
       // row it names is not in this request, the position cannot be shown at all.
       const anchorId = typeof entry.at === "string" ? entry.at : ""
-      const anchor = anchorId.length === 0 ? undefined : atOf.get(anchorId)
-      if (anchor === undefined) return messages as Message[]
+      // The row the summary stands at must be one it says it covers. The daemon
+      // checks that too (`at` is the first row of `covers` when it sends the
+      // entry), but a shim that trusted the claim blindly would place a summary
+      // at a row it did not replace and tell the provider two stories about the
+      // same span.
+      if (!(entry.covers ?? []).map(String).includes(anchorId)) return messages as Message[]
+      // A duplicated id is an ambiguous position: `byId` holds every copy, and
+      // picking the first would place the summary at a row the daemon may not
+      // have meant. Refuse rather than choose.
+      const anchored = anchorId.length === 0 ? undefined : byId.get(anchorId)
+      if (!anchored || anchored.length !== 1) return messages as Message[]
+      const anchor = anchored[0].at
       out.push({
         message: { role: "user", content: [{ type: "text", text }] } as Message,
         at: anchor,
@@ -155,27 +168,35 @@ export function applyProjection(
     if (entry.kind !== "summary") continue
     for (const id of entry.covers ?? []) covered.add(String(id))
   }
-  // A result whose owner was neither kept nor replaced is a projection this
-  // adapter cannot serve: dropping the result would change the input on a guess,
-  // and keeping it hands the provider a call that is not there. Refuse the whole
-  // projection instead.
-  const held = (message: Message): string | undefined => {
-    if (message.id || message.role !== "tool") return undefined
-    const result = (message.content ?? []).find(
-      (part) => part?.type === "tool-result" && typeof part.id === "string",
+  // A result whose call this request does not carry is not a message the provider
+  // will accept — whether the row arrived named or was lowered without an id. The
+  // projection should never produce one (the kernel refuses to fold inside a
+  // declared group), but a history written before groups existed can still yield
+  // it, and cutting the result out here would change the input on a guess. So the
+  // whole projection is refused instead, unless the exchange's owner was replaced
+  // by a summary — that is the projection working, and the result goes with it. A
+  // call id nobody claims is unknown, and an unknown call keeps its result rather
+  // than guessing. Every result part counts: a row carrying two of them is two
+  // chances to hand the provider an orphan.
+  const resultsOf = (message: Message): string[] =>
+    (message.content ?? [])
+      .filter((part) => part?.type === "tool-result" && typeof part.id === "string")
+      .map((part) => String(part.id))
+  const replaced = (message: Message): boolean => {
+    const results = resultsOf(message)
+    return (
+      results.length > 0 &&
+      results.every((call) => !calls.has(call) && covered.has(owner.get(call) ?? ""))
     )
-    if (result === undefined) return undefined
-    const call = String(result.id)
-    if (calls.has(call)) return undefined
-    return owner.get(call)
   }
-  if (arranged.some((message) => held(message) !== undefined && !covered.has(held(message)!))) {
-    return messages as Message[]
-  }
-  const kept = arranged.filter((message) => {
-    const replaced = held(message)
-    return replaced === undefined || !covered.has(replaced)
-  })
+  const stranded = (message: Message): boolean =>
+    resultsOf(message).some((call) => {
+      if (calls.has(call)) return false
+      const claimed = owner.get(call)
+      return claimed !== undefined && !covered.has(claimed)
+    })
+  if (arranged.some(stranded)) return messages as Message[]
+  const kept = arranged.filter((message) => !replaced(message))
   if (kept.length === 0) return messages as Message[]
   return kept
 }

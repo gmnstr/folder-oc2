@@ -252,7 +252,7 @@ const summary = (text: string, covers: string[], block = 1, at = covers[0]): Ent
   // names a later row as its position must stand there, even when an earlier row
   // is also covered. Anchoring on `covers[0]` would satisfy every case above and
   // fail this one.
-  const later = applyProjection(rows, [summary("OLD", ["m1", "m3"], 1, "m2"), message("m3")])
+  const later = applyProjection(rows, [summary("OLD", ["m1", "m2", "m3"], 1, "m2"), message("m3")])
   check("the summary stands at the row it names", later.length === 3, `length ${later.length}`)
   check(
     "not at the first row it covers",
@@ -260,7 +260,7 @@ const summary = (text: string, covers: string[], block = 1, at = covers[0]): Ent
       (later[1] as Message | undefined)?.content?.[0]?.text === "OLD",
     JSON.stringify(later),
   )
-  const earlier = applyProjection(rows, [summary("OLD", ["m1", "m3"], 1, "m1"), message("m3")])
+  const earlier = applyProjection(rows, [summary("OLD", ["m1", "m2", "m3"], 1, "m1"), message("m3")])
   check(
     "the same covers placed at the earlier row move the summary in front of it",
     (earlier[0] as Message | undefined)?.content?.[0]?.text === "OLD",
@@ -282,10 +282,55 @@ const summary = (text: string, covers: string[], block = 1, at = covers[0]): Ent
   const doubled = applyProjection(rows, [
     summary("A", ["m1"], 1, "m1"),
     summary("B", ["m2"], 2, "m2"),
-    summary("C", ["m3"], 3, "m1"),
-    message("m4"),
+    summary("C", ["m1"], 3, "m1"),
   ])
   check("two entries at one position are refused", doubled === (rows as unknown), `length ${doubled.length}`)
+
+  // A summary may only stand at a row it says it replaced: anything else would
+  // place it at a row that is still in the request — the same span described twice.
+  const elsewhere = applyProjection(rows, [summary("OLD", ["m1", "m3"], 1, "m2"), message("m3")])
+  check("an anchor outside its own covers is refused", elsewhere === (rows as unknown), `length ${elsewhere.length}`)
+
+  // A duplicated id is an ambiguous position, not a name: `at` would have to mean
+  // one of two copies and the shim has no way to say which.
+  const twins = [user("t1", "one"), user("t1", "again"), user("t2", "two")]
+  const ambiguous = applyProjection(twins, [summary("OLD", ["t1"], 1, "t1"), message("t2")])
+  check("an anchor the request carries twice is refused", ambiguous === (twins as unknown), `length ${ambiguous.length}`)
+}
+
+// 15. The orphan rule is about the result, not about whether the row had a name.
+// A named tool row whose call was dropped leaves the provider the same broken
+// request an id-less one does, and a row carrying two results is two chances to
+// leave one behind.
+{
+  const namedResult = (id: string, calls: string[]): Message => ({
+    id,
+    role: "tool",
+    content: calls.map((call) => ({ type: "tool-result" as const, id: call, result: { output: "x" } })),
+  })
+  const rows = [user("m1", "one"), assistant("m2", "call_1", "a.ts"), namedResult("m4", ["call_1"])]
+
+  const orphan = applyProjection(rows, [message("m1"), message("m4")])
+  check("a named result whose call was dropped refuses the projection", orphan === (rows as unknown), `length ${orphan.length}`)
+
+  const coveredOwner = applyProjection(rows, [summary("SUM", ["m2"], 1, "m2"), message("m4")])
+  check("a named result whose owner a summary stands for goes with it", coveredOwner.length === 1, `length ${coveredOwner.length}`)
+
+  const mixed = [
+    user("m1", "one"),
+    assistant("m2", "call_1", "a.ts"),
+    assistant("m3", "call_2", "b.ts"),
+    namedResult("m4", ["call_1", "call_2"]),
+  ]
+  const halfStranded = applyProjection(mixed, [message("m1"), message("m2"), message("m4")])
+  check(
+    "one stranded result among several refuses the projection",
+    halfStranded === (mixed as unknown),
+    `length ${halfStranded.length}`,
+  )
+
+  const bothPresent = applyProjection(mixed, [message("m1"), message("m2"), message("m3"), message("m4")])
+  check("a row whose calls are all present is served", bothPresent.length === 4, `length ${bothPresent.length}`)
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
