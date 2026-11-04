@@ -533,11 +533,24 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
     // the only place that can tell which, because it is the only place holding the
     // array that will actually be sent. `budget.limit` is the provider's window,
     // not the daemon's three-quarter ceiling, so the estimate's error has room
-    // before it decides to refuse.
-    const window = typeof reply.budget?.limit === "number" && reply.budget.limit > 0 ? reply.budget.limit : undefined
-    if (sent && window !== undefined && sent.tokens > window) {
+    // before it decides to refuse. When a reply carries no window — an error reply,
+    // or a daemon that reports a projection without a budget — the window this
+    // hook told the daemon at the top of the turn is the same number, so it is used
+    // instead of falling back to "unknown": the host gave it, it was not guessed,
+    // and a zero still means no window is known.
+    const reported = typeof reply.budget?.limit === "number" && reply.budget.limit > 0 ? reply.budget.limit : undefined
+    const window = reported ?? (limit > 0 ? limit : undefined)
+    // The prompt and the tool schemas are computed from the same turn and travel in
+    // the same request, so they belong in the size this hook compares against the
+    // window. The daemon adds them to `request_tokens` for the same reason. When the
+    // host carries neither, nothing is added — that is a gap in what this turn could
+    // measure, not a claim that the request has no prompt.
+    const carried = overhead ? Math.ceil(overhead.chars / 4) : 0
+    const total = sent ? sent.tokens + carried : 0
+    if (sent && window !== undefined && total > window) {
       refusal = new Error(
-        `the request is ${sent.tokens} tokens against a ${window}-token window after every move the daemon has; ` +
+        `the request is ${total} tokens against a ${window}-token window after every move the daemon has ` +
+          `(${sent.tokens} in messages${carried > 0 ? `, ${carried} in the prompt and tool schemas` : ", overhead not sized"}); ` +
           `sending it would be refused by the provider, so this turn is refused here with the size attached ` +
           `(${reply.budget?.note ?? reply.budget?.fold ?? "no further move"})`,
       )

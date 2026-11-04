@@ -166,15 +166,18 @@ exchange: those would trade a size problem for a correctness one.
 The verdicts describe what is left after that work — `safe`, `soft`, `unsafe` — and none
 of them is a promise that the provider will accept the request, because the provider's
 window and tokenizer cannot be measured from here. What the daemon reports, the shim acts
-on: after applying the projection it measures the exact array it is about to dispatch, and
-if that array is over the window the daemon named it refuses the turn with an error that
-carries both sizes and the daemon's reason, instead of sending a request the provider can
-only reject. It refuses only on that evidence — its own measurement against a stated
-window — never on the daemon's estimate alone: an `unknown` window, a daemon that could not
-be reached, a model that failed, all still leave the request as the host built it and the
-turn running. That is the budget enforcement, and it is the one place this adapter is
-allowed to fail closed: a refusal the user sees costs one turn, and a provider rejection
-after a full dispatch costs the same turn plus the round trip.
+on: after applying the projection it measures the exact array it is about to dispatch, adds
+the prompt and tool schemas it sized this turn, and if the sum is over the window it refuses
+the turn with an error that carries both parts and the daemon's reason, instead of sending a
+request the provider can only reject. The window is the one the daemon named; when the reply
+names none — an error reply, or a projection reported without a budget — it falls back to
+the number this hook itself handed the daemon at the top of the turn, which is a stated
+window and not a guess at the provider's. It refuses only on that evidence, its own
+measurement against a stated window, never on the daemon's estimate alone: with no window
+from either side, a daemon that could not be reached, or a model that failed, the request is
+left as the host built it and the turn keeps running. That is the budget enforcement, and it
+is the one place this adapter is allowed to fail closed: a refusal the user sees costs one
+turn, and a provider rejection after a full dispatch costs the same turn plus the round trip.
 
 When the shim refuses, nothing else has happened: no projection is applied further, no
 commit is made, and the size it measured is what the next turn reports as `observed`, so
@@ -383,7 +386,7 @@ behaviour as a daemon that is not installed.
 | `drift` | same-id text change → rewrite + re-projection, the covering block and its consumed child drop, the new bytes reach the summary; an append reports no rewrite; the nested-retirement rewrite commits, survives a daemon restart and folding resumes |
 | `transport` | a timed-out call fails loudly and the next call gets its own reply; an exit and a non-JSON line fail the call and the following call respawns |
 | `preserve` | an id-less checkpoint, notice or unknown tool result keeps its position in the projection; a projection that would orphan a tool result is refused whole rather than guessed at |
-| `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; an abandon the daemon refuses is logged rather than thrown; `unsafe` still materialises the projection; a request the shim measures over the window is refused with both sizes and the daemon's reason (and makes no further backend call), while a projection that brings it under the window is dispatched and an `unknown` window never refuses |
+| `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; an abandon the daemon refuses is logged rather than thrown; `unsafe` still materialises the projection; a request the shim measures over the window is refused with both sizes and the daemon's reason (and makes no further backend call), while a projection that brings it under the window is dispatched; a reply that names no window still faces the one the hook told the daemon, the measured prompt and tool schemas are added to the messages before the comparison, and with no window from either side the request goes out while its size is still reported |
 | `pin` | the sibling `acp-rust` checkout is at `project/acp-rust.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `ACP_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
 | `floor` | a floor that cannot be written fails the call with `kind:"floor"`, says the commit or rewrite was applied, and leaves a session the next `sync` can still repair |
 | `durability` | a write whose directory cannot be synced fails with `kind:"durability"` while a clean run still opens the directory; a marker left by a completed transition is cleared instead of replaying the rewrite, and a marker whose lineage never caught up is still replayed |

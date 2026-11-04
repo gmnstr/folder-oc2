@@ -262,7 +262,8 @@ const event = () => ({
   check("the shrunken request is what would be dispatched", shrunk.messages.length === 1 && shrunk.messages[0].role === "user", JSON.stringify(shrunk.messages.length))
 
   // Unknown window: no refusal, because an estimate without a limit is not
-  // evidence of anything.
+  // evidence of anything. The host states none here either, so the fallback in
+  // the hook has nothing to fall back to.
   const unknown = scripted([
     {
       op: "ok",
@@ -274,12 +275,105 @@ const event = () => ({
   const loose: any = { ...event(), messages: bigMessages() }
   let unknownRefused: Error | null = null
   try {
-    await handleContext(bigDeps(unknown), loose)
+    await handleContext({ ...bigDeps(unknown), options: { contextLimit: 0 } }, loose)
   } catch (error) {
     unknownRefused = error as Error
   }
   check("an unknown window never refuses", unknownRefused === null, String(unknownRefused))
   check("an unknown window leaves the request as the host built it", loose.messages.length === 2, String(loose.messages.length))
+}
+
+// (g) The window the hook already knows, and the parts of the request that are
+// not messages. A reply may carry no budget at all — an error reply, or a daemon
+// that reports a projection without one — and the hook must not treat that as
+// licence to dispatch: it told the daemon the window itself at the top of the
+// turn, so the same number is available here without guessing at anything the
+// provider has not stated. The prompt and the tool schemas are sized from this
+// same turn and travel in the same request, so they count towards the window too.
+{
+  const oneBigRow = () => [
+    { id: "msg_solo", role: "user", content: [{ type: "text", text: "y".repeat(4_000) }] },
+  ]
+  const withLimit = (contextLimit: number, backend: Scripted, rows = oneBigRow()): ContextDeps => ({
+    ...deps(backend, () => Promise.resolve({ text: "" })),
+    ctx: { session: { context: async () => rows }, generate: { text: () => ({ text: "" }) } } as any,
+    options: { contextLimit },
+  })
+
+  // No budget in the reply at all, but the host stated a 500-token window.
+  const bare = scripted([{ op: "ok", fold: null, projection: null }])
+  const bareEvent: any = { ...event(), messages: oneBigRow() }
+  let bareRefused: Error | null = null
+  try {
+    await handleContext(withLimit(500, bare), bareEvent)
+  } catch (error) {
+    bareRefused = error as Error
+  }
+  check("a reply without a budget still faces the window this hook told the daemon", bareRefused instanceof Error, String(bareRefused))
+  check(
+    "the fallback window is the host's number, not a guess",
+    Boolean(bareRefused && /against a 500-token window/.test(bareRefused.message)),
+    bareRefused?.message ?? "",
+  )
+  check(
+    "the refusal says the daemon offered no further move when it said nothing",
+    Boolean(bareRefused && /no further move/.test(bareRefused.message)),
+    bareRefused?.message ?? "",
+  )
+
+  // Messages alone fit a 1 500-token window; the system prompt does not.
+  const prompt = "s".repeat(4_000) // ~1 000 tokens of prompt
+  const heave = scripted([{ op: "ok", fold: null, projection: null }])
+  const overheadEvent: any = { ...event(), messages: oneBigRow(), system: [{ type: "text", text: prompt }] }
+  let overheadRefused: Error | null = null
+  try {
+    await handleContext(withLimit(1_500, heave), overheadEvent)
+  } catch (error) {
+    overheadRefused = error as Error
+  }
+  check("a request over the window only once its prompt is counted is refused", overheadRefused instanceof Error, String(overheadRefused))
+  check(
+    "the refusal separates the message size from the prompt size",
+    Boolean(overheadRefused && /in messages/.test(overheadRefused.message) && /in the prompt and tool schemas/.test(overheadRefused.message)),
+    overheadRefused?.message ?? "",
+  )
+  check(
+    "the two parts are added, not compared separately",
+    Boolean(overheadRefused && overheadRefused.message.includes("against a 1500-token window")) &&
+      Number((overheadRefused?.message ?? "").match(/^the request is (\d+) tokens/)?.[1] ?? 0) > 1_500,
+    overheadRefused?.message ?? "",
+  )
+
+  // The same messages with no prompt at all stay under the same window: the
+  // refusal is not "any large row", it is the summed request.
+  const light = scripted([{ op: "ok", fold: null, projection: null }])
+  const lightEvent: any = { ...event(), messages: oneBigRow(), system: [] }
+  let lightRefused: Error | null = null
+  try {
+    await handleContext(withLimit(1_500, light), lightEvent)
+  } catch (error) {
+    lightRefused = error as Error
+  }
+  check("a request under the window is still dispatched", lightRefused === null, String(lightRefused))
+
+  // Neither the reply nor the host names a window: nothing is claimed about the
+  // provider, and the request goes out as the host built it — while the size this
+  // turn measured still travels back, because that is what the daemon learns from.
+  const unnamed = scripted([{ op: "ok", fold: null, projection: null }])
+  const unnamedEvent: any = { ...event(), messages: oneBigRow() }
+  const seen = new Map()
+  let unnamedRefused: Error | null = null
+  try {
+    await handleContext({ ...withLimit(0, unnamed), measured: seen as any }, unnamedEvent)
+  } catch (error) {
+    unnamedRefused = error as Error
+  }
+  check("no window anywhere means no refusal", unnamedRefused === null, String(unnamedRefused))
+  check(
+    "the size is still reported to the daemon for the next turn",
+    seen.get("ses_hook_checks")?.tokens > 0,
+    JSON.stringify(seen.get("ses_hook_checks") ?? null),
+  )
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
