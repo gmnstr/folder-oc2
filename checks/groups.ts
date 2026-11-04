@@ -380,6 +380,124 @@ check("exhaustion is not claimed when the moves ran out", wide.structural?.exhau
   )
 }
 
+// 10. The exclusion floor is half the working window, and it is a floor in both
+// directions: a payload below it is never worth a permanent exclusion, and a
+// payload at or above it is taken. The two probes below differ only in how long
+// the payload is, one token count either side of that half, so neither the shape
+// of the row nor the state of the session can explain a difference in outcome.
+//
+// The length that lands on a given token count is derived from the daemon: a
+// single probe row measures what a row of known length costs, which removes any
+// guess at how the daemon serialises what it stores.
+{
+  const probeChars = 4_000
+  const probe = "msg_floor_probe"
+  const measured = await call({
+    op: "sync",
+    session: "ses_group_floor_base",
+    limit: 1_000_000,
+    rows: [
+      {
+        id: probe,
+        type: "tool",
+        raw: { type: "tool", content: [{ type: "tool-result", id: "call_floor_probe", result: { output: "p".repeat(probeChars) } }] },
+      },
+    ],
+  })
+  const probeTokens = Number(measured.tokens ?? 0)
+  check("the daemon sizes a probe row", probeTokens > probeChars / 4, `tokens=${probeTokens} chars=${probeChars}`)
+  // tokens = ceil(stored / 4) and stored = fixed + payloadChars, so this recovers
+  // `fixed` to within three characters — and any of those three lands the probes
+  // below on the exact token count asked for.
+  const fixed = 4 * probeTokens - probeChars
+  const charsFor = (tokens: number) => 4 * tokens - fixed
+
+  const ceilingOf = (reply: any): number => Number(reply?.budget?.ceiling ?? Math.floor((LIMIT * 3) / 4))
+  // The floor belongs to the window the checks below run in, not to the probe's:
+  // the probe used a window of its own to measure a row, and `ceiling` is
+  // reported per turn.
+  const windowProbe = await call({
+    op: "sync",
+    session: "ses_group_floor_window",
+    limit: LIMIT,
+    rows: [user("msg_floor_window", "one row")],
+  })
+  const window = ceilingOf(windowProbe)
+  const floor = Math.floor(window / 2)
+  check("the turn's window is the one the daemon reports", window > 1, `window=${window}`)
+  check("the floor is half of it", floor > 1, `floor=${floor}`)
+
+  const payload = (id: string, chars: number) => ({
+    id,
+    type: "tool",
+    raw: {
+      type: "tool",
+      // The call id is claimed by no row here, so the result stays ungrouped and
+      // the floor is the only rule that can decide about it.
+      content: [{ type: "tool-result", id: `call_${id}`, result: { output: "p".repeat(Math.max(1, chars)) } }],
+    },
+  })
+  const crowded = (extra: Record<string, unknown>) => [
+    user("msg_floor_0", `opening ${filler.repeat(12)}`),
+    extra,
+    ...rows(12).map((row) => ({ ...row, id: `msg_floor_s_${row.id}` })),
+  ]
+
+  const below = "msg_floor_below"
+  const under = await call({
+    op: "sync",
+    session: "ses_group_floor_under",
+    limit: LIMIT,
+    rows: crowded(payload(below, charsFor(floor - 2))),
+  })
+  check(
+    "the sub-floor turn is over the window, so the move was there to take",
+    Number(under.tokens ?? 0) > ceilingOf(under),
+    `tokens=${under.tokens} ceiling=${ceilingOf(under)}`,
+  )
+  check("a payload below half the working window is not excluded", under.structural === null || under.structural === undefined, JSON.stringify(under.structural ?? null))
+  check("the sub-floor payload is still projected", ids(under).includes(below), JSON.stringify(ids(under)))
+
+  const above = "msg_floor_above"
+  const over = await call({
+    op: "sync",
+    session: "ses_group_floor_over",
+    limit: LIMIT,
+    rows: crowded(payload(above, charsFor(floor + 2))),
+  })
+  check(
+    "the over-floor turn is over the window too",
+    Number(over.tokens ?? 0) > ceilingOf(over),
+    `tokens=${over.tokens} ceiling=${ceilingOf(over)}`,
+  )
+  check(
+    "a payload above half the working window is excluded whole",
+    over.structural?.kind === "exclude" && over.structural?.rows === 1 && over.structural?.id === above,
+    JSON.stringify(over.structural ?? null),
+  )
+  check("the excluded payload is gone", !ids(over).includes(above), JSON.stringify(ids(over)))
+
+  // At the floor is already a candidate: the skip is "smaller than", not "no
+  // larger than", so a payload of exactly half the working window is taken.
+  const atFloor = "msg_floor_at"
+  const at = await call({
+    op: "sync",
+    session: "ses_group_floor_at",
+    limit: LIMIT,
+    rows: crowded(payload(atFloor, charsFor(floor))),
+  })
+  check(
+    "the at-floor turn is over the window too",
+    Number(at.tokens ?? 0) > ceilingOf(at),
+    `tokens=${at.tokens} ceiling=${ceilingOf(at)}`,
+  )
+  check(
+    "a payload of exactly half the working window is excluded",
+    at.structural?.kind === "exclude" && at.structural?.rows === 1 && at.structural?.id === atFloor,
+    JSON.stringify(at.structural ?? null),
+  )
+}
+
 proc.kill()
 rmSync(dir, { recursive: true, force: true })
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

@@ -3513,9 +3513,10 @@ fn plan_for(
 }
 
 /// The rows one exclusion may take: a single visible row whose own text is at
-/// least half the working window — the ceiling, three quarters of the limit, so
-/// three eighths of what the provider is told — or, when that row belongs to a
-/// tool exchange, every member of the exchange the projection still shows.
+/// least half of `window`, the working window the caller already reduced to the
+/// ceiling — three quarters of the provider limit, so the floor is three eighths
+/// of what the provider is told — or, when that row belongs to a tool exchange,
+/// every member of the exchange the projection still shows.
 ///
 /// A group is atomic in a fold, so it must be atomic here too. Excluding one
 /// member would leave a tool call whose result is gone (or the reverse), and a
@@ -3535,11 +3536,13 @@ fn plan_for(
 fn payload_exchange(
     view: &RenderView,
     history: &History,
-    limit: u64,
+    window: u64,
     keep: usize,
     names: &[String],
 ) -> Option<Vec<MsgId>> {
-    let floor = (limit / 2).max(1);
+    // `window` is the working window: `structure` passes `ceiling(self.limit)`, so
+    // the floor below is half of three quarters of the provider's limit.
+    let floor = (window / 2).max(1);
     let end_index = view.slots.len().saturating_sub(keep.max(2));
     let nameable = |id: MsgId| -> bool {
         history
