@@ -150,6 +150,10 @@ if (shrunk.structural?.kind === "decompose") {
     const rebuilt = await call({ op: "commit", session, fold: merged.fold?.id, summary: text(bound) })
     check("a merge after a split is accepted inside its bound", rebuilt.accept === "committed", `bound=${bound} accept=${rebuilt.accept}`)
     const cycled = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
+    // Absence is the expected value here, so this claim is a control: section 4
+    // splits the identical merge once the window tightens below its size. That
+    // does not say what this turn did internally; it says the block was eligible
+    // and the silence is a decision about this window.
     check("the largest legal merge is not split again", cycled.structural?.kind !== "decompose", JSON.stringify(cycled.structural ?? null))
   }
 }
@@ -173,6 +177,19 @@ check(
   // the one that holds for every plan: the spent token cannot be used afterwards.
   const after = await call({ op: "commit", session, fold: offered.fold?.id, summary: text(10) })
   check("the refused proposal cannot be committed afterwards", after.kind === "no_fold", String(after.kind ?? after.op))
+}
+
+// 4. The control for section 2b. That turn found nothing to split; this one splits
+//    the identical merge once the window tightens below its size. It shows the
+//    block was eligible all along and the path runs at this shape — not that 2b's
+//    turn did anything internally beyond returning no move.
+{
+  const tight = await call({ op: "sync", session, limit: 200, rows: rows(40) })
+  check(
+    "the merge the wider window left whole is split once it cannot fit",
+    tight.structural?.kind === "decompose" && Number(tight.structural?.parts) === 2,
+    JSON.stringify(tight.structural ?? null),
+  )
 }
 
 proc.kill()

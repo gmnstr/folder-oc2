@@ -3704,26 +3704,54 @@ fn summary_section(host: &DurableHost, block: BlockId) -> String {
     format!("\n### earlier summary (block {})\n{}\n", block.0, text)
 }
 
-/// Tokens of the rows a block stands for, following children as well as sources.
+/// Tokens of the rows a block stands for, counted once per row.
 ///
 /// A block built by a merge owns no rows: its provenance is the rows of the
-/// blocks it consumed. A bound sized by the window alone would refuse a summary
-/// that is exactly the right answer to the window it sits in, so the bound is
-/// measured against this.
+/// blocks it consumed, through children and through copy edges alike. A bound
+/// sized by the window alone would refuse a summary that is exactly the right
+/// answer to the window it sits in, so the bound is measured against this.
+///
+/// The set of rows is the kernel's, not a walk of the daemon's own. A walk that
+/// summed each visited block's `sources` deduplicates blocks but not rows, so a
+/// row reached by two blocks is charged twice and the bound that consumes this
+/// number grows with the shape of the graph rather than with the material it
+/// stands for. Two blocks do share a row without that being an error: a split
+/// may hand one part the rows it covers and let both parts stand for a row the
+/// replaced block never covered, because provenance may overlap freely and only
+/// the coverage given to the frontier has to be disjoint. So the difference is
+/// reachable, and the walk has to deduplicate rows, not blocks.
+///
+/// Each row is priced from the block that holds it rather than looked up in the
+/// history. A surviving block's sources are bound to the history byte for byte
+/// by reconciliation — a block whose row was rewritten or withdrawn is dropped,
+/// and its parents with it — so the two readings agree on every state the
+/// kernel publishes. Reading the block keeps that agreement without depending
+/// on it: a count that skipped an id missing from the history would silently
+/// price a row at nothing, which is the one direction that must never happen
+/// here, because a bound that shrinks for no visible reason is what stops a
+/// block from ever being split again.
 fn provenance_tokens(host: &DurableHost, block: &acp_txn::kernel::Block) -> u64 {
     let state = host.kernel.state();
-    let mut seen: HashSet<BlockId> = HashSet::new();
-    let mut stack: Vec<BlockId> = vec![block.id];
+    let mut seen_blocks: HashSet<BlockId> = HashSet::new();
+    let mut seen_rows: HashSet<MsgId> = HashSet::new();
+    let mut stack = vec![block.id];
     let mut total = 0u64;
     while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
+        // A block reached twice (through a child and through a copy, say) is one
+        // block; only an id that has not been read may be read again.
+        if !seen_blocks.insert(id) {
             continue;
         }
-        let Some(inner) = state.blocks.get(&id) else { continue };
+        let Some(inner) = state.blocks.get(&id) else {
+            continue;
+        };
         for source in &inner.sources {
-            total = total.saturating_add(budget::estimate_tokens(&source.content));
+            if seen_rows.insert(source.id) {
+                total = total.saturating_add(budget::estimate_tokens(&source.content));
+            }
         }
         stack.extend(inner.children.iter().copied());
+        stack.extend(inner.copied.iter().copied());
     }
     total
 }
@@ -3743,4 +3771,401 @@ fn leaf_bound(limit: u64, replaced: u64) -> u64 {
 /// what several summaries already said.
 fn rollup_bound(limit: u64, replaced: u64) -> u64 {
     (limit.max(replaced) / ROLLUP_DIVISOR).max(1)
+}
+// What a block stands for, and what a row costs.
+//
+// `provenance_tokens` feeds `split_rollup`'s leaf bound, so a count that grows
+// with the shape of the block graph rather than with the material would let a
+// split hand down leaves the window cannot hold. These tests build the states a
+// real session reaches — fold, merge, split into copies, merge again — and hold
+// the count to the rows themselves.
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+
+    fn history_of(n: usize) -> History {
+        let rows: Vec<Row> = (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("message {i} {}", "lorem ipsum dolor sit amet ".repeat(12)),
+                }),
+            })
+            .collect();
+        match build_history(&rows) {
+            Ok(history) => history,
+            Err(error) => panic!("a fresh history accepts its first batch: {} {}", error.kind, error.detail),
+        }
+    }
+
+    /// A durable host on a scratch journal, with the moves a session makes.
+    struct Bench {
+        host: DurableHost,
+        dir: PathBuf,
+        next: u64,
+    }
+
+    impl Bench {
+        fn new(tag: &str, n: usize) -> Bench {
+            let dir = std::env::temp_dir().join(format!("acp-oc2-provenance-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("scratch directory");
+            let host = DurableHost::bootstrap(&dir.join("journal"), StoreId(0), history_of(n), Incarnation(1))
+                .expect("bootstrap");
+            Bench { host, dir, next: 1 }
+        }
+
+        fn view(&mut self) -> ViewId {
+            self.host.kernel.issue_view(&self.host.history).expect("view")
+        }
+
+        fn reference(&self, view: ViewId, index: usize) -> MsgRef {
+            self.host.kernel.view(view).expect("view").msg_ref_at(index).expect("row is rendered")
+        }
+
+        fn dispositions(&self, _view: ViewId, covered: impl Fn(usize) -> bool) -> Vec<Disposition> {
+            (0..self.host.history.items().len())
+                .map(|index| {
+                    let msg = self.host.history.items()[index].id;
+                    if covered(index) {
+                        Disposition::cover(msg, 0)
+                    } else {
+                        Disposition::carry(msg)
+                    }
+                })
+                .collect()
+        }
+
+        fn commit(&mut self, view: ViewId, ops: Vec<Op>, dispositions: Vec<Disposition>) -> Vec<BlockId> {
+            let proposal = ProposalId(self.next);
+            self.next += 1;
+            let prepared = self
+                .host
+                .kernel
+                .prepare(&self.host.history, ProposalDef { id: proposal, base_view: view, ops, dispositions })
+                .expect("the proposal is valid");
+            match self.host.accept(&prepared).expect("the host accepts") {
+                (AcceptOutcome::Committed { blocks, .. }, _) => blocks,
+                (other, _) => panic!("expected a commit, got {other:?}"),
+            }
+        }
+
+        fn fold(&mut self, from: usize, to: usize, summary: &str, tier: u8) -> BlockId {
+            let view = self.view();
+            let sources: Vec<MsgRef> = (from..to).map(|index| self.reference(view, index)).collect();
+            let dispositions = self.dispositions(view, |index| (from..to).contains(&index));
+            let ops = vec![Op::Fold { sources, children: Vec::new(), summary: summary.to_string(), tier }];
+            self.commit(view, ops, dispositions)[0]
+        }
+
+        fn merge(&mut self, children: Vec<BlockId>, from: usize, to: usize, summary: &str, tier: u8) -> BlockId {
+            let view = self.view();
+            let dispositions = self.dispositions(view, |index| (from..to).contains(&index));
+            let ops = vec![Op::Fold { sources: Vec::new(), children, summary: summary.to_string(), tier }];
+            self.commit(view, ops, dispositions)[0]
+        }
+
+        fn merge_carry(&mut self, children: Vec<BlockId>, tier: u8) -> BlockId {
+            let view = self.view();
+            let dispositions = self.dispositions(view, |_| false);
+            let ops = vec![Op::Fold {
+                sources: Vec::new(),
+                children,
+                summary: "both parts again".to_string(),
+                tier,
+            }];
+            self.commit(view, ops, dispositions)[0]
+        }
+
+        fn split_into_copies(&mut self, block: BlockId, children: &[BlockId], tier: u8) -> Vec<BlockId> {
+            let view = self.view();
+            let reference = self.host.kernel.block_ref(block).expect("the block is active");
+            let parts: Vec<FrontierPart> = children
+                .iter()
+                .map(|child| FrontierPart {
+                    sources: Vec::new(),
+                    children: Vec::new(),
+                    copy_of: Some(*child),
+                    summary: format!("copy of block {}", child.0),
+                    tier,
+                })
+                .collect();
+            let dispositions = self.dispositions(view, |_| false);
+            self.commit(view, vec![Op::Decompose { block: reference, parts }], dispositions)
+        }
+
+        fn block(&self, id: BlockId) -> &acp_txn::kernel::Block {
+            self.host.kernel.state().blocks.get(&id).expect("the block exists")
+        }
+
+        fn rows_tokens(&self, from: usize, to: usize) -> u64 {
+            self.host.history.items()[from..to]
+                .iter()
+                .map(|message| budget::estimate_tokens(&message.content))
+                .fold(0u64, u64::saturating_add)
+        }
+
+        fn count(&self, id: BlockId) -> u64 {
+            provenance_tokens(&self.host, self.block(id))
+        }
+
+        /// Rewrite the history without one row, the way a host that stops
+        /// sending a message does, and reconcile the kernel against it.
+        fn withdraw(&mut self, skip: usize) -> acp_txn::kernel::Reconciliation {
+            let authored: Vec<Authored> = self
+                .host
+                .history
+                .items()
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != skip)
+                .map(|(_, message)| Authored::carry(message))
+                .collect();
+            self.host.history.rewrite(&authored).expect("the history accepts the rewrite");
+            self.host.reconcile().expect("the kernel reconciles against it").0
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A block rebuilt twice over its leaves still stands for four rows, not eight.
+    ///
+    /// The chain is the one a shrinking window produces: two leaves, the merge
+    /// that restates them, the split that hands the leaves back as copies because
+    /// the merge consumed them, and the merge of those copies. Every block here
+    /// owns no rows of its own — its provenance is entirely behind child and copy
+    /// edges — so this is also the shape that made a copy edge invisible to the
+    /// old walk: a block rebuilt from copies owned nothing, and a window that
+    /// shrank afterwards could never split it again.
+    #[test]
+    fn a_rebuilt_merge_counts_its_rows_once() {
+        let mut bench = Bench::new("chain", 6);
+        let left = bench.fold(0, 2, "left leaf", tiers::SUMMARY);
+        let right = bench.fold(2, 4, "right leaf", tiers::SUMMARY);
+        let merged = bench.merge(vec![left, right], 0, 4, "both leaves", tiers::ROLLUP);
+        assert_eq!(bench.block(merged).children, vec![left, right]);
+
+        let copies = bench.split_into_copies(merged, &[left, right], tiers::ROLLUP);
+        assert_eq!(copies.len(), 2);
+        assert_eq!(bench.block(copies[0]).copied, vec![left]);
+        assert_eq!(bench.block(copies[1]).copied, vec![right]);
+        assert!(bench.block(copies[0]).sources.is_empty(), "a copy part carries no rows of its own");
+
+        let rebuilt = bench.merge(copies.clone(), 0, 4, "both leaves again", tiers::deeper(tiers::ROLLUP));
+        assert_eq!(bench.block(rebuilt).children, copies);
+
+        let four = bench.rows_tokens(0, 4);
+        assert!(four > 0, "the fixture rows carry tokens");
+        assert_eq!(bench.count(merged), four, "the merge stands for four rows");
+        assert_eq!(bench.count(rebuilt), four, "the rebuilt merge stands for the same four rows");
+        assert_eq!(bench.count(copies[0]), bench.rows_tokens(0, 2), "the left copy stands for the left leaf");
+        assert_eq!(bench.count(copies[1]), bench.rows_tokens(2, 4), "the right copy stands for the right leaf");
+
+        // The set the count is taken over is the kernel's, so this also states the
+        // property the count relies on: no row is behind two blocks at once.
+        let left_rows = bench.host.kernel.transitive_sources(copies[0]);
+        let right_rows = bench.host.kernel.transitive_sources(copies[1]);
+        assert!(left_rows.is_disjoint(&right_rows), "legal provenance is disjoint");
+        assert_eq!(left_rows.len() + right_rows.len(), 4);
+        assert_eq!(bench.count(rebuilt), four, "two disjoint halves are the whole, not twice it");
+    }
+
+    /// A split may not hand one of the replaced block's rows to two parts.
+    ///
+    /// The refusal is about coverage, not about provenance: a part may stand for
+    /// the same row as another part as long as only one of them takes it over.
+    /// This fixture is the other case — the copy inherits the leaf's rows and the
+    /// fold takes one of them again — so redistribution would have to give that
+    /// row to both, and the kernel refuses the split.
+    #[test]
+    fn a_split_that_would_hand_one_row_to_two_parts_is_refused() {
+        let mut bench = Bench::new("overlap", 6);
+        let left = bench.fold(0, 2, "left leaf", tiers::SUMMARY);
+        let right = bench.fold(2, 4, "right leaf", tiers::SUMMARY);
+        let merged = bench.merge(vec![left, right], 0, 4, "both leaves", tiers::ROLLUP);
+
+        let view = bench.view();
+        let reference = bench.host.kernel.block_ref(merged).expect("the merge is active");
+        let parts = vec![
+            FrontierPart {
+                sources: vec![bench.reference(view, 0)],
+                children: Vec::new(),
+                copy_of: None,
+                summary: "the left leaf's first row again".to_string(),
+                tier: tiers::ROLLUP,
+            },
+            FrontierPart {
+                sources: Vec::new(),
+                children: Vec::new(),
+                copy_of: Some(left),
+                summary: "the left leaf again".to_string(),
+                tier: tiers::ROLLUP,
+            },
+        ];
+        let dispositions = bench.dispositions(view, |_| false);
+        let proposal = ProposalId(bench.next);
+        let refused = bench.host.kernel.prepare(
+            &bench.host.history,
+            ProposalDef {
+                id: proposal,
+                base_view: view,
+                ops: vec![Op::Decompose { block: reference, parts }],
+                dispositions,
+            },
+        );
+        let error = match refused {
+            Ok(_) => panic!("a part that restates another part's rows is not a legal split"),
+            Err(error) => format!("{error:?}"),
+        };
+        assert!(
+            error.contains("Overlap") || error.contains("Covered") || error.contains("Provenance"),
+            "expected a coverage-overlap refusal, got {error}"
+        );
+        // The merge still stands for the four rows and nothing else.
+        assert_eq!(bench.count(merged), bench.rows_tokens(0, 4));
+        let _ = right;
+    }
+
+    /// The walk the count used before it was taken over the kernel's set: block
+    /// identities are deduped, but each block's own rows are added as they come.
+    fn per_block_sources(host: &DurableHost, block: &acp_txn::kernel::Block) -> u64 {
+        let state = host.kernel.state();
+        let mut seen: HashSet<BlockId> = HashSet::new();
+        let mut stack = vec![block.id];
+        let mut total = 0u64;
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(inner) = state.blocks.get(&id) else {
+                continue;
+            };
+            for source in &inner.sources {
+                total = total.saturating_add(budget::estimate_tokens(&source.content));
+            }
+            stack.extend(inner.children.iter().copied());
+            stack.extend(inner.copied.iter().copied());
+        }
+        total
+    }
+
+    /// Two parts that stand for the same row outside the replaced block's
+    /// coverage are legal, and the row is charged once.
+    ///
+    /// This is the shape the kernel allows: provenance may overlap freely, only
+    /// the coverage handed to the frontier has to be disjoint. Rows one and three
+    /// are behind the merge, so each part takes one of them; the far row is
+    /// behind neither, so both parts may stand for it. Counting each block's own
+    /// rows charges that row once per part, which is the overcount the kernel's
+    /// set removes.
+    #[test]
+    fn parts_may_share_a_row_they_do_not_take_over() {
+        let mut bench = Bench::new("shared", 8);
+        let left = bench.fold(0, 2, "left leaf", tiers::SUMMARY);
+        let right = bench.fold(2, 4, "right leaf", tiers::SUMMARY);
+        let merged = bench.merge(vec![left, right], 0, 4, "both leaves", tiers::ROLLUP);
+
+        let view = bench.view();
+        let reference = bench.host.kernel.block_ref(merged).expect("the merge is active");
+        let far = bench.reference(view, 6);
+        let parts = vec![
+            FrontierPart {
+                sources: vec![bench.reference(view, 0), far.clone()],
+                children: Vec::new(),
+                copy_of: None,
+                summary: "the first row and the far one".to_string(),
+                tier: tiers::ROLLUP,
+            },
+            FrontierPart {
+                sources: vec![bench.reference(view, 2), far],
+                children: Vec::new(),
+                copy_of: None,
+                summary: "the third row and the far one".to_string(),
+                tier: tiers::ROLLUP,
+            },
+        ];
+        let dispositions = bench.dispositions(view, |_| false);
+        let created = bench.commit(
+            view,
+            vec![Op::Decompose { block: reference, parts }],
+            dispositions,
+        );
+        assert_eq!(created.len(), 2, "the merge becomes two parts");
+
+        let first = bench.host.kernel.transitive_sources(created[0]);
+        let second = bench.host.kernel.transitive_sources(created[1]);
+        assert_eq!(
+            first.intersection(&second).count(),
+            1,
+            "the parts stand for the same far row: {first:?} {second:?}"
+        );
+        assert_eq!(bench.count(created[0]), bench.rows_tokens(0, 1) + bench.rows_tokens(6, 7));
+
+        let restated = bench.merge_carry(created.clone(), tiers::deeper(tiers::ROLLUP));
+        let together = bench.rows_tokens(0, 1) + bench.rows_tokens(2, 3) + bench.rows_tokens(6, 7);
+        assert_eq!(bench.count(restated), together, "the shared row is charged once");
+        assert_eq!(
+            per_block_sources(&bench.host, bench.block(restated)),
+            bench.count(created[0]) + bench.count(created[1]),
+            "charging each block's own rows charges the shared row twice"
+        );
+        assert!(
+            bench.count(restated) < bench.count(created[0]) + bench.count(created[1]),
+            "the set counts less than the blocks it stands for"
+        );
+    }
+
+    /// A withdrawn row takes its block with it, and everything left still prices
+    /// its own rows from material the history holds.
+    ///
+    /// A host may stop sending a row, and the rewrite that follows is a new
+    /// epoch: reconciliation drops every block whose sources no longer match the
+    /// history, and drops their parents through the child and copy edges. So no
+    /// block the kernel publishes can name a row the history has forgotten —
+    /// which is why the count reads the block and never has to answer for a
+    /// missing id.
+    #[test]
+    fn a_withdrawn_row_drops_its_block_and_spares_the_rest() {
+        let mut bench = Bench::new("withdraw", 6);
+        let left = bench.fold(0, 2, "left leaf", tiers::SUMMARY);
+        let right = bench.fold(2, 5, "right leaf", tiers::SUMMARY);
+        let counted = bench.count(right);
+
+        // The last row is the one withdrawn, so nothing that survives changes
+        // position and both blocks still match the history they were built from.
+        let outcome = bench.withdraw(5);
+        assert!(matches!(outcome, Reconciliation::Reconciled { .. }), "the rewrite is reconciled");
+        assert_eq!(bench.count(left), bench.rows_tokens(0, 2));
+        assert_eq!(bench.count(right), counted, "a withdrawn row behind no block changes no count");
+
+        // Now the row the right leaf stands for goes: the leaf cannot survive,
+        // because its sources no longer match the history they were folded from.
+        let outcome = bench.withdraw(4);
+        assert!(matches!(outcome, Reconciliation::Reconciled { .. }), "the second rewrite is reconciled");
+        assert!(
+            !bench.host.kernel.state().blocks.contains_key(&right),
+            "the leaf that lost a row is dropped"
+        );
+        assert!(
+            bench.host.kernel.state().blocks.contains_key(&left),
+            "the leaf in front of it survives"
+        );
+        assert_eq!(bench.count(left), bench.rows_tokens(0, 2), "the survivor still prices its own rows");
+        for id in bench.host.kernel.state().blocks.keys().copied().collect::<Vec<_>>() {
+            for row in bench.host.kernel.transitive_sources(id) {
+                assert!(
+                    bench.host.history.get(row).is_some(),
+                    "block {} names row {:?}, which the history no longer holds",
+                    id.0,
+                    row
+                );
+            }
+        }
+    }
 }

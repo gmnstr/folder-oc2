@@ -383,7 +383,19 @@ if (resumed.fold) {
     !(first.keep ?? []).includes("") && !(first.drop ?? []).includes(""),
     `keep=${(first.keep ?? []).length} drop=${(first.drop ?? []).length}`,
   )
-  check("the fold stops in front of it", !first.fold || first.fold.first_n <= 2, first.fold ? `first_n=${first.fold.first_n}` : "no fold")
+  // The barrier only proves something if a fold was there to be stopped: assert
+  // the offer itself, then the stopping, so a daemon that stopped proposing at
+  // all cannot pass this section by skipping it.
+  check(
+    "a fold is offered in front of the barrier",
+    Boolean(first.fold),
+    first.fold ? `first_n=${first.fold.first_n}` : JSON.stringify(first.budget ?? null),
+  )
+  check(
+    "the fold stops in front of it",
+    Boolean(first.fold) && first.fold.first_n <= 2,
+    first.fold ? `first_n=${first.fold.first_n}` : "no fold",
+  )
   if (first.fold) {
     const done = await daemon.call({
       op: "commit",

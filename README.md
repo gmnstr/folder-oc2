@@ -446,9 +446,23 @@ has too few rows behind it for a leaf of its own.
   is remembered until the projection fits again, so it is not re-offered on every turn.
 - An oversized rollup is split back into its children instead of being unfolded into rows:
   the move is `Op::Decompose` over copy parts, each copying one child's provenance, summary
-  and tier, so it costs no model call and invents no text. An exclusion that would land on
-  one half of a tool exchange excludes the whole exchange in the same transaction, or does
-  not happen at all.
+  and tier, so it costs no model call and invents no text. A part owns its source's
+  provenance, so the walk behind "is this child small enough to be a leaf" follows the copy
+  edge as well as sources and children: without that, a merge rebuilt from copies would own
+  nothing, and a window that shrank afterwards could never split it again — the projection
+  would sit over its ceiling with no move left to make. The rows behind that walk are priced
+  once each: the walk carries a set of message ids, so a row reached twice is charged once.
+  That is not bookkeeping. A split may leave two parts standing for the same row as long as
+  only one of them takes it over — provenance may overlap freely, only the coverage handed to
+  the frontier has to be disjoint — so a row behind both parts would be charged twice by a
+  walk that adds each block's own rows, and the bound is measured from that number. Each row
+  is read from the block that holds it rather than looked up in the message list, so a row the
+  host has stopped sending cannot price at nothing: reconciliation drops every block whose
+  material changed or went away, and drops its parents through the child and copy edges with
+  it, so a block still standing always has its own rows to count. An
+  exclusion that would land on one
+  half of a tool exchange excludes the whole exchange in the same transaction, or does not
+  happen at all.
 - A fold that gains nothing is not retried in a loop. When a summary is exactly as large as
   the material it replaces (legal only while that material is small), the projection does not
   move; the daemon records the size it stalled at, reports `fold:"declined"` with the reason,

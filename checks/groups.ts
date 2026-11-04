@@ -210,11 +210,10 @@ if (offered) {
   check("the change is absorbed as a rewrite", Boolean(rewrite.rewrite), JSON.stringify(rewrite.rewrite?.changed ?? null))
   const refused = await call({ op: "commit", session: stale, fold: offered!.id, summary: "SUMMARY OVER MOVED MATERIAL" })
   check("a stale proposal is refused, not applied", refused.op === "error", JSON.stringify(refused).slice(0, 240))
-  check(
-    "the refusal names a known failure",
-    ["stale_fold", "prepare", "range_gone", "view", "accept", "no_fold"].includes(String(refused.kind)),
-    String(refused.kind),
-  )
+  // Exactly two refusals are possible here: the rewrite replaced `pending`
+  // (`stale_fold`) or cleared it (`no_fold`). A broader list would accept a
+  // refusal that named some other stage.
+  check("the refusal names a known failure", ["stale_fold", "no_fold"].includes(String(refused.kind)), String(refused.kind))
   const after = await call({ op: "sync", session: stale, limit: 400, rows: changed })
   check("the session keeps working after the refusal", after.op === "ok", JSON.stringify(after).slice(0, 200))
 }
@@ -323,7 +322,11 @@ check(
   !ids(wide).some((id: string) => exchangeIds.includes(id)),
   ids(wide).join(","),
 )
-check("exhaustion is not claimed when the moves ran out", wide.structural?.exhausted === undefined, JSON.stringify(wide.structural ?? null))
+check(
+  "exhaustion is not claimed when the moves ran out",
+  Boolean(wide.structural) && wide.structural.exhausted === undefined,
+  JSON.stringify(wide.structural ?? null),
+)
 
 // 9. A restart must not lose an exchange. Grouping is what keeps a call and its
 // result one unit; a replay that rebuilt the history without it would hand the
