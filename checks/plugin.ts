@@ -90,25 +90,34 @@ const summary = (text: string, covers: string[], block = 1): Entry => ({
   )
 }
 
-// 3. Id-less rows keep their place, in order, one empty entry each.
+// 3. Id-less rows keep the place they arrived in. The projection can only name
+//    rows, and an id-less message never was one, so it is carried — dropping it
+//    would change the input on a guess.
 {
   const rows = [user("m1", "one"), notice("checkpoint"), result("call_1", "file"), user("m2", "two")]
-  const out = applyProjection(rows, [
-    message("m1"),
-    message(""),
-    message(""),
-    message("m2"),
-  ])
-  check("id-less rows are carried in order", out.length === 4, `length ${out.length}`)
+  const out = applyProjection(rows, [message("m1"), message("m2")])
+  check("id-less rows are carried", out.length === 4, `length ${out.length}`)
   check(
-    "the first empty entry takes the first id-less row",
-    out[1]?.role === "user" && (out[1]?.content?.[0] as any)?.text === "checkpoint",
+    "the first keeps its place behind the row it followed",
+    (out[1]?.content?.[0] as any)?.text === "checkpoint",
     JSON.stringify(out[1]?.content?.[0]),
   )
+  check("the second keeps its place before the last row", out[2]?.role === "tool", String(out[2]?.role))
+  check("the pair is not reordered", out[3]?.id === "m2", String(out[3]?.id))
+}
+
+// 3b. A summary takes its position relative to carried rows too: an id-less
+//     notice before the folded rows stays before the summary.
+{
+  const rows = [notice("before"), user("m1", "one"), notice("after")]
+  const out = applyProjection(rows, [summary("SUM", ["m1"])])
+  check("a carried row before the fold stays before the summary", out.length === 3, `length ${out.length}`)
   check(
-    "the second empty entry takes the second",
-    out[2]?.role === "tool",
-    String(out[2]?.role),
+    "the summary stands between the two carried rows",
+    (out[0]?.content?.[0] as any)?.text === "before" &&
+      (out[1]?.content?.[0] as any)?.text === "SUM" &&
+      (out[2]?.content?.[0] as any)?.text === "after",
+    out.map((row) => String((row.content?.[0] as any)?.text)).join(","),
   )
 }
 
@@ -123,7 +132,7 @@ const summary = (text: string, covers: string[], block = 1): Entry => ({
 //    whole projection is refused and the original request goes out instead.
 {
   const rows = [user("m1", "one"), assistant("m2", "call_1", "a.ts"), result("call_1", "file")]
-  const out = applyProjection(rows, [message("m1"), message("")])
+  const out = applyProjection(rows, [message("m1")])
   check(
     "an orphaned result refuses the projection",
     out === (rows as unknown),
@@ -136,7 +145,7 @@ const summary = (text: string, covers: string[], block = 1): Entry => ({
 //    goes with its call and the projection stands.
 {
   const rows = [user("m1", "one"), assistant("m2", "call_1", "a.ts"), result("call_1", "file")]
-  const out = applyProjection(rows, [summary("SUM", ["m2"]), message("")])
+  const out = applyProjection(rows, [summary("SUM", ["m2"])])
   check("a covered owner does not orphan its result", out.length === 1, `length ${out.length}`)
   check(
     "the result does not outlive its call",
@@ -159,11 +168,52 @@ const summary = (text: string, covers: string[], block = 1): Entry => ({
   check("the row after it is still there", out[0]?.id === "m2", String(out[0]?.id))
 }
 
-// 8. A projection that would send nothing is not a request: the original stands.
+// 8. An entry naming a row this request does not carry is a projection half of
+//    which cannot be materialised: refuse it whole rather than send the half.
 {
   const rows = [user("m1", "one"), user("m2", "two")]
-  const out = applyProjection(rows, [{ kind: "message", id: "" }])
+  const out = applyProjection(rows, [message("m1"), message("msg_gone")])
+  check(
+    "an unknown id refuses the projection",
+    out === (rows as unknown),
+    `length ${out.length}`,
+  )
+}
+
+// 9. An empty id names nothing at all — the positional channel the old projection
+//    used is gone, and an empty id is a projection this adapter cannot serve.
+{
+  const rows = [user("m1", "one"), notice("checkpoint")]
+  const out = applyProjection(rows, [message("m1"), message("")])
+  check("an empty id refuses the projection", out === (rows as unknown), `length ${out.length}`)
+}
+
+// 10. A projection that would send nothing is not a request: the original stands.
+{
+  const rows = [user("m1", "one"), user("m2", "two")]
+  const out = applyProjection(rows, [])
   check("a projection that names nothing sent keeps the request", out === (rows as unknown), `length ${out.length}`)
+}
+
+// 11. Ambiguity fails closed: an id the request carries twice is a position the
+// projection did not give, so the whole projection is refused rather than served
+// by guessing which copy was meant.
+{
+  const rows = [user("m1", "one"), user("m1", "another one"), user("m2", "two")]
+  const out = applyProjection(rows, [message("m1"), message("m2")])
+  check("an id the request carries twice refuses the projection", out === (rows as unknown), `length ${out.length}`)
+
+  const unique = applyProjection(rows.slice(0, 1).concat(rows.slice(2)), [message("m1"), message("m2")])
+  check("the same projection is served when the id is unique", unique.length === 2, `length ${unique.length}`)
+}
+
+// 12. An unnamed row is carried, never addressed: the projection cannot name it,
+// so omitting it from the entries leaves it exactly where it stood.
+{
+  const rows = [user("m1", "one"), notice("checkpoint"), user("m2", "two")]
+  const out = applyProjection(rows, [summary("OLD", ["m1"]), summary("SUM", ["m2"])])
+  check("an unnamed row is not removed by naming its neighbours", out.length === 3, `length ${out.length}`)
+  check("it keeps its place between them", out[1]?.content?.[0]?.text === "checkpoint", JSON.stringify(out[1]))
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

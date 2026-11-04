@@ -87,13 +87,23 @@ callers must return the exact ID on `commit` or `abandon`.
 ```
 
 `projection` is the request the plugin should send, in order. Each entry is either
-`{"kind":"message","id":…}` — the row with that id, or, when the id is empty, the next
-row that arrived without one (a notice, a checkpoint, an unattributed tool result) — or
+`{"kind":"message","id":…}` — the row with that id — or
 `{"kind":"summary","block":…,"text":…,"covers":[…]}`. A summary stands exactly where the
 rows it covers stood; it is never hoisted to the head and never placed in the system
 slot, because that would move what the model reads after them. The kernel renders one
 summary per standing block, so a projection may carry several. `keep` and `drop` are
 still reported for diagnostics, and name the same rows.
+
+The projection names rows; it never names a gap. A message that arrived without an id (a
+notice, a checkpoint, an unattributed tool result) is not addressed by the projection at
+all — the plugin carries it where it stood, because nothing could attribute it to a row a
+block covered, and dropping content on a guess is the one thing a projection may not do.
+An id the request does not carry, an empty id, an id the request carries more than once,
+or a materialisation that would strip a tool result of the call it answers refuses the
+whole projection: the request is sent as the host built it. On the daemon side a projected
+row with no host id, two rows answering to one host id, or an id map that has drifted from
+the rows is a hard failure (`kind:"id_gap"`), not an empty name — the shim would have to
+guess which copy an entry meant, and a projection is the one place guessing is not allowed.
 
 `tokens` is an estimate `chars / 4` over the rows this daemon holds (rendered rows and
 summaries), and `budget.basis` says so in the same reply (`"basis":"chars/4 estimate"`)
@@ -166,6 +176,15 @@ way: the projection leaves an id-less message in place unless the summary that r
 owner is named in `covers`, and the shim's measurement is what tells the daemon how large that leaves the
 request; the prompt and the tool schemas are billed from the shim's same-turn sizes for the
 same reason.
+
+An unnamed row is also a barrier for the daemon's own moves, not only for the projection. Because
+the shim carries it verbatim and no entry can address it, covering it with a block would leave its
+text in the request *and* inside a summary — content the kernel excluded reappearing through the
+summary's own words — and an `Op::Exclude` naming it would remove nothing while the daemon believed
+it gone. So such a row is never a fold member, never an exclusion candidate, and never named in
+`projection`, `keep` or `drop`; a fold stops in front of it and starts again behind it. Diagnostics
+that count a decision about a row the projection cannot address would be a claim the request does
+not support.
 
 Rows are compared on `(id, raw)` pairs, not ids alone. An unchanged prefix plus new
 trailing rows is a plain append; anything else — a rewritten payload under the same id,
@@ -297,11 +316,11 @@ behaviour as a daemon that is not installed.
 
 | check | pins |
 |---|---|
-| `plugin` | the shim lands a summary at the position its rows held (never the head, never the system slot), keeps id-less rows in order, sends nothing the projection does not name, refuses a materialisation that would orphan a tool result whole, lets a covered owner take its result with it, and restores the request when a projection would send nothing |
+| `plugin` | the shim lands a summary at the position its rows held (never the head, never the system slot), carries id-less rows in their place without being told to, sends nothing the projection does not name, refuses whole any projection naming a row the request does not carry, an empty id, or an id the request carries more than once, refuses a materialisation that would orphan a tool result, lets a covered owner take its result with it, and restores the request when a projection would send nothing |
 | `smoke` | refusal, duplicate, budget, fold apply, `{oc2id}\u{1f}{raw json}` content encoding |
 | `budget` | first fold at n=9, the leaves merged by a rollup by n=30, peak under the ceiling plus one row, frontier `active_blocks <= 2` |
 | `limits` | one message over the window → no fold, `unsafe`; a summary larger than its material is refused before dispatch (`over_bound`) and offered again; a summary exactly as large as its material is accepted, recorded as `summary_gain: 0`, and the daemon then stops asking (`fold:"declined"`) instead of looping until new material arrives |
-| `projection` | the projection is every row in order when cold, a summary stands where its rows stood, message entries keep arrival order and identity, two blocks render two summaries, nothing is projected twice, and a restart reproduces the same array |
+| `projection` | the projection is every row in order when cold, a summary stands where its rows stood, message entries keep arrival order and identity, two blocks render two summaries, nothing is projected twice, and a restart reproduces the same array, and a row the host never named is neither folded, excluded, nor named while the fold in front of it commits |
 | `groups` | a tool call and its result are folded together or not at all; a late result forces a rewrite instead of splitting the group; an oversized exchange is excluded whole (`rows: 2`) and not proposed twice; an exchange spelled with `role` on one row and `type` on the other is still one exchange |
 | `structure` | two leaves are merged by a rollup (`parent: true`), shrinking the window splits an oversized rollup back into its children (`kind:"decompose"`, `parts: 2`), a refused merge is not offered again, and the largest legal merge is not split a second time |
 | `bound` | a summary over the leaf bound is refused with `kind:"over_bound"`, the proposal is dropped, and the fold is offered again and accepted at a legal size; a single row larger than the window is reported `unsafe` and never excluded; with material several times the window the bound is the window's ceiling, not a quarter of the material |

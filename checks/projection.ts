@@ -194,6 +194,71 @@ if (resumed.fold) {
   check("the newest row is still last", kept.at(-1) === grown.at(-1)?.id, String(kept.at(-1)))
 }
 
+// 8. A row the host never named is a barrier. The shim carries such a row
+// verbatim because nothing can address it, so the daemon may neither fold it nor
+// exclude it nor name it: covering it would leave its text in the request *and*
+// inside a summary, which is the one way a projection can add content it did not
+// account for.
+{
+  const unnamedSession = "ses_projection_unnamed"
+  const plain = rows(12)
+  const mixed = plain.map((entry, i) => (i === 2 ? { ...entry, id: "" } : entry))
+  const first = await daemon.call({ op: "sync", session: unnamedSession, limit: LIMIT, rows: mixed })
+  check("a session with an unnamed row still opens", first.op === "ok", JSON.stringify(first).slice(0, 200))
+  check(
+    "no entry names the unnamed row",
+    !(first.projection ?? []).some((entry: any) => entry.kind === "message" && entry.id === ""),
+    JSON.stringify((first.projection ?? []).map((entry: any) => entry.id ?? entry.kind)),
+  )
+  check("no summary claims it", !covers(first).includes(""), JSON.stringify(covers(first)))
+  check(
+    "the diagnostics do not decide about it",
+    !(first.keep ?? []).includes("") && !(first.drop ?? []).includes(""),
+    `keep=${(first.keep ?? []).length} drop=${(first.drop ?? []).length}`,
+  )
+  check("the fold stops in front of it", !first.fold || first.fold.first_n <= 2, first.fold ? `first_n=${first.fold.first_n}` : "no fold")
+  if (first.fold) {
+    const done = await daemon.call({
+      op: "commit",
+      session: unnamedSession,
+      fold: first.fold.id,
+      summary: "SUMMARY-BEFORE-THE-BARRIER",
+    })
+    check("the fold in front of the barrier commits", done.op === "ok", JSON.stringify(done).slice(0, 200))
+    check(
+      "the summary does not reach across it",
+      !covers(done).includes("") && covers(done).length > 0,
+      JSON.stringify(covers(done)),
+    )
+    check(
+      "the unnamed row is still not named after the fold",
+      !(done.projection ?? []).some((entry: any) => entry.kind === "message" && entry.id === ""),
+      JSON.stringify((done.projection ?? []).map((entry: any) => entry.id ?? entry.kind)),
+    )
+  }
+}
+
+// 9. Two rows answering to one name is ambiguous, not a projection: the shim
+// refuses such an array and the daemon refuses to build one, so neither side has
+// to guess which copy an entry meant.
+{
+  const twins = "ses_projection_twins"
+  const doubled = rows(6).map((entry, i) => (i === 1 ? { ...entry, id: "msg_000" } : entry))
+  const refused = await daemon.call({ op: "sync", session: twins, limit: LIMIT, rows: doubled })
+  check(
+    "a duplicate host id refuses the projection",
+    refused.op === "error" && refused.kind === "id_gap",
+    JSON.stringify(refused).slice(0, 200),
+  )
+  check(
+    "the refusal names the id it could not disambiguate",
+    String(refused.detail ?? "").includes("msg_000"),
+    String(refused.detail ?? ""),
+  )
+  const unique = await daemon.call({ op: "sync", session: twins, limit: LIMIT, rows: rows(6) })
+  check("the same rows with unique ids are served", unique.op === "ok", JSON.stringify(unique).slice(0, 200))
+}
+
 daemon.kill()
 rmSync(dir, { recursive: true, force: true })
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

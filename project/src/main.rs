@@ -196,6 +196,16 @@ impl Daemon {
     }
 
     fn session(&mut self, req: &serde_json::Value) -> Result<&mut Session, Failure> {
+        self.session_allowing_eviction(req, true)
+    }
+
+    /// `may_evict = false` is for a caller that only wants to look: an
+    /// observability request must not displace a live session to answer.
+    fn session_allowing_eviction(
+        &mut self,
+        req: &serde_json::Value,
+        may_evict: bool,
+    ) -> Result<&mut Session, Failure> {
         let id = req
             .get("session")
             .and_then(|v| v.as_str())
@@ -208,6 +218,12 @@ impl Daemon {
             return Err(Failure::new("invalid_session", "session id is unsafe, too long, or ambiguous with a legacy mapped filename"));
         }
         if !self.sessions.contains_key(id) && self.sessions.len() >= SESSION_CAP {
+            if !may_evict {
+                return Err(Failure::new(
+                    "session_capacity",
+                    "status would have to evict a resident session to look at this one; sync it first",
+                ));
+            }
             // A client can disappear before sending abandonment. Expiry affects only
             // ephemeral proposals, never a durable or already-accepted fold.
             for session in self.sessions.values_mut() {
@@ -274,7 +290,8 @@ impl Daemon {
 
     fn status(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
         let mut reply = {
-            let session = self.session(req)?;
+            // Looking is not using: a status request never evicts another session.
+            let session = self.session_allowing_eviction(req, false)?;
             session.status()?
         };
         // How many sessions this daemon is holding: the value the eviction cap acts
@@ -1281,23 +1298,61 @@ impl Session {
     fn report(&mut self) -> Result<serde_json::Value, Failure> {
         let view = self.view()?;
         let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        // One name per row, in the same order: the map is only rebuilt when a
+        // rewrite is recorded, and a projection is only meaningful while the two
+        // agree. A length mismatch means one of the two moved without the other,
+        // and every id after the gap would name the wrong row — refuse before any
+        // of them is sent.
+        if self.ids.len() != host.history.items().len() {
+            return Err(Failure::new(
+                "id_gap",
+                &format!(
+                    "the id map holds {} names for {} rows; the projection cannot be named across a drift",
+                    self.ids.len(),
+                    host.history.items().len()
+                ),
+            ));
+        }
+        // A name that two rows answer to is not a name, it is a position the
+        // projection never gave. The shim would have to guess which copy the
+        // entry meant, and guessing on the request is the one thing this wire
+        // exists to prevent, so the projection is refused here instead.
+        let mut seen: HashSet<&str> = HashSet::with_capacity(self.ids.len());
+        for name in self.ids.iter().map(String::as_str) {
+            if !name.is_empty() && !seen.insert(name) {
+                return Err(Failure::new(
+                    "id_gap",
+                    &format!("two rows answer to the host id {name}; the projection would be ambiguous"),
+                ));
+            }
+        }
         let rendered = host
             .kernel
             .render(&host.history)
-            .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
-        let mut kept: HashSet<MsgId> = HashSet::new();
+            .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;        let mut kept: HashSet<MsgId> = HashSet::new();
         let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len());
         for item in rendered {
             match item {
                 Rendered::Message { msg, .. } => {
                     kept.insert(msg);
+                    let name = self.oc2_id(host, msg)?;
+                    // A row the host never named cannot be addressed by the
+                    // shim, so it is not an entry: the shim carries it where it
+                    // stood. Naming it empty would be worse than saying nothing —
+                    // an empty name is the one thing the shim must refuse.
+                    if name.is_empty() {
+                        continue;
+                    }
                     projection.push(serde_json::json!({
                         "kind": "message",
-                        "id": self.oc2_id(host, msg),
+                        "id": name,
                     }));
                 }
                 Rendered::Summary { block, summary, covers, .. } => {
-                    let ids: Vec<String> = covers.iter().map(|msg| self.oc2_id(host, *msg)).collect();
+                    let mut ids: Vec<String> = Vec::with_capacity(covers.len());
+                    for msg in covers.iter() {
+                        ids.push(self.oc2_id(host, *msg)?);
+                    }
                     projection.push(serde_json::json!({
                         "kind": "summary",
                         "block": block.0,
@@ -1310,7 +1365,19 @@ impl Session {
         let mut keep = Vec::new();
         let mut drop = Vec::new();
         for (index, message) in host.history.items().iter().enumerate() {
-            let oc2 = self.ids.get(index).cloned().unwrap_or_default();
+            // `self.ids` was checked against the history above, so every row has
+            // one; the empty string is never a name this daemon hands out.
+            let Some(oc2) = self.ids.get(index).cloned() else {
+                return Err(Failure::new(
+                    "id_gap",
+                    &format!("history row {index} has no host id; the projection cannot name it"),
+                ));
+            };
+            // Neither list can name an unnamed row: it is carried verbatim by
+            // the shim and is not something the projection decided about.
+            if oc2.is_empty() {
+                continue;
+            }
             if kept.contains(&message.id) {
                 keep.push(oc2);
             } else {
@@ -1448,16 +1515,27 @@ impl Session {
         }))
     }
 
-    /// The host id for a kernel message, or the empty string when the two
-    /// disagree. Rendering reads history the id map was built for, so a miss here
-    /// would mean the map is stale; the shim drops unknown ids rather than
-    /// guessing, and a silent gap is the honest answer.
-    fn oc2_id(&self, host: &DurableHost, msg: MsgId) -> String {
-        host.history
-            .position(msg)
-            .and_then(|position| self.ids.get(position))
-            .cloned()
-            .unwrap_or_default()
+    /// The host id for a kernel message. Rendering reads the history the id map
+    /// was built for, so a miss means the map has drifted from the rows — that is
+    /// a projection this daemon cannot describe, and it fails rather than handing
+    /// out a name it does not have. A gap the caller is told about is
+    /// recoverable; a gap that looks like a name is not.
+    ///
+    /// The one empty string this can return is a row the host itself never
+    /// named — a notice, a checkpoint, a lowered payload. That is not a drift:
+    /// [`Self::report`] omits such a row from the projection, so the shim carries
+    /// it in place, and [`named`] keeps every fold and every exclusion off it,
+    /// because neither could remove a row the shim cannot address.
+    fn oc2_id(&self, host: &DurableHost, msg: MsgId) -> Result<String, Failure> {
+        let position = host.history.position(msg).ok_or_else(|| {
+            Failure::new("id_gap", "a projected message is not in the history; the projection cannot name it")
+        })?;
+        self.ids.get(position).cloned().ok_or_else(|| {
+            Failure::new(
+                "id_gap",
+                &format!("the history row at {position} has no host id; the projection cannot name it"),
+            )
+        })
     }
 
     /// Ask the policy whether anything is due and, if it is, hand the plugin a
@@ -1505,7 +1583,7 @@ impl Session {
         // small window the tail is itself the reason the projection cannot come
         // back under budget.
         let keep = fit_keep(&view, limit);
-        let Some(plan) = plan_for(host, &view, keep, self.refused_rollup.as_ref()) else {
+        let Some(plan) = plan_for(host, &view, keep, self.refused_rollup.as_ref(), &self.ids) else {
             self.fold_state = FoldState::NoSpan(no_span_reason(&view));
             return Ok(None);
         };
@@ -1738,12 +1816,12 @@ impl Session {
     fn exclude_payload(&mut self, view: &RenderView, limit: u64) -> Result<Option<serde_json::Value>, Failure> {
         let payload = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-            payload_exchange(view, &host.history, limit, fit_keep(view, limit))
+            payload_exchange(view, &host.history, limit, fit_keep(view, limit), &self.ids)
         };
         let Some(payload) = payload else { return Ok(None) };
         let label = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-            self.oc2_id(host, payload[0])
+            self.oc2_id(host, payload[0])?
         };
         let proposal = self.next_proposal;
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
@@ -2007,17 +2085,24 @@ struct Span {
     tier: u8,
 }
 
-fn next_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span> {
+fn next_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]) -> Option<Span> {
     if let Some(candidate) = policy::next_fold(&host.history, view, keep) {
-        if let RangePoint::Msg(_) = candidate.end {
-            return Some(Span { covered: candidate.covered, child: None, tier: 0 });
+        // A row the host gave no id cannot be named in the projection, so the
+        // shim cannot be told to drop it: covering it would leave its text
+        // verbatim *and* inside the summary. Such a row is a barrier, never a
+        // fold member.
+        let foldable = candidate.covered.iter().all(|id| named(names, host, *id));
+        if foldable {
+            if let RangePoint::Msg(_) = candidate.end {
+                return Some(Span { covered: candidate.covered, child: None, tier: 0 });
+            }
         }
     }
     // A run that starts after a standing block becomes its own leaf, so blocks
     // accumulate as bounded leaves instead of every fold swallowing the one
     // before it. Merging them is the rollup's job, and it costs one summary of
     // summaries rather than a second read of the rows.
-    if let Some(span) = run_span(host, view, keep) {
+    if let Some(span) = run_span(host, view, keep, names) {
         return Some(span);
     }
     // Last resort before the merge: a standing block followed by too few rows to
@@ -2027,11 +2112,25 @@ fn next_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span>
     // is a deeper block. This is a parent fold, and it is the only kind that
     // costs a re-read of an existing summary; it fires only when no leaf and no
     // merge is available, so it cannot pre-empt the ladder above.
-    head_span(host, view, keep)
+    head_span(host, view, keep, names)
+}
+
+/// Whether the projection can name this row.
+///
+/// An empty id is what the host leaves on a notice, a checkpoint or a lowered
+/// payload: the row exists in the history but no entry can address it. Anything
+/// that removes text from the request has to be able to name what it removes,
+/// so these rows are only ever carried.
+fn named(names: &[String], host: &DurableHost, msg: MsgId) -> bool {
+    host.history
+        .position(msg)
+        .and_then(|position| names.get(position))
+        .map(|name| !name.is_empty())
+        .unwrap_or(false)
 }
 
 /// A standing block plus the rows behind it that are too few to fold alone.
-fn head_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span> {
+fn head_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]) -> Option<Span> {
     let RenderSlot::Summary { block, covers, .. } = view.slots.first()? else { return None };
     let end_index = view.slots.len().checked_sub(keep)?;
     let mut covered = covers.clone();
@@ -2039,6 +2138,10 @@ fn head_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span>
     for slot in view.slots.iter().take(end_index).skip(1) {
         match slot {
             RenderSlot::Message { msg } => {
+                // An unnamed row cannot be dropped, so the span stops before it.
+                if !named(names, host, msg.id) {
+                    break;
+                }
                 covered.push(msg.id);
                 last = Some(msg.clone());
             }
@@ -2063,16 +2166,26 @@ fn head_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span>
 /// The run is trimmed so it never ends inside a group: a tool call and its
 /// result are one indivisible exchange, and summarising the call while the
 /// result stays verbatim loses the pair the model needs to interpret both.
-fn run_span(host: &DurableHost, view: &RenderView, keep: usize) -> Option<Span> {
+fn run_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]) -> Option<Span> {
     let end_index = view.slots.len().checked_sub(keep)?;
     let mut index = 0usize;
     while index < end_index {
-        if !matches!(&view.slots[index], RenderSlot::Message { .. }) {
+        let RenderSlot::Message { msg } = &view.slots[index] else {
+            index += 1;
+            continue;
+        };
+        // An unnamed row cannot be removed from the request, so it is a wall: a
+        // run never spans one, and it is not a run of its own either.
+        if !named(names, host, msg.id) {
             index += 1;
             continue;
         }
         let start = index;
-        while index < end_index && matches!(&view.slots[index], RenderSlot::Message { .. }) {
+        while index < end_index {
+            let RenderSlot::Message { msg } = &view.slots[index] else { break };
+            if !named(names, host, msg.id) {
+                break;
+            }
             index += 1;
         }
         let run = &view.slots[start..index];
@@ -2746,6 +2859,7 @@ fn inflight_body() -> String {
 static FAULT_RECONCILE: AtomicBool = AtomicBool::new(false);
 static FAULT_REPROJECT: AtomicBool = AtomicBool::new(false);
 static FAULT_DIRSYNC: AtomicBool = AtomicBool::new(false);
+#[cfg(debug_assertions)]
 static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
 
 /// Test-only hook: make the named step fail exactly once.
@@ -2754,20 +2868,30 @@ static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
 /// first attempt at that step returns before doing it. The flag is consumed by the
 /// attempt, so the replay that follows sees a clean run — which is what lets a
 /// check prove that a retry repairs the half-finished transition without `reset`.
-/// Nothing reads this variable outside a check.
+/// Nothing reads this variable outside a check, and a release build does not read
+/// it at all: an environment variable is not the place to hold a switch that can
+/// make a deployed daemon fail on purpose.
 fn fault_once(flag: &AtomicBool) -> bool {
-    FAULT_ARMED.call_once(|| {
-        let armed = std::env::var("ACP_OC2_FAULT").unwrap_or_default();
-        for part in armed.split(',') {
-            match part.trim() {
-                "reconcile" => FAULT_RECONCILE.store(true, Ordering::SeqCst),
-                "reproject" => FAULT_REPROJECT.store(true, Ordering::SeqCst),
-                "dirsync" => FAULT_DIRSYNC.store(true, Ordering::SeqCst),
-                _ => {}
+    #[cfg(debug_assertions)]
+    {
+        FAULT_ARMED.call_once(|| {
+            let armed = std::env::var("ACP_OC2_FAULT").unwrap_or_default();
+            for part in armed.split(',') {
+                match part.trim() {
+                    "reconcile" => FAULT_RECONCILE.store(true, Ordering::SeqCst),
+                    "reproject" => FAULT_REPROJECT.store(true, Ordering::SeqCst),
+                    "dirsync" => FAULT_DIRSYNC.store(true, Ordering::SeqCst),
+                    _ => {}
+                }
             }
-        }
-    });
-    flag.swap(false, Ordering::SeqCst)
+        });
+        flag.swap(false, Ordering::SeqCst)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = flag;
+        false
+    }
 }
 
 /// Entropy for the store namespace. Read from the OS, not derived from a counter:
@@ -2849,6 +2973,30 @@ mod lease_tests {
         let stale = serde_json::json!({"session":"ses_1", "fold":"token_0"});
         assert!(daemon.abandon(&stale).is_ok());
         assert_eq!(daemon.sessions["ses_1"].pending.as_ref().unwrap().token, "token_1");
+    }
+
+    #[test]
+    fn a_status_request_never_evicts_a_resident_session() {
+        let mut daemon = Daemon::new(PathBuf::from("unused"));
+        for i in 0..SESSION_CAP {
+            let id = format!("ses_look_{i}");
+            daemon.sessions.insert(
+                id.clone(),
+                Session::new(PathBuf::from("unused"), &id, 1000),
+            );
+        }
+        let peek = serde_json::json!({"session": "ses_look_absent"});
+        match daemon.status(&peek) {
+            Err(failure) => assert_eq!(failure.kind, "session_capacity"),
+            Ok(reply) => panic!("status evicted a session instead of refusing: {reply}"),
+        }
+        assert_eq!(daemon.sessions.len(), SESSION_CAP);
+        assert!(!daemon.sessions.contains_key("ses_look_absent"));
+        // A sync is using the slot, not looking at it, and may evict.
+        let opening = serde_json::json!({"session": "ses_look_absent"});
+        assert!(daemon.session(&opening).is_ok());
+        assert_eq!(daemon.sessions.len(), SESSION_CAP);
+        assert!(daemon.sessions.contains_key("ses_look_absent"));
     }
 
     #[test]
@@ -2978,6 +3126,7 @@ fn plan_for(
     view: &RenderView,
     keep: usize,
     refused: Option<&Vec<BlockId>>,
+    names: &[String],
 ) -> Option<Plan> {
     let merged = selection::rollup(&host.kernel, &host.history, &RollupPolicy { max_children: 2 })
         .filter(|rollup| refused != Some(&rollup.children));
@@ -2993,7 +3142,7 @@ fn plan_for(
             return Some(Plan::Rollup { rollup });
         }
     }
-    if let Some(span) = next_span(host, view, keep) {
+    if let Some(span) = next_span(host, view, keep, names) {
         return Some(Plan::Fold { span });
     }
     merged.map(|rollup| Plan::Rollup { rollup })
@@ -3023,9 +3172,17 @@ fn payload_exchange(
     history: &History,
     limit: u64,
     keep: usize,
+    names: &[String],
 ) -> Option<Vec<MsgId>> {
     let floor = (limit / 2).max(1);
     let end_index = view.slots.len().saturating_sub(keep.max(2));
+    let nameable = |id: MsgId| -> bool {
+        history
+            .position(id)
+            .and_then(|position| names.get(position))
+            .map(|name| !name.is_empty())
+            .unwrap_or(false)
+    };
     let visible: Vec<MsgId> = view.slots[..end_index]
         .iter()
         .filter_map(|slot| match slot {
@@ -3040,7 +3197,10 @@ fn payload_exchange(
         }
         match history.get(msg.id).and_then(|message| message.group) {
             None => {
-                if carries_tool_output(&msg.content) {
+                // Exclusion is permanent and the shim removes a row by id: a row
+                // with no id would keep its text in the request while the daemon
+                // believed it gone. It is never a candidate.
+                if nameable(msg.id) && carries_tool_output(&msg.content) {
                     return Some(vec![msg.id]);
                 }
             }
@@ -3049,7 +3209,7 @@ fn payload_exchange(
                 let ids: Vec<MsgId> = members.iter().map(|message| message.id).collect();
                 // A grouped exchange qualifies through its result, not through
                 // whichever member happens to be large.
-                if ids.iter().all(|id| visible.contains(id))
+                if ids.iter().all(|id| visible.contains(id) && nameable(*id))
                     && members.iter().any(|message| carries_tool_output(&message.content))
                 {
                     return Some(ids);

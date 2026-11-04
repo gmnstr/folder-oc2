@@ -168,6 +168,20 @@ const rows = (n: number) =>
   await one.stop()
 }
 
+// Looking is not using: a status request must not evict a live session.
+{
+  const one = daemon()
+  for (let i = 0; i < 32; i++) await one.call({op:"sync", session:`ses_look_${i}`, limit:LIMIT, rows:rows(2)})
+  const before = await one.call({op:"status", session:"ses_look_0"})
+  const peek = await one.call({op:"status", session:"ses_look_absent"})
+  const after = await one.call({op:"status", session:"ses_look_0"})
+  const synced = await one.call({op:"sync", session:"ses_look_absent", limit:LIMIT, rows:rows(2)})
+  check("a status request at capacity is refused, not served by eviction", peek.kind === "session_capacity", JSON.stringify(peek).slice(0, 200))
+  check("the refusal leaves the resident count where it was", before.open === 32 && after.open === 32, `${before.open} -> ${after.open}`)
+  check("a sync may still take the slot", synced.op === "ok", JSON.stringify(synced).slice(0, 200))
+  await one.stop()
+}
+
 // (3) The projection is the request: order and identity survive materialisation.
 {
   const { applyProjection } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
@@ -213,7 +227,7 @@ const rows = (n: number) =>
       { role: "user", content: [{ type: "text", text: "a notice" }] },
       { id: "msg_b", role: "assistant", content: [{ type: "text", text: "hi" }] },
     ] as any,
-    [{ kind: "message", id: "msg_a" }, { kind: "message", id: "" }, { kind: "message", id: "msg_b" }],
+    [{ kind: "message", id: "msg_a" }, { kind: "message", id: "msg_b" }],
   )
   check(
     "an id-less notice keeps its place between named rows",

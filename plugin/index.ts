@@ -86,11 +86,12 @@ export interface Measurement {
 /** Measure a message array the way the daemon would.
  *
  * This exists because the daemon counts the rows it was given and the request is
- * not the rows: a drop list removes rows it names, and a message without an id —
- * a checkpoint, a system notice, anything appended after the rows were read — is
- * preserved because nothing can attribute it to a dropped row. Those bytes are
- * dispatched and were never billed. Measuring the array after the drop is the
- * only size the daemon cannot work out for itself. */
+ * not the rows: a projection removes the rows it covers with a summary, and a
+ * message without an id — a checkpoint, a system notice, anything appended after
+ * the rows were read — is carried because nothing can attribute it to a row the
+ * projection covered. Those bytes are dispatched and were never billed. Measuring
+ * the array after the projection is the only size the daemon cannot work out for
+ * itself. */
 export function measure(messages: ReadonlyArray<unknown>): Measurement {
   const chars = Array.from(JSON.stringify(messages) ?? "").length
   return { chars, tokens: Math.ceil(chars / 4), messages: messages.length }

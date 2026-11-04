@@ -51,16 +51,13 @@ const messages = [
   { role: "tool", content: [{ type: "tool-result", id: "call_unknown", result: "other" }] },
 ]
 
-// The daemon folded the assistant row into a summary and named the id-less rows
-// it still wants, in the order it wants them.
+// The daemon folded the assistant row into a summary and named the rows it keeps.
+// Id-less rows are not nameable, so the shim carries them in the place they
+// arrived in — that is the only honest position for a message nothing attributed.
 const kept = applyProjection(messages, [
   { kind: "message", id: "msg_user" },
   { kind: "summary", block: 1, text: "I will read it", covers: ["msg_assistant"] },
-  { kind: "message", id: "" },
-  { kind: "message", id: "" },
-  { kind: "message", id: "" },
   { kind: "message", id: "msg_tail" },
-  { kind: "message", id: "" },
 ])
 const has = (predicate: (message: Record<string, any>) => boolean) => kept.some(predicate)
 const textOf = (message: Record<string, any>) =>
@@ -95,25 +92,31 @@ check(
 
 const untouched = applyProjection(
   messages,
-  messages.map((message) => ({ kind: "message" as const, id: String(message.id ?? "") })),
+  messages
+    .filter((message) => message.id)
+    .map((message) => ({ kind: "message" as const, id: String(message.id) })),
 )
-check("an all-message projection keeps every message", untouched.length === messages.length, `kept=${untouched.length}`)
+check("naming every row keeps every message", untouched.length === messages.length, `kept=${untouched.length}`)
 check(
-  "an all-message projection keeps the same objects",
+  "the unnamed rows are carried in their places",
   untouched.every((message, index) => message === messages[index]),
 )
 
 const all = applyProjection(messages, [
   { kind: "summary", block: 1, text: "EVERYTHING", covers: messages.map((m) => m.id ?? "") },
 ])
-check("a projection that only summarises is one message", all.length === 1 && textOf(all[0]).includes("EVERYTHING"))
+check("a summary of everything comes first", all[0] !== undefined && textOf(all[0]).includes("EVERYTHING"))
+check(
+  "the id-less rows a summary cannot name are still carried",
+  all.length === 4 && has((m) => textOf(m).includes("checkpoint")),
+  `kept=${all.length}`,
+)
 
 // A projection that keeps a tool result while removing the row that made the
 // call, without any summary standing for that row, cannot be served: dropping the
 // result would change the input on a guess. The request goes out as it arrived.
 const wouldOrphan = applyProjection(messages, [
   { kind: "message", id: "msg_user" },
-  { kind: "message", id: "" },
   { kind: "message", id: "msg_tail" },
 ])
 check(

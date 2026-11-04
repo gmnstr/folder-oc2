@@ -29,52 +29,81 @@ export type ProjectionEntry =
 /** Materialise the daemon's ordered projection.
  *
  * Entries are consumed in order, so a summary lands where its rows were rather
- * than at the head of the request. A message entry with a non-empty id takes the
- * row with that id; an empty id takes the next id-less row, which is how notices,
- * checkpoints and tool results — rows OC2 never minted an identity for — keep
- * their place. A row the projection does not mention is not sent.
+ * than at the head of the request. A message entry names one row by id; a row the
+ * projection does not mention is not sent.
+ *
+ * The projection only ever names rows, and a row always has an id. A message
+ * without one — a checkpoint, a system notice, a result the host lowered out of a
+ * row — is therefore not something the projection can speak about, and it is
+ * carried in place unless the result half of an exchange was replaced. That is
+ * the conservative half of the rule: dropping a message nothing attributed would
+ * change the input on a guess, while carrying it costs bytes the shim measures and
+ * bills as its own (`measure` in `index.ts`).
+ *
+ * An entry the request cannot satisfy — an empty id, an id no arriving message
+ * carries, or an id the request carries more than once — is not a projection this
+ * adapter can serve. Half of it would be a conversation the daemon did not account
+ * for, so the whole projection is refused and the request goes out as it arrived.
  *
  * Two safety nets stay here because they are about the provider's grammar, not
- * about policy: an id-less tool result whose call is no longer present is
- * dropped (an orphaned result is rejected outright), and a projection that would
- * empty a non-empty conversation restores the original messages — a request the
- * provider refuses is worse than one that is merely large. */
+ * about policy: a tool result whose call is no longer present is refused whole
+ * unless the exchange's owner was replaced by a summary (an orphaned result is
+ * rejected outright), and a projection that would empty a non-empty conversation
+ * restores the original messages — a request the provider refuses is worse than
+ * one that is merely large. */
 export function applyProjection(
   messages: ReadonlyArray<Message>,
   projection: ReadonlyArray<ProjectionEntry>,
 ): Message[] {
   if (projection.length === 0) return messages as Message[]
-  const byId = new Map<string, Message[]>()
-  const idless: Message[] = []
-  for (const message of messages) {
+  type Placed = { readonly message: Message; readonly at: number }
+  const byId = new Map<string, Placed[]>()
+  const atOf = new Map<string, number>()
+  const idless: Placed[] = []
+  messages.forEach((message, at) => {
     if (message.id) {
+      if (!atOf.has(message.id)) atOf.set(message.id, at)
+      const placed = { message, at }
       const list = byId.get(message.id)
-      if (list) list.push(message)
-      else byId.set(message.id, [message])
+      if (list) list.push(placed)
+      else byId.set(message.id, [placed])
     } else {
-      idless.push(message)
+      idless.push({ message, at })
     }
-  }
-  let cursor = 0
-  const out: Message[] = []
+  })
+  const out: Placed[] = []
   for (const entry of projection) {
     if (entry.kind === "summary") {
       const text = typeof entry.text === "string" ? entry.text.trim() : ""
-      if (text.length > 0) out.push({ role: "user", content: [{ type: "text", text }] } as Message)
-      continue
-    }
-    if (entry.id) {
-      const list = byId.get(entry.id)
-      const taken = list?.shift()
-      if (taken) {
-        out.push(taken)
-        if (list && list.length === 0) byId.delete(entry.id)
+      if (text.length > 0) {
+        // The summary stands where the rows it replaced stood: the first of them
+        // that the request still knows about fixes its place in the order.
+        const covers = (entry.covers ?? []).map((id) => atOf.get(String(id)))
+        const known = covers.filter((at): at is number => at !== undefined)
+        const at = known.length > 0 ? Math.min(...known) : Number.POSITIVE_INFINITY
+        out.push({ message: { role: "user", content: [{ type: "text", text }] } as Message, at })
       }
       continue
     }
-    const next = idless[cursor]
-    cursor += 1
-    if (next) out.push(next)
+    if (!entry.id) return messages as Message[]
+    const list = byId.get(entry.id)
+    // An id the request carries more than once is not a name, it is a position
+    // the projection did not give: sending the first and quietly dropping the
+    // rest would answer a question nobody asked. Refuse the whole projection and
+    // let the host's own order stand.
+    if (!list || list.length !== 1) return messages as Message[]
+    const taken = list.shift()
+    if (!taken) return messages as Message[]
+    out.push(taken)
+    byId.delete(entry.id)
+  }
+  // A message that never was a row keeps the place it arrived in: before the first
+  // surviving message that came after it. The list is in arrival order, so each
+  // insertion lands after the one before it.
+  for (const placed of idless) {
+    let index = out.findIndex((entry) => entry.at > placed.at)
+    if (index < 0) index = out.length
+    out.splice(index, 0, placed)
   }
   // A tool result whose call did not survive is not a message the provider will
   // accept. The projection should never produce one — the kernel refuses to fold
@@ -84,6 +113,7 @@ export function applyProjection(
   // it arrived: a larger request is recoverable, a broken sequence is not. The
   // owner is read from the rows as they arrived; a call id nobody claims is
   // unknown, and an unknown call keeps its result rather than guessing.
+  const arranged = out.map((entry) => entry.message)
   const calls = new Set<string>()
   const owner = new Map<string, string>()
   for (const message of messages) {
@@ -92,7 +122,7 @@ export function applyProjection(
       if (part?.type === "tool-call" && typeof part.id === "string") owner.set(String(part.id), message.id)
     }
   }
-  for (const message of out) {
+  for (const message of arranged) {
     for (const part of message.content ?? []) {
       if (part?.type === "tool-call" && typeof part.id === "string") calls.add(String(part.id))
     }
@@ -118,10 +148,10 @@ export function applyProjection(
     if (calls.has(call)) return undefined
     return owner.get(call)
   }
-  if (out.some((message) => held(message) !== undefined && !covered.has(held(message)!))) {
+  if (arranged.some((message) => held(message) !== undefined && !covered.has(held(message)!))) {
     return messages as Message[]
   }
-  const kept = out.filter((message) => {
+  const kept = arranged.filter((message) => {
     const replaced = held(message)
     return replaced === undefined || !covered.has(replaced)
   })

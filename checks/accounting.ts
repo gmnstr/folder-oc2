@@ -128,14 +128,15 @@ try {
   const dispatched = sizeOf(request)
 
   check("the drop list names the folded rows", drop.has("msg_u0") && drop.has("msg_cp"), JSON.stringify([...drop]))
-  // The old drop-list projection kept an id-less lowered row because nothing
-  // attributed it to a dropped id, so the request carried content the daemon
-  // had already counted as folded. An ordered projection names every row it
-  // keeps; a shadow the daemon covered has no entry, so it is not dispatched a
-  // second time — the summary stands where it stood.
+  // An ordered projection names the rows it keeps, but a lowered row has no id to
+  // name. Nothing attributes the checkpoint or the shell output to the row the
+  // daemon folded, so the shim carries them: dropping content on a guess is the
+  // one thing a projection may not do. The consequence is honest and visible —
+  // the request is larger than the daemon's own projection, and the measurement
+  // the shim hands back is what the next verdict is sized by.
   check(
-    "a covered shadow is not dispatched twice",
-    !request.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").startsWith("CHECKPOINT-TEXT"))),
+    "a lowered row the projection cannot name is carried, not dropped",
+    request.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").startsWith("CHECKPOINT-TEXT"))),
     JSON.stringify(request),
   )
   check(
@@ -439,12 +440,9 @@ const WHOLE = [
   ]
   let current = idless(10)
   const measured = new Map<string, any>()
-  // The id-less checkpoint keeps its place by position, so the projection names
-  // it with an empty id rather than a drop set.
-  const kept = [
-    { kind: "summary", block: 1, text: "S", covers: ["msg_a"] },
-    { kind: "message", id: "" },
-  ]
+  // The id-less checkpoint is carried automatically, in the place it arrived in,
+  // so the projection names only the row the summary stands for.
+  const kept = [{ kind: "summary", block: 1, text: "S", covers: ["msg_a"] }]
   const reply = (extra: Record<string, unknown> = {}) => ({ op: "ok", projection: kept, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 }, ...extra })
   const backend = scripted([
     reply({ fold: { id: 1, prompt: "P" } }),
