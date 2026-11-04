@@ -19,7 +19,6 @@ const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-groups-"))
 const session = "ses_group_checks"
 const LIMIT = 1000
-const CEILING = (LIMIT * 3) / 4
 
 // Restarts are part of the contract these checks pin, so the child is held in a
 // variable `start` reassigns: `call` always writes to the process that is live.
@@ -130,24 +129,35 @@ const late = [
 const rewritten = await call({ op: "sync", session, limit: LIMIT_SAFE(), rows: late })
 check("a late result forces a rewrite", Boolean(rewritten.rewrite), JSON.stringify(rewritten.rewrite?.changed ?? null))
 check("the rewrite does not fail the session", rewritten.op === "ok", String(rewritten.kind ?? ""))
-const projected = [...ids(rewritten), ...covers(rewritten)]
-// Exactly one of two things must be true of the late result: it is projected
-// after the summary that stands in front of it, or a summary covers it. The
-// tolerant branch this replaces asserted neither and passed either way.
+// The claims below are stated separately on purpose. The tolerant branch this
+// replaces asserted neither and passed either way.
 const order = (rewritten.projection ?? []).map((entry: any) => (entry.kind === "summary" ? "summary" : entry.id))
 // `indexOf` returns -1 when nothing matched, and -1 makes "after the summary"
 // true for every position: a check written that way passes on a projection with
 // no summary at all. When a summary stands in front of the row the result must
 // come after it; when none does — a rewrite of the folded rows drops the block
-// that stood for them, so this is the ordinary case — the result must simply be
-// present, exactly once.
+// that stood for them, so this is the ordinary case — the result must be present
+// exactly once and last, because it is the newest row the host sent.
 const summaryAt = order.indexOf("summary")
-const shownVerbatim = order.includes("msg_late") && (summaryAt < 0 || order.indexOf("msg_late") > summaryAt)
-const coveredUp = covers(rewritten).includes("msg_late")
+const lateAt = order.indexOf("msg_late")
+// Three separate claims, because one disjunction over them passes too easily:
+// an `||` whose left side is "no summary exists" is satisfied by any projection
+// that merely names the row, and a `covered` arm would accept the row being
+// folded away seconds after it arrived. Each claim below can fail on its own.
 check(
-  "the late result is projected after its summary or covered by one",
-  (shownVerbatim || coveredUp) && projected.length > 0,
-  `verbatim=${shownVerbatim} covered=${coveredUp} order=${order.join(",")}`,
+  "the late result is projected exactly once",
+  ids(rewritten).filter((id) => id === "msg_late").length === 1,
+  JSON.stringify(ids(rewritten)),
+)
+check(
+  "the late result is not folded into a summary",
+  !covers(rewritten).includes("msg_late"),
+  JSON.stringify(covers(rewritten)),
+)
+check(
+  "the late result stands after every summary, and last",
+  lateAt >= 0 && (summaryAt < 0 || lateAt > summaryAt) && lateAt === order.length - 1,
+  `late=${lateAt} summary=${summaryAt} order=${order.join(",")}`,
 )
 
 // 3. An oversized exchange is excluded whole, in one transaction.
@@ -277,7 +287,17 @@ check(
   !["msg_pack_1", "msg_pack_2", "msg_pack_4", "msg_pack_5"].some((id) => ids(packed).includes(id)),
   ids(packed).join(","),
 )
-check("the request is smaller than the one that was sent", packed.tokens < CEILING + LIMIT, `tokens=${packed.tokens}`)
+// The control is the same rows in a session that is nowhere near its window, so
+// nothing is excluded there. Comparing the two turns against each other is what
+// makes this a claim about the moves: the packed turn must be smaller by roughly
+// the two payloads that were taken (each `big` is ~810 tokens), which a turn that
+// gave up only one exchange — or none — cannot satisfy.
+const control = await call({ op: "sync", session: "ses_group_packed_control", limit: 1_000_000, rows: crowded })
+check(
+  "the two excluded exchanges are what made the request smaller",
+  Number(control.tokens ?? 0) - Number(packed.tokens ?? 0) >= 1_500,
+  `control=${control.tokens} packed=${packed.tokens}`,
+)
 
 // 8. The loop is bounded by the state, not by a constant. Six exchanges are all
 //    legal moves at once; a fixed cap of four would leave two behind while the
@@ -305,7 +325,7 @@ check(
 )
 check("exhaustion is not claimed when the moves ran out", wide.structural?.exhausted === undefined, JSON.stringify(wide.structural ?? null))
 
-// 8. A restart must not lose an exchange. Grouping is what keeps a call and its
+// 9. A restart must not lose an exchange. Grouping is what keeps a call and its
 // result one unit; a replay that rebuilt the history without it would hand the
 // kernel a history where the pair can be split, and the rows would compare
 // unequal to what the host sends — a rewrite on every turn that follows.
@@ -335,7 +355,11 @@ check("exhaustion is not claimed when the moves ran out", wide.structural?.exhau
   ]
   const afterRestart = await call({ op: "sync", session: keep, limit: LIMIT, rows: [...exchange, ...second] })
   check("the recovered session answers", afterRestart.op === "ok", String(afterRestart.kind ?? ""))
-  check("a restart does not rewrite the same rows", afterRestart.rewrite === null || afterRestart.rewrite === undefined, JSON.stringify(afterRestart.rewrite ?? null))
+  check(
+    "a restart does not rewrite the same rows",
+    Number(afterRestart.rewrite?.changed ?? 0) === 0,
+    JSON.stringify(afterRestart.rewrite ?? null),
+  )
   check(
     "the exchange that arrives after the restart is excluded as a pair",
     afterRestart.structural?.kind === "exclude" &&
@@ -351,7 +375,7 @@ check("exhaustion is not claimed when the moves ran out", wide.structural?.exhau
   d = start(dir)
 }
 
-// 9. A row that names two calls already owned by two different rows merges both
+// 10. A row that names two calls already owned by two different rows merges both
 // exchanges. If the bridge only rebound itself, the first owners would keep their
 // own groups and an exclusion could take one half of the exchange while leaving
 // the other in the request.
@@ -380,7 +404,7 @@ check("exhaustion is not claimed when the moves ran out", wide.structural?.exhau
   )
 }
 
-// 10. The exclusion floor is half the working window, and it is a floor in both
+// 11. The exclusion floor is half the working window, and it is a floor in both
 // directions: a payload below it is never worth a permanent exclusion, and a
 // payload at or above it is taken. The two probes below differ only in how long
 // the payload is, one token count either side of that half, so neither the shape
