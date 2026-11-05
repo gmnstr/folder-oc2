@@ -102,9 +102,13 @@ check(
 )
 
 // 3. A later overshoot folds again — the projection is not left to grow.
+// The horizon is the time a binary counter needs to stand two same-tier leaves and
+// merge them, which is a policy choice rather than a contract figure; forty rows is
+// wide enough for that to happen under the current policy without hiding a daemon
+// that never merges.
 let second: { n: number; parent: boolean; rollup: boolean } | undefined
 let rollups = 0
-for (let n = (first?.n ?? 9) + 1; n <= 30 && !(second && rollups > 0); n++) {
+for (let n = (first?.n ?? 9) + 1; n <= 40 && !(second && rollups > 0); n++) {
   const { synced, dispatched, folded } = await turn(n)
   const rollup = isRollup(synced)
   trace.push({ n, tokens: dispatched.tokens, folded, parent: Boolean(synced.fold?.parent) })
@@ -115,6 +119,21 @@ check("an over-budget projection folds a second time", Boolean(second), `second 
 // Blocks accumulate as bounded leaves; once the rows between them are gone the
 // only way to keep shrinking is to merge the leaves, and that read is summaries.
 check("the leaves are merged by a rollup, not swallowed by a parent fold", rollups > 0, `rollups=${rollups}`)
+// 3b. Positive control: that merge is budget-driven, not unconditional. The same
+// forty rows at a window that never fills offer no fold and build no block, so the
+// claims above are about a projection that has to shrink rather than about a daemon
+// that folds whatever it is given.
+let wideFolds = 0
+for (let n = 3; n <= 40; n++) {
+  const wide = await call({ op: "sync", session: "ses_budget_control", limit: 200_000, rows: rows(n) })
+  if (wide.fold) {
+    wideFolds++
+    await call({ op: "commit", session: "ses_budget_control", fold: wide.fold.id, summary: `control after ${n} messages` })
+  }
+}
+const wideStatus = await call({ op: "status", session: "ses_budget_control" })
+check("a window that never fills needs no fold", wideFolds === 0, `rows=40 folds=${wideFolds}`)
+check("and builds no block", (wideStatus.blocks ?? 0) === 0, `blocks=${wideStatus.blocks}`)
 
 // 4. Bounded across the whole run: never more than the ceiling plus one row.
 const peak = Math.max(...trace.map((t) => t.tokens))

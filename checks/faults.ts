@@ -18,6 +18,7 @@ const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const LIMIT = 1000
 const BIG = 1000
 const SMALL = 500
+const WIDE = 4000
 const FILLER = "lorem ipsum dolor sit amet "
 const big = FILLER.repeat(120)
 
@@ -103,21 +104,30 @@ const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the
     resultRow("msg_a4", "call_b", big),
     ...rows(12, "msg_tail"),
   ]
-  const first = await d.call({ op: "sync", session, limit: LIMIT, rows: rowsA })
-  // The move itself is made before the floor write: the sync fails, and what it
-  // tells the caller is the floor, not a missing structural key.
-  check("a crowded request stops at the floor", first.op === "error" && first.kind === "floor", `${first.op}/${first.kind ?? ""}`)
+  const first = await d.call({ op: "sync", session, limit: WIDE, rows: rowsA })
+  check("the rows load without a structural move", first.op === "ok" && !first.structural, `${first.op}/${first.structural?.kind ?? "none"}`)
+  // Only the kernel's own exclusion commits, so only it writes a floor: a policy
+  // omission records an obligation and never reaches the kernel. The fault has to
+  // be armed against the path that actually commits.
+  const excluded = await d.call({ op: "exclude", session, rows: ["msg_a1", "msg_a2"] })
+  // The move itself is made before the floor write: the reply is the floor
+  // failure, not a missing structural key.
+  check(
+    "a crowded request stops at the floor",
+    excluded.op === "error" && excluded.kind === "floor",
+    `${excluded.op}/${excluded.kind ?? ""}`,
+  )
   check(
     "the exclusion went through before the floor failed",
-    String(first.detail ?? "").includes("is applied"),
-    String(first.detail ?? "").slice(0, 120),
+    String(excluded.detail ?? "").includes("is applied"),
+    String(excluded.detail ?? "").slice(0, 120),
   )
-  const second = await d.call({ op: "sync", session, limit: LIMIT, rows: rowsA })
+  const second = await d.call({ op: "exclude", session, rows: ["msg_a3", "msg_a4"] })
   check("the session still answers", second.op === "ok", String(second.kind ?? ""))
   check(
     "the next exclusion is committed under a fresh proposal id",
-    second.structural?.kind === "exclude" && second.structural?.accept === "committed",
-    JSON.stringify(second.structural ?? null),
+    second.kind === "exclude" && second.accept === "committed",
+    JSON.stringify(second ?? null),
   )
   d.kill()
   rmSync(dir, { recursive: true, force: true })
@@ -129,30 +139,33 @@ const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the
   const session = "ses_fault_split"
   const d = start(dir)
   // Two merges, so a failed split of the first leaves a second one to attempt.
-  // A merge of two hundred-token leaves may be a hundred and eighty under the
-  // wide window, which is what makes it oversized once the window shrinks to
-  // five hundred (its ceiling is three hundred and seventy-five, a third of
-  // that is a hundred and twenty-five).
+  // Each merge is written at the bound the daemon itself proposes, which for two
+  // hundred-token leaves is two hundred: the splitter only takes a block apart
+  // when the children do not cost more, and a merge written below its children
+  // is left whole rather than split at a loss (see `checks/review_copy_split.ts`).
+  // Two hundred is oversized once the window shrinks to five hundred (its
+  // ceiling is three hundred and seventy-five, a third of that is a hundred and
+  // twenty-five).
   let merges = 0
   // The same snapshot is sent throughout: shrinking it would be a rewrite, and a
   // rewrite retires the blocks covering the rows it removed.
   let settled = rows(9)
-  for (let n = 9; n <= 80 && merges < 3; n += 1) {
+  for (let n = 9; n <= 80 && merges < 2; n += 1) {
     settled = rows(n)
     const synced = await d.call({ op: "sync", session, limit: BIG, rows: settled })
     if (!synced.fold) continue
     const rollup = isRollup(synced.fold)
-    const committed = await d.call({ op: "commit", session, fold: synced.fold.id, summary: text(rollup ? 180 : 100) })
+    const committed = await d.call({ op: "commit", session, fold: synced.fold.id, summary: text(rollup ? Number(synced.fold.bound) : 100) })
     if (rollup && committed.op === "ok") merges += 1
   }
-  check("three merges are built for the split fixture", merges === 3, String(merges))
+  check("two merges are built for the split fixture", merges === 2, String(merges))
 
   // Shrink the window until a merge has to be split. The first attempt is armed
   // to fail at the floor, after the kernel has already accepted the decompose.
   // `TIGHT` is small enough that one split cannot bring the projection under it:
-  // three merged summaries of a hundred and eighty stand against a ceiling of
-  // two hundred and sixty-two, and splitting one leaves two hundred plus one
-  // hundred and eighty. So the retry has a split of its own to make, under a
+  // two merged summaries of two hundred stand against a ceiling of two
+  // hundred and sixty-two, and splitting one leaves two hundred plus two
+  // hundred — still over, so the retry has a split of its own to make, under a
   // fresh proposal id.
   const TIGHT = 350
   d.kill()
@@ -176,10 +189,12 @@ const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the
     ...settled,
   ]
   const retried = await faulty.call({ op: "sync", session, limit: TIGHT, rows: crowded })
+  check("the crowded turn still answers", retried.op === "ok", `${retried.op}/${retried.kind ?? ""} tokens=${retried.tokens}`)
+  const moved = await faulty.call({ op: "exclude", session, rows: ["msg_late_1", "msg_late_2"] })
   check(
     "the next structural move after the failed split uses a fresh proposal id",
-    retried.structural?.kind === "exclude" && retried.structural?.accept === "committed",
-    `${JSON.stringify(retried.structural ?? null)} tokens=${retried.tokens}`,
+    moved.kind === "exclude" && moved.accept === "committed",
+    JSON.stringify(moved ?? null),
   )
   faulty.kill()
   rmSync(dir, { recursive: true, force: true })
@@ -202,7 +217,7 @@ const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the
   // described a projection that no longer exists.
   const crowded = [callRow("msg_pay_1", "call_pay", big), resultRow("msg_pay_2", "call_pay", big), ...base]
   const moved = await d.call({ op: "sync", session, limit: narrow, rows: crowded })
-  check("the payload is excluded", moved.structural?.kind === "exclude", JSON.stringify(moved.structural ?? null))
+  check("the payload is withheld from the projection", moved.structural?.kind === "omit", JSON.stringify(moved.structural ?? null))
   const late = await d.call({ op: "commit", session, fold: stale, summary: "LATE" })
   check(
     "the pre-move proposal is not honoured",

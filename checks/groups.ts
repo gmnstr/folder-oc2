@@ -169,7 +169,7 @@ const oversized = [
   ...rows(4).map((r, i) => ({ ...r, id: `msg_tail_${i}` })),
 ]
 const excluded = await call({ op: "sync", session: "ses_group_exclusion", limit: LIMIT, rows: oversized })
-check("an oversized exchange is excluded", excluded.structural?.kind === "exclude", JSON.stringify(excluded.structural ?? null))
+check("an oversized exchange is withheld whole", excluded.structural?.kind === "omit", JSON.stringify(excluded.structural ?? null))
 check("the whole exchange goes, not one row of it", excluded.structural?.rows === 2, `rows=${excluded.structural?.rows}`)
 check(
   "neither half of the exchange is projected",
@@ -182,7 +182,7 @@ const again = await call({ op: "sync", session: "ses_group_exclusion", limit: LI
 // had re-offered a different structural move over the same request.
 check(
   "the exclusion is not proposed twice",
-  again.structural?.kind !== "exclude" && !ids(again).includes("msg_big_1") && !ids(again).includes("msg_big_2"),
+  again.structural?.kind !== "omit" && !ids(again).includes("msg_big_1") && !ids(again).includes("msg_big_2"),
   JSON.stringify(again.structural ?? null),
 )
 
@@ -251,7 +251,7 @@ const mixed = [
 const mixedReply = await call({ op: "sync", session: "ses_group_mixed", limit: LIMIT, rows: mixed })
 check(
   "an exchange spelled with role and type is still one exchange",
-  mixedReply.structural?.kind === "exclude" && mixedReply.structural?.rows === 2,
+  mixedReply.structural?.kind === "omit" && mixedReply.structural?.rows === 2,
   JSON.stringify(mixedReply.structural ?? null),
 )
 check(
@@ -278,7 +278,7 @@ const crowded = [
 const packed = await call({ op: "sync", session: "ses_group_packed", limit: LIMIT, rows: crowded })
 check(
   "a crowded request gives up more than one exchange in one turn",
-  packed.structural?.kind === "exclude" && packed.structural?.moves === 2,
+  packed.structural?.kind === "omit" && packed.structural?.moves === 2,
   JSON.stringify(packed.structural ?? null),
 )
 check(
@@ -314,7 +314,7 @@ const many = [
 const wide = await call({ op: "sync", session: "ses_group_wide", limit: LIMIT, rows: many })
 check(
   "every legal move is taken in the turn that needs it",
-  wide.structural?.kind === "exclude" && wide.structural?.moves === 6,
+  wide.structural?.kind === "omit" && wide.structural?.moves === 6,
   JSON.stringify(wide.structural ?? null),
 )
 check(
@@ -364,11 +364,24 @@ check(
     JSON.stringify(afterRestart.rewrite ?? null),
   )
   check(
-    "the exchange that arrives after the restart is excluded as a pair",
-    afterRestart.structural?.kind === "exclude" &&
+    "the exchange that arrives after the restart is withheld as a pair",
+    afterRestart.structural?.kind === "omit" &&
       afterRestart.structural?.rows === 2 &&
-      String(afterRestart.structural?.id ?? "").startsWith("msg_s"),
+      ["msg_r1", "msg_s1"].includes(String(afterRestart.structural?.id ?? "")),
     JSON.stringify(afterRestart.structural ?? null),
+  )
+  // Which exchange the turn acts on is the policy's business — the rows before
+  // the restart are candidates again once the appended rows change the history the
+  // obligation was keyed by. What must hold either way is that no half of a pair
+  // is projected while the other half is gone.
+  const halves = [
+    ["msg_r1", "msg_r2"],
+    ["msg_s1", "msg_s2"],
+  ]
+  check(
+    "and no half of either exchange is left in the request",
+    halves.every(([call, result]) => ids(afterRestart).includes(call) === ids(afterRestart).includes(result)),
+    ids(afterRestart).join(","),
   )
   d.kill()
   rmSync(restartDir, { recursive: true, force: true })
@@ -397,7 +410,7 @@ check(
   const synced = await call({ op: "sync", session: bridge, limit: LIMIT, rows: message })
   check(
     "a bridge row makes one exchange of every row it joins",
-    synced.structural?.kind === "exclude" && synced.structural?.rows === 5,
+    synced.structural?.kind === "omit" && synced.structural?.rows === 5,
     JSON.stringify(synced.structural ?? null),
   )
   check(
@@ -499,7 +512,7 @@ check(
   )
   check(
     "a payload above half the working window is excluded whole",
-    over.structural?.kind === "exclude" && over.structural?.rows === 1 && over.structural?.id === above,
+    over.structural?.kind === "omit" && over.structural?.rows === 1 && over.structural?.id === above,
     JSON.stringify(over.structural ?? null),
   )
   check("the excluded payload is gone", !ids(over).includes(above), JSON.stringify(ids(over)))
@@ -520,7 +533,7 @@ check(
   )
   check(
     "a payload of exactly half the working window is excluded",
-    at.structural?.kind === "exclude" && at.structural?.rows === 1 && at.structural?.id === atFloor,
+    at.structural?.kind === "omit" && at.structural?.rows === 1 && at.structural?.id === atFloor,
     JSON.stringify(at.structural ?? null),
   )
 }

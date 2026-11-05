@@ -15,15 +15,23 @@
  *
  * Two rules make this safe to leave enabled:
  *
- *   - It never throws. OpenCode adapts async hook callbacks through
+ *   - It never throws on a fault. OpenCode adapts async hook callbacks through
  *     `Effect.promise`, whose failure type is `never`: a rejected promise becomes
  *     a defect that propagates out of `hooks.trigger` and fails the model
- *     request. Every path here is wrapped in `try/catch`.
+ *     request. Daemon faults are therefore caught here. It *does* throw on a
+ *     decision — a request measured above its window, or one that would send rows
+ *     the session has already promised to withhold — because those are refusals
+ *     the caller must see, not faults to be absorbed.
  *   - It fails open. No backend, a slow backend, a bad reply, an unknown message —
  *     the request goes out exactly as OpenCode built it. The cost of a missed
- *     fold is tokens; the cost of a broken request is the session.
+ *     fold is tokens; the cost of a broken request is the session. The exception
+ *     is an obligation: once the daemon has written ahead that rows are withheld,
+ *     the marker outlives any reply, so a turn that cannot honour the promise is
+ *     refused rather than sent larger than the daemon measured.
  */
 import { Plugin } from "@opencode/plugin"
+import { readFile } from "node:fs/promises"
+import { join } from "node:path"
 import { applyProjection } from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
 
@@ -194,6 +202,71 @@ interface Waiter {
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
+}
+
+/** What the daemon wrote ahead about this session's withheld rows.
+ *
+ * The reply is not always available: a daemon that hangs, dies or answers with
+ * something this hook cannot parse still holds a promise that the next request
+ * must not carry certain rows. So the promise is also a file, the shim reads it
+ * itself, and the three answers are kept apart — no file, a file it cannot
+ * trust, and a list of rows with a total.
+ *
+ * `count` is everything the daemon withholds; `rows` are the ones it can name in
+ * a request. When those differ the remainder is `unknown`, and a marker carrying
+ * one cannot be checked against a request at all — the shim would be looking for
+ * a subset of the withheld rows and calling a clean match a kept promise. */
+type Marker =
+  | { readonly state: "absent" }
+  | { readonly state: "unreadable"; readonly detail: string }
+  | {
+      readonly state: "present"
+      readonly rows: ReadonlyArray<string>
+      readonly count: number
+      readonly unknown: number
+    }
+
+function markerPath(stateDir: string, sessionID: string): string {
+  return join(stateDir, `${sessionID}.obligations`)
+}
+
+async function readMarker(path: string): Promise<Marker> {
+  let text: string
+  try {
+    text = await readFile(path, "utf8")
+  } catch (error) {
+    const code = (error as { code?: string }).code
+    // Only a missing file means "this session withholds nothing". Every other
+    // failure — a permission, a directory where a file belongs, a filesystem
+    // error — means the shim cannot tell, which is not the same answer.
+    if (code === "ENOENT") return { state: "absent" }
+    return { state: "unreadable", detail: asError(error).message }
+  }
+  let parsed: any
+  try {
+    parsed = JSON.parse(text)
+  } catch (error) {
+    return { state: "unreadable", detail: `the marker is not JSON: ${asError(error).message}` }
+  }
+  const rows = parsed?.rows
+  const count = Number(parsed?.count)
+  const unknown = Number(parsed?.unknown)
+  if (
+    !Array.isArray(rows) ||
+    !rows.every((row: unknown) => typeof row === "string" && row.length > 0) ||
+    !Number.isInteger(count) ||
+    count < 1 ||
+    !Number.isInteger(unknown) ||
+    unknown < 0 ||
+    rows.length + unknown !== count
+  ) {
+    // The daemon removes the file when the obligation is over, so a file that
+    // names nothing is a half-written record, not an empty promise — and a file
+    // whose total does not add up is one this hook cannot check a request
+    // against, which is the same answer.
+    return { state: "unreadable", detail: "the marker's rows and total do not describe one promise" }
+  }
+  return { state: "present", rows: rows as string[], count, unknown }
 }
 
 /** One NDJSON child, one request in flight.
@@ -402,8 +475,28 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
   // turn a daemon fault into a thrown error, but a measured over-window request
   // is not a fault, it is a decision, and it has to leave this function.
   let refusal: Error | null = null
+  const sessionID = String(event?.sessionID ?? "")
+  // Read before the daemon is asked anything, and outside the guarded body: the
+  // marker is the one fact this hook can learn without a reply, so a marker it
+  // cannot read is a decision, not a fault to be swallowed. A session with no
+  // marker is the only case that may fall through to the daemon's own answer.
+  const marker = sessionID
+    ? await readMarker(markerPath(options.stateDir ?? DEFAULT_STATE_DIR, sessionID))
+    : ({ state: "absent" } as Marker)
+  if (marker.state === "unreadable") {
+    const failure = new Error(
+      `this session holds a write-ahead obligation marker that cannot be read (${marker.detail}); ` +
+        `the daemon may be withholding rows this hook cannot see, so the turn is refused here ` +
+        `rather than dispatched as if the session owed nothing`,
+    )
+    log(failure.message)
+    throw failure
+  }
+  // The marker read after the daemon has answered. Declared here so the fault
+  // path below can see it: a turn that failed *after* the daemon spoke must be
+  // judged against what the daemon said, not against the file from before it.
+  let current: Marker = marker
   try {
-    const sessionID = String(event.sessionID)
     const rows = rowsOf(await ctx.session.context({ sessionID }))
     if (rows.length === 0) return
     const model = event.model ?? {}
@@ -440,6 +533,23 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       callTimeoutMs,
     )
 
+    // The daemon reconciles the marker with its own lineage when it opens a
+    // session, so the file read above may be older than the truth: a crash
+    // between the write-ahead and the lineage leaves a marker promising rows the
+    // store never recorded. Asking the daemon is what settles it, so once it has
+    // answered, the marker is read again and the second answer is the one that
+    // counts. A marker that is still there after the daemon has spoken is a real
+    // promise, and the request below has to keep it.
+    if (sessionID) {
+      current = await readMarker(markerPath(options.stateDir ?? DEFAULT_STATE_DIR, sessionID))
+      if (current.state === "unreadable") {
+        refusal = new Error(
+          `the obligation marker for this session could not be read after the daemon answered (${current.detail}); ` +
+            `the request cannot be checked against it, so the turn is refused here`,
+        )
+      }
+    }
+
     const fold = reply.fold
     if (fold) {
       let generated: any
@@ -452,7 +562,13 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       } catch (error) {
         try { await backend.call({ op: "abandon", session: sessionID, fold: fold.id }, callTimeoutMs) }
         catch (cleanup) { log(`abandon failed: ${asError(cleanup).message}`) }
-        throw error
+        // The fold is gone, but the projection that came with this reply is the
+        // daemon's committed state and is still the best request available: it
+        // carries every message the store holds under its blocks and summaries.
+        // Dispatching it is what the next sync would have produced anyway, and not
+        // dispatching it would drop the turn for a reason that has nothing to do
+        // with what the user asked. The failure is logged, not swallowed.
+        log(`the summary model failed, so the committed projection is dispatched instead: ${asError(error).message}`)
       }
       const summary = typeof generated?.text === "string" ? generated.text.trim() : ""
       if (summary.length > 0) {
@@ -512,6 +628,59 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       }
     }
 
+    // A withheld row is a promise, not a hint: the daemon left it out to fit the
+    // window, so a request that still carries one is a request the daemon believes
+    // it already shrank. Dispatching it would either overflow the window the
+    // daemon sized for, or hand the provider rows the store has stopped accounting
+    // for. Neither is a guess this hook is entitled to make, so the turn is
+    // refused with the reason attached.
+    //
+    // The source is the durable marker, not the reply: a reply is one turn's
+    // answer and the marker is the record the daemon wrote before it ever sent
+    // one. Where both exist they must agree — a marker that lists rows while the
+    // reply reports none is a daemon that has forgotten its own promise, and this
+    // hook cannot tell which of the two to believe.
+    //
+    // The marker is also the only source that can speak about rows it cannot
+    // name: an obligation whose rows have no host name is one the request cannot
+    // be searched for, so the turn is refused rather than checked against a
+    // subset and called clean.
+    const withheld = reply.withheld
+    const fromReply: string[] = Array.isArray(withheld?.ids)
+      ? withheld.ids.filter((id: unknown): id is string => typeof id === "string" && id.length > 0)
+      : []
+    const reportedRows = Number(withheld?.rows ?? 0)
+    if (current.state === "present" && current.unknown > 0) {
+      refusal = new Error(
+        `this session withholds ${current.count} rows and ${current.unknown} of them have no name in this request, ` +
+          `so the request cannot be checked against the promise; the turn is refused here rather than dispatched ` +
+          `as if the unnamed rows were gone`,
+      )
+    }
+    const promised = Array.from(
+      new Set([...(current.state === "present" ? current.rows : []), ...fromReply]),
+    )
+    if (promised.length > 0) {
+      const carriedRows = new Set(
+        (event.messages as ReadonlyArray<Message>)
+          .map((message) => message.id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      )
+      const stillThere = promised.filter((id) => carriedRows.has(id))
+      const promiseMoved =
+        current.state === "present" && reportedRows > 0 && reportedRows !== current.count
+      const replyDisagrees = current.state === "present" && reportedRows === 0
+      if (replyDisagrees || promiseMoved || stillThere.length > 0) {
+        refusal = new Error(
+          `the daemon withheld ${promised.length} rows and this request still carries ${stillThere.length} of them` +
+            `${stillThere.length > 0 ? ` (${stillThere.slice(0, 4).join(", ")})` : ""}` +
+            `${replyDisagrees ? "; the durable marker lists them but this reply reports none withheld" : ""}` +
+            `${promiseMoved ? `; the marker counts ${current.count} rows and the reply ${reportedRows}` : ""}; ` +
+            `the projection could not be applied as promised, so the turn is refused here rather than sent at a size the daemon did not measure`,
+        )
+      }
+    }
+
     // Measure the array this hook is about to hand on, after the projection: what
     // is here is the message list the provider will read. The daemon counts rows,
     // and a preserved message that never had a row is not in that count — this
@@ -556,7 +725,45 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       )
     }
   } catch (error) {
-    log(`left the request untouched: ${error instanceof Error ? error.message : String(error)}`)
+    const detail = error instanceof Error ? error.message : String(error)
+    // Fails open on an ordinary turn: a missing backend, a slow one, a reply this
+    // hook cannot parse — the request goes out as the host built it, and the cost
+    // is a missed fold. That is not true once the session owes something: the
+    // marker says rows were promised away, so dispatching the host's own array
+    // would send them back and undo the shrink the daemon already sized for. The
+    // obligation is durable, so silence about it is not consent to ignore it.
+    //
+    // The marker is read *again* here, and that is the point of this branch. The
+    // snapshot taken before the call says what was true before it; a daemon that
+    // withheld rows, wrote the marker and then died, stalled or answered with
+    // something unparseable leaves a promise that only a fresh read can see. Using
+    // the old snapshot would dispatch exactly the rows the daemon just promised
+    // away, in the one case where it had already committed to withholding them.
+    if (sessionID) {
+      try {
+        current = await readMarker(markerPath(options.stateDir ?? DEFAULT_STATE_DIR, sessionID))
+      } catch (reread) {
+        current = {
+          state: "unreadable",
+          detail: reread instanceof Error ? reread.message : String(reread),
+        }
+      }
+    }
+    if (current.state === "unreadable") {
+      refusal = new Error(
+        `the daemon could not be asked (${detail}) and this session's obligation marker cannot be read ` +
+          `(${current.detail}); whether rows were withheld is unknown, so the turn is refused here rather than ` +
+          `dispatched as if the session owed nothing`,
+      )
+    } else if (current.state === "present") {
+      refusal = new Error(
+        `the daemon could not be asked (${detail}) while this session's obligation marker still withholds ` +
+          `${current.count} rows (${current.rows.slice(0, 4).join(", ")}); ` +
+          `the request is refused here rather than dispatched at a size the daemon never measured`,
+      )
+    } else {
+      log(`left the request untouched: ${detail}`)
+    }
   }
   if (refusal) {
     log(refusal.message)

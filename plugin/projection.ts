@@ -66,12 +66,22 @@ export function applyProjection(
   type Placed = { readonly message: Message; readonly at: number }
   const byId = new Map<string, Placed[]>()
   const idless: Placed[] = []
+  // Where every arriving row stands, by id. `byId` is consumed as the projection
+  // names rows — that is how a duplicated name is caught — but an anchor is a
+  // position, not a claim on the row: a summary may stand at a row the projection
+  // also carries, and that row is then placed before it. So the anchor lookup
+  // reads this map, which nothing removes from, and `byId` keeps governing what a
+  // message entry may take.
+  const positions = new Map<string, Placed[]>()
   messages.forEach((message, at) => {
     if (message.id) {
       const placed = { message, at }
       const list = byId.get(message.id)
       if (list) list.push(placed)
       else byId.set(message.id, [placed])
+      const stand = positions.get(message.id)
+      if (stand) stand.push(placed)
+      else positions.set(message.id, [placed])
     } else {
       idless.push({ message, at })
     }
@@ -99,10 +109,10 @@ export function applyProjection(
       // at a row it did not replace and tell the provider two stories about the
       // same span.
       if (!(entry.covers ?? []).map(String).includes(anchorId)) return messages as Message[]
-      // A duplicated id is an ambiguous position: `byId` holds every copy, and
+      // A duplicated id is an ambiguous position: `positions` holds every copy, and
       // picking the first would place the summary at a row the daemon may not
       // have meant. Refuse rather than choose.
-      const anchored = anchorId.length === 0 ? undefined : byId.get(anchorId)
+      const anchored = anchorId.length === 0 ? undefined : positions.get(anchorId)
       if (!anchored || anchored.length !== 1) return messages as Message[]
       const anchor = anchored[0].at
       out.push({
@@ -124,12 +134,15 @@ export function applyProjection(
     byId.delete(entry.id)
   }
   // The anchors climb: `at` is an arrival index and every entry in `out` stands
-  // at one. Two entries at the same index, or one that goes backwards, leave the
-  // id-less rows below with no true side to fall on — the shim would be choosing
-  // a neighbour rather than reading one — so the projection is refused instead of
-  // placed by guesswork.
+  // at one. An entry that goes backwards leaves the id-less rows below with no
+  // true side to fall on — the shim would be choosing a neighbour rather than
+  // reading one — so the projection is refused instead of placed by guesswork.
+  // Standing at the *same* index is not that mistake: a summary is anchored on
+  // the first row it covers, and that row may be the one behind it in the same
+  // projection, so two entries may share an index. Their order is the order the
+  // entries arrived in, which is the order the daemon rendered them.
   for (let index = 1; index < out.length; index += 1) {
-    if (out[index].at <= out[index - 1].at) return messages as Message[]
+    if (out[index].at < out[index - 1].at) return messages as Message[]
   }
   // A message that never was a row keeps the place it arrived in: before the first
   // surviving message that came after it. The list is in arrival order, so each

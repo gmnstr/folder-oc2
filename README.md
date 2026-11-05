@@ -17,10 +17,9 @@ project/acp-rust.rev  the kernel revision the checks were verified against
 plugin/         index.ts — the OC2 plugin shim (no dependencies)
 plugin/projection.ts  the projection materialisation, kept apart from the runtime so
                 `checks/plugin.ts` can drive it without an OpenCode host
-checks/         plugin, smoke, budget, limits, projection, groups, spans, structure,
-                bound, upgrade, accounting, restart, recovery, drift, transport,
-                preserve, hook, floor, floor-retry, durability, pin, lossless, lineage,
-                retry, hardening, abandoned, faults, worktree-watch
+checks/         one TypeScript check per behaviour; the directory is the list —
+                `verify.sh` discovers every `checks/*.ts`, and each file also runs
+                alone as `bun checks/<name>.ts`
 checks/fixtures/v1/  a journal, floor, lineage and store written by the previous
                 daemon, kept so `upgrade` can replay a real old store
 ```
@@ -28,9 +27,20 @@ checks/fixtures/v1/  a journal, floor, lineage and store written by the previous
 ## Build and check
 
 ```sh
-cd project && cargo build --offline          # needs the acp-rust checkout beside this one
-cd .. && for f in plugin smoke budget limits projection groups spans faults structure bound upgrade accounting restart recovery drift transport preserve hook floor floor-retry durability pin lossless lineage retry hardening abandoned worktree-watch; do bun checks/$f.ts; done
+../acp-rust/verify.sh --oc2
 ```
+
+One entry point, fail-fast: it prints both HEADs, refuses a stale pin, stages both
+checkouts, then runs the kernel's Lean build, its axiom sweep, `cargo test` in
+`../acp-rust`, the daemon build here and every check in `checks/` — discovered from
+the directory, not from a list in the script, so a new check runs without the script
+being edited (`pin` first, then byte order) — and the first non-zero exit stops the
+run and names the step. A run on a dirty kernel tree says `iteration` and names the
+uncommitted paths; `--evidence` refuses one instead, so a green `evidence:` line
+always means the printed commit was tested. Rust runs in the LXC build container,
+not on the host (`VERIFY_REMOTE`, `VERIFY_CT` and `VERIFY_SSH_KEY` override the
+defaults documented in the script). A single check is still one command,
+`bun checks/pin.ts`, which exits non-zero on failure for exactly that reason.
 
 Every check speaks NDJSON to `project/target/debug/acp-oc2d` exactly as the plugin does,
 except `plugin`, which needs no backend at all, and `transport`, `preserve` and `hook`,
@@ -86,6 +96,13 @@ callers must return the exact ID on `commit` or `abandon`.
 {"op":"ok","ok":true,"stale":"<state>/ses_….stale-1793…","messages":4}
 ```
 
+`status` answers with the session's shape rather than a proposal: `messages`, `blocks`,
+`active_blocks`, `epoch`, `commit_rev`, `history_rev`, `tokens`, `headroom`,
+`pending_fold`, `compaction` and `tiers`. `compaction` is the last checkpoint, or the reason
+there was none — see "The journal and its checkpoints". `tiers` gives every block's `id`,
+`tier`, `active`, `children` and `covers` count, retired blocks included, because a block's
+generation is what decides which pairs may merge and the projection alone cannot show it.
+
 `projection` is the request the plugin should send, in order. Each entry is either
 `{"kind":"message","id":…}` — the row with that id — or
 `{"kind":"summary","block":…,"at":…,"text":…,"covers":[…]}`. A summary stands exactly
@@ -97,6 +114,15 @@ it against `covers[0]` before sending: the shim places the summary there and nev
 assume that the first cover is the earliest emission position. A summary without `at`, or
 whose `at` row this request does not carry, is refused with the whole projection. `keep`
 and `drop` are still reported for diagnostics, and name the same rows.
+
+The same reply reports what the decision cost and what it left out. `headroom` is the
+ceiling minus `tokens`. `withheld` carries `rows` and `tokens` for the payload rows the
+projection leaves out, and names them in `ids` only when this request carries an id for
+them — a promise the shim cannot see is a promise it cannot keep. `views` is how many render
+views the session has asked the kernel for, ever: a view is a reference a decision holds, so
+a turn that only asks "does this fit?" leaves the number where it was, which is how a check
+can see that measuring took no view and that nothing may therefore be evicted under it. The
+counter belongs to the open session and is not persisted, and `status` takes a view too.
 
 `fold.prompt` carries the rows a fold would cover, whole. A row is never shortened to
 make the prompt fit: the daemon renders each covered message in full, and if one row — or
@@ -327,17 +353,56 @@ through the rewrite path again — a new epoch and a journal commit for rows tha
 bound. A marker whose lineage never caught up with the journal is the other case, and it is
 still replayed.
 
-`ACP_OC2_FAULT=reconcile`, `ACP_OC2_FAULT=reproject` and `ACP_OC2_FAULT=dirsync` are test
-hooks: each fails exactly
-one step in one daemon process, so `checks/retry.ts` can drive a half-recorded transition
-and prove the replay repairs it. The variable is read once per process; the plugin never sets
-it, and an unset or empty value arms nothing.
+`ACP_OC2_FAULT` is a test hook: each of `reconcile`, `reproject`, `dirsync`, `floor`, `gap`
+and `compact` fails exactly one step in one daemon process, so a check can drive a
+half-recorded transition and prove the replay repairs it (`reconcile` and `reproject` in
+`checks/retry.ts`, `dirsync` in `checks/durability.ts`, `floor` in `checks/faults.ts`, `gap`
+inside the omission in `checks/obligations.ts`, `compact` after a checkpoint in
+`checks/journal.ts`). The variable is read once per process; the plugin never sets it, and an
+unset or empty value arms nothing. It is compiled out of a release build, which never reads
+it, so it cannot arm anything in front of real traffic.
 
 The rollback floor is written only after the state it describes is durable. If that write
 fails, the call returns `{"op":"error","kind":"floor",…}` that says which state was already
 applied, and the repair a rewrite needs still runs first — returning early would leave the
 kernel unaccounted and every later `sync` unable to render. The floor value is derived from
 the journal, so the next successful write catches the lagging file up.
+
+### The journal and its checkpoints
+
+`Journal::append` writes the whole state on every commit, so a journal that is never
+replaced grows with the number of commits a session has ever made, not with the conversation
+in play. The daemon bounds it by checkpointing — replacing the journal with one committed
+pair — under three constants in `project/src/main.rs`: `COMPACT_EVERY` (8 commits since the
+last checkpoint), `COMPACT_BYTES` (2 MiB, past which the next commit checkpoints whatever
+the count says) and `COMPACT_FLOOR` (256 KiB, below which no checkpoint is taken at all).
+This is the daemon's own store being rewritten; it is unrelated to folding the transcript,
+which stays the kernel's job and why `compaction.auto: false` is required below. A commit
+count is not a size bound — eight small commits do not pay for a rewrite of the state — so
+the byte trigger overrides the cadence, and the floor keeps a fresh session from
+checkpointing a journal it has only just created. When the cadence fires under the floor the
+counter restarts, so the size is re-checked after another cadence of commits.
+
+The 2 MiB figure is a decision point, not a size bound. The size is read after the commit
+that just landed, so a single state can carry the journal past the threshold before any
+checkpoint is taken, and a checkpoint that fails leaves the journal above it until a later
+commit tries again. What the trigger buys is that the journal does not keep growing with the
+commit count unattended: past the threshold, the next commit checkpoints whatever the count
+says.
+
+The checkpoint is taken after the commit is durable and its floor written, on the same
+durable tip, and a session with no floor file still checkpoints: the checkpoint is about the
+journal's size, not the floor's. `Duplicate` and `NoOp` commits never advance the counter,
+because neither appended a state, and a session reopened while the plugin owns compaction
+starts the counter one short of the cadence so its first commit checkpoints.
+
+A failed checkpoint is reported, never raised: `status.compaction` carries either the
+checkpoint (`bytes_before`, `bytes_after`, `records_removed`, `commit_rev`) or the error,
+and the failure costs bytes, not state — the counter stays at the cadence, so the next
+commit retries. `ACP_OC2_FAULT=compact` ends the process immediately after a checkpoint has
+replaced the journal with one committed pair, and `checks/journal.ts` uses it to prove the
+store still opens, still renders the same projection and still commits after a rewrite it
+never got to report.
 
 ## Wiring it into OC2
 
@@ -395,6 +460,11 @@ behaviour as a daemon that is not installed.
 | `lineage` | blocks, `commit_rev` and the active block survive a restart; folding resumes; shrink, reorder, replacement and append-after-deletion all reopen by replay and append after a deletion lands as appends, not a rewrite; a tampered lineage is refused as `kind:"recovery"` |
 | `retry` | a failed reconcile and a failed re-projection (`ACP_OC2_FAULT`) are repaired by the next daemon without `reset`: the rewrite is replayed, the re-projection commits, folding resumes and nothing is applied twice |
 | `hardening` | bounded intermediate replay work, legacy filename collisions refused, pending folds protected under eviction pressure, summary placement, and inactive session reopening |
+| `journal` | the store stays bounded with the session, not with the commit count: 600 turns over an 8k window all commit and the whole directory's size stays bounded rather than growing with the number of commits, `status.compaction` names a checkpoint at a `commit_rev` that exists, a stale `<journal>.compact.tmp` is not one, and a process killed at `ACP_OC2_FAULT=compact` right after a checkpoint reopens to the same projection and still commits |
+| `obligations` | a withheld row is a promise, not a discount: the record of what a projection leaves out is keyed by the rows it was made under and dropped when they change, it is durable across a restart (a lost one shows up as rows re-sent), a marker and daemon that disagree stop the shim checking instead of passing silently, and the daemon will not shrink a projection it already sized — driven straight against a stub `@opencode/plugin` |
+| `review_pinned_anchor` | a summary's `at` is the arrival index of the first row it covers, so anchors may tie but never go backwards, with a control that mutates this tree's own comparison to `<=` and shows the same request then refused |
+| `review_split_remerge` | a split is not undone by the merge that recreates it: across a restart and for a second block, a record already at its cap offers no merge, a record that cannot be written leaves the block whole and says so, and a record written just before the process died is honoured on recovery |
+| `tiers` | a frontier is a binary counter: only same-tier blocks merge (the kernel would accept a mixed parent and label it a generation above the deeper child), a merge never cascades inside one proposal, and with blocks standing at `[1, 0, 0]` a tier-blind pick would merge leaf pairs early |
 | `worktree-watch` | linked worktree branch refs are watched in Git's common directory (requires `rustc` and Git) |
 
 Live evidence from the prefix-only projection, kept because it is what the checks replaced

@@ -285,7 +285,15 @@ try {
   // that history, so the number must not survive it: the reply that reports the
   // new history has to speak for itself rather than inherit a size from before.
 
-  const tight = await call({ op: "sync", session: "ses_accounting", limit: LIMIT, rows, measured: dispatched })
+  // The fold above took everything before the kept tail, so a second fold needs
+  // new material as well as a tight window: the rows that already stand inside a
+  // block are not offered for folding again.
+  const grownRows = [
+    ...rows,
+    { id: "msg_u2", type: "user", raw: { type: "user", text: "and the tests in b.ts pass now that the rename landed" } },
+    { id: "msg_u3", type: "user", raw: { type: "user", text: "next: update the imports that still name a.ts" } },
+  ]
+  const tight = await call({ op: "sync", session: "ses_accounting", limit: LIMIT, rows: grownRows, measured: dispatched })
   check("a fold is due again once the window is tight", Boolean(tight.fold), JSON.stringify(tight.fold))
   const afterFold = await call({
     op: "commit",

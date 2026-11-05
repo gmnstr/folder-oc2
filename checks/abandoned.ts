@@ -17,9 +17,12 @@ const rows = Array.from({ length: 12 }, (_, i) => ({
 }))
 const wireRows = rows.map(row => ({ id: row.id, type: row.type, raw: row }))
 const oldError = console.error
+const oldInfo = console.info
+const notes: string[] = []
+console.info = (message?: unknown) => { notes.push(String(message)) }
 let failures = 0
-function check(name: string, ok: boolean) {
-  console.log(`${ok ? "ok  " : "FAIL"} ${name}`)
+function check(name: string, ok: boolean, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? `  ${detail}` : ""}`)
   if (!ok) failures++
 }
 try {
@@ -58,8 +61,101 @@ try {
   check("a late commit cannot consume a replacement proposal", rejected && old.fold?.id !== newer.fold?.id)
   const fresh = await backend.call({ op: "commit", session: "ses_stale", fold: newer.fold?.id, summary: "fresh" }, 10000)
   check("the replacement proposal remains committable", fresh.accept === "committed")
+
+  // The committed projection when only `generate.text` fails. A model failure is
+  // not a reason to dispatch the host's raw array: the store already holds a block
+  // whose summary stands in for rows that are no longer sent, and the reply to the
+  // sync describes exactly that request.
+  const sized = (i: number) => `turn ${i}: ${"context ".repeat(25)}`
+  const projectionRows = Array.from({ length: 14 }, (_, i) => ({
+    id: `msg_${String(i).padStart(3, "0")}`,
+    type: "user",
+    text: sized(i),
+  }))
+  const projectionWire = projectionRows.map(row => ({ id: row.id, type: row.type, raw: row }))
+  const asMessages = (list: typeof projectionRows) =>
+    list.map(row => ({ id: row.id, role: "user", content: [{ type: "text", text: row.text }] }))
+  // The two modes need different amounts of history. A model is only asked when a
+  // fold is offered, and the first summary leaves a projection that fits at the
+  // failure size — so the success run carries enough rows that a second fold is
+  // still offered after the first one is committed. Otherwise the second mode
+  // would assert that a model which is never called answered.
+  for (const mode of ["failure", "success"] as const) {
+    const sessionID = `ses_model_${mode}`
+    // The first fold is committed on this history in both modes. The success run
+    // then asks the hook about a longer turn, so the summary that was just
+    // committed leaves a projection that is still over the window — otherwise the
+    // second fold could not be offered and the claim would assert that a model
+    // which is never asked answered.
+    const rows = projectionRows
+    const wire = rows.map(row => ({ id: row.id, type: row.type, raw: row }))
+    const seeded = await backend.call({ op: "sync", session: sessionID, limit: 480, rows: wire }, 10000)
+    check(`${mode}: a block is offered before the model is asked`, Boolean(seeded.fold))
+    const first = await backend.call({ op: "commit", session: sessionID, fold: seeded.fold?.id, summary: "FIRST-BLOCK" }, 10000)
+    check(`${mode}: and the first summary is committed`, first.accept === "committed")
+    const callRows = mode === "failure" ? rows : [...rows, ...Array.from({ length: 24 }, (_, i) => ({
+      id: `msg_${String(i + 14).padStart(3, "0")}`,
+      type: "user",
+      text: sized(i + 14),
+    }))]
+    const callWire = callRows.map(row => ({ id: row.id, type: row.type, raw: row }))
+    const covers: string[] = (first.projection ?? [])
+      .filter((entry: any) => entry.kind === "summary")
+      .flatMap((entry: any) => (entry.covers ?? []).map(String))
+    const event: any = { sessionID, model: {}, messages: asMessages(callRows) }
+    if (mode === "success") {
+      const probe = await backend.call({ op: "sync", session: sessionID, limit: 480, rows: callWire }, 10000)
+      check(
+        "success: the daemon still offers a fold for the hook's turn",
+        Boolean(probe.fold),
+        `tokens=${probe.tokens} fold=${probe.fold?.id ?? "null"} ceiling=${probe.budget?.ceiling}`,
+      )
+    }
+    let threw: string | null = null
+    try {
+      await handleContext({
+        backend: { call: async (request, timeout) => backend.call(request, timeout) },
+        ctx: {
+          session: { context: async () => callRows },
+          generate: {
+            text: () =>
+              mode === "failure"
+                ? Promise.reject(new Error("model failed"))
+                : Promise.resolve({ text: "SECOND-BLOCK" }),
+          },
+        },
+        options: { contextLimit: 480, stateDir: dir },
+        windows: new Map(),
+        summaryTimeoutMs: 1000,
+      }, event)
+    } catch (error) {
+      threw = String(error)
+    }
+    const sent = (event.messages as any[])
+      .map(message => String(((message?.content ?? []) as any[]).map((part: any) => part?.text ?? "").join("")))
+      .join("\n")
+    const sentIds = new Set((event.messages as any[]).map(message => String(message?.id ?? "")))
+    if (mode === "failure") {
+      check("a summary model that fails does not drop the turn", threw === null)
+      check("and the committed summary is what is dispatched", sent.includes("FIRST-BLOCK"))
+      check(
+        "and no row that summary covers is sent",
+        covers.length > 0 && covers.every(id => !sentIds.has(id)),
+        `covers=${covers.join(",")}`,
+      )
+      check("and the rows it did not cover are still there", sentIds.has(callRows[callRows.length - 1].id))
+    } else {
+      check(
+        "a summary model that answers commits the fold",
+        threw === null && sent.includes("SECOND-BLOCK"),
+        `threw=${threw} first=${sent.includes("FIRST-BLOCK")} second=${sent.includes("SECOND-BLOCK")} notes=${notes.join(" | ")}`,
+      )
+      check("and the summary it replaced is still in front of it", sent.includes("FIRST-BLOCK"))
+    }
+  }
 } finally {
   console.error = oldError
+  console.info = oldInfo
   backend.stop()
   rmSync(dir, { recursive: true, force: true })
 }

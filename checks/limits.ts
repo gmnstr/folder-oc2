@@ -166,6 +166,14 @@ async function turn(session: string, incoming: unknown[], summary: string) {
     Number(fold?.bound) === Number(fold?.replaces),
     `bound=${fold?.bound} replaces=${fold?.replaces}`,
   )
+  // The row that cannot be folded must not be inside the span either: the bound
+  // matching the replaced material would also hold for a span that swallowed the
+  // huge row and asked for a summary the size of the whole turn.
+  check(
+    "and the span stops before the row it cannot carry",
+    typeof fold?.prompt === "string" && !fold.prompt.includes("msg_huge"),
+    `first_n=${fold?.first_n}`,
+  )
   const exact = ("word ".repeat(Number(fold?.bound ?? 0) + 1)).slice(0, Number(fold?.bound ?? 0) * 4)
   const equal = await call({ op: "commit", session, fold: fold?.id, summary: exact, parent: fold?.parent })
   check("a summary exactly the size of its material is accepted", equal.accept === "committed", String(equal.accept ?? equal.kind))
@@ -198,7 +206,13 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   }
   check("the stall does not loop or grow the request", repeats === 0, `repeats=${repeats} tokens=${tokens}`)
 
-  const grown = [...incoming, small("msg_004"), small("msg_005")]
+  // New rows are what a later fold can stand for: the rows already inside a block
+  // are not offered again, and the kept tail is not material. Twelve more rows
+  // leave a foldable run before the tail with the unfolded message in it.
+  const grown = [
+    ...incoming,
+    ...Array.from({ length: 12 }, (_, index) => small(`msg_${String(index + 4).padStart(3, "0")}`)),
+  ]
   const resumed = await call({ op: "sync", session, limit: LIMIT, rows: grown })
   check("new material clears the stall", Boolean(resumed.fold), JSON.stringify(resumed.fold ?? null))
 }
@@ -211,7 +225,7 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   const smallLocal = (id: string) => row(id, 4) // about thirty tokens: below a quarter of the ceiling
   const incoming = [smallLocal("msg_000"), smallLocal("msg_001"), smallLocal("msg_002"), row("msg_huge", 400), smallLocal("msg_003")]
   const offered = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
-  check("a fold is offered beside an unfoldable row", Boolean(offered.fold), JSON.stringify(offered.fold ?? null))
+  check("a fold is offered beside an unfoldable row", Boolean(offered.fold), JSON.stringify({ bound: offered.fold?.bound, replaces: offered.fold?.replaces, first_n: offered.fold?.first_n, tokens: offered.tokens }))
   const committed = await call({
     op: "commit",
     session,
@@ -221,10 +235,38 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   check("the equal-size summary is accepted", committed.accept === "committed", JSON.stringify(committed.kind ?? committed.accept))
   const stalled = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
   check("the session stalls after gaining nothing", !stalled.fold, JSON.stringify(stalled.fold ?? null))
+  check(
+    "the stall is reported as declined, not as absent material",
+    stalled.budget?.fold === "declined" && stalled.budget?.note === "the last summary did not reduce the projection",
+    JSON.stringify({ fold: stalled.budget?.fold, note: stalled.budget?.note }),
+  )
   const wide = await call({ op: "sync", session, limit: 20_000, rows: incoming })
   check("a widened window fits the projection", Boolean(wide.op === "ok") && !wide.fold, JSON.stringify(wide.fold ?? null))
   const retightened = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
-  check("the stall is cleared once the projection fit", Boolean(retightened.fold), JSON.stringify(retightened.fold ?? null))
+  // Same rows, same window, same size as the turn that stalled: only the memory of
+  // the failed fold can make this answer "declined" again. What the daemon now
+  // reports is that it looked and found nothing to fold, which is a different
+  // verdict from the one it gave before the window widened.
+  check(
+    "the stall is cleared once the projection fit",
+    retightened.budget?.fold !== "declined" &&
+      retightened.budget?.note !== "the last summary did not reduce the projection" &&
+      Number(retightened.tokens) === Number(stalled.tokens),
+    JSON.stringify({ fold: retightened.budget?.fold, note: retightened.budget?.note, tokens: retightened.tokens, stalled: stalled.tokens }),
+  )
+  // Absence of the verdict is not by itself proof the memory went: a daemon that
+  // never proposes again would also never say "declined". New material under the
+  // same window has to draw an offer.
+  const regrown = await call({
+    op: "sync",
+    session,
+    limit: LIMIT,
+    rows: [
+      ...incoming,
+      ...Array.from({ length: 12 }, (_, index) => smallLocal(`msg_${String(index + 4).padStart(3, "0")}`)),
+    ],
+  })
+  check("and the daemon proposes again", Boolean(regrown.fold), JSON.stringify(regrown.fold ?? null))
 }
 
 // 5. A fold whose material cannot be handed to a summariser in full is not

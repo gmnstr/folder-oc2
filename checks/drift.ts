@@ -151,6 +151,9 @@ rmSync(rewriteDir, { recursive: true, force: true })
 const orphanDir = mkdtempSync(join(tmpdir(), "acp-drift-orphan-"))
 const orphanSession = "ses_drift_orphan"
 {
+  // Two leaves need their own material: the first fold takes everything before the
+  // kept tail, so a second leaf only appears once the host has sent more rows.
+  const N = 24
   const d = daemon(orphanDir)
   const first = await d.call({ op: "sync", session: orphanSession, limit: LIMIT, rows: rows(16) })
   const one = await d.call({
@@ -161,35 +164,41 @@ const orphanSession = "ses_drift_orphan"
   })
   check("the parent case folds once", one.op === "ok", one.detail ?? "")
 
-  // The same rows, unchanged, leave the first block standing with one row in
-  // front of the kept tail — too few to be a leaf of its own, so the fold has to
-  // take the block with them and the new block consumes the old one. That
-  // consumption edge is what the rewrite below is about: a retirement may not
-  // outlive the block it names.
-  const nested = await d.call({ op: "sync", session: orphanSession, limit: LIMIT, rows: rows(16) })
-  check(
-    "a parent fold is proposed over the block and the row behind it",
-    nested.fold?.parent === true,
-    JSON.stringify(nested.fold ?? null),
-  )
-  // A merge is bounded by a third of the window, so this summary is a label and
-  // nothing more: the parent fold this commits stands over a large body of rows
-  // in a narrow window.
+  // A second leaf stands beside the first, and once two blocks are active the
+  // ladder offers the merge before another fold. The merge is what makes a
+  // parent here: a block whose children are blocks. Merging a block with the
+  // rows behind it is not a move the daemon has any more.
+  const sibling = await d.call({ op: "sync", session: orphanSession, limit: LIMIT, rows: rows(N) })
+  check("a second leaf is proposed beside the first", Boolean(sibling.fold) && sibling.fold?.parent === false, JSON.stringify(sibling.fold ?? null))
   const two = await d.call({
     op: "commit",
     session: orphanSession,
-    fold: nested.fold?.id,
+    fold: sibling.fold?.id,
     summary: "SECOND-SUMMARY",
   })
-  check("the parent fold commits", two.op === "ok", two.detail ?? "")
+  check("the second leaf commits", two.op === "ok", two.detail ?? "")
 
-  const drifted = rows(16)
+  // A merge's summary is bounded by a third of the window, so this is a label
+  // and nothing more: the parent this commits stands over a large body of rows
+  // in a narrow window. That edge — a block that consumes two others — is what
+  // the rewrite below is about: a retirement may not outlive the block it names.
+  const nested = await d.call({ op: "sync", session: orphanSession, limit: LIMIT, rows: rows(N) })
+  check("a merge is proposed over the two standing blocks", nested.fold?.parent === true, JSON.stringify(nested.fold ?? null))
+  const three = await d.call({
+    op: "commit",
+    session: orphanSession,
+    fold: nested.fold?.id,
+    summary: "THIRD-SUMMARY: both halves",
+  })
+  check("the merge commits", three.op === "ok", three.detail ?? "")
+
+  const drifted = rows(N)
   drifted[2] = { ...drifted[2], raw: { ...drifted[2].raw, text: "turn 2: REWRITTEN IN THE CHILD" } }
   const rewired = await d.call({ op: "sync", session: orphanSession, limit: LIMIT, rows: drifted })
   const rewrite = rewired.rewrite
   check("the rewrite under a parent is reported", rewired.op === "ok" && Boolean(rewrite), rewired.detail ?? "")
   check("the covering child is dropped", (rewrite?.blocks_dropped ?? 0) >= 1, JSON.stringify(rewrite))
-  check("the parent drops with its retired child", rewrite?.blocks_dropped === 2, JSON.stringify(rewrite))
+  check("the parent drops with its retired children", (rewrite?.blocks_dropped ?? 0) >= 2, JSON.stringify(rewrite))
   check("no block is left naming a block the rewrite removed", rewrite?.blocks_kept === 0, JSON.stringify(rewrite))
   check(
     "the survivors are re-projected instead of falling back",
@@ -198,7 +207,7 @@ const orphanSession = "ses_drift_orphan"
   )
   check(
     "the re-projection carries every remaining row",
-    rewrite?.reproject?.messages === 16,
+    rewrite?.reproject?.messages === N,
     JSON.stringify(rewrite?.reproject ?? null),
   )
 
@@ -218,7 +227,7 @@ const orphanSession = "ses_drift_orphan"
   check("recovery renders the projection again", recovered.op === "ok" && typeof recovered.tokens === "number", JSON.stringify(recovered))
   check("recovery keeps the re-projection's revision", recovered.commit_rev === after.commit_rev, `${recovered.commit_rev} vs ${after.commit_rev}`)
 
-  const resumed = await reopened.call({ op: "sync", session: orphanSession, limit: LIMIT, rows: rows(24) })
+  const resumed = await reopened.call({ op: "sync", session: orphanSession, limit: LIMIT, rows: rows(N + 8) })
   check("folding resumes after the nested rewrite", Boolean(resumed.fold), `tokens=${resumed.tokens}`)
   const folded = await reopened.call({
     op: "commit",

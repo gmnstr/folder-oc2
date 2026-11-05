@@ -29,7 +29,7 @@
 //! A monotonic lease bounds how long an abandoned in-memory proposal pins a session.
 //! The wall clock is only used to name a stale journal aside on operator reset.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -43,11 +43,11 @@ use acp_txn::kernel::{
     OmitReason, Op, Prepared, ProposalDef, RangePoint, Reconciliation, Rendered, RenderSlot,
     RenderView,
 };
-use acp_txn::selection::{Rollup, RollupPolicy};
+use acp_txn::selection::Rollup;
 use acp_txn::store::{DurableHost, FloorFile};
 use acp_txn::{
-    budget, policy, selection, tiers, BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId,
-    StoreId, ViewId,
+    budget, policy, tiers, BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId, StoreId,
+    ViewId,
 };
 
 /// Messages kept verbatim at the tail of every projection. The policy also
@@ -75,6 +75,15 @@ const ROLLUP_DIVISOR: u64 = 3;
 /// retires one, and it reads summaries rather than rows. Two leaves are enough
 /// for the projection to be describing the conversation in more than one place.
 const FRONTIER_CAP: usize = 2;
+
+/// The tier a block made from plain rows stands at.
+///
+/// Leaves sit below `tiers::SUMMARY`, so the first merge of two leaves lands on
+/// `SUMMARY` and every merge after that is exactly one level above its children —
+/// the kernel recomputes the tier of a rollup from its children and refuses a
+/// jump, and a leaf that claimed `SUMMARY` itself would make a second merge look
+/// like a skip.
+const LEAF_TIER: u8 = 0;
 
 // Structural moves one sync may take is not a constant: each move either omits rows
 // that can never render again or shrinks the projection, and both are bounded by the
@@ -192,6 +201,10 @@ impl Daemon {
                     Some("sync") => self.sync(&req),
                     Some("commit") => self.commit(&req),
                     Some("abandon") => self.abandon(&req),
+                    // An agent naming the rows itself. The daemon never issues this
+                    // on its own: a policy omission is a promise about one
+                    // projection, an exclusion is a commitment the store keeps.
+                    Some("exclude") => self.exclude(&req),
                     Some("status") => self.status(&req),
                     // The only verb that may retire a journal. Recovery failures
                     // are reported, not repaired: a human decides to reset.
@@ -299,6 +312,28 @@ impl Daemon {
             }
         }
         Ok(serde_json::json!({"op":"ok"}))
+    }
+
+    /// The host naming rows to exclude for good.
+    ///
+    /// Kept separate from the automatic path on purpose. The daemon no longer
+    /// excludes on its own initiative — a turn that is merely too large is a
+    /// promise about one projection, and a promise that can be withdrawn is not
+    /// worth an irreversible commit. When the host does ask, it is making the
+    /// commitment itself and the kernel's exclusion is the right instrument.
+    fn exclude(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
+        let names: Vec<String> = req
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row.as_str().map(|name| name.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Excluding is a deliberate, permanent change, so it may open a session the
+        // same way a sync does — unlike `status`, which only looks.
+        self.session_allowing_eviction(req, true)?.exclude_rows(&names)
     }
 
     fn status(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
@@ -517,6 +552,10 @@ struct Session {
     /// cleared it, so the first reply can say so instead of leaving the operator to
     /// wonder why the store reopened without a rewrite.
     cleared_transition: bool,
+    /// How many render views this session has asked the kernel for. Not persisted
+    /// and not a policy input: it exists so a check can see that a quiet turn — one
+    /// that fits its window and decides nothing — issues no view at all.
+    views_issued: u64,
     /// Access stamp for the daemon's least-recently-used eviction. Not persisted:
     /// it orders in-memory entries only.
     last_used: u64,
@@ -529,11 +568,315 @@ struct Session {
     /// evidence, so it is replaced on every sync rather than aged, and absent when
     /// the host carried neither a prompt nor a schema.
     overhead: Option<Overhead>,
-    /// Children of a rollup whose merged text the model returned over its bound.
-    /// Refusing one answer must not turn into offering the same merge again on the
-    /// next sync — that loop never terminates and burns a model call per turn —
-    /// so the proposal records the set it refused and `plan_for` skips it.
-    refused_rollup: Option<Vec<BlockId>>,
+    /// The covered sets a split or a refused merge has already been planned for,
+    /// under the history they were recorded against. Both are the same rule seen
+    /// from two sides: a block that was taken apart must not be put back together
+    /// by the merge that recreates it, and a merge the model answered over its
+    /// bound must not be asked for again. Neither may return until the host's rows
+    /// change, so the record is keyed by the history it was made under rather than
+    /// by block identity — a split retires its children and the merge that would
+    /// recreate them names fresh blocks, which is exactly what an identity key
+    /// cannot see. See [`Suppression`].
+    suppressed: Suppression,
+    /// The payload rows withheld from the projection under the history they were
+    /// withheld for. Written ahead of the reply that leaves them out, so a crash
+    /// between the record and the reply leaves the same projection, never one the
+    /// shim was not told about. See [`Obligations`].
+    obligations: Obligations,
+    /// Commits appended since the journal was last rewritten as one checkpoint.
+    /// In-memory only: after a restart the journal is long again, so recovery sets
+    /// it to one short of the cadence and the first commit compacts.
+    commits_since_compact: u32,
+    /// What the last checkpoint attempt did, for `status`. A failed attempt is
+    /// recorded rather than thrown: it costs disk, not correctness.
+    compaction: Option<serde_json::Value>,
+}
+
+/// How many covered sets are remembered for one history before the daemon stops
+/// taking structural moves that would need a new one.
+///
+/// Overlap between sets is legitimate: a refusal key is a rollup's covered span
+/// and can cross several blocks, and coverage can be redistributed between blocks
+/// without the host's rows changing, so a later split can name rows an earlier
+/// snapshot already named. Only an exactly equal set is a duplicate; nothing here
+/// treats overlap as corruption, and nothing here evicts to make room. At the cap
+/// the daemon fails closed instead: no split is taken (so nothing is mutated
+/// without a written record) and no merge is offered (so no refusal can arise that
+/// there would be no room to remember). The turn then stays over its known budget
+/// and the harness hook refuses it, which is why the cap is a bound on structural
+/// work and not a dispatch path.
+const SUPPRESSED_CAP: usize = 64;
+
+/// How many commits may be appended before the journal is rewritten as a single
+/// checkpoint.
+///
+/// `Journal::append` writes the whole state with every commit, so an uncompacted
+/// journal costs one state per commit: the store grows with the number of folds a
+/// session has seen, not with the size of the conversation in play. A checkpoint
+/// is written at any point once a commit is durable — it replaces the journal with
+/// one committed pair holding exactly the tip the kernel holds, writes it to a
+/// temporary file, reads it back and renames it, so an interruption leaves either
+/// the old journal or the new checkpoint and both recover to the same state. What
+/// the cadence buys is a journal bounded by roughly this many states instead of by
+/// the session's lifetime; it changes no state and moves no revision, so a fold
+/// that lands between two checkpoints is no less durable for it.
+///
+/// The number is small on purpose: a checkpoint costs one write the size of the
+/// state and one read-back, so amortised over this many commits it is well under
+/// what the appends it replaces cost. Eight is what keeps the journal near two
+/// states' worth of a long session rather than thirty-two: the state of a
+/// 600-turn session is a few hundred kilobytes of covered rows, so the cadence
+/// multiplied by that is the journal's real ceiling.
+const COMPACT_EVERY: u32 = 8;
+
+/// The journal size below which a checkpoint is not worth its write.
+///
+/// Below this the file holds a handful of states; rewriting it reclaims almost
+/// nothing. The floor also keeps a fresh session from checkpointing a journal it
+/// has only just created.
+const COMPACT_FLOOR: u64 = 256 * 1024;
+
+/// The journal size that asks for a checkpoint on its own.
+///
+/// A commit count is not a size bound. Each commit appends the whole state, and
+/// the state grows with the history it covers, so eight commits of a long
+/// session can hold megabytes while eight commits of a short one hold hundreds
+/// of kilobytes — and a session that commits rarely (few folds, many quiet
+/// turns) may never reach the count at all. The file's own length is what the
+/// bound is about, so it is also a trigger: past this, the next commit
+/// checkpoints whatever the count says. Two states' worth of a long session,
+/// which is what makes the single-digit-megabyte promise hold for a six
+/// hundred-turn store.
+const COMPACT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A covered-set memory bound to one history.
+///
+/// `epoch` and `len` identify the history: every conforming mutation changes one
+/// of them (`append*` lengthens the history, `rewrite` advances the epoch even
+/// when the length is unchanged), so a record made under one history stops
+/// applying the moment the host's rows change and starts applying again only if
+/// the same history is somehow restored. The epoch is also what the lineage file
+/// already persists and what `Lineage::replay` re-derives, so the mark survives a
+/// restart without a new identity scheme.
+#[derive(Clone, Debug, Default)]
+struct Suppression {
+    epoch: u64,
+    len: usize,
+    covers: Vec<BTreeSet<MsgId>>,
+}
+
+impl Suppression {
+    fn same_history(&self, history: &History) -> bool {
+        self.epoch == history.epoch().0 && self.len == history.items().len()
+    }
+
+    /// Whether `covered` was already split or refused under this history.
+    fn holds(&self, history: &History, covered: &BTreeSet<MsgId>) -> bool {
+        self.same_history(history) && self.covers.iter().any(|set| set == covered)
+    }
+
+    /// Whether remembering one more set would need room this record does not have.
+    fn full(&self, history: &History) -> bool {
+        self.same_history(history) && self.covers.len() >= SUPPRESSED_CAP
+    }
+
+    /// Record `covered` for `history`, or explain why it cannot be recorded.
+    ///
+    /// A different history replaces the whole record: the suppressions were about
+    /// a set of rows that no longer is what they were, and the user rule ends them
+    /// at exactly that point. The same covered set twice is one record, since the
+    /// second split of a block already taken apart cannot happen — but the same
+    /// *rows* in a different set is a new record and is kept.
+    fn record(&mut self, history: &History, covered: BTreeSet<MsgId>) -> Result<(), Failure> {
+        if !self.same_history(history) {
+            self.epoch = history.epoch().0;
+            self.len = history.items().len();
+            self.covers.clear();
+        }
+        if self.covers.iter().any(|set| *set == covered) {
+            return Ok(());
+        }
+        if self.covers.len() >= SUPPRESSED_CAP {
+            return Err(Failure::new(
+                "merge_memory",
+                &format!(
+                    "{} covered sets are already remembered for this history, which is the cap; \
+                     the rows are left as they are rather than evicting a set the rule still applies to",
+                    self.covers.len()
+                ),
+            ));
+        }
+        self.covers.push(covered);
+        Ok(())
+    }
+
+    /// The record as the lineage file stores it.
+    fn document(&self, history: &History) -> Option<SuppressDocument> {
+        if !self.same_history(history) || self.covers.is_empty() {
+            return None;
+        }
+        Some(SuppressDocument {
+            epoch: self.epoch,
+            len: self.len as u64,
+            covers: self
+                .covers
+                .iter()
+                .map(|set| set.iter().map(|id| id.0).collect())
+                .collect(),
+        })
+    }
+}
+
+/// The suppression record in the form the lineage file carries.
+///
+/// Optional in the file: a store written before this was recorded replays with no
+/// suppressions, which is correct for it — the rule it enforces starts from the
+/// first split a daemon with the field takes.
+struct SuppressDocument {
+    epoch: u64,
+    len: u64,
+    covers: Vec<Vec<u64>>,
+}
+
+impl SuppressDocument {
+    fn suppression(&self) -> Suppression {
+        Suppression {
+            epoch: self.epoch,
+            len: self.len as usize,
+            covers: self
+                .covers
+                .iter()
+                .map(|set| set.iter().copied().map(MsgId).collect())
+                .collect(),
+        }
+    }
+}
+
+/// How many payload sets one history may withhold before the daemon stops
+/// withholding at all.
+///
+/// An obligation costs no kernel state and no proposal id, but it is still a
+/// promise the shim has to honour, so the number is bounded: at the cap the daemon
+/// takes no further omission, the turn stays over its known budget, and the hook
+/// refuses it. That is the same fail-closed shape the suppression cap uses, and
+/// for the same reason — a bound that silently dropped a record would hand the
+/// shim a projection it cannot check against anything.
+const OBLIGATION_CAP: usize = 32;
+
+/// Rows the daemon has withheld from the projection under one history.
+///
+/// An obligation is not a suppression: a suppression is a structural decision the
+/// kernel must not revisit, while this is the daemon's promise that a row the
+/// kernel still renders will not be sent. The kernel's `Op::Exclude` is what removes
+/// a row from the store's projection for good, and that is more than a budget
+/// decision may do — a payload is withheld to fit this turn, and if the host sends
+/// more material and the window sits differently the row may be sent after all. So
+/// the record lives here, keyed by the history it was made under exactly like
+/// [`Suppression`], written ahead of the reply that relies on it, and it expires the
+/// moment the host's rows change.
+#[derive(Clone, Debug, Default)]
+struct Obligations {
+    epoch: u64,
+    len: usize,
+    /// Each withheld payload set with what it cost while it was rendered.
+    sets: Vec<(BTreeSet<MsgId>, u64)>,
+}
+
+impl Obligations {
+    fn same_history(&self, history: &History) -> bool {
+        self.epoch == history.epoch().0 && self.len == history.items().len()
+    }
+
+    /// Every row withheld under this history.
+    fn rows(&self, history: &History) -> BTreeSet<MsgId> {
+        if !self.same_history(history) {
+            return BTreeSet::new();
+        }
+        self.sets.iter().flat_map(|(rows, _)| rows.iter().copied()).collect()
+    }
+
+    /// What the withheld rows cost while they were rendered.
+    fn tokens(&self, history: &History) -> u64 {
+        if !self.same_history(history) {
+            return 0;
+        }
+        self.sets.iter().map(|(_, tokens)| *tokens).sum()
+    }
+
+    /// Record one withheld set for `history`.
+    ///
+    /// A different history replaces the whole record: rows were withheld to fit a
+    /// projection the host has since changed, and the promise does not outlive the
+    /// rows it was about. Recording the same set twice is one record; the caller
+    /// has already priced it, and the cap is explained rather than evaded.
+    ///
+    /// There is no `full` companion to `Suppression::full`: the cap is enforced
+    /// here, by refusing the set, and a caller that wants to know whether it is at
+    /// the cap learns it from that refusal. The count is not a policy input
+    /// anywhere else.
+    fn record(&mut self, history: &History, rows: BTreeSet<MsgId>, tokens: u64) -> Result<(), Failure> {
+        if !self.same_history(history) {
+            self.epoch = history.epoch().0;
+            self.len = history.items().len();
+            self.sets.clear();
+        }
+        if self.sets.iter().any(|(set, _)| *set == rows) {
+            return Ok(());
+        }
+        if self.sets.len() >= OBLIGATION_CAP {
+            return Err(Failure::new(
+                "obligations",
+                &format!(
+                    "{} payload sets are already withheld for this history, which is the cap; \
+                     the turn keeps its rows rather than evicting a record the shim is checking against",
+                    self.sets.len()
+                ),
+            ));
+        }
+        self.sets.push((rows, tokens));
+        Ok(())
+    }
+
+    /// The record as the lineage file stores it.
+    fn document(&self, history: &History) -> Option<ObligationDocument> {
+        if !self.same_history(history) || self.sets.is_empty() {
+            return None;
+        }
+        Some(ObligationDocument {
+            epoch: self.epoch,
+            len: self.len as u64,
+            sets: self
+                .sets
+                .iter()
+                .map(|(rows, tokens)| (rows.iter().map(|id| id.0).collect(), *tokens))
+                .collect(),
+        })
+    }
+}
+
+/// The withheld sets in the form the lineage file carries.
+///
+/// Optional in the file, like the merge memory: a store written before this
+/// existed replays with nothing withheld, which is right for it — no reply ever
+/// promised the shim those rows were gone.
+struct ObligationDocument {
+    epoch: u64,
+    len: u64,
+    sets: Vec<(Vec<u64>, u64)>,
+}
+
+impl ObligationDocument {
+    fn obligations(&self) -> Obligations {
+        Obligations {
+            epoch: self.epoch,
+            len: self.len as usize,
+            sets: self
+                .sets
+                .iter()
+                .map(|(rows, tokens)| (rows.iter().copied().map(MsgId).collect(), *tokens))
+                .collect(),
+        }
+    }
 }
 
 impl Session {
@@ -561,7 +904,11 @@ impl Session {
             last_used: 0,
             observed: None,
             overhead: None,
-            refused_rollup: None,
+            suppressed: Suppression::default(),
+            obligations: Obligations::default(),
+            commits_since_compact: 0,
+            compaction: None,
+            views_issued: 0,
         }
     }
 
@@ -694,8 +1041,27 @@ impl Session {
             let history = lineage.replay()?;
             self.next_id = lineage.next_id;
             self.ids = lineage.items.iter().map(|item| id_of(&item.content)).collect();
+            // A split or a refused merge under this history is still in force after a
+            // restart: the rule ends when the host's rows change, not when the
+            // process does. The epoch and length in the record say whether the
+            // replayed history is the one it was written against.
+            self.suppressed = lineage.suppression();
+            // The same holds for the payload rows withheld from the projection: a
+            // crash between the record and the reply must not leave a projection the
+            // shim was told about and then never received, nor one it was not told
+            // about at all.
+            self.obligations = lineage.obligations();
             let host = self.try_recover(store, &history)?;
             self.attach(host, store)?;
+            // The lineage is the record; the marker is a copy of it that the hook
+            // can read before it ever asks this process anything. They are written
+            // marker-first, so a crash between the two leaves a marker promising
+            // rows the recovered lineage knows nothing about. Rewriting it now
+            // makes the store's own record authoritative before any reply is sent,
+            // which is what lets the hook treat a surviving marker as real.
+            if let Some(host) = self.host.as_ref() {
+                self.sync_marker(host)?;
+            }
             return Ok(());
         }
         let history = build_history(rows)?;
@@ -727,7 +1093,7 @@ impl Session {
         // store id says which namespace it belongs to. `Journal::create` leaves a
         // preamble-only file behind if the process dies before the first pair is
         // appended, and neither half of that file can be read back afterwards.
-        write_atomic(&self.lineage_path(), Lineage::of(history, self.next_id).to_json().as_bytes())?;
+        write_atomic(&self.lineage_path(), Lineage::of(history, self.next_id, &self.suppressed, &self.obligations).to_json().as_bytes())?;
         write_store(&self.meta_path(), store)?;
         let host = DurableHost::bootstrap(&path, store, history.clone(), incarnation)
             .map_err(|e| Failure::new("bootstrap", &format!("{e:?}")))?;
@@ -823,6 +1189,12 @@ impl Session {
         // renumber messages the journal already knows.
         let next = host.history.items().iter().map(|message| message.id.0).max().unwrap_or(0) + 1;
         self.next_id = self.next_id.max(next);
+        // The journal that was just opened is as long as the session's whole life,
+        // and the counter is in memory only. Starting it one short of the cadence
+        // means the first commit after a reopen writes a checkpoint, so a store is
+        // compacted once per process rather than once per 32 commits across all of
+        // them.
+        self.commits_since_compact = COMPACT_EVERY.saturating_sub(1);
         self.host = Some(host);
         Ok(())
     }
@@ -933,15 +1305,94 @@ impl Session {
             .host
             .as_ref()
             .ok_or_else(|| Failure::new("closed", "session is not open"))?;
-        let lineage = Lineage::of(&host.history, self.next_id);
+        let lineage = Lineage::of(&host.history, self.next_id, &self.suppressed, &self.obligations);
         let bytes = lineage.to_json();
         let path = self.lineage_path();
-        if let Ok(existing) = fs::read_to_string(&path) {
-            if existing == bytes {
-                return Ok(());
+        let unchanged = match fs::read_to_string(&path) {
+            Ok(existing) => existing == bytes,
+            Err(_) => false,
+        };
+        if !unchanged {
+            write_atomic(&path, bytes.as_bytes())?;
+        }
+        // The shim reads this file itself, so it has to describe the record now on
+        // disk, not the one that was there before this write.
+        self.sync_marker(host)
+    }
+
+    /// Where the shim looks for what this session is withholding.
+    fn marker_path(&self) -> PathBuf {
+        self.dir.join(format!("{}.obligations", self.name))
+    }
+
+    /// Keep the shim's copy of the withheld rows in step with the record.
+    ///
+    /// The marker exists because the reply is not always available: a daemon that
+    /// times out, crashes or answers with something unreadable still holds a
+    /// promise about rows the next request must not carry, and a shim that only
+    /// believed replies would send them. So the marker is written *before* the
+    /// lineage records the obligation and before any reply that leaves rows out,
+    /// and it is cleared only here — after the lineage write that shows the
+    /// obligation is over — never by the shim.
+    fn sync_marker(&self, host: &DurableHost) -> Result<(), Failure> {
+        let path = self.marker_path();
+        let rows = self.obligations.rows(&host.history);
+        if rows.is_empty() {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(Failure::new(
+                    "io",
+                    &format!("cannot clear {}: {error}", path.display()),
+                )),
+            };
+        }
+        // Every withheld row is counted, not just the ones this daemon can name.
+        // A row with no name is one the shim cannot look for in the request, so
+        // dropping it here would leave the marker claiming less than the daemon
+        // withholds — the shim would check a promise against a shorter list and
+        // pass a request that still carries the rest. `unknown` carries that
+        // remainder instead, and the shim refuses any marker with one.
+        let mut names: Vec<&String> = Vec::new();
+        let mut unknown = 0u64;
+        for msg in &rows {
+            let name = host
+                .history
+                .items()
+                .iter()
+                .position(|row| row.id == *msg)
+                .and_then(|index| self.ids.get(index))
+                .filter(|name| !name.is_empty());
+            match name {
+                Some(name) => names.push(name),
+                None => unknown += 1,
             }
         }
-        write_atomic(&path, bytes.as_bytes())
+        let body = serde_json::json!({
+            "rows": names,
+            "unknown": unknown,
+            "count": rows.len(),
+            "tokens": self.obligations.tokens(&host.history),
+        });
+        write_atomic(&path, body.to_string().as_bytes())
+    }
+
+    /// Remember that `covered` was split or refused, and record it before anything
+    /// that depends on the record happens.
+    ///
+    /// This is the write-ahead half of the rule: a split that is not recorded must
+    /// not exist, so the caller records first and prepares the decompose only
+    /// afterwards. A failure here leaves the store exactly as it was — the lineage
+    /// is atomic, and nothing in the kernel has moved yet.
+    fn remember(&mut self, covered: BTreeSet<MsgId>) -> Result<(), Failure> {
+        {
+            let host = self
+                .host
+                .as_ref()
+                .ok_or_else(|| Failure::new("closed", "session is not open"))?;
+            self.suppressed.record(&host.history, covered)?;
+        }
+        self.write_lineage()
     }
 
     /// Announce that a rewrite has begun. Present while the transition is partial:
@@ -1289,6 +1740,7 @@ impl Session {
     /// the kernel's own refusal is the honest answer: the rows are there, but nothing
     /// was accepted for them and inventing a fallback view would hide that.
     fn view(&mut self) -> Result<RenderView, Failure> {
+        self.views_issued = self.views_issued.saturating_add(1);
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         host.kernel
             .issue_render_view(&host.history)
@@ -1309,7 +1761,6 @@ impl Session {
     /// projection that had blocks on both sides of a live run unrepresentable, so
     /// the policy could only ever extend the head block.
     fn report(&mut self) -> Result<serde_json::Value, Failure> {
-        let view = self.view()?;
         let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         // One name per row, in the same order: the map is only rebuilt when a
         // rewrite is recorded, and a projection is only meaningful while the two
@@ -1339,17 +1790,31 @@ impl Session {
                 ));
             }
         }
+        // A report is a report: it is priced and described from a pure rendering,
+        // so nothing about the sequence is retained for having been looked at.
         let rendered = host
             .kernel
             .render(&host.history)
             .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
+        // The payload rows this history has promised to leave out. They are still
+        // rendered — the kernel was never told to forget them — so the promise is
+        // kept here, by not naming them, and the projection the shim builds simply
+        // does not carry them. Nothing is committed, which is why an obligation can
+        // be dropped the moment the host's rows change and why the kernel keeps no
+        // state that would have to be unwound.
+        let withheld = self.obligations.rows(&host.history);
         let mut kept: HashSet<MsgId> = HashSet::new();
         let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len());
-        for item in rendered {
+        for item in &rendered {
             match item {
                 Rendered::Message { msg, .. } => {
-                    kept.insert(msg);
-                    let name = self.oc2_id(host, msg)?;
+                    if withheld.contains(msg) {
+                        // Withheld, so it is named in `drop` below and in no entry:
+                        // the shim sends what the projection lists and nothing else.
+                        continue;
+                    }
+                    kept.insert(*msg);
+                    let name = self.oc2_id(host, *msg)?;
                     // A row the host never named cannot be addressed by the
                     // shim, so it is not an entry: the shim carries it where it
                     // stood. Naming it empty would be worse than saying nothing —
@@ -1363,6 +1828,17 @@ impl Session {
                     }));
                 }
                 Rendered::Summary { block, summary, covers, at, .. } => {
+                    // A summary may not stand for a row this history promised to
+                    // leave out: its text would carry what the obligation says was
+                    // not sent. Spans never cover a withheld row, so this is a
+                    // guard against a state that should not exist, not a case the
+                    // policy produces.
+                    if covers.iter().any(|msg| withheld.contains(msg)) {
+                        return Err(Failure::new(
+                            "obligation",
+                            "a summary covers a row this history is withholding; the projection would carry text it promised to leave out",
+                        ));
+                    }
                     let mut ids: Vec<String> = Vec::with_capacity(covers.len());
                     for msg in covers.iter() {
                         ids.push(self.oc2_id(host, *msg)?);
@@ -1374,7 +1850,7 @@ impl Session {
                     // against each other — a summary whose stated position is not
                     // the first row it covers would place id-less material on the
                     // wrong side of it, so it is refused rather than reconciled.
-                    let slot = host.history.items().iter().find(|row| row.seq == at).map(|row| row.id);
+                    let slot = host.history.items().iter().find(|row| row.seq == *at).map(|row| row.id);
                     let Some(slot) = slot else {
                         return Err(Failure::new(
                             "projection",
@@ -1420,14 +1896,40 @@ impl Session {
                 drop.push(oc2);
             }
         }
-        let tokens = view_tokens(&view);
+        // Withheld rows are not sent, so they are not part of what this turn costs.
+        // The names go out with the count: the shim checks that the request it is
+        // about to dispatch really does not carry them, and a promise it cannot see
+        // is a promise it cannot keep.
+        let withheld_tokens = rendered_withheld_tokens(&rendered, &withheld);
+        let withheld_names: Vec<String> = withheld
+            .iter()
+            .filter_map(|msg| {
+                host.history
+                    .items()
+                    .iter()
+                    .position(|row| row.id == *msg)
+                    .and_then(|index| self.ids.get(index).cloned())
+                    .filter(|name| !name.is_empty())
+            })
+            .collect();
+        let tokens = rendered_tokens(&rendered).saturating_sub(withheld_tokens);
         let mut out = serde_json::json!({
             "op": "ok",
             "projection": projection,
             "keep": keep,
             "drop": drop,
             "tokens": tokens,
+            "withheld": {
+                "rows": withheld.len(),
+                "tokens": withheld_tokens,
+                "ids": withheld_names,
+            },
             "headroom": ceiling(self.limit).saturating_sub(tokens),
+            // How many render views this session has asked the kernel for, ever.
+            // A view is a reference a decision holds, and the report itself holds
+            // none, so a turn that only asks "does this fit?" leaves this number
+            // where it was. It is here so a check can see that.
+            "views": self.views_issued,
             "budget": self.budget_json(tokens),
         });
         if let Some(object) = out.as_object_mut() {
@@ -1548,6 +2050,25 @@ impl Session {
             "tokens": tokens,
             "headroom": ceiling(self.limit).saturating_sub(tokens),
             "pending_fold": self.pending.as_ref().map(|p| &p.token),
+            // The last checkpoint, or the reason there was none: a checkpoint is an
+            // optimisation of the file, so its failure is reported rather than
+            // raised, and `status` is where a human can see which happened.
+            "compaction": self.compaction.clone(),
+            // Tier accounting for the checks: a block's generation is what decides
+            // which pairs may merge, and the projection alone cannot show it. The
+            // list carries retired blocks too, so a parent's children can be read
+            // after the merge that retired them.
+            "tiers": state
+                .blocks
+                .values()
+                .map(|block| serde_json::json!({
+                    "id": block.id.0,
+                    "tier": block.tier,
+                    "active": block.is_active(),
+                    "children": block.children.iter().map(|child| child.0).collect::<Vec<u64>>(),
+                    "covers": block.sources.len(),
+                }))
+                .collect::<Vec<serde_json::Value>>(),
         }))
     }
 
@@ -1589,16 +2110,23 @@ impl Session {
         if limit == 0 {
             return Ok(None);
         }
-        let view = self.view()?;
-        let tokens = view_tokens(&view);
-        if !over_budget(&view, limit) {
+        // The fit question is asked of a pure rendering. Whether the turn is over
+        // its window is not a proposal: a view exists so a move can name what it
+        // touches, and issuing one to answer "does this fit?" would keep a
+        // reference for a turn that may make no move at all — every quiet sync
+        // paid for it. The view below is only reached once there is something over
+        // budget to act on.
+        let (tokens, _) = self.rendered_sent()?;
+        if tokens <= limit {
             self.pending = None;
-            // Pressure is gone, so a merge that was refused under it may be
-            // asked for again later: refusing is about this episode, not forever.
-            self.refused_rollup = None;
-            // So is a stall. The size it recorded described a projection that no
-            // longer exists; keeping it would refuse a fold the next time the
-            // window tightens, before any new material had a chance to gain.
+            // A stall is about this episode, not forever: the size it recorded
+            // described a projection that no longer exists, and keeping it would
+            // refuse a fold the next time the window tightens, before any new
+            // material had a chance to gain. The suppression record deliberately
+            // is *not* cleared here — a block that was split must not be merged
+            // back merely because the projection fits again, and a merge refused
+            // over its bound must not be asked for again on the next quiet turn.
+            // Only a change to the host's rows ends either.
             self.stalled_at = None;
             return Ok(None);
         }
@@ -1617,13 +2145,17 @@ impl Session {
             self.fold_state = FoldState::Declined("the last summary did not reduce the projection");
             return Ok(None);
         }
+        // Over budget and with no reason to stand down: this turn is going to make
+        // a proposal, so it is the point where a view is worth issuing.
+        let view = self.view()?;
         let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         // Keep the recent tail, but never so much of it that no fold is possible,
         // and never so much that the tail alone is over half the ceiling: with a
         // small window the tail is itself the reason the projection cannot come
         // back under budget.
         let keep = fit_keep(&view, limit);
-        let Some(plan) = plan_for(host, &view, keep, self.refused_rollup.as_ref(), &self.ids) else {
+        let withheld = self.obligations.rows(&host.history);
+        let Some(plan) = plan_for(host, &view, keep, &self.suppressed, &self.ids, &withheld) else {
             self.fold_state = FoldState::NoSpan(no_span_reason(&view));
             return Ok(None);
         };
@@ -1720,15 +2252,6 @@ impl Session {
                     }
                     body.push_str(&format!("\n### {} ({})\n{}\n", oc2, kind_of(content), rendered));
                 }
-                // A fold that consumes a block stands in for a summary the reader
-                // has already seen, so the summariser is given that text as well.
-                if let Some(child) = &span.child {
-                    let section = summary_section(host, child.block);
-                    if body.chars().count().saturating_add(section.chars().count()) > EXCERPT_TOTAL_CHARS {
-                        return Ok(None);
-                    }
-                    body.push_str(&section);
-                }
             }
             Plan::Rollup { rollup } => {
                 for block in &rollup.children {
@@ -1761,7 +2284,24 @@ impl Session {
             self.pending = None;
             self.fold_state = FoldState::Idle;
             if let Plan::Rollup { rollup } = &pending.plan {
-                self.refused_rollup = Some(rollup.children.clone());
+                // The merge is refused, so it must not be offered again until the
+                // host's rows change: an answer that came back over its bound is
+                // the same merge, asked a second time, with the same outcome. The
+                // record is written before the error is returned, so a crash
+                // between here and the next sync cannot cost the suppression; if
+                // it cannot be written, that is reported instead of the refusal,
+                // because a refusal the daemon cannot remember is one it would
+                // repeat.
+                let covered: BTreeSet<MsgId> = rollup.covered.iter().copied().collect();
+                if let Err(error) = self.remember(covered) {
+                    return Err(Failure::new(
+                        "merge_memory",
+                        &format!(
+                            "the merge was refused as over bound ({size} tokens for {}) and could not be remembered: {}; nothing was applied",
+                            pending.bound, error.detail
+                        ),
+                    ));
+                }
             }
             return Err(Failure::new(
                 "over_bound",
@@ -1796,19 +2336,18 @@ impl Session {
                         }
                     })
                     .collect();
-                let children: Vec<BlockId> = span.child.iter().map(|child| child.block).collect();
-                let start = match &span.child {
-                    Some(child) => RangePoint::Block(*child),
-                    None => RangePoint::Msg(start),
-                };
+                // A fold covers rows and nothing else: no child block, so the
+                // range starts at a message and the block this makes stands above
+                // its own rows alone.
+                let children: Vec<BlockId> = Vec::new();
                 ProposalDef {
                     id: ProposalId(pending.proposal),
                     base_view: base,
                     ops: vec![Op::FoldRange {
-                        range: FoldRange { start, end: RangePoint::Msg(end) },
+                        range: FoldRange { start: RangePoint::Msg(start), end: RangePoint::Msg(end) },
                         children,
                         summary: text.to_string(),
-                        tier: span.tier,
+                        tier: LEAF_TIER,
                     }],
                     dispositions,
                 }
@@ -1860,46 +2399,72 @@ impl Session {
     /// children it was made of, which is a formal undo of the merge and needs no
     /// model call. Neither op charges for text the kernel never sees, which is why
     /// they cannot be proposals the shim has to summarise.
+    /// The rows this history has promised to leave out, in its own ids.
+    fn withheld_rows(&self) -> BTreeSet<MsgId> {
+        match self.host.as_ref() {
+            Some(host) => self.obligations.rows(&host.history),
+            None => BTreeSet::new(),
+        }
+    }
+
+    /// The same price, and the shape of the projection, from a pure rendering.
+    ///
+    /// A view exists so a proposal can name what it does. Deciding whether a turn
+    /// is over its window is not such a decision: the sequence only has to be
+    /// priced and counted, and a rendering does both without the kernel keeping a
+    /// reference to the state it read. So the first question every turn asks —
+    /// does this fit? — costs no view at all, and a view is issued only when a
+    /// move is actually about to be made.
+    fn rendered_sent(&self) -> Result<(u64, usize), Failure> {
+        let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        let rendered = host
+            .kernel
+            .render(&host.history)
+            .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
+        let withheld = self.withheld_rows();
+        let tokens = rendered_tokens(&rendered).saturating_sub(rendered_withheld_tokens(&rendered, &withheld));
+        Ok((tokens, rendered.len()))
+    }
+
     fn structure(&mut self) -> Result<Option<serde_json::Value>, Failure> {
         let limit = ceiling(self.limit);
         if limit == 0 {
             return Ok(None);
         }
-        let start = self.view()?;
-        if !over_budget(&start, limit) {
+        let (start_tokens, start_slots) = self.rendered_sent()?;
+        if start_tokens <= limit {
             return Ok(None);
         }
         // Termination is a property of the state, not a number picked here. A move
-        // either omits rows that can never render again — `Op::Exclude` is permanent,
-        // so an excluded row is not a candidate the next time round — or shrinks the
-        // projection, and the loop leaves as soon as a move does neither. The first
-        // can happen at most once per rendered slot, the second at most once per token
-        // the history holds, and a split adds blocks only by consuming one. So the
-        // loop is bounded by the rows and blocks the session starts with, counted
-        // below. If that bound is ever reached while the projection is still over, the
-        // reply says `exhausted`: the daemon stops either way, but it does not claim
-        // there was nothing left to do.
+        // either withholds rows the projection will not carry — an obligation is
+        // keyed by the history, so the same rows are not candidates again until the
+        // host's rows change — or shrinks the projection, and the loop leaves as
+        // soon as a move does neither. The first can happen at most once per
+        // rendered slot, the second at most once per token the history holds, and a
+        // split adds blocks only by consuming one. So the loop is bounded by the
+        // rows and blocks the session starts with, counted below. If that bound is
+        // ever reached while the projection is still over, the reply says
+        // `exhausted`: the daemon stops either way, but it does not claim there was
+        // nothing left to do.
         let blocks = self
             .host
             .as_ref()
             .map(|host| host.kernel.state().blocks.len())
             .unwrap_or(0);
-        let mut remaining = start.slots.len().saturating_add(blocks).saturating_add(1);
+        let mut remaining = start_slots.saturating_add(blocks).saturating_add(1);
         let mut moves = 0usize;
         let mut last: Option<serde_json::Value> = None;
         let mut exhausted = false;
         loop {
             if remaining == 0 {
-                let view = self.view()?;
-                exhausted = over_budget(&view, limit);
+                exhausted = self.rendered_sent()?.0 > limit;
                 break;
             }
-            let view = self.view()?;
-            if !over_budget(&view, limit) {
+            let before = self.rendered_sent()?.0;
+            if before <= limit {
                 break;
             }
-            let before = view_tokens(&view);
-            let moved = match self.exclude_payload(&view, limit)? {
+            let moved = match self.omit_payload(limit)? {
                 Some(reply) => Some(reply),
                 None => self.split_rollup(limit)?,
             };
@@ -1907,7 +2472,10 @@ impl Session {
             moves += 1;
             remaining -= 1;
             last = Some(reply);
-            let after = self.view().map(|view| view_tokens(&view)).unwrap_or(before);
+            let after = match self.rendered_sent() {
+                Ok((tokens, _)) => tokens,
+                Err(_) => before,
+            };
             if after >= before {
                 break;
             }
@@ -1928,37 +2496,223 @@ impl Session {
         }
     }
 
-    /// Prohibit one uncovered payload row and drop it from the projection.
-    fn exclude_payload(&mut self, view: &RenderView, limit: u64) -> Result<Option<serde_json::Value>, Failure> {
+    /// Withhold one uncovered payload row from the projection, durably.
+    ///
+    /// Nothing is committed to the kernel. The row stays in the history and the
+    /// kernel keeps rendering it, which is exactly why the decision cannot live
+    /// only in this process: the projection is rebuilt from the kernel every turn,
+    /// so an omission the next process does not know about would send the payload
+    /// again. The record is written to the lineage *before* the reply that leaves
+    /// the row out. A crash between the two therefore leaves the same projection
+    /// either way: the record exists and recovery leaves the row out, or it does
+    /// not and the turn is answered from a projection that still carries the row.
+    ///
+    /// A record is only taken when it can be persisted. If the lineage cannot be
+    /// written the obligation is dropped and the sync fails; the turn then keeps
+    /// its rows and the shim sees a projection it was told nothing about, which is
+    /// the safe direction — it may refuse the turn for size, but it is never told
+    /// that rows it will receive were left out.
+    fn omit_payload(&mut self, limit: u64) -> Result<Option<serde_json::Value>, Failure> {
+        // The view is issued here rather than by the caller: an omission is the
+        // only structural move that has to name slots, so a turn that merely asks
+        // whether it fits — or that only needs a split — never pays for one.
+        let view = self.view()?;
         let payload = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-            payload_exchange(view, &host.history, limit, fit_keep(view, limit), &self.ids)
+            // A row a block already covers is not a candidate: withholding it
+            // records an obligation that names it while the block's summary still
+            // names it in `covers`, and the report refuses a summary that reaches
+            // a withheld row. Every later split, merge and fold over that block
+            // would then fail and the obligation would outlive the window that
+            // caused it.
+            let covered: HashSet<MsgId> = host
+                .kernel
+                .state()
+                .accounting
+                .iter()
+                .filter(|(_, accounted)| accounted.cover.is_some())
+                .map(|(msg, _)| *msg)
+                .collect();
+            let withheld = self.obligations.rows(&host.history);
+            payload_exchange(&view, &host.history, limit, fit_keep(&view, limit), &self.ids, &covered, &withheld)
         };
         let Some(payload) = payload else { return Ok(None) };
         let label = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
             self.oc2_id(host, payload[0])?
         };
+        let tokens: u64 = view
+            .slots
+            .iter()
+            .filter(|slot| matches!(slot, RenderSlot::Message { msg } if payload.contains(&msg.id)))
+            .map(slot_tokens)
+            .sum();
+        let before = self.obligations.clone();
+        {
+            let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+            match self.obligations.record(&host.history, payload.iter().copied().collect(), tokens) {
+                Ok(()) => {}
+                // At the cap the history stops taking payloads rather than
+                // forgetting one it is still honouring: the reply below is the
+                // only place the shim learns what was withheld, and a set it is
+                // not told about is a set it would send.
+                Err(error) if error.kind == "obligations" => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        // The shim's copy goes first: if the process dies between this write and
+        // the lineage, the next start sees a marker for an obligation the record
+        // does not hold, and clears it once the lineage is written — a shim that
+        // fails closed for one turn is the safe direction, a shim that sends rows
+        // the daemon meant to leave out is not.
+        {
+            let host = self
+                .host
+                .as_ref()
+                .ok_or_else(|| Failure::new("closed", "session is not open"))?;
+            if let Err(error) = self.sync_marker(host) {
+                self.obligations = before;
+                return Err(Failure::new(
+                    "obligation",
+                    &format!(
+                        "the withheld rows could not be announced: {}; the turn keeps its rows",
+                        error.detail
+                    ),
+                ));
+            }
+        }
+        if let Err(error) = self.write_lineage() {
+            self.obligations = before;
+            // The lineage does not hold this obligation, so neither may the marker:
+            // clear it rather than leave a shim refusing turns for a promise no
+            // record backs.
+            let _ = fs::remove_file(self.marker_path());
+            return Err(Failure::new(
+                "obligation",
+                &format!(
+                    "the withheld rows could not be recorded: {}; the turn keeps its rows",
+                    error.detail
+                ),
+            ));
+        }
+        // A pending prompt described a projection this omission just changed; its
+        // range may no longer exist.
+        self.pending = None;
+        self.fold_state = FoldState::Idle;
+        // A crash exactly between the record and the reply: the marker and the
+        // lineage are durable, and this turn never answers. `ACP_OC2_FAULT=gap`
+        // arms it once, in a debug build only. This is the case the shim's
+        // fail-closed branch exists for — it must refuse, not dispatch the rows
+        // the daemon just promised away.
+        if fault_once(&FAULT_GAP) {
+            std::process::exit(70);
+        }
+        Ok(Some(serde_json::json!({
+            "kind": "omit",
+            "id": label,
+            "rows": payload.len(),
+            "tokens": tokens,
+        })))
+    }
+
+    /// Exclude rows the host asked to exclude, permanently.
+    ///
+    /// This is the kernel's own exclusion, kept for an agent that names the rows
+    /// itself. The daemon never reaches for it on its own any more: a policy
+    /// omission is a promise to the shim about one projection, while this is a
+    /// commitment the store keeps, and a decision made on the host's behalf is
+    /// not worth an irreversible commit.
+    fn exclude_rows(&mut self, names: &[String]) -> Result<serde_json::Value, Failure> {
+        let (payload, cost) = {
+            let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+            let mut payload: Vec<MsgId> = Vec::with_capacity(names.len());
+            let mut cost = 0u64;
+            for name in names {
+                let Some(position) = self.ids.iter().position(|known| known == name) else {
+                    return Err(Failure::new("unknown_id", &format!("no row answers to {name}")));
+                };
+                let Some(row) = host.history.items().get(position) else {
+                    return Err(Failure::new("unknown_id", &format!("no row answers to {name}")));
+                };
+                payload.push(row.id);
+                cost += budget::estimate_tokens(stored_text(&row.content));
+            }
+            (payload, cost)
+        };
+        if payload.is_empty() {
+            return Err(Failure::new("empty_exclude", "an exclusion names no rows"));
+        }
+        // An exclusion is permanent in the store, so the shim needs the same
+        // durable promise an omission gets. The projection stops naming these rows,
+        // and that is exactly why the promise matters: a projection the shim cannot
+        // apply — refused, unreadable, or never delivered because the daemon went
+        // away — falls back to what the host built, and that carries them again.
+        // The record is written ahead of the exclusion: a crash between the two
+        // leaves rows withheld that nothing has excluded yet, which costs the
+        // projection a little and leaks nothing; the reverse order would put the
+        // rows back on the wire. A refused exclusion takes the record back.
+        let withheld: BTreeSet<MsgId> = payload.iter().copied().collect();
+        let before = self.obligations.clone();
+        {
+            let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+            self.obligations.record(&host.history, withheld, cost)?;
+        }
+        if let Err(error) = self.write_lineage() {
+            self.obligations = before.clone();
+            let _ = fs::remove_file(self.marker_path());
+            return Err(Failure::new(
+                "obligation",
+                &format!("the excluded rows could not be announced: {}; nothing was excluded", error.detail),
+            ));
+        }
+        match self.commit_exclusion(&payload) {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                self.obligations = before;
+                let _ = self.write_lineage();
+                Err(error)
+            }
+        }
+    }
+
+    /// Make one exclusion permanent in the store.
+    ///
+    /// Split out of [`Session::exclude_rows`] so the durable promise around it can
+    /// be written while no mutable borrow of the host is alive: the promise goes
+    /// first, the exclusion second, and a failure here is rolled back by the
+    /// caller.
+    fn commit_exclusion(&mut self, payload: &[MsgId]) -> Result<serde_json::Value, Failure> {
+        let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        // Same answer `oc2_id` gives, spelled out because the host borrow here is
+        // mutable and `oc2_id` takes `&self`: the two fields are disjoint, so the
+        // borrow checker is satisfied by reading `self.ids` beside `self.host`.
+        let position = host.history.position(payload[0]).ok_or_else(|| {
+            Failure::new("id_gap", "a projected message is not in the history; the projection cannot name it")
+        })?;
+        let label = self.ids.get(position).cloned().ok_or_else(|| {
+            Failure::new(
+                "id_gap",
+                &format!("the history row at {position} has no host id; the projection cannot name it"),
+            )
+        })?;
         // The id is burned before anything can fail. A proposal id names one
         // proposal for the life of the store: reusing it after a commit whose floor
         // lagged is refused by the kernel as `TokenReused`, and the counter would
         // never advance again. A gap costs nothing; a reuse costs the session.
         let proposal = self.next_proposal;
         self.next_proposal = proposal + 1;
-        let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let base = host
             .kernel
             .issue_view(&host.history)
             .map_err(|e| Failure::new("view", &format!("{e:?}")))?;
-        // The row must still be in this view: the kernel builds refs from the view
-        // it is given, and an exclusion naming a row this view does not carry is a
-        // capability that does not exist.
         let Some(issued) = host.kernel.view(base) else {
-            return Ok(None);
+            return Err(Failure::new("view", "the kernel issued a view it does not hold"));
         };
         let mut references = Vec::with_capacity(payload.len());
-        for id in &payload {
-            let Some(reference) = issued.msg_ref(*id) else { return Ok(None) };
+        for id in payload {
+            let Some(reference) = issued.msg_ref(*id) else {
+                return Err(Failure::new("range_gone", "the view does not carry a row to exclude"));
+            };
             references.push(reference);
         }
         let dispositions = host
@@ -1987,16 +2741,15 @@ impl Session {
         if let Some(rev) = commit_rev {
             self.advance(rev, &accept)?;
         }
-        // A pending prompt described a projection this exclusion just changed; its
-        // range may no longer exist.
         self.pending = None;
         self.fold_state = FoldState::Idle;
-        Ok(Some(serde_json::json!({
+        Ok(serde_json::json!({
+            "op": "ok",
             "kind": "exclude",
             "id": label,
             "rows": payload.len(),
             "accept": accept,
-        })))
+        }))
     }
 
     /// Split an oversized rollup back into copies of its children.
@@ -2014,16 +2767,18 @@ impl Session {
     /// legal in a window too small for that hundred, and the split is the only
     /// way out of it.
     ///
-    /// A split cannot oscillate with the merge that would recreate it: the commit
-    /// path refuses any summary larger than the block's own bound and remembers
-    /// the pair it refused until the projection fits again, so the second merge
-    /// either lands inside the bound — a legal state that no split will touch —
-    /// or costs one refused proposal and stops being offered.
+    /// A split cannot oscillate with the merge that would recreate it: the split
+    /// records the covered set it takes apart before the parts exist, the commit
+    /// path refuses any summary larger than the block's own bound, and a refused
+    /// merge records the set it stood for — both keyed by the history they were
+    /// made under, so neither returns until the host's rows change. A merge that
+    /// lands inside the bound is a legal state no split will touch.
     fn split_rollup(&mut self, limit: u64) -> Result<Option<serde_json::Value>, Failure> {
         let target = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+            let withheld = self.obligations.rows(&host.history);
             let blocks = &host.kernel.state().blocks;
-            let mut over: Vec<(u64, BlockId)> = Vec::new();
+            let mut over: Vec<(u64, BlockId, BTreeSet<MsgId>)> = Vec::new();
             for (id, block) in blocks {
                 if !block.is_active() || block.children.is_empty() {
                     continue;
@@ -2037,6 +2792,33 @@ impl Session {
                 // the bound is never taken apart here and offered again.
                 let bound = rollup_bound(limit);
                 if size <= bound {
+                    continue;
+                }
+                // A split hands the request its children's summaries in place of
+                // the block's own, so it is only worth a commit when that does
+                // not make the request larger. A merge may be written smaller
+                // than the children it restates — the bound is a ceiling, and a
+                // model that saw two short children need not fill it — and
+                // taking that block apart would hand the provider more tokens
+                // than it already had. Because the split is remembered, the merge
+                // that would put the children back together would then be refused
+                // from then on, so the growth would outlive the window that caused
+                // it while the turn stayed over budget anyway. A block whose
+                // children cost more is therefore left whole, and `structure`
+                // reports the turn as over instead of claiming a move helped.
+                // Equality is allowed: a block that stands for exactly what its
+                // children stand for is not made worse by standing as two, and
+                // the two are individually legal where the block is not.
+                let mut parts_cost: Option<u64> = Some(0);
+                for child in &block.children {
+                    parts_cost = match (parts_cost, blocks.get(child)) {
+                        (Some(total), Some(inner)) => {
+                            Some(total.saturating_add(budget::estimate_tokens(&inner.summary)))
+                        }
+                        _ => None,
+                    };
+                }
+                if !matches!(parts_cost, Some(total) if total <= size) {
                     continue;
                 }
                 // A child is splittable when it is a legal leaf today: either it
@@ -2058,17 +2840,51 @@ impl Session {
                         .unwrap_or(false)
                 });
                 if fits {
-                    over.push((size - bound, *id));
+                    // What the block stands for right now, as the kernel's own
+                    // accounting sees it. Provenance is the wrong key here: a copy's
+                    // provenance may overlap another block's, and it may name rows that
+                    // have since been withdrawn, while the coverage is precisely the set
+                    // of rows that will be handed to the parts — and the same set the
+                    // merge that recreates this block would name.
+                    let covered: BTreeSet<MsgId> = host
+                        .kernel
+                        .state()
+                        .accounting
+                        .iter()
+                        .filter(|(_, accounted)| accounted.cover == Some(*id))
+                        .map(|(msg, _)| *msg)
+                        .collect();
+                    // A split hands those rows to parts, and each part's summary
+                    // then names them. A withheld row among them is one the shim
+                    // was told is gone, so a summary covering it would be refused
+                    // by the report and the obligation would outlive the window
+                    // that caused it: the block stays whole, exactly as a fold
+                    // leaves such a row out.
+                    if covered.iter().any(|msg| withheld.contains(msg)) {
+                        continue;
+                    }
+                    over.push((size - bound, *id, covered));
                 }
             }
             over.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-            over.first().map(|(_, id)| *id)
+            over.first().map(|(_, id, covered)| (*id, covered.clone()))
         };
-        let Some(block_id) = target else { return Ok(None) };
+        let Some((block_id, covered)) = target else { return Ok(None) };
         // Burned here for the reason the exclusion burns its own: a reused id after
         // a lagging floor is `TokenReused`, and the move could never be made again.
         let proposal = self.next_proposal;
         self.next_proposal = proposal + 1;
+        // Recorded before the decompose is prepared, not after: a block that has
+        // been taken apart must not be put back together by the merge that
+        // recreates it, and that rule is enforced from the lineage, so the record
+        // has to exist before the parts do. A record that cannot be written leaves
+        // the block whole and the projection over budget — where it already
+        // stands — which is why capacity is a skipped move rather than an error.
+        match self.remember(covered) {
+            Ok(()) => {}
+            Err(error) if error.kind == "merge_memory" => return Ok(None),
+            Err(error) => return Err(error),
+        }
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let base = host
             .kernel
@@ -2128,6 +2944,16 @@ impl Session {
     /// because the commit stands and a later rollback would otherwise replay a
     /// position the journal never reached.
     fn advance(&mut self, rev: CommitRev, accept: &str) -> Result<(), Failure> {
+        // This is the one place every applied commit passes through, so it is
+        // where the journal's length is counted. `Duplicate` and `NoOp` never reach
+        // here, which is right: neither appended a state.
+        self.commits_since_compact = self.commits_since_compact.saturating_add(1);
+        // A session with no floor file still compacts: the checkpoint is about the
+        // journal's size, and it is taken on the same durable tip either way.
+        if self.floor.is_none() {
+            self.compact_if_due();
+            return Ok(());
+        }
         let Some(floor) = self.floor.as_ref() else { return Ok(()) };
         // The one failure the rest of the commit path cannot reach: the kernel has
         // already accepted the proposal, so this is exactly the state a proposal id
@@ -2153,7 +2979,64 @@ impl Session {
                         "floor not advanced after {rev:?}: {error}; the commit ({accept}) is applied and the floor lags it"
                     ),
                 )
-            })
+            })?;
+        self.compact_if_due();
+        Ok(())
+    }
+
+    /// Rewrite the journal as one checkpoint once enough commits have landed.
+    ///
+    /// Called only after a commit is durable and its floor persisted, so the tip
+    /// the kernel holds is exactly the tip the journal ends at — the one condition
+    /// `compact` insists on. A failed checkpoint is reported in `status` and
+    /// retried on the next commit: the journal still holds every acknowledged
+    /// commit, so the failure costs bytes, never state.
+    fn compact_if_due(&mut self) {
+        // Two triggers, because either one alone leaves a hole. The count bounds
+        // the number of states the file can hold back-to-back; the byte trigger
+        // bounds the file when the states are large or when commits are rare
+        // enough that the count is never reached. Neither is a policy input: both
+        // only decide when a rewrite that reclaims bytes is worth its own write.
+        let bytes = fs::metadata(self.journal_path()).map(|meta| meta.len()).unwrap_or(0);
+        if self.commits_since_compact < COMPACT_EVERY && bytes < COMPACT_BYTES {
+            return;
+        }
+        // A journal below this size holds a handful of states, so a rewrite would
+        // cost a write to reclaim almost nothing — and a fresh session would pay it
+        // on its first commit for a file it just created. The counter restarts so
+        // the size is re-checked after another cadence of commits.
+        if bytes < COMPACT_FLOOR {
+            self.commits_since_compact = 0;
+            return;
+        }
+        let Some(host) = self.host.as_mut() else { return };
+        match host.compact() {
+            Ok(done) => {
+                self.commits_since_compact = 0;
+                self.compaction = Some(serde_json::json!({
+                    "bytes_before": done.bytes_before,
+                    "bytes_after": done.bytes_after,
+                    "records_removed": done.records_removed,
+                    "commit_rev": done.commit_rev.0,
+                }));
+                // The checkpoint has replaced the journal and nothing else has
+                // happened yet: the process dies here with the store holding one
+                // committed pair and the reply never sent. `ACP_OC2_FAULT=compact`
+                // arms this once, in a debug build only. A stale temp file cannot
+                // stand in for it — that tests the writer's read-back, not what a
+                // reader finds after a rewrite it did not get to report.
+                if fault_once(&FAULT_COMPACT) {
+                    std::process::exit(70);
+                }
+            }
+            Err(error) => {
+                // Left at the cadence so the next commit tries again; the journal
+                // is still readable and still ends at the committed state.
+                self.compaction = Some(serde_json::json!({
+                    "error": format!("{error:?}"),
+                }));
+            }
+        }
     }
 }
 
@@ -2207,22 +3090,34 @@ fn no_span_reason(view: &RenderView) -> &'static str {
 
 /// The span the next fold should cover.
 ///
+/// A span is always a run of plain rows: a fold covers messages and nothing else.
 /// The policy supplies the oldest coverable prefix while the projection still
 /// starts with plain messages. A projection is a sequence, though: once a block
 /// stands anywhere in it, the rows after that block are still coverable, and a
 /// policy that only ever appends to the head leaves them verbatim for good. So
-/// after the prefix this looks for the oldest run of plain messages. A standing
-/// block is never folded together with the rows behind it: it is already a
-/// bounded leaf, and re-summarising it costs a model call to gain less than the
-/// rollup that merges it once there are leaves to merge.
+/// after the prefix this looks for the oldest run of plain messages.
+///
+/// A standing block is never folded together with the rows behind it. Such a
+/// parent has children of two kinds — one block and a set of messages — and the
+/// generation it claims to stand at is not a generation: the summary would
+/// describe a block and the rows that follow it as though they were one level of
+/// the frontier. Merging is for blocks of the same tier (see
+/// [`adjacent_same_tier`]); rows are folded into leaves of their own. When a run
+/// behind a block is too short to fold, it stays verbatim until the next turn
+/// makes it a run: leaving two rows visible costs less than a mixed parent, and
+/// it costs no model call.
 #[derive(Clone)]
 struct Span {
     covered: Vec<MsgId>,
-    child: Option<BlockRef>,
-    tier: u8,
 }
 
-fn next_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]) -> Option<Span> {
+fn next_span(
+    host: &DurableHost,
+    view: &RenderView,
+    keep: usize,
+    names: &[String],
+    withheld: &BTreeSet<MsgId>,
+) -> Option<Span> {
     if let Some(candidate) = policy::next_fold(&host.history, view, keep) {
         // A row the host gave no id cannot be named in the projection, so the
         // shim cannot be told to drop it: covering it would leave its text
@@ -2233,13 +3128,25 @@ fn next_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String
         // nothing. `policy::next_fold` now applies that rule itself (every touched
         // group lies wholly inside the span, and the span may not step over a row
         // the projection omits), but the guard is kept here so the invariant holds
-        // for every span this module builds: `run_span` and `head_span` trim their
-        // own rows and never go through the policy.
+        // for every span this module builds: `run_span` trims its own rows and
+        // never goes through the policy.
         let foldable = candidate.covered.iter().all(|id| named(names, host, *id))
-            && whole_groups(&host.history, &candidate.covered);
+            && whole_groups(&host.history, &candidate.covered)
+            // A fold covers plain rows, so a prefix that reaches rows already
+            // inside a block cannot be committed as a message range: the
+            // projection would name the same row twice. A standing block is
+            // merged as a whole (`adjacent_same_tier`), never folded.
+            && candidate.covered.iter().all(|id| {
+                !matches!(host.kernel.state().accounting.get(id), Some(seen) if seen.cover.is_some())
+            })
+            // A withheld row is one the shim has been told is gone while the
+            // kernel still renders it. A span that covered it would make a
+            // summary name a row the report refuses, and the obligation outlives
+            // the window that caused it — so the row is a wall here too.
+            && candidate.covered.iter().all(|id| !withheld.contains(id));
         if foldable {
             if let RangePoint::Msg(_) = candidate.end {
-                return Some(Span { covered: candidate.covered, child: None, tier: 0 });
+                return Some(Span { covered: candidate.covered });
             }
         }
     }
@@ -2247,17 +3154,7 @@ fn next_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String
     // accumulate as bounded leaves instead of every fold swallowing the one
     // before it. Merging them is the rollup's job, and it costs one summary of
     // summaries rather than a second read of the rows.
-    if let Some(span) = run_span(host, view, keep, names) {
-        return Some(span);
-    }
-    // Last resort before the merge: a standing block followed by too few rows to
-    // be a leaf of their own. They have nowhere else to go — the rows behind a
-    // block cannot be folded without it in the same span, because a span may not
-    // start in the middle of a block's coverage — so they join it and the result
-    // is a deeper block. This is a parent fold, and it is the only kind that
-    // costs a re-read of an existing summary; it fires only when no leaf and no
-    // merge is available, so it cannot pre-empt the ladder above.
-    head_span(host, view, keep, names)
+    run_span(host, view, keep, names, withheld)
 }
 
 /// Whether the projection can name this row.
@@ -2274,48 +3171,6 @@ fn named(names: &[String], host: &DurableHost, msg: MsgId) -> bool {
         .unwrap_or(false)
 }
 
-/// A standing block plus the rows behind it that are too few to fold alone.
-fn head_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]) -> Option<Span> {
-    let RenderSlot::Summary { block, covers, .. } = view.slots.first()? else { return None };
-    let end_index = view.slots.len().checked_sub(keep)?;
-    let mut added: Vec<MsgRef> = Vec::new();
-    for slot in view.slots.iter().take(end_index).skip(1) {
-        match slot {
-            RenderSlot::Message { msg } => {
-                // An unnamed row cannot be dropped, so the span stops before it.
-                if !named(names, host, msg.id) {
-                    break;
-                }
-                added.push(msg.clone());
-            }
-            // A second block would have to be named as a child too; stopping
-            // keeps the span to one child and the next fold picks up the rest.
-            RenderSlot::Summary { .. } => break,
-        }
-    }
-    // The rows join the block only when every group they touch is whole. A member
-    // whose partner stands in the kept tail may not be carried into the fold, and
-    // the kernel refuses a range that cuts the exchange, so the span gives up its
-    // last rows until it is whole. Rows are dropped from the end, never from the
-    // middle: a span is one run with no holes. Nothing left over means the block
-    // stands alone, and a block alone is already the leaf it would become.
-    let mut take = added.len();
-    let covered = loop {
-        let mut covered = covers.clone();
-        covered.extend(added[..take].iter().map(|msg| msg.id));
-        if whole_groups(&host.history, &covered) {
-            break covered;
-        }
-        take = take.checked_sub(1).filter(|take| *take > 0)?;
-    };
-    let child_tier = host.kernel.state().blocks.get(&block.block).map(|inner| inner.tier).unwrap_or(0);
-    Some(Span {
-        covered,
-        child: Some(block.clone()),
-        tier: tiers::deeper(child_tier),
-    })
-}
-
 /// The oldest run of plain messages that lies wholly outside the kept tail.
 ///
 /// A run is bounded by two summaries or by the tail, which is exactly the shape
@@ -2325,7 +3180,13 @@ fn head_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String
 /// result stays verbatim loses the pair the model needs to interpret both. The
 /// test is against every member of every group the run touches, not only its
 /// last row, because an exchange is not always contiguous.
-fn run_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]) -> Option<Span> {
+fn run_span(
+    host: &DurableHost,
+    view: &RenderView,
+    keep: usize,
+    names: &[String],
+    withheld: &BTreeSet<MsgId>,
+) -> Option<Span> {
     let end_index = view.slots.len().checked_sub(keep)?;
     let mut index = 0usize;
     while index < end_index {
@@ -2334,15 +3195,18 @@ fn run_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]
             continue;
         };
         // An unnamed row cannot be removed from the request, so it is a wall: a
-        // run never spans one, and it is not a run of its own either.
-        if !named(names, host, msg.id) {
+        // run never spans one, and it is not a run of its own either. A withheld
+        // row is a wall for the same reason from the other side: it is not in the
+        // request at all, so a summary standing over it would name a row the
+        // report refuses to cover.
+        if !named(names, host, msg.id) || withheld.contains(&msg.id) {
             index += 1;
             continue;
         }
         let start = index;
         while index < end_index {
             let RenderSlot::Message { msg } = &view.slots[index] else { break };
-            if !named(names, host, msg.id) {
+            if !named(names, host, msg.id) || withheld.contains(&msg.id) {
                 break;
             }
             index += 1;
@@ -2362,7 +3226,7 @@ fn run_span(host: &DurableHost, view: &RenderView, keep: usize, names: &[String]
         if end.is_none() {
             continue;
         }
-        return Some(Span { covered, child: None, tier: 0 });
+        return Some(Span { covered });
     }
     None
 }
@@ -2430,6 +3294,35 @@ fn view_tokens(view: &RenderView) -> u64 {
     view.slots.iter().map(slot_tokens).sum()
 }
 
+/// The same sum, taken from a pure rendering.
+///
+/// `Kernel::render` walks the committed state and returns the sequence; it issues
+/// no view, so nothing is retained for a measurement. The report is a report: it
+/// prices the projection it is about to describe and hands back no reference the
+/// kernel would have to keep, which is one less thing that has to survive a
+/// restart and one less place the durable store can grow.
+fn rendered_tokens(rendered: &[Rendered]) -> u64 {
+    rendered
+        .iter()
+        .map(|item| match item {
+            Rendered::Message { content, .. } => budget::estimate_tokens(stored_text(content)),
+            Rendered::Summary { summary, .. } => budget::estimate_tokens(summary),
+        })
+        .sum()
+}
+
+/// What the rows this history withholds would have cost, from a pure rendering.
+fn rendered_withheld_tokens(rendered: &[Rendered], withheld: &BTreeSet<MsgId>) -> u64 {
+    rendered
+        .iter()
+        .filter(|item| matches!(item, Rendered::Message { msg, .. } if withheld.contains(msg)))
+        .map(|item| match item {
+            Rendered::Message { content, .. } => budget::estimate_tokens(stored_text(content)),
+            Rendered::Summary { .. } => 0,
+        })
+        .sum()
+}
+
 /// Counts what the model actually reads, not what a report shows.
 ///
 /// The display rendering lists attachments by count rather than by content, and
@@ -2451,11 +3344,6 @@ fn slot_tokens(slot: &RenderSlot) -> u64 {
 /// than the text the provider receives.
 fn stored_text(content: &str) -> &str {
     content.split_once(SEP).map(|(_, text)| text).unwrap_or(content)
-}
-
-/// Whether the projection no longer fits the ceiling it is measured against.
-fn over_budget(view: &RenderView, limit: u64) -> bool {
-    view_tokens(view) > limit
 }
 
 fn encode(id: &str, text: &str) -> String {
@@ -2886,11 +3774,104 @@ fn history_from_binding(binding: &Binding) -> Result<History, Failure> {
 /// a rewrite hands the kernel a history it never bound. `Kernel::check_binding` is
 /// the judge of that — epoch equal, items equal to the bound prefix, revision not
 /// going backwards — and a replay that misses it is a refusal, not a fresh start.
+/// Read the optional suppression record from a lineage document.
+///
+/// Absent, or null, means a file written before the record existed: it replays
+/// with no suppressions, which is the truth for that store. Present but malformed
+/// is a rejection rather than a silent reset — a record the daemon cannot read is
+/// one it would otherwise break by forgetting.
+fn parse_suppression(value: &serde_json::Value) -> Result<Option<SuppressDocument>, String> {
+    let Some(memory) = value.get("merge_memory") else {
+        return Ok(None);
+    };
+    if memory.is_null() {
+        return Ok(None);
+    }
+    let epoch = memory
+        .get("epoch")
+        .and_then(|field| field.as_u64())
+        .ok_or_else(|| "merge_memory has no epoch".to_string())?;
+    let len = memory
+        .get("len")
+        .and_then(|field| field.as_u64())
+        .ok_or_else(|| "merge_memory has no len".to_string())?;
+    let covers = memory
+        .get("covers")
+        .and_then(|field| field.as_array())
+        .ok_or_else(|| "merge_memory has no covers".to_string())?;
+    let mut recorded = Vec::with_capacity(covers.len());
+    for (index, set) in covers.iter().enumerate() {
+        let entries = set
+            .as_array()
+            .ok_or_else(|| format!("merge_memory set {index} is not an array"))?;
+        let mut ids = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let id = entry
+                .as_u64()
+                .ok_or_else(|| format!("merge_memory set {index} holds a value that is not an id"))?;
+            ids.push(id);
+        }
+        recorded.push(ids);
+    }
+    Ok(Some(SuppressDocument { epoch, len, covers: recorded }))
+}
+
+/// Read the withheld payload sets a lineage file carries.
+///
+/// Absent or null means nothing was ever withheld, which is what a store written
+/// before this record existed says.
+fn parse_obligations(value: &serde_json::Value) -> Result<Option<ObligationDocument>, String> {
+    let Some(obligations) = value.get("obligations") else {
+        return Ok(None);
+    };
+    if obligations.is_null() {
+        return Ok(None);
+    }
+    let epoch = obligations
+        .get("epoch")
+        .and_then(|field| field.as_u64())
+        .ok_or_else(|| "obligations has no epoch".to_string())?;
+    let len = obligations
+        .get("len")
+        .and_then(|field| field.as_u64())
+        .ok_or_else(|| "obligations has no len".to_string())?;
+    let sets = obligations
+        .get("sets")
+        .and_then(|field| field.as_array())
+        .ok_or_else(|| "obligations has no sets".to_string())?;
+    let mut recorded = Vec::with_capacity(sets.len());
+    for (index, set) in sets.iter().enumerate() {
+        let entries = set
+            .get("rows")
+            .and_then(|field| field.as_array())
+            .ok_or_else(|| format!("obligation {index} has no rows"))?;
+        let tokens = set
+            .get("tokens")
+            .and_then(|field| field.as_u64())
+            .ok_or_else(|| format!("obligation {index} has no tokens"))?;
+        let mut ids = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let id = entry
+                .as_u64()
+                .ok_or_else(|| format!("obligation {index} holds a value that is not an id"))?;
+            ids.push(id);
+        }
+        recorded.push((ids, tokens));
+    }
+    Ok(Some(ObligationDocument { epoch, len, sets: recorded }))
+}
+
 struct Lineage {
     next_id: u64,
     epoch: u64,
     rev: u64,
     items: Vec<LineageItem>,
+    /// The covered sets a split or a refused merge must not undo while this history
+    /// stands. Optional, so a file written before it existed still loads.
+    merge_memory: Option<SuppressDocument>,
+    /// The payload rows withheld from the projection under this history. Optional
+    /// for the same reason: a file written before it existed promised nothing.
+    obligations: Option<ObligationDocument>,
 }
 
 struct LineageItem {
@@ -2903,7 +3884,7 @@ struct LineageItem {
 }
 
 impl Lineage {
-    fn of(history: &History, next_id: u64) -> Lineage {
+    fn of(history: &History, next_id: u64, suppressed: &Suppression, obligations: &Obligations) -> Lineage {
         Lineage {
             next_id,
             epoch: history.epoch().0,
@@ -2917,6 +3898,8 @@ impl Lineage {
                     group: message.group.map(|group| group.0),
                 })
                 .collect(),
+            merge_memory: suppressed.document(history),
+            obligations: obligations.document(history),
         }
     }
 
@@ -2926,13 +3909,32 @@ impl Lineage {
             .iter()
             .map(|item| serde_json::json!({ "id": item.id, "content": item.content, "group": item.group }))
             .collect();
-        serde_json::json!({
+        let mut document = serde_json::json!({
             "next_id": self.next_id,
             "epoch": self.epoch,
             "rev": self.rev,
             "items": items,
-        })
-        .to_string()
+        });
+        if let Some(memory) = &self.merge_memory {
+            document["merge_memory"] = serde_json::json!({
+                "epoch": memory.epoch,
+                "len": memory.len,
+                "covers": memory.covers,
+            });
+        }
+        if let Some(obligations) = &self.obligations {
+            let sets: Vec<serde_json::Value> = obligations
+                .sets
+                .iter()
+                .map(|(rows, tokens)| serde_json::json!({ "rows": rows, "tokens": tokens }))
+                .collect();
+            document["obligations"] = serde_json::json!({
+                "epoch": obligations.epoch,
+                "len": obligations.len,
+                "sets": sets,
+            });
+        }
+        document.to_string()
     }
 
     fn parse(text: &str) -> Result<Lineage, String> {
@@ -2966,7 +3968,14 @@ impl Lineage {
             let group = item.get("group").and_then(|field| field.as_u64());
             recorded.push(LineageItem { id, content: content.to_string(), group });
         }
-        let lineage = Lineage { next_id, epoch, rev, items: recorded };
+        let lineage = Lineage {
+            next_id,
+            epoch,
+            rev,
+            items: recorded,
+            merge_memory: parse_suppression(&value)?,
+            obligations: parse_obligations(&value)?,
+        };
         lineage.check()?;
         Ok(lineage)
     }
@@ -3020,7 +4029,90 @@ impl Lineage {
                 "a replay of {mints} appends and {rewrites} rewrites is past the {REPLAY_WORK_LIMIT}-step bound"
             ));
         }
+        if let Some(memory) = &self.merge_memory {
+            if memory.epoch == 0 {
+                return Err("merge memory records epoch 0".to_string());
+            }
+            if memory.len > mints {
+                return Err(format!(
+                    "merge memory records {} rows, more than the {mints} ids the history has",
+                    memory.len
+                ));
+            }
+            if memory.covers.len() > SUPPRESSED_CAP {
+                return Err(format!(
+                    "merge memory holds {} covered sets; the cap is {SUPPRESSED_CAP}",
+                    memory.covers.len()
+                ));
+            }
+            // Sets may overlap and are not required to be disjoint: coverage is
+            // redistributed between blocks without the rows changing, and a refusal
+            // key spans several blocks, so a later record can legitimately name rows
+            // an earlier one named. Only exact duplicates are collapsed, and that
+            // happens when recording. A set must still be well formed on its own.
+            for (index, set) in memory.covers.iter().enumerate() {
+                if set.is_empty() {
+                    return Err(format!("merge memory set {index} is empty"));
+                }
+                let mut seen = HashSet::new();
+                for id in set {
+                    if *id == 0 || *id >= self.next_id {
+                        return Err(format!(
+                            "merge memory set {index} names id {id}, which is not below next_id {}",
+                            self.next_id
+                        ));
+                    }
+                    if !seen.insert(*id) {
+                        return Err(format!("merge memory set {index} names id {id} twice"));
+                    }
+                }
+            }
+        }
+        if let Some(obligations) = &self.obligations {
+            if obligations.epoch == 0 {
+                return Err("obligations record epoch 0".to_string());
+            }
+            if obligations.len > mints {
+                return Err(format!(
+                    "obligations record {} rows, more than the {mints} ids the history has",
+                    obligations.len
+                ));
+            }
+            if obligations.sets.len() > OBLIGATION_CAP {
+                return Err(format!(
+                    "obligations hold {} withheld sets; the cap is {OBLIGATION_CAP}",
+                    obligations.sets.len()
+                ));
+            }
+            for (index, (rows, _)) in obligations.sets.iter().enumerate() {
+                if rows.is_empty() {
+                    return Err(format!("obligation {index} is empty"));
+                }
+                let mut seen = HashSet::new();
+                for id in rows {
+                    if *id == 0 || *id >= self.next_id {
+                        return Err(format!(
+                            "obligation {index} names id {id}, which is not below next_id {}",
+                            self.next_id
+                        ));
+                    }
+                    if !seen.insert(*id) {
+                        return Err(format!("obligation {index} names id {id} twice"));
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// The suppression record this file carries, if any.
+    fn suppression(&self) -> Suppression {
+        self.merge_memory.as_ref().map(SuppressDocument::suppression).unwrap_or_default()
+    }
+
+    /// The withheld payload sets this file carries, if any.
+    fn obligations(&self) -> Obligations {
+        self.obligations.as_ref().map(ObligationDocument::obligations).unwrap_or_default()
     }
 
     /// Rebuild the history the kernel was bound to.
@@ -3113,15 +4205,24 @@ static FAULT_RECONCILE: AtomicBool = AtomicBool::new(false);
 static FAULT_REPROJECT: AtomicBool = AtomicBool::new(false);
 static FAULT_DIRSYNC: AtomicBool = AtomicBool::new(false);
 static FAULT_FLOOR: AtomicBool = AtomicBool::new(false);
+static FAULT_GAP: AtomicBool = AtomicBool::new(false);
+static FAULT_COMPACT: AtomicBool = AtomicBool::new(false);
 #[cfg(debug_assertions)]
 static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
 
 /// Test-only hook: make the named step fail exactly once.
 ///
-/// `ACP_OC2_FAULT=reconcile`, `reproject`, `dirsync` or `floor` arms one failure, and the
-/// first attempt at that step returns before doing it. The flag is consumed by the
-/// attempt, so the replay that follows sees a clean run — which is what lets a
-/// check prove that a retry repairs the half-finished transition without `reset`.
+/// `ACP_OC2_FAULT=reconcile`, `reproject`, `dirsync`, `floor`, `gap` or `compact`
+/// arms one failure, and the first attempt at that step returns before doing it. The
+/// flag is consumed by the attempt, so the replay that follows sees a clean run —
+/// which is what lets a check prove that a retry repairs the half-finished
+/// transition without `reset`. `gap` is the one fault that does not return: it ends
+/// the process after the durable write and before the reply, which is the crash the
+/// shim's obligation marker exists to survive. `compact` is the other: it ends the
+/// process immediately after a checkpoint has replaced the journal with one
+/// committed pair, which is how a check proves the store still opens, still
+/// renders the same projection and still commits after the rewrite — the
+/// interruption a stale temp file alone cannot stand in for.
 /// Nothing reads this variable outside a check, and a release build does not read
 /// it at all: an environment variable is not the place to hold a switch that can
 /// make a deployed daemon fail on purpose.
@@ -3136,6 +4237,8 @@ fn fault_once(flag: &AtomicBool) -> bool {
                     "reproject" => FAULT_REPROJECT.store(true, Ordering::SeqCst),
                     "dirsync" => FAULT_DIRSYNC.store(true, Ordering::SeqCst),
                     "floor" => FAULT_FLOOR.store(true, Ordering::SeqCst),
+                    "gap" => FAULT_GAP.store(true, Ordering::SeqCst),
+                    "compact" => FAULT_COMPACT.store(true, Ordering::SeqCst),
                     _ => {}
                 }
             }
@@ -3178,6 +4281,7 @@ fn fresh_entropy() -> Result<u128, Failure> {
     Ok(u128::from_le_bytes(bytes))
 }
 
+#[derive(Debug)]
 struct Failure {
     kind: String,
     detail: String,
@@ -3466,11 +4570,6 @@ impl Plan {
     /// the fold could never be built at all.
     fn bound(&self, limit: u64, replaced: u64) -> u64 {
         let share = match self {
-            // A parent fold restates the child block as well as the rows behind
-            // it, so its output replaces summaries too and is bounded like a
-            // rollup rather than like a leaf of rows — and, like a rollup, it may
-            // not create a block the splitter would immediately take apart.
-            Plan::Fold { span } if span.child.is_some() => rollup_bound(limit),
             Plan::Fold { .. } => leaf_bound(limit, replaced),
             Plan::Rollup { .. } => rollup_bound(limit),
         };
@@ -3478,29 +4577,20 @@ impl Plan {
     }
 
     /// Tokens this plan would take out of the projection: the rows a fold covers,
-    /// the summary of the block it consumes, or the summaries a rollup restates.
+    /// or the summaries a rollup restates. A fold covers rows only, so there is no
+    /// block summary to add.
     fn replaces(&self, view: &RenderView, host: &DurableHost) -> u64 {
         match self {
             Plan::Fold { span } => {
                 let covered: HashSet<MsgId> = span.covered.iter().copied().collect();
-                let rows = view
-                    .slots
+                view.slots
                     .iter()
                     .filter(|slot| match slot {
                         RenderSlot::Message { msg } => covered.contains(&msg.id),
                         RenderSlot::Summary { .. } => false,
                     })
                     .map(slot_tokens)
-                    .fold(0u64, u64::saturating_add);
-                let child = span.child.as_ref().map_or(0, |child| {
-                    host.kernel
-                        .state()
-                        .blocks
-                        .get(&child.block)
-                        .map(|block| budget::estimate_tokens(&block.summary))
-                        .unwrap_or(0)
-                });
-                rows.saturating_add(child)
+                    .fold(0u64, u64::saturating_add)
             }
             Plan::Rollup { rollup } => {
                 let state = host.kernel.state();
@@ -3522,11 +4612,10 @@ impl Plan {
     }
 
     /// Whether the text the summariser sees is other summaries rather than rows.
-    /// A rollup always is; a fold is only when it consumes the block that heads
-    /// the projection.
+    /// A rollup always is; a fold never is, because a fold covers rows alone.
     fn parent(&self) -> bool {
         match self {
-            Plan::Fold { span } => span.child.is_some(),
+            Plan::Fold { .. } => false,
             Plan::Rollup { .. } => true,
         }
     }
@@ -3539,18 +4628,33 @@ impl Plan {
 /// already stand for the older conversation in the projection side by side, and
 /// nothing else retires them. Below the cap, covering rows is preferred because it
 /// releases the most — one block replaces the rows it stands for with one text.
-/// Either way a merge that was just refused for producing an oversized summary is
-/// not offered again, or the model would be asked the same impossible question
-/// every turn.
+/// Either way a merge that was just refused for producing an oversized summary, or
+/// that would put back together a block the splitter took apart, is not offered
+/// again: both are the same question asked a second time, with the same answer,
+/// until the host's rows change.
 fn plan_for(
     host: &DurableHost,
     view: &RenderView,
     keep: usize,
-    refused: Option<&Vec<BlockId>>,
+    suppressed: &Suppression,
     names: &[String],
+    withheld: &BTreeSet<MsgId>,
 ) -> Option<Plan> {
-    let merged = selection::rollup(&host.kernel, &host.history, &RollupPolicy { max_children: 2 })
-        .filter(|rollup| refused != Some(&rollup.children));
+    // A full record offers no merge at all. The alternative — offering one whose
+    // refusal could not be remembered — would repeat forever, and evicting an
+    // earlier suppression would put back a block the rule still protects. No merge
+    // is a decision the daemon can keep; a refused one it forgets is not.
+    let merged = if suppressed.full(&host.history) {
+        None
+    } else {
+        adjacent_same_tier(host).filter(|rollup| {
+            let covered: BTreeSet<MsgId> = rollup.covered.iter().copied().collect();
+            // A merge may not put a withheld row behind a summary either, for the
+            // same reason a fold may not: the summary would name a row the shim
+            // was promised was gone.
+            !suppressed.holds(&host.history, &covered) && !covered.iter().any(|id| withheld.contains(id))
+        })
+    };
     let standing = host
         .kernel
         .state()
@@ -3563,10 +4667,83 @@ fn plan_for(
             return Some(Plan::Rollup { rollup });
         }
     }
-    if let Some(span) = next_span(host, view, keep, names) {
+    if let Some(span) = next_span(host, view, keep, names, withheld) {
         return Some(Plan::Fold { span });
     }
     merged.map(|rollup| Plan::Rollup { rollup })
+}
+
+/// The two oldest neighbouring blocks that stand at the same tier.
+///
+/// Merging is a binary counter rather than a greedy pairing: two blocks of one
+/// tier become a single block one tier up, so a frontier of `n` leaves stands at
+/// most `log2(n)` deep and the oldest material is carried up in carry chains
+/// instead of being read again. Three properties follow, and each is a rule here.
+///
+/// Only equal tiers pair. The kernel would accept a parent over children of
+/// different tiers — `for_children_checked` takes the deepest and adds one — and
+/// would label that parent a generation above both, but its summary would then
+/// describe children standing at different distances from the rows. Two blocks
+/// one tier apart are therefore never merged, even when they are the only
+/// neighbours left; the frontier waits for the missing sibling.
+///
+/// Neighbours must cover one unbroken stretch. A block whose coverage has a hole
+/// cannot honestly be placed between two others, so it is skipped and it breaks
+/// the run the same way an uncovered row does. Skipping keeps the pair honest;
+/// the alternative is a merge whose covered range names rows no child stands for.
+///
+/// One pair per proposal. A merge never cascades inside a single proposal — the
+/// summariser reads two summaries and writes one, and the carry chain continues on
+/// a later sync if the frontier is still above the cap.
+fn adjacent_same_tier(host: &DurableHost) -> Option<Rollup> {
+    let state = host.kernel.state();
+    let items = host.history.items();
+    let mut rows: Vec<(usize, usize, BlockId, u8, u32)> = Vec::new();
+    for (id, block) in &state.blocks {
+        if !block.is_active() || block.tier == u8::MAX {
+            continue;
+        }
+        let mut first = None;
+        let mut last = 0usize;
+        let mut covered = 0usize;
+        for (at, message) in items.iter().enumerate() {
+            if matches!(state.accounting.get(&message.id), Some(seen) if seen.cover == Some(*id)) {
+                first.get_or_insert(at);
+                last = at;
+                covered += 1;
+            }
+        }
+        let Some(first) = first else { continue };
+        // A hole in the coverage means the block is not one stretch of rows, so
+        // it cannot sit between two neighbours.
+        if covered != last - first + 1 {
+            continue;
+        }
+        rows.push((first, last, *id, block.tier, block.refolds));
+    }
+    // Coverage is disjoint, so the first row identifies a block uniquely.
+    rows.sort_by_key(|row| row.0);
+    // The pair must be adjacent in the rendered order as well as in the rows, and
+    // a tool exchange is indivisible: a merge whose range cut one would hand the
+    // provider half a call/result pair inside a single summary. Blocks are built
+    // out of whole exchanges, so this only skips a frontier a split left in a
+    // shape the fold rule would not have made.
+    let (pair, covered) = rows
+        .windows(2)
+        .filter(|pair| pair[1].0 == pair[0].1 + 1 && pair[1].3 == pair[0].3)
+        .find_map(|pair| {
+            let covered: Vec<MsgId> = items[pair[0].0..=pair[1].1]
+                .iter()
+                .map(|message| message.id)
+                .collect();
+            whole_groups(&host.history, &covered).then_some((pair, covered))
+        })?;
+    Some(Rollup {
+        children: vec![pair[0].2, pair[1].2],
+        covered,
+        versions: vec![pair[0].4, pair[1].4],
+        tier: tiers::deeper(pair[0].3),
+    })
 }
 
 /// The rows one exclusion may take: a single visible row whose own text is at
@@ -3596,6 +4773,8 @@ fn payload_exchange(
     window: u64,
     keep: usize,
     names: &[String],
+    covered_by_block: &HashSet<MsgId>,
+    withheld: &BTreeSet<MsgId>,
 ) -> Option<Vec<MsgId>> {
     // `window` is the working window: `structure` passes `ceiling(self.limit)`, so
     // the floor below is half of three quarters of the provider's limit.
@@ -3608,6 +4787,22 @@ fn payload_exchange(
             .map(|name| !name.is_empty())
             .unwrap_or(false)
     };
+    // A row a block already stands for is not withholding material, whatever the
+    // projection happens to show. Withholding it would record an obligation naming
+    // that row while the block's summary still names it in `covers`, and `report`
+    // refuses a summary that reaches a withheld row — so the split, the merge and
+    // every later fold over that block would fail from then on, and the obligation
+    // itself would outlive the window that caused it. The row is covered, so its
+    // size is already the summary's business; the counter should shrink the block,
+    // not pretend the row is gone.
+    let free = |id: MsgId| -> bool { !covered_by_block.contains(&id) };
+    // A row this history already withheld is not a candidate either, and for a
+    // plainer reason: the projection no longer carries it. Choosing it again would
+    // record a second obligation for the same rows, change nothing the shim can
+    // see, and end the loop in `structure` on a move that did nothing — which is
+    // how a badly over-budget turn stopped after one exchange while five more
+    // were still there to take.
+    let gone = |id: MsgId| -> bool { withheld.contains(&id) };
     let visible: Vec<MsgId> = view.slots[..end_index]
         .iter()
         .filter_map(|slot| match slot {
@@ -3622,10 +4817,10 @@ fn payload_exchange(
         }
         match history.get(msg.id).and_then(|message| message.group) {
             None => {
-                // Exclusion is permanent and the shim removes a row by id: a row
-                // with no id would keep its text in the request while the daemon
-                // believed it gone. It is never a candidate.
-                if nameable(msg.id) && carries_tool_output(&msg.content) {
+                // The shim removes a row by id, so a row with no id would keep its
+                // text in the request while the daemon believed it gone. It is
+                // never a candidate.
+                if free(msg.id) && !gone(msg.id) && nameable(msg.id) && carries_tool_output(&msg.content) {
                     return Some(vec![msg.id]);
                 }
             }
@@ -3633,8 +4828,13 @@ fn payload_exchange(
                 let members: Vec<&acp_txn::history::Message> = history.members(group);
                 let ids: Vec<MsgId> = members.iter().map(|message| message.id).collect();
                 // A grouped exchange qualifies through its result, not through
-                // whichever member happens to be large.
-                if ids.iter().all(|id| visible.contains(id) && nameable(*id))
+                // whichever member happens to be large. Every member has to be a
+                // candidate on its own terms: a group withheld in part would put a
+                // call on the wire with no result, which is the one thing the shim
+                // refuses to build.
+                if ids
+                    .iter()
+                    .all(|id| visible.contains(id) && free(*id) && !gone(*id) && nameable(*id))
                     && members.iter().any(|message| carries_tool_output(&message.content))
                 {
                     return Some(ids);
@@ -3961,13 +5161,16 @@ mod provenance_tests {
         fn split_into_copies(&mut self, block: BlockId, children: &[BlockId], tier: u8) -> Vec<BlockId> {
             let view = self.view();
             let reference = self.host.kernel.block_ref(block).expect("the block is active");
+            // A copy stands for the block it copies, so it has to carry that block's
+            // own summary: the kernel refuses a part whose text differs from the
+            // block it claims to stand for.
             let parts: Vec<FrontierPart> = children
                 .iter()
                 .map(|child| FrontierPart {
                     sources: Vec::new(),
                     children: Vec::new(),
                     copy_of: Some(*child),
-                    summary: format!("copy of block {}", child.0),
+                    summary: self.block(*child).summary.clone(),
                     tier,
                 })
                 .collect();
@@ -4083,7 +5286,7 @@ mod provenance_tests {
                 sources: Vec::new(),
                 children: Vec::new(),
                 copy_of: Some(left),
-                summary: "the left leaf again".to_string(),
+                summary: "left leaf".to_string(),
                 tier: tiers::ROLLUP,
             },
         ];
@@ -4243,16 +5446,16 @@ mod provenance_tests {
         // because its sources no longer match the history they were folded from.
         let outcome = bench.withdraw(4);
         assert!(matches!(outcome, Reconciliation::Reconciled { .. }), "the second rewrite is reconciled");
-        assert!(
-            !bench.host.kernel.state().blocks.contains_key(&right),
-            "the leaf that lost a row is dropped"
-        );
-        assert!(
-            bench.host.kernel.state().blocks.contains_key(&left),
-            "the leaf in front of it survives"
-        );
+        // Invalidation retires a block, it does not delete it: the tombstone keeps
+        // its identity so no later reference can name it. What the test cares about
+        // is that it no longer stands.
+        assert!(!bench.block(right).is_active(), "the leaf that lost a row is dropped");
+        assert!(bench.block(left).is_active(), "the leaf in front of it survives");
         assert_eq!(bench.count(left), bench.rows_tokens(0, 2), "the survivor still prices its own rows");
         for id in bench.host.kernel.state().blocks.keys().copied().collect::<Vec<_>>() {
+            if !bench.block(id).is_active() {
+                continue;
+            }
             for row in bench.host.kernel.transitive_sources(id) {
                 assert!(
                     bench.host.history.get(row).is_some(),
@@ -4262,5 +5465,162 @@ mod provenance_tests {
                 );
             }
         }
+    }
+}
+
+// A split must not be undone by the merge that recreates it, and a merge whose
+// answer came back over its bound must not be asked for again. Both are the same
+// memory, and both end only when the host's rows change — so what these tests pin
+// is the boundary of that rule: which history it is bound to, what survives a
+// restart, and what happens when the record is full.
+#[cfg(test)]
+mod suppression_tests {
+    use super::*;
+
+    fn history_of(n: usize) -> History {
+        let rows: Vec<Row> = (1..=n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("message {i} {}", "lorem ipsum dolor sit amet ".repeat(12)),
+                }),
+            })
+            .collect();
+        build_history(&rows).expect("a plain history")
+    }
+
+    fn set(ids: &[u64]) -> BTreeSet<MsgId> {
+        ids.iter().copied().map(MsgId).collect()
+    }
+
+    #[test]
+    fn a_memory_is_keyed_by_the_history_not_the_revision() {
+        let history = history_of(6);
+        let mut suppression = Suppression::default();
+        suppression.record(&history, set(&[1, 2])).expect("recorded");
+        // The record names the history it belongs to and nothing about when it was
+        // taken: a revision counts appends and rewrites, and replaying a lineage can
+        // reach a different count than the one the writer saw, so keying on it would
+        // silently end the rule after a restart.
+        let document = suppression.document(&history).expect("a document");
+        let json = serde_json::json!({
+            "epoch": document.epoch,
+            "len": document.len,
+            "covers": document.covers,
+        });
+        let keys: Vec<&str> = json.as_object().expect("an object").keys().map(|key| key.as_str()).collect();
+        assert_eq!(keys.len(), 3, "the record carries epoch, length and the sets: {keys:?}");
+        assert!(!keys.contains(&"rev"), "no revision is part of the key");
+        assert!(suppression.holds(&history, &set(&[1, 2])), "the recorded set still holds");
+        assert!(suppression.holds(&history, &set(&[2, 1])), "order is not part of the key");
+        assert!(!suppression.holds(&history, &set(&[1, 3])), "a different set is not held");
+    }
+
+    #[test]
+    fn a_same_length_rewrite_ends_suppression() {
+        let mut history = history_of(6);
+        let mut suppression = Suppression::default();
+        suppression.record(&history, set(&[1, 2])).expect("recorded");
+        assert!(suppression.holds(&history, &set(&[1, 2])), "held before the rewrite");
+        let carried = history.carry_all();
+        history.rewrite(&carried).expect("the same rows in the same order");
+        assert_eq!(history.items().len(), 6, "the length did not change");
+        assert!(!suppression.holds(&history, &set(&[1, 2])), "an epoch change ends the rule");
+        assert!(!suppression.full(&history), "and the record is not full for a history it never saw");
+    }
+
+    #[test]
+    fn an_append_ends_suppression() {
+        let mut history = history_of(6);
+        let mut suppression = Suppression::default();
+        suppression.record(&history, set(&[1, 2])).expect("recorded");
+        history
+            .append_grouped(vec![("the next turn".to_string(), None)])
+            .expect("appended");
+        assert_eq!(history.items().len(), 7, "the history grew");
+        assert!(!suppression.holds(&history, &set(&[1, 2])), "new material ends the rule");
+    }
+
+    #[test]
+    fn overlapping_sets_are_kept_and_both_hold() {
+        let history = history_of(6);
+        let mut suppression = Suppression::default();
+        suppression.record(&history, set(&[1, 2])).expect("a split");
+        // A refusal key spans several blocks, and coverage is redistributed between
+        // blocks without the rows changing, so a later record may name rows an
+        // earlier one named. That is not corruption and must not be rejected.
+        suppression.record(&history, set(&[2, 3])).expect("an overlapping refusal");
+        assert_eq!(suppression.covers.len(), 2, "both sets stand");
+        assert!(suppression.holds(&history, &set(&[1, 2])), "the first still holds");
+        assert!(suppression.holds(&history, &set(&[2, 3])), "the second holds too");
+    }
+
+    #[test]
+    fn a_duplicate_set_is_one_record() {
+        let history = history_of(6);
+        let mut suppression = Suppression::default();
+        suppression.record(&history, set(&[1, 2])).expect("a split");
+        suppression.record(&history, set(&[2, 1])).expect("the same rows again");
+        assert_eq!(suppression.covers.len(), 1, "the same set is one record");
+    }
+
+    #[test]
+    fn the_cap_refuses_a_new_set_without_evicting() {
+        let history = history_of(10);
+        let mut suppression = Suppression::default();
+        for pattern in 1..=SUPPRESSED_CAP as u64 {
+            let ids: Vec<u64> = (1..=10u64).filter(|bit| pattern & (1 << (bit - 1)) != 0).collect();
+            suppression.record(&history, set(&ids)).expect("a record under the cap");
+        }
+        assert_eq!(suppression.covers.len(), SUPPRESSED_CAP, "the cap is reached and nothing was evicted");
+        let error = suppression
+            .record(&history, set(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]))
+            .expect_err("no room for one more");
+        assert_eq!(error.kind, "merge_memory", "the refusal says what it is: {}", error.detail);
+        assert_eq!(suppression.covers.len(), SUPPRESSED_CAP, "the earlier records stand");
+        assert!(suppression.holds(&history, &set(&[1])), "an early set is still held");
+        assert!(suppression.full(&history), "and the record reports itself full");
+    }
+
+    #[test]
+    fn the_memory_round_trips_through_the_lineage() {
+        let history = history_of(6);
+        let mut suppression = Suppression::default();
+        suppression.record(&history, set(&[1, 2])).expect("a split");
+        suppression.record(&history, set(&[2, 3])).expect("an overlapping refusal");
+        let text = Lineage::of(&history, 7, &suppression, &Obligations::default()).to_json();
+        let parsed = Lineage::parse(&text).expect("the document reads back");
+        let restored = parsed.suppression();
+        assert_eq!(restored.epoch, suppression.epoch, "the same history");
+        assert_eq!(restored.len, suppression.len, "the same length");
+        assert!(restored.holds(&history, &set(&[1, 2])), "the first set survives the file");
+        assert!(restored.holds(&history, &set(&[2, 3])), "the overlapping set survives too");
+    }
+
+    #[test]
+    fn a_lineage_without_the_memory_still_loads() {
+        let history = history_of(6);
+        let suppression = Suppression::default();
+        let text = Lineage::of(&history, 7, &suppression, &Obligations::default()).to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).expect("a document");
+        assert!(value.get("merge_memory").is_none(), "an empty record is not written at all");
+        // A file written before this field existed looks the same: it must load, and
+        // it must load with no suppressions rather than with an invented one.
+        value.as_object_mut().expect("an object").remove("merge_memory");
+        let parsed = Lineage::parse(&value.to_string()).expect("an older document loads");
+        assert!(parsed.suppression().covers.is_empty(), "and carries no rule it never had");
+    }
+
+    #[test]
+    fn a_replayed_history_still_holds_its_memory() {
+        let history = history_of(6);
+        let mut suppression = Suppression::default();
+        suppression.record(&history, set(&[1, 4])).expect("a split");
+        let text = Lineage::of(&history, 7, &suppression, &Obligations::default()).to_json();
+        let parsed = Lineage::parse(&text).expect("the document reads back");
+        let replayed = parsed.replay().expect("the history rebuilds");
+        assert!(parsed.suppression().holds(&replayed, &set(&[1, 4])), "the rule survives a restart");
+        assert!(!parsed.suppression().holds(&replayed, &set(&[1, 5])), "and only for its own rows");
     }
 }

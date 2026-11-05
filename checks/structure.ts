@@ -17,7 +17,14 @@ const session = "ses_structure_checks"
 // Nine rows of filler are a little over three quarters of this window, which is
 // where `ceiling` folds. A summary may be a quarter of what it replaces (and
 // never more than the material itself), so the leaves below are a hundred tokens
-// each and the merge is a hundred and eighty.
+// each and the merge is two hundred: exactly its two children together, which
+// is the largest a merge of them can be, because the commit bound prices a
+// rollup at the summaries it restates. Taking it apart is therefore neutral, not
+// a saving, and a neutral split is the honest one — the parts are individually
+// legal at this window while the block is not. A merge that could never be
+// split without growth is impossible by that same bound; see
+// `checks/review_copy_split.ts` for the invariant and for the fact that a split's
+// parts are copies, which cannot be split again.
 const BIG = 1000
 // Shrinking the window below the rollup's own size is what makes the split
 // necessary: at this limit the working window is its ceiling, three quarters of
@@ -105,7 +112,7 @@ for (n = 12; n <= 60; n++) {
       Number(synced.fold.bound) <= Math.floor(window / 3),
       `bound=${synced.fold.bound} ceiling=${window}`,
     )
-    last = await call({ op: "commit", session, fold: synced.fold.id, summary: text(180) })
+    last = await call({ op: "commit", session, fold: synced.fold.id, summary: text(200) })
     check("the rollup is accepted", last.accept === "committed", String(last.accept))
     break
   }
@@ -140,32 +147,25 @@ if (shrunk.structural?.kind === "decompose") {
   )
 }
 
-// 2b. A split and a merge cannot chase each other. The merge is bounded by a
-//     third of the window, which is exactly the size that does not trigger a
-//     split: a block that was just split can only be rebuilt inside that bound,
-//     so the next sync has nothing to split again. This commits the merge at the
-//     bound itself — the largest summary the daemon will accept — and asserts the
-//     split does not come straight back.
+// 2b. A split is not undone by the merge that would rebuild it. The splitter
+//     records the rows it took apart before the parts exist, and while the host
+//     still holds those rows that coverage is never offered for merging again, so
+//     the two moves cannot chase each other. `checks/review_split_remerge.ts`
+//     pins the rule, its cap and its restart behaviour; the claim here is the
+//     silence on this turn, asserted twice so it is not one turn's accident.
 {
-  const merged = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
-  // The precondition is asserted rather than assumed: a tolerant `else` that
-  // passes when no merge is offered would hide the daemon no longer merging.
+  const quiet = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
   check(
-    "a merge is offered again under the shrunken window",
-    Boolean(merged.fold) && isRollup(merged.fold),
-    JSON.stringify(merged.fold?.prompt ?? null).slice(0, 40),
+    "a split's rows are not offered for merging again",
+    !quiet.fold || !isRollup(quiet.fold),
+    JSON.stringify(quiet.fold?.prompt ?? null).slice(0, 40),
   )
-  {
-    const bound = Number(merged.fold?.bound ?? 0)
-    const rebuilt = await call({ op: "commit", session, fold: merged.fold?.id, summary: text(bound) })
-    check("a merge after a split is accepted inside its bound", rebuilt.accept === "committed", `bound=${bound} accept=${rebuilt.accept}`)
-    const cycled = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
-    // Absence is the expected value here, so this claim is a control: section 4
-    // splits the identical merge once the window tightens below its size. That
-    // does not say what this turn did internally; it says the block was eligible
-    // and the silence is a decision about this window.
-    check("the largest legal merge is not split again", cycled.structural?.kind !== "decompose", JSON.stringify(cycled.structural ?? null))
-  }
+  const again = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
+  check(
+    "and the next turn does not offer it either",
+    !again.fold || !isRollup(again.fold),
+    JSON.stringify(again.fold?.prompt ?? null).slice(0, 40),
+  )
 }
 
 // 3. A fold that cannot fit its own bound is refused, and that refusal is
@@ -189,17 +189,46 @@ check(
   check("the refused proposal cannot be committed afterwards", after.kind === "no_fold", String(after.kind ?? after.op))
 }
 
-// 4. The control for section 2b. That turn found nothing to split; this one splits
-//    the identical merge once the window tightens below its size. It shows the
-//    block was eligible all along and the path runs at this shape — not that 2b's
-//    turn did anything internally beyond returning no move.
+// 4. The control for 2b. A history with no split behind it stops at nothing: the
+//    same window, the same rows, the same merge, and the split runs. That is what
+//    separates "the daemon declined this coverage" from "the daemon cannot split".
 {
-  const tight = await call({ op: "sync", session, limit: 200, rows: rows(40) })
+  const control = "ses_structure_control"
+  let reached = false
+  for (let step = 0; step < 40; step++) {
+    const built = await call({ op: "sync", session: control, limit: BIG, rows: rows(9 + step) })
+    if (!built.fold) continue
+    const merge = isRollup(built.fold)
+    const answer = await call({ op: "commit", session: control, fold: built.fold.id, summary: text(merge ? 200 : 100) })
+    if (merge && answer.accept === "committed") {
+      reached = true
+      break
+    }
+  }
+  check("a fresh session reaches a merge", reached, reached ? "" : "no merge was committed")
+  const tight = await call({ op: "sync", session: control, limit: SMALL, rows: rows(40) })
   check(
-    "the merge the wider window left whole is split once it cannot fit",
+    "and that merge is split at the window the other session went quiet at",
     tight.structural?.kind === "decompose" && Number(tight.structural?.parts) === 2,
     JSON.stringify(tight.structural ?? null),
   )
+}
+
+// 5. A turn that decides nothing does not pay for a view. `views` counts the
+//    render views this session has asked the kernel for; a quiet sync — rows that
+//    fit the window, nothing due — leaves it where it was, while the same rows
+//    under a window they overflow move it. The second half is the control: a
+//    counter that never moves would pass the first on its own.
+{
+  const quiet = "ses_structure_quiet"
+  const small = await call({ op: "sync", session: quiet, limit: BIG, rows: rows(6) })
+  const before = Number(small.views ?? -1)
+  const again = await call({ op: "sync", session: quiet, limit: BIG, rows: rows(6) })
+  check("the wire reports how many views the session has taken", before >= 0, String(small.views))
+  check("a quiet turn issues no view", before >= 0 && Number(again.views) === before, `${before} -> ${again.views}`)
+  check("and it offers nothing to commit", !again.fold, JSON.stringify(again.fold ?? null))
+  const loaded = await call({ op: "sync", session: quiet, limit: SMALL, rows: rows(40) })
+  check("a turn that has to decide issues one", Number(loaded.views) > before, `${before} -> ${loaded.views}`)
 }
 
 proc.kill()

@@ -1,0 +1,375 @@
+// Tier checks for `acp-oc2d`.
+//
+// Run: bun checks/tiers.ts
+//
+// A frontier of blocks is a binary counter, not a row of interchangeable parts:
+// two blocks of the same tier merge into one block a tier above them, so the
+// oldest material rises in carry chains and `n` leaves stand at most `log2(n)`
+// deep. Two rules follow from that and neither is visible in the projection:
+//
+//   * only blocks of the same tier may merge. The kernel would accept a mixed
+//     parent and label it a generation above the deeper child, so a daemon that
+//     leaves the choice to `selection::rollup` produces one, and its summary
+//     describes children standing at different distances from the rows;
+//   * a merge never cascades inside one proposal.
+//
+// Six hundred turns are enough for the mixed pair to appear early if the selection
+// is tier-blind: with blocks standing at tiers `[1, 0, 0]` the first three blocks in
+// row order are one rollup and two leaves, and the tier-blind pick merges the
+// rollup with the first leaf. The check below therefore fails on exactly that
+// state and passes on a same-tier frontier.
+//
+// The depth it asserts is derived, not fitted. A leaf covers the named rows before
+// the kept tail, and at this window a fold is due once the projection crosses 300
+// tokens; a row is about twenty tokens, so a leaf stands for at least the dozen rows
+// that filled the window and a few turns more. Six hundred turns therefore leave at
+// most about fifty leaves, and a binary counter over fifty leaves is `log2(50) ≈ 5.6`
+// deep — six levels, seven with the headroom a leaf covering only eight rows would
+// need. Deeper than that means merges reach past a generation the rows do not
+// justify, which is what a tier-blind pair does.
+
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const dir = mkdtempSync(join(tmpdir(), "acp-tiers-"))
+const session = "ses_tier_checks"
+
+// A window small enough that a dozen short rows fill it, so a leaf of eight rows
+// is worth a merge and the frontier is driven rather than starved.
+const LIMIT = 400
+const FILLER = "lorem ipsum "
+// `log2(600 / 12) ≈ 5.6`; seven is the deepest a binary counter over these rows
+// may honestly stand, and the derivation is in the header.
+const MAX_TIER = 7
+const TURNS = 600
+// Every twenty-third turn carries a tool exchange, so a merge that cut one would
+// show up as a summary holding half of it.
+const PAIR = 23
+
+const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+
+let buffer = ""
+const waiting: ((value: any) => void)[] = []
+const decoder = new TextDecoder()
+const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
+void (async () => {
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return
+    buffer += decoder.decode(value, { stream: true })
+    for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, nl)
+      buffer = buffer.slice(nl + 1)
+      if (line.trim()) waiting.shift()?.(JSON.parse(line))
+    }
+  }
+})()
+
+function call(request: unknown): Promise<any> {
+  return new Promise((resolve) => {
+    waiting.push(resolve)
+    ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
+    ;(proc.stdin as any).flush?.()
+  })
+}
+
+// Every `PAIR`th turn is a tool exchange: the assistant row that calls and the row
+// that answers it. A merge whose range cut between them would put half an exchange
+// inside one summary, and a provider handed that rejects the request.
+const isCall = (i: number) => i % PAIR === 11
+const isResult = (i: number) => i % PAIR === 12
+const row = (i: number) => {
+  const id = `msg_${String(i).padStart(3, "0")}`
+  if (isCall(i)) {
+    return {
+      id,
+      type: "assistant",
+      raw: {
+        type: "assistant",
+        content: [{ type: "tool-call", id: `call_${i}`, name: "read", input: { path: `file ${i}` } }],
+      },
+    }
+  }
+  if (isResult(i)) {
+    return {
+      id,
+      type: "tool",
+      raw: {
+        type: "tool",
+        content: [{ type: "tool-result", id: `call_${i - 1}`, result: { output: `contents ${i} ${FILLER.repeat(6)}` } }],
+      },
+    }
+  }
+  return { id, type: "user", raw: { type: "user", text: `message ${i} ${FILLER.repeat(6)}` } }
+}
+const rows = (n: number) => Array.from({ length: n }, (_, i) => row(i))
+const exchanges = (n: number) => {
+  const pairs: [number, number][] = []
+  for (let i = 11; i + 1 < n; i += PAIR) pairs.push([i, i + 1])
+  return pairs
+}
+const text = (tokens: number) => `T ${"detail ".repeat(Math.ceil(tokens))}`.slice(0, tokens * 4)
+const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the conversation summaries below")
+
+let failures = 0
+function check(name: string, ok: boolean, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
+  if (!ok) failures++
+}
+
+type Block = { id: number; tier: number; active: boolean; children: number[]; covers: number }
+
+// What the daemon believes about its own frontier. Block counts and tiers exist
+// only in `status`; the projection shows rows and summaries, and a parent's
+// generation is not recoverable from the text it carries.
+const frontier = async (): Promise<Map<number, Block>> => {
+  const status = await call({ op: "status", session })
+  const blocks = new Map<number, Block>()
+  for (const block of status.tiers ?? []) blocks.set(block.id, block)
+  return blocks
+}
+
+const activeTiers = (blocks: Map<number, Block>) =>
+  [...blocks.values()].filter((block) => block.active).map((block) => block.tier)
+
+// The pair the rule allows: the two oldest neighbours at the same tier whose
+// covered rows touch. Order comes from the rows, not the block ids — a split hands
+// the copies fresh ids that no longer climb with the conversation, so an oracle
+// built on ids would call a pair adjacent that the request carries far apart.
+// Nothing about the offer under test is read here: this is the check's own model of
+// the policy, and it is the only thing that makes the claims below refutable.
+function sameTierNeighbours(blocks: Map<number, Block>, rendered: ReadonlyArray<any>): boolean {
+  const spans: { first: number; last: number; tier: number }[] = []
+  const rowAt = (id: string) => Number(String(id).replace(/^msg_/, ""))
+  for (const entry of rendered) {
+    if (entry.kind !== "summary") continue
+    const block = blocks.get(Number(entry.block))
+    if (!block || !block.active) continue
+    const covered: number[] = (entry.covers ?? []).map(rowAt).filter((row: number) => Number.isFinite(row))
+    if (covered.length === 0) continue
+    spans.push({ first: Math.min(...covered), last: Math.max(...covered), tier: block.tier })
+  }
+  spans.sort((a, b) => a.first - b.first)
+  for (let at = 1; at < spans.length; at++) {
+    if (spans[at].tier === spans[at - 1].tier && spans[at].first === spans[at - 1].last + 1) return true
+  }
+  return false
+}
+
+let merges = 0
+let leaves = 0
+let splits = 0
+let offeredWithoutPair = 0
+let cascades = 0
+let notAdjacent = 0
+const summaries: number[] = []
+
+for (let turn = 1; turn <= TURNS; turn++) {
+  const synced = await call({ op: "sync", session, limit: LIMIT, rows: rows(turn) })
+  const rendered = synced.projection ?? []
+  const fold = synced.fold
+  if (!fold) continue
+  const before = await frontier()
+  if (fold.parent && !sameTierNeighbours(before, rendered)) offeredWithoutPair++
+  const summary = text(Math.min(Number(fold.bound ?? 60), 60))
+  const committed = await call({ op: "commit", session, fold: fold.id, summary })
+  if (committed.accept !== "committed") {
+    check(`turn ${turn} commits its offer`, false, JSON.stringify(committed).slice(0, 200))
+    break
+  }
+  summaries.push(summary.length / 4)
+  if (fold.parent) {
+    merges++
+    // The parent the daemon just wrote is read back rather than inferred from
+    // the offer: a merge that consumed three children would show here.
+    const wrote = await frontier()
+    const parent = [...wrote.values()].find((block) => block.children.length > 0 && !before.has(block.id))
+    if (!parent || parent.children.length !== 2) cascades++
+    else {
+      // Both children must have stood next to each other in the request that
+      // asked for the merge: the pair a binary counter merges is adjacent in the
+      // rendered order, not only in the block map.
+      const spots = parent.children.map((child) =>
+        rendered.findIndex((entry: any) => entry.kind === "summary" && Number(entry.block) === child),
+      )
+      if (spots.some((spot: number) => spot < 0) || spots[1] !== spots[0] + 1) notAdjacent++
+    }
+  } else {
+    leaves++
+  }
+  if (committed.structural?.kind === "decompose") splits++
+}
+
+const after = await frontier()
+const blocks = [...after.values()]
+const parents = blocks.filter((block) => block.children.length > 0)
+const active = blocks.filter((block) => block.active)
+
+check("the run merges rather than only folding", merges > 100, `merges=${merges} leaves=${leaves}`)
+check(
+  "no merge paired blocks of different tiers",
+  parents.every((parent) => new Set(parent.children.map((child) => after.get(child)?.tier)).size === 1),
+  `parents=${parents.length}`,
+)
+check(
+  "every parent sits exactly one tier above its children",
+  parents.every((parent) =>
+    parent.children.every((child) => after.get(child)?.tier === parent.tier - 1),
+  ),
+  JSON.stringify(parents.filter((p) => p.children.some((c) => after.get(c)?.tier !== p.tier - 1)).slice(0, 3)),
+)
+// The depth is derived in the header: 600 turns leave at most about fifty leaves,
+// `log2(50) ≈ 5.6`, so six levels and seven with headroom. A deeper block means
+// merges reached past a generation the rows do not justify.
+const deepest = blocks.length > 0 ? Math.max(...blocks.map((block) => block.tier)) : -1
+check(
+  "the deepest block stands at seven tiers or less",
+  deepest >= 0 && deepest <= MAX_TIER,
+  `blocks=${blocks.length} deepest=${deepest} limit=${MAX_TIER}`,
+)
+// The counter's own invariant: `n` blocks cannot stand deeper than `log2(n)`, so a
+// chain that skipped a generation shows up here even if it stayed under the bound.
+check(
+  "the depth tracks the number of blocks",
+  deepest <= 0 || 2 ** deepest <= blocks.length,
+  `blocks=${blocks.length} deepest=${deepest} 2^deepest=${2 ** deepest}`,
+)
+check(
+  "every merge paired neighbours in the rendered order",
+  notAdjacent === 0,
+  `merges=${merges} not-adjacent=${notAdjacent}`,
+)
+// A binary counter keeps at most one standing block per generation: 600 turns
+// leave about fifty leaves, so the frontier cannot outgrow the tiers above them —
+// the same `log2(50) ≈ 5.6` that bounds the depth, plus the transient pair the
+// next turn merges. Anything beyond that is a frontier merging cannot collapse.
+check(
+  "the frontier stays inside the counter's width",
+  active.length <= MAX_TIER + 1,
+  `active=${active.length} tiers=${JSON.stringify(activeTiers(after))}`,
+)
+check("the frontier is not a row of leaves", active.some((block) => block.tier > 0), JSON.stringify(activeTiers(after)))
+check("no block was split during the run", splits === 0, `splits=${splits}`)
+check("every merge was offered beside an equal-tier neighbour", offeredWithoutPair === 0, `without=${offeredWithoutPair}`)
+check("no merge proposal carried more than two children", cascades === 0, `cascades=${cascades}`)
+check(
+  "every parent consumed exactly two children",
+  parents.every((parent) => parent.children.length === 2),
+  JSON.stringify(parents.filter((p) => p.children.length !== 2).slice(0, 3)),
+)
+// A parent stands above other blocks; it must not also stand above message rows of
+// its own. That shape is the mixed parent the old `head_span` produced, and it is
+// what makes the generation it claims to sit at a fiction.
+check(
+  "no parent mixes block children with message sources",
+  parents.every((parent) => !(parent.children.length > 0 && parent.covers > 0)),
+  JSON.stringify(parents.filter((p) => p.children.length > 0 && p.covers > 0).slice(0, 3)),
+)
+
+// Nothing is lost or duplicated: the projection names every row exactly once,
+// either as a message or inside a summary's coverage.
+const projection = (await call({ op: "sync", session, limit: LIMIT, rows: rows(TURNS) })).projection ?? []
+const named: string[] = []
+for (const entry of projection) {
+  if (entry.kind === "message") named.push(entry.id)
+  else if (entry.kind === "summary") named.push(...(entry.covers ?? []))
+}
+check("every row is named exactly once", named.length === TURNS && new Set(named).size === TURNS, `names=${named.length} unique=${new Set(named).size}`)
+
+// A merge must not cut a tool exchange: every summary holds both halves of a pair
+// or neither, since half an exchange inside one summary is a request the provider
+// rejects.
+const pairIds = exchanges(TURNS).map(
+  ([head, tail]) =>
+    [`msg_${String(head).padStart(3, "0")}`, `msg_${String(tail).padStart(3, "0")}`] as const,
+)
+const cut = projection
+  .filter((entry: any) => entry.kind === "summary")
+  .filter((entry: any) => {
+    const held = new Set<string>(entry.covers ?? [])
+    return pairIds.some(([head, tail]) => held.has(head) !== held.has(tail))
+  })
+check("no summary holds half a tool exchange", cut.length === 0, `pairs=${pairIds.length} cut=${cut.length}`)
+
+// ------------------------------------------- the split parts come back together
+// A split is a statement about the rows, not about the blocks: the suppression
+// that keeps the merge from being offered again is keyed by the history, so once
+// the host sends another row the two parts stand in front of the counter again as
+// equal-tier neighbours. Without that, a tight window would strand the frontier at
+// a generation the rows have outgrown.
+{
+  const again = "ses_tier_resplit"
+  const wide = 1000
+  const tight = 200
+  let built: { n: number } | null = null
+  // A merge needs two leaves, and a leaf stands for the rows that filled the
+  // window, so the row count has to move by more than one per turn: each call
+  // that folds only one block moves the count past the next window's worth.
+  let used = 12
+  for (let step = 0; step < 60 && !built; step += 1) {
+    const offered = await call({ op: "sync", session: again, limit: wide, rows: rows(used) })
+    if (!offered.fold) {
+      used += 6
+      continue
+    }
+    const merge = isRollup(offered.fold)
+    const bound = Number(offered.fold.bound ?? 60)
+    const committed = await call({
+      op: "commit",
+      session: again,
+      fold: offered.fold.id,
+      summary: text(merge ? Math.max(bound, 1) : Math.min(bound, 60)),
+    })
+    if (committed.op === "ok" && merge) built = { n: used }
+    else used += 6
+  }
+  check("a merge is committed before the window shrinks again", built !== null, JSON.stringify(built))
+  if (built) {
+    const split = await call({ op: "sync", session: again, limit: tight, rows: rows(built.n) })
+    check(
+      "the merge is taken apart when the window can no longer hold it",
+      split.structural?.kind === "decompose",
+      JSON.stringify(split.structural ?? null),
+    )
+    const quiet = await call({ op: "sync", session: again, limit: tight, rows: rows(built.n) })
+    check(
+      "and its parts are not merged straight back under the same rows",
+      !quiet.fold || !isRollup(quiet.fold),
+      JSON.stringify(quiet.fold ?? null),
+    )
+    const grown = await call({ op: "sync", session: again, limit: wide, rows: rows(built.n + 1) })
+    check(
+      "a new row puts the parts back in front of the counter",
+      Boolean(grown.fold) && isRollup(grown.fold),
+      JSON.stringify(grown.fold ?? null),
+    )
+    if (grown.fold) {
+      const reopened = await call({
+        op: "commit",
+        session: again,
+        fold: grown.fold.id,
+        summary: text(Math.max(Number(grown.fold.bound ?? 60), 1)),
+      })
+      check("and the merge is accepted", reopened.op === "ok", JSON.stringify(reopened).slice(0, 120))
+      const after = await call({ op: "status", session: again })
+      const parents = ((after.tiers ?? []) as Block[]).filter((block) => block.children.length === 2 && block.active)
+      const tiers = new Map((after.tiers ?? []).map((block: Block) => [block.id, block.tier]))
+      check(
+        "with both children at the same tier below it",
+        parents.length > 0 &&
+          parents.every((parent) => {
+            const childTiers = parent.children.map((child) => tiers.get(child))
+            return childTiers.every((tier) => tier === parent.tier - 1)
+          }),
+        JSON.stringify(parents.slice(0, 2)),
+      )
+    }
+  }
+}
+
+proc.kill()
+rmSync(dir, { recursive: true, force: true })
+console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
+process.exit(failures === 0 ? 0 : 1)
