@@ -89,9 +89,9 @@ const active = (status: any): any[] => (status?.tiers ?? []).filter((entry: any)
 
 let proc = start()
 
-// Two leaves of a hundred tokens each, then a merge written at whatever the
-// daemon says the proposal may carry — which is the material it restates.
-async function merged(session: string): Promise<any> {
+// Two leaves of a hundred tokens each, then the merge the daemon offers over
+// them. Building stops at the offer: the caller decides what to write into it.
+async function mergeOffer(session: string): Promise<any> {
   let sync = await proc.call({ op: "sync", session, limit: BIG, rows: rows(9) })
   if (!sync.fold) return null
   await proc.call({ op: "commit", session, fold: sync.fold.id, summary: text(100) })
@@ -102,10 +102,18 @@ async function merged(session: string): Promise<any> {
       await proc.call({ op: "commit", session, fold: sync.fold.id, summary: text(100) })
       continue
     }
-    const answer = await proc.call({ op: "commit", session, fold: sync.fold.id, summary: text(Number(sync.fold.bound)) })
-    return answer.accept === "committed" ? { offer: sync.fold, answer } : null
+    return sync.fold
   }
   return null
+}
+
+// The same, written at whatever the daemon says the proposal may carry — which
+// is the material it restates.
+async function merged(session: string): Promise<any> {
+  const offer = await mergeOffer(session)
+  if (!offer) return null
+  const answer = await proc.call({ op: "commit", session, fold: offer.id, summary: text(Number(offer.bound)) })
+  return answer.accept === "committed" ? { offer, answer } : null
 }
 
 // 1. The merge cannot outgrow its children, so a split cannot grow the request.
@@ -119,10 +127,28 @@ async function merged(session: string): Promise<any> {
       Number(built.offer.bound) <= Number(built.offer.replaces),
       `bound=${built.offer.bound} replaces=${built.offer.replaces}`,
     )
+  }
+}
+
+// 1b. That ceiling is enforced, not advised. A merge written above it is refused
+// by the daemon itself, so the growth case is impossible rather than merely
+// unobserved — which is why the splitter can afford to allow a neutral split.
+{
+  const session = "ses_copy_over"
+  const offer = await mergeOffer(session)
+  check("a merge is offered for the third session", offer !== null)
+  if (offer) {
+    const over = await proc.call({ op: "commit", session, fold: offer.id, summary: text(Number(offer.bound) + 40) })
     check(
-      "so a split of it is neutral at worst, never a growth",
-      Number(built.offer.bound) <= Number(built.offer.replaces) && Number(built.offer.replaces) > 0,
-      `bound=${built.offer.bound} replaces=${built.offer.replaces}`,
+      "a summary larger than the material it replaces is refused",
+      over.kind === "over_bound",
+      `kind=${over.kind ?? over.op} accept=${over.accept ?? "-"} bound=${offer.bound} replaces=${offer.replaces}`,
+    )
+    const again = await proc.call({ op: "commit", session, fold: offer.id, summary: text(Number(offer.bound)) })
+    check(
+      "and the refused proposal is not honoured afterwards",
+      again.kind !== undefined || again.accept !== "committed",
+      `kind=${again.kind ?? "-"} accept=${again.accept ?? "-"}`,
     )
   }
 }
