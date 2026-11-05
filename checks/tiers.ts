@@ -260,8 +260,8 @@ check(
   JSON.stringify(parents.filter((p) => p.children.length !== 2).slice(0, 3)),
 )
 // A parent stands above other blocks; it must not also stand above message rows of
-// its own. That shape is the mixed parent the old `head_span` produced, and it is
-// what makes the generation it claims to sit at a fiction.
+// its own. That shape is the mixed parent a parent-level fold would produce, and it
+// is what makes the generation it claims to sit at a fiction.
 check(
   "no parent mixes block children with message sources",
   parents.every((parent) => !(parent.children.length > 0 && parent.covers > 0)),

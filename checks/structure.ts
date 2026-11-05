@@ -183,8 +183,9 @@ check(
   const refused = await call({ op: "commit", session, fold: offered.fold?.id, summary: text(10_000) })
   check("an over-bound summary is refused", refused.kind === "over_bound", String(refused.kind ?? refused.op))
   // The refusal drops the proposal, whatever kind it was. A merge is additionally
-  // remembered (`refused_rollup`), which `checks/budget.ts` pins; here the claim is
-  // the one that holds for every plan: the spent token cannot be used afterwards.
+  // remembered as an obligation of the history (`Suppression`, written ahead to the
+  // lineage as `merge_memory`), which `checks/review_split_remerge.ts` pins; here the
+  // claim is the one that holds for every plan: the spent token cannot be used again.
   const after = await call({ op: "commit", session, fold: offered.fold?.id, summary: text(10) })
   check("the refused proposal cannot be committed afterwards", after.kind === "no_fold", String(after.kind ?? after.op))
 }
