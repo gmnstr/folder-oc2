@@ -4647,11 +4647,16 @@ fn plan_for(
     let merged = if suppressed.full(&host.history) {
         None
     } else {
-        adjacent_same_tier(host).filter(|rollup| {
-            let covered: BTreeSet<MsgId> = rollup.covered.iter().copied().collect();
-            // A merge may not put a withheld row behind a summary either, for the
-            // same reason a fold may not: the summary would name a row the shim
-            // was promised was gone.
+        // The refusal is part of the search, not a filter over its first answer.
+        // A split leaves its two copies where the block stood, so the pair those
+        // copies make sorts before anything else and is exactly the pair the
+        // record remembers; asking for the oldest pair and then discarding it
+        // would offer a leaf fold while a legal pair stood one row further on,
+        // for as long as the host sent the same rows. A merge may not put a
+        // withheld row behind a summary either, for the same reason a fold may
+        // not: the summary would name a row the shim was promised was gone.
+        adjacent_same_tier(host, &|covered: &[MsgId]| {
+            let covered: BTreeSet<MsgId> = covered.iter().copied().collect();
             !suppressed.holds(&host.history, &covered) && !covered.iter().any(|id| withheld.contains(id))
         })
     };
@@ -4673,7 +4678,15 @@ fn plan_for(
     merged.map(|rollup| Plan::Rollup { rollup })
 }
 
-/// The two oldest neighbouring blocks that stand at the same tier.
+/// The two oldest neighbouring blocks that stand at the same tier and are still
+/// worth merging.
+///
+/// `allowed` is the caller's rule for a pair's rows — a merge this history has
+/// already refused, or one that would put a withheld row behind a summary, is
+/// skipped and the search goes on to the next pair. It has to be part of the
+/// search rather than a filter over the answer: a split leaves its copies where
+/// the block stood, so the refused pair sorts first, and dropping only the first
+/// answer would hide every legal pair behind it.
 ///
 /// Merging is a binary counter rather than a greedy pairing: two blocks of one
 /// tier become a single block one tier up, so a frontier of `n` leaves stands at
@@ -4695,7 +4708,7 @@ fn plan_for(
 /// One pair per proposal. A merge never cascades inside a single proposal — the
 /// summariser reads two summaries and writes one, and the carry chain continues on
 /// a later sync if the frontier is still above the cap.
-fn adjacent_same_tier(host: &DurableHost) -> Option<Rollup> {
+fn adjacent_same_tier(host: &DurableHost, allowed: &dyn Fn(&[MsgId]) -> bool) -> Option<Rollup> {
     let state = host.kernel.state();
     let items = host.history.items();
     let mut rows: Vec<(usize, usize, BlockId, u8, u32)> = Vec::new();
@@ -4736,7 +4749,7 @@ fn adjacent_same_tier(host: &DurableHost) -> Option<Rollup> {
                 .iter()
                 .map(|message| message.id)
                 .collect();
-            whole_groups(&host.history, &covered).then_some((pair, covered))
+            (whole_groups(&host.history, &covered) && allowed(&covered)).then_some((pair, covered))
         })?;
     Some(Rollup {
         children: vec![pair[0].2, pair[1].2],
