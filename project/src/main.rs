@@ -941,6 +941,7 @@ enum FoldState {
 /// The token a declined turn publishes in its terminal certificate.
 const DECLINED_STALLED: &str = "stalled_summary_gain";
 const DECLINED_NUDGE: &str = "nudge_declined";
+const DECLINED_BENEFIT: &str = "benefit_below_floor";
 
 /// The numbers one proposal is decided by, whichever way they were chosen.
 ///
@@ -3287,12 +3288,23 @@ impl Session {
         // asks for. Each declines in its own terms so the status reply names the
         // number that stood in the way instead of reporting a silent nothing.
         if let Some(configured) = &self.settings {
-            let declined = replaced < policy.min_release
-                || !configured.settings.pressure_benefit_sufficient(replaced, self.limit)
-                || !configured
-                    .settings
-                    .tier_nudge_due(Session::policy_rung(plan.tier(host)), replaced, self.limit);
-            if declined {
+            if replaced < policy.min_release {
+                self.fold_state = FoldState::Declined(DECLINED_NUDGE);
+                return Ok(None);
+            }
+            if !configured.settings.pressure_benefit_sufficient(replaced, self.limit) {
+                // The one decline a caller can reach through the wire: a plan
+                // existed and what it would release is too little to be worth a
+                // model call. It is named for that and nothing else, because a
+                // caller reading `nudge_declined` would go looking for a nudge
+                // gate that did not decide this.
+                self.fold_state = FoldState::Declined(DECLINED_BENEFIT);
+                return Ok(None);
+            }
+            if !configured
+                .settings
+                .tier_nudge_due(Session::policy_rung(plan.tier(host)), replaced, self.limit)
+            {
                 self.fold_state = FoldState::Declined(DECLINED_NUDGE);
                 return Ok(None);
             }
@@ -8832,6 +8844,73 @@ mod rollup_identity_tests {
         );
     }
 
+    /// The same fixture, except that what a merge would release is below the
+    /// benefit floor: the only decline a caller can reach through the wire.
+    fn benefit_floor() -> crate::config::Config {
+        let mut file: serde_json::Value =
+            serde_json::from_str(include_str!("../settings-v2.json")).expect("the shipped policy");
+        file["frontier_cap"] = serde_json::json!(1);
+        file["tier_nudge_tokens"] = serde_json::json!({"t1": 1, "t2": 1, "t3": 1});
+        file["nudge_growth_tokens"] = serde_json::json!(1);
+        file["min_growth_floor"] = serde_json::json!(0);
+        file["min_growth_ratio"] = serde_json::json!(0.0001);
+        // A merge between two blocks releases a few dozen tokens. Set the floor
+        // above that and below the material of a first fold, so the folds land and
+        // the merge is the plan that is declined.
+        file["min_pressure_benefit_tokens"] = serde_json::json!(5_000);
+        file["min_pressure_benefit_ratio"] = serde_json::json!(0);
+        crate::config::parse(&file.to_string()).expect("the fixture is a complete policy")
+    }
+
+    #[test]
+    fn a_merge_below_the_benefit_floor_is_declined_for_that_reason() {
+        let dir = scratch("benefit");
+        let mut session =
+            Session::new(dir, "ses_benefit", 400).with_settings(Some(benefit_floor()));
+        let mut standing = 0;
+        for n in 14..=40 {
+            let rows = material(n);
+            let reply = session.sync(&rows, None, None).expect("sync");
+            let fold = &reply["fold"];
+            if !fold.is_null() {
+                let token = fold["token"].as_str().expect("a token");
+                session.commit("the rows in order", token).expect("commit");
+                standing = session
+                    .host
+                    .as_ref()
+                    .expect("open")
+                    .kernel
+                    .state()
+                    .blocks
+                    .iter()
+                    .filter(|(_, block)| {
+                        block.epoch == session.host.as_ref().expect("open").history.epoch()
+                    })
+                    .count();
+            }
+            if standing < 2 {
+                continue;
+            }
+            // Two blocks stand, so the planner's next move over this window is the
+            // merge, and the merge is what the floor refuses. One row is added
+            // first: the growth gate counts from the last committed fold, and a
+            // turn over the same rows would be declined there instead — correctly,
+            // but that is a different fact from the one this fixture is about.
+            let again = session.sync(&material(n + 1), None, None).expect("sync");
+            assert!(
+                again["fold"].is_null(),
+                "the merge is declined, not proposed: {again}"
+            );
+            assert_eq!(again["terminal"]["kind"], "not_converged", "{again}");
+            assert_eq!(
+                again["terminal"]["certificate"]["reason"], "benefit_below_floor",
+                "the decline is named for what refused it: {again}"
+            );
+            return;
+        }
+        panic!("two blocks never stood over a 400-token window");
+    }
+
     #[test]
     fn a_leaf_states_the_same_row_twice() {
         // The pair is derived by `proposal_span`, so the control is on that: one
@@ -8978,6 +9057,15 @@ mod terminal_kind_tests {
     #[test]
     fn the_two_stops_do_not_collapse_into_one_kind() {
         let declined = stalled();
+        // Ordering, pinned: the stall gate stands above the turn-level nudge gate,
+        // because a turn where both would decline must report the more specific
+        // fact. This fixture's settings would also decline on the nudge gate (the
+        // shipped thresholds dwarf a two-row history), so a reorder that put the
+        // nudge gate first turns this assertion red as `nudge_declined`.
+        assert_eq!(
+            declined["terminal"]["certificate"]["reason"], "stalled_summary_gain",
+            "the stall is the fact a reorder must not bury: {declined}"
+        );
         let irreducible = protected();
         assert_ne!(
             declined["terminal"]["kind"], irreducible["terminal"]["kind"],
