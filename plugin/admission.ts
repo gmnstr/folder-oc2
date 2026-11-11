@@ -1,0 +1,786 @@
+/**
+ * Admission: is this array safe to send, and does it fit?
+ *
+ * Pure functions and nothing else. No OpenCode import, no daemon, no filesystem:
+ * a check can drive every branch with a literal array, and the hook cannot pick up
+ * a dependency it would not otherwise have.
+ *
+ * Two questions, kept apart because they have different owners:
+ *
+ *   1. **Structure.** A tool result whose call is not there, a call id used twice,
+ *      a settled call with no result, an assistant message with nothing in it —
+ *      every supported provider rejects these, and a rejected request is a failed
+ *      turn. The validator runs on the host's own array *before* projection and on
+ *      the final array, so a violation can be attributed: one that was already
+ *      there belongs to the host and is refused (`host_invalid`, never repaired);
+ *      one that only the projection introduced is an adapter defect, and the
+ *      projection is discarded.
+ *
+ *   2. **Size.** A request fits when the number the gate trusts is at or below the
+ *      message budget. Two numbers come out of one `Counter`: `upper`, which the
+ *      provider cannot exceed and which only a `bounded` model has, and `est`,
+ *      which is calibrated from observed usage. `upper <= budget` admits in the
+ *      **certain** tier; `est <= budget < upper` admits in the **estimated** tier
+ *      and the residual risk of a provider overflow is accepted and logged with
+ *      both numbers; `est > budget` is `over_budget` with a deficit the daemon can
+ *      be asked to close.
+ *
+ * The estimate is `ceil(ascii_chars * ratio + non_ascii_bytes)`: ASCII at the
+ * learned tokens-per-character ratio, everything else at its UTF-8 byte length,
+ * because that is where a prose-derived ratio fails worst.
+ */
+import type { ModelKind } from "./settings"
+
+export type SizeGate = "estimate" | "upper_bound"
+
+export interface Counter {
+  /** A count the provider cannot exceed.
+   *
+   * Nothing in the host can count tokens: there is no tokenizer, no count route and
+   * no model configuration that names an encoding (E2.6). The only bound that
+   * exists is the UTF-8 byte bound plus the per-request framing allowance, so that
+   * is what this is — roughly 2.5× the estimate for prose, which is why the
+   * certain tier is reserved for a model explicitly declared `bounded` with a
+   * written derivation and never inferred. */
+  readonly upper: number | null
+  /** The calibrated operating estimate. */
+  readonly est: number
+  readonly kind: ModelKind
+  /** Media parts in the request, each counted once.
+   *
+   * A media part is not text: the payload is base64 and its length says nothing
+   * about what the provider charges for it, so such a part is costed flat (C6.6)
+   * and never priced by its byte length. Their presence also caps the tier, since
+   * no derivation bounds an image. */
+  readonly media?: number
+}
+
+/** The largest ratio any single observation may set.
+ *
+ * One token per byte is the byte bound itself, so an observation at or above it
+ * carries no information the bound does not already give. Measured deltas reach
+ * 13 tok/char at p95 and 898 at the maximum, and those are cache-accounting flips
+ * and mid-session model switches rather than text density (E2.3). Clamping each
+ * observation here means contamination can degrade the estimator to the byte bound
+ * and no further; the running maximum itself is still never lowered. */
+export const RATIO_CEILING = 1
+
+/** What a counter needs to know about the model it is counting for. */
+export interface CountOptions {
+  readonly kind: ModelKind
+  /** Operating ratio: the learned maximum already multiplied by the safety factor. */
+  readonly ratio: number
+  /** Non-payload bytes the byte bound adds for one request. Bounded models only. */
+  readonly framingChars?: number
+}
+
+export interface Violation {
+  readonly rule: "result_without_call" | "duplicate_call" | "unpaired_call" | "empty_assistant"
+  /** Index of the message the violation was found in. */
+  readonly message: number
+  readonly messageId: string | null
+  /** Index of the part inside that message, when the violation is about one. */
+  readonly part: number | null
+  readonly partId: string | null
+  readonly callId: string | null
+  readonly detail: string
+}
+
+/** A settled call the host will repair, not a request a provider rejects.
+ *
+ * WP1a P8: dropping a tool result in the hook array does not make the request
+ * invalid. The host fills the missing result with a `role:"tool"` message saying
+ * "Tool result missing" and the request is accepted, so refusing an unpaired call
+ * would be a false positive against a request the provider never saw as broken.
+ * A repair is recorded — never refused — when it is the host's shape; the same
+ * shape introduced by a projection is still refused, because the projection must
+ * not drop a result while keeping its call. */
+export interface Repair {
+  readonly rule: "host_repaired_unpaired_call"
+  readonly message: number
+  readonly messageId: string | null
+  readonly part: number | null
+  readonly partId: string | null
+  readonly callId: string
+  readonly detail: string
+}
+
+export type Structure =
+  | { readonly ok: true; readonly repairs: ReadonlyArray<Repair> }
+  | {
+      readonly ok: false
+      readonly violations: ReadonlyArray<Violation>
+      readonly repairs: ReadonlyArray<Repair>
+    }
+
+export interface Evidence {
+  readonly budget: number
+  readonly est: number
+  readonly upper: number | null
+  readonly kind: ModelKind
+  readonly gate: SizeGate
+  /** The number that failed the gate. */
+  readonly deciding: number
+  /** Media parts in the request; their presence is why a bound that fits is still
+   * not admissible as certain. */
+  readonly media?: number
+  readonly violations?: ReadonlyArray<Violation>
+  /** Calls the host is expected to repair; recorded so a later reader can see the
+   * request was not refused silently. */
+  readonly repairs?: ReadonlyArray<Repair>
+}
+
+export type Verdict =
+  | { readonly ok: true; readonly tier: "certain" | "estimated"; readonly est: number }
+  | {
+      readonly ok: false
+      readonly reason: "host_invalid" | "projection_invalid" | "over_budget"
+      readonly deficit: number
+      readonly evidence: Evidence
+    }
+
+const encoder = new TextEncoder()
+
+/** The text the counters measure. The serialized array rather than a hand-picked
+ * subset: property names and punctuation are bytes the provider also reads, so
+ * counting them over-counts the estimate and strengthens the bound, never weakens
+ * either. A value that cannot be serialised measures as the empty string, which
+ * the caller sees as an enormous request instead of a small one. */
+function serialise(messages: unknown): string {
+  try {
+    return JSON.stringify(messages) ?? ""
+  } catch {
+    return ""
+  }
+}
+
+/** Characters the estimator measures, with media payloads removed.
+ *
+ * Callers that pass text to the daemon (a fold target, a carried remainder) must
+ * measure the same characters the counters do, or a base64 image would look like
+ * a megabyte of prose and shrink the target to nothing. */
+export function measuredChars(messages: unknown): number {
+  return Array.from(stripMedia(messages).text).length
+}
+
+/** Flat cost of one media part (plan C6.6).
+ *
+ * The provider bills an image by pixels, not by the size of the base64 envelope:
+ * a 3 MB PNG is one image. Counting its payload as text would put the estimate
+ * three times over the real cost and refuse requests that fit comfortably. */
+export const MEDIA_TOKEN_COST = { image: 1500, document: 2000 } as const
+
+export interface MediaCost {
+  readonly images: number
+  readonly documents: number
+  /** Media parts in total; each is costed once. */
+  readonly parts: number
+  /** The tokens their flat cost adds to the request. */
+  readonly tokens: number
+}
+
+const NO_MEDIA: MediaCost = { images: 0, documents: 0, parts: 0, tokens: 0 }
+
+/** Whether a content part carries media, and which flat cost it earns.
+ *
+ * The lowered hook array uses `type: "media"` with the payload under
+ * `media.source` (WP1a P11); `image` and `file` are the other spellings a part
+ * from a tool result takes, and both are costed the same way rather than by the
+ * length of whatever the adapter put in `data`. */
+function mediaKind(part: Record<string, unknown>): "image" | "document" | null {
+  const type = part.type
+  if (type !== "media" && type !== "image" && type !== "file") return null
+  const media = part.media as Record<string, unknown> | undefined
+  const source = media?.source as Record<string, unknown> | undefined
+  const mediaType = String(source?.mediaType ?? media?.mediaType ?? part.mediaType ?? part.mime ?? "")
+  const filename = String(part.filename ?? part.name ?? "")
+  if (/pdf/i.test(mediaType) || /\.pdf$/i.test(filename)) return "document"
+  return "image"
+}
+
+/** A media part with its payload removed, so the byte bound does not count it. */
+function elided(part: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = { ...part }
+  for (const key of ["data", "url", "base64"]) {
+    if (typeof copy[key] === "string") copy[key] = ""
+  }
+  const blank = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object") return value
+    const record = { ...(value as Record<string, unknown>) }
+    for (const key of ["data", "url", "base64"]) {
+      if (typeof record[key] === "string") record[key] = ""
+    }
+    if (record.source !== null && typeof record.source === "object") record.source = blank(record.source)
+    return record
+  }
+  if (copy.media !== undefined) copy.media = blank(copy.media)
+  if (copy.source !== undefined) copy.source = blank(copy.source)
+  return copy
+}
+
+/** The array as the counters should see it, with the media tally beside it. */
+function stripMedia(messages: unknown): { readonly text: string; readonly media: MediaCost } {
+  const tally = { images: 0, documents: 0 }
+  const walk = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(walk)
+    if (value === null || typeof value !== "object") return value
+    const record = value as Record<string, unknown>
+    const kind = mediaKind(record)
+    if (kind !== null) {
+      if (kind === "document") tally.documents++
+      else tally.images++
+      return elided(record)
+    }
+    const copy: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(record)) copy[key] = walk(entry)
+    return copy
+  }
+  const text = serialise(walk(messages))
+  const parts = tally.images + tally.documents
+  if (parts === 0) return { text, media: NO_MEDIA }
+  return {
+    text,
+    media: {
+      images: tally.images,
+      documents: tally.documents,
+      parts,
+      tokens: tally.images * MEDIA_TOKEN_COST.image + tally.documents * MEDIA_TOKEN_COST.document,
+    },
+  }
+}
+
+interface Sizes {
+  /** Code points below U+0080. */
+  readonly ascii: number
+  /** UTF-8 bytes of every code point at or above U+0080. */
+  readonly nonAsciiBytes: number
+  /** UTF-8 bytes of the whole text. */
+  readonly bytes: number
+}
+
+function sizes(text: string): Sizes {
+  let ascii = 0
+  for (const char of text) {
+    if (char.codePointAt(0)! < 0x80) ascii++
+  }
+  const bytes = encoder.encode(text).length
+  return { ascii, nonAsciiBytes: bytes - ascii, bytes }
+}
+
+/** The operating ratio, held at or below one token per byte: above it the
+ * estimate would exceed the byte bound it is supposed to be bounded by. */
+function ratioOf(ratio: number): number {
+  if (!Number.isFinite(ratio) || ratio <= 0) return 1
+  return Math.min(1, ratio)
+}
+
+/** Estimate a character count without a message array — the prompt and the tool
+ * schemas are measured this way, so they can be subtracted from the budget. */
+export function estimateChars(chars: number, ratio: number): number {
+  return Math.ceil(Math.max(0, chars) * ratioOf(ratio))
+}
+
+export function countRequest(messages: unknown, options: CountOptions): Counter {
+  // Media parts are lifted out of the text before it is measured: their base64
+  // payload is not what the provider bills, and counting it would both break the
+  // estimate and make the byte bound meaningless (C6.6).
+  const { text, media } = stripMedia(messages)
+  const measured = sizes(text)
+  const est = Math.ceil(measured.ascii * ratioOf(options.ratio) + measured.nonAsciiBytes) + media.tokens
+  // A tokenizer emits at most one token per byte for any encoding an installed
+  // model uses, so the byte count plus framing is a real upper bound for every
+  // kind — not only for a `bounded` one. It is not a *certified* bound (no
+  // derivation says how loose it is), so only a `bounded` model may spend it on
+  // the certain tier; see `decideSize`. Media add their flat cost to the bound
+  // too, because no byte-level derivation covers an image.
+  const upper = measured.bytes + Math.max(0, options.framingChars ?? 0) + media.tokens
+  if (media.parts === 0) return { upper, est, kind: options.kind }
+  return { upper, est, kind: options.kind, media: media.parts }
+}
+
+function providerExecuted(part: Record<string, unknown>): boolean {
+  // OC2 2.2.5 marks these with the part-level `executed` flag; the older spelling
+  // is still accepted so a capture of either shape is read the same way.
+  return part.executed === true || part.providerExecuted === true || part.provider_executed === true
+}
+
+/** Whether a call part's own record says the call has finished.
+ *
+ * Only an explicit settled status counts. A part that carries no status, or one
+ * this adapter does not recognise, is treated as *not* settled: the rule exists to
+ * catch a call the host has finished and left unpaired, and a pending or running
+ * call legitimately has no result yet (the host emits the call and no result). A
+ * false positive here refuses a valid request, which is the one failure the
+ * validator must never make. */
+function statusOf(part: Record<string, unknown>): string | null {
+  const state = part.state as Record<string, unknown> | undefined
+  const status = state?.status ?? part.status
+  return typeof status === "string" ? status : null
+}
+
+function unsettled(part: Record<string, unknown>): boolean {
+  const state = part.state as Record<string, unknown> | undefined
+  const status = state?.status ?? part.status
+  // E4 lists completed/error/running/streaming as the statuses a tool part can
+  // carry; `pending` is accepted as an older spelling and is equally unsettled.
+  return status === "pending" || status === "running" || status === "streaming"
+}
+
+function partsOf(message: Record<string, unknown>): ReadonlyArray<Record<string, unknown>> | null {
+  const content = message.content
+  if (!Array.isArray(content)) return null
+  return content.filter((part): part is Record<string, unknown> => typeof part === "object" && part !== null)
+}
+
+function idOf(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null
+}
+
+/** The three rules every supported provider enforces, plus the one shape the host
+ * repairs. Nothing else is checked: the validator may only reject what the provider
+ * would also reject, and an unpaired settled call is repaired downstream (P8), so
+ * it is reported as a repair rather than a violation. */
+export function validateStructure(messages: unknown): Structure {
+  const violations: Violation[] = []
+  const repairs: Repair[] = []
+  if (!Array.isArray(messages)) {
+    // Not an array at all is not one of the rules, and the caller's types say
+    // it cannot happen; treating it as a structural violation would be inventing
+    // an extra rule. An empty array is likewise left alone: the hook refuses to
+    // manage a session with no rows before this is ever reached.
+    return { ok: true, repairs }
+  }
+  const calls = new Map<string, { message: number; messageId: string | null; part: Record<string, unknown>; answered: boolean }>()
+
+  for (let index = 0; index < messages.length; index++) {
+    const raw = messages[index]
+    if (typeof raw !== "object" || raw === null) continue
+    const message = raw as Record<string, unknown>
+    const messageId = idOf(message.id)
+    const parts = partsOf(message)
+
+    if (message.role === "assistant" && parts !== null && parts.length === 0) {
+      violations.push({
+        rule: "empty_assistant",
+        message: index,
+        messageId,
+        part: null,
+        partId: null,
+        callId: null,
+        detail: "an assistant message with no content is not a request any provider accepts",
+      })
+    }
+
+    if (parts === null) continue
+    for (let position = 0; position < parts.length; position++) {
+      const part = parts[position]
+      const partId = idOf(part.id)
+      if (part.type === "tool-call") {
+        if (partId !== null && calls.has(partId)) {
+          violations.push({
+            rule: "duplicate_call",
+            message: index,
+            messageId,
+            part: position,
+            partId,
+            callId: partId,
+            detail: `call id ${partId} is used more than once; a result cannot say which call it answers`,
+          })
+          continue
+        }
+        if (partId !== null) calls.set(partId, { message: index, messageId, part, answered: false })
+        continue
+      }
+      if (part.type === "tool-result") {
+        if (partId === null) continue
+        const call = calls.get(partId)
+        if (call === undefined) {
+          violations.push({
+            rule: "result_without_call",
+            message: index,
+            messageId,
+            part: position,
+            partId,
+            callId: partId,
+            detail: `a result for ${partId} has no call before it`,
+          })
+          continue
+        }
+        call.answered = true
+      }
+    }
+  }
+
+  for (const [callId, call] of calls) {
+    if (call.answered || providerExecuted(call.part)) continue
+    // A pending, running or streaming call has no result by design, so it is
+    // exempt. Everything else is the shape WP1a P8 asked about: the host fills the
+    // missing result with `role:"tool"` / "Tool result missing" and the provider
+    // accepts the request, so this is a repair to record, not a request to refuse.
+    //
+    // A lowered hook array carries no status at all on its call parts (WP1a
+    // p8-inv14-req021), so "no status" must fall on the repair side; gating this on
+    // an explicit `completed`/`error` made the record unreachable on real output.
+    if (unsettled(call.part)) continue
+    repairs.push({
+      rule: "host_repaired_unpaired_call",
+      message: call.message,
+      messageId: call.messageId,
+      part: null,
+      partId: idOf(call.part.id),
+      callId,
+      detail: statusOf(call.part) === null
+        ? `the call ${callId} carries no status and has no result; the host is expected to supply "Tool result missing"`
+        : `the call ${callId} is settled with no result; the host is expected to supply "Tool result missing"`,
+    })
+  }
+
+  return violations.length === 0 ? { ok: true, repairs } : { ok: false, violations, repairs }
+}
+
+export interface Attribution {
+  /** Violations on the host's array, before any projection. */
+  readonly host: ReadonlyArray<Violation>
+  /** Violations on the array about to be sent. */
+  readonly final: ReadonlyArray<Violation>
+  /** Final violations that the host array did not have. */
+  readonly introduced: ReadonlyArray<Violation>
+  /** Repairs on the array about to be sent. */
+  readonly repairs: ReadonlyArray<Repair>
+  /** Set when the projection introduced a shape the host would repair: a dropped
+   * result under a kept call is the projection's defect and refuses the projection. */
+  readonly introducedRepairs: ReadonlyArray<Repair>
+  /** `host` wins: an array that was already broken is the host's defect whatever
+   * else happened to it. */
+  readonly origin: "none" | "host" | "projection"
+}
+
+function key(violation: Violation): string {
+  return [violation.rule, violation.callId ?? "", violation.partId ?? "", violation.messageId ?? ""].join("\u0000")
+}
+
+function repairKey(repair: Repair): string {
+  return [repair.rule, repair.callId, repair.partId ?? "", repair.messageId ?? ""].join("\u0000")
+}
+
+export function attribution(host: Structure, final: Structure): Attribution {
+  const before = host.ok ? [] : host.violations
+  const after = final.ok ? [] : final.violations
+  const seen = new Set(before.map(key))
+  const introduced = after.filter((violation) => !seen.has(key(violation)))
+  const seenRepairs = new Set(host.repairs.map(repairKey))
+  const introducedRepairs = final.repairs.filter((repair) => !seenRepairs.has(repairKey(repair)))
+  return {
+    host: before,
+    final: after,
+    introduced,
+    repairs: final.repairs,
+    introducedRepairs,
+    origin: before.length > 0 ? "host" : introduced.length > 0 || introducedRepairs.length > 0 ? "projection" : "none",
+  }
+}
+
+export interface BudgetInputs {
+  /** The model's context window, from the model list. */
+  readonly contextLimit: number
+  /** The provider's output limit, or the hook's `maxTokens`, whichever is larger. */
+  readonly outputLimit?: number | null
+  /** `output_reserve_floor`: room for an answer even when the model states none. */
+  readonly outputReserveFloor: number
+  readonly admissionMargin: number
+  /** Prompt and tool schemas, estimated in tokens. */
+  readonly overheadTokens: number
+}
+
+/** `context_limit − max(output_limit, output_reserve_floor) − margin − overhead`.
+ *
+ * The output reserve is subtracted whatever the model says, because a request that
+ * leaves no room for an answer is a request that cannot be answered. A non-positive
+ * result means the window cannot hold anything and every request is over budget. */
+export function inputBudget(inputs: BudgetInputs): number {
+  const output = Math.max(inputs.outputLimit ?? 0, inputs.outputReserveFloor)
+  return inputs.contextLimit - output - inputs.admissionMargin - inputs.overheadTokens
+}
+
+/** C6.5 / F12: the output limit the request must actually carry.
+ *
+ * The host sizes `options.maxTokens` from its *unprojected* history before this hook
+ * runs, so a session whose history has outgrown the window arrives with the 1,024
+ * floor. After admission the room is known from the array that will be sent, and the
+ * limit is that room capped by the catalog's output limit — never below the floor,
+ * and a request that cannot leave the floor is over budget rather than truncated. */
+export interface OutputLimitInputs {
+  /** The model's context window. */
+  readonly contextLimit: number
+  /** The provider catalog's output limit, the ceiling this may not exceed. */
+  readonly catalogOutputLimit: number
+  /** Estimated tokens of the array that will actually be sent. */
+  readonly admittedInput: number
+  readonly margin: number
+  /** `output_floor_tokens`: the smallest answer worth asking for. */
+  readonly floor: number
+}
+
+export type OutputLimit =
+  | { readonly ok: true; readonly maxTokens: number }
+  | { readonly ok: false; readonly reason: "over_budget"; readonly floor: number; readonly room: number }
+
+export function outputLimit(inputs: OutputLimitInputs): OutputLimit {
+  const room = inputs.contextLimit - inputs.admittedInput - inputs.margin
+  // A catalog without a stated output limit (`0`) caps nothing: the room is the
+  // only bound. Any positive value is a real ceiling on the answer.
+  const cap = inputs.catalogOutputLimit > 0 ? inputs.catalogOutputLimit : room
+  const limit = Math.min(cap, room)
+  if (limit < inputs.floor) return { ok: false, reason: "over_budget", floor: inputs.floor, room }
+  return { ok: true, maxTokens: limit }
+}
+
+function overBudget(counter: Counter, budget: number, gate: SizeGate, deciding: number): Verdict {
+  return {
+    ok: false,
+    reason: "over_budget",
+    deficit: Math.max(0, deciding - budget),
+    evidence: {
+      budget,
+      est: counter.est,
+      upper: counter.upper,
+      kind: counter.kind,
+      gate,
+      deciding,
+      ...(counter.media !== undefined ? { media: counter.media } : {}),
+    },
+  }
+}
+
+/** The size decision alone, for callers that have already attributed a structure
+ * result to an origin. */
+export function decideSize(budget: number, counter: Counter, gate: SizeGate): Verdict {
+  // The certain tier is only reachable for a model whose bound carries a written
+  // derivation; for `validated` and `unbounded` the byte bound is evidence, never
+  // an admission stronger than the estimate.
+  //
+  // A request carrying media is never certain either: the byte bound counts the
+  // text around an image but nothing in it derives the image's own cost, so the
+  // bound cannot certify a request that contains one (C6.6).
+  const carries = (counter.media ?? 0) > 0
+  if (!carries && counter.kind === "bounded" && counter.upper !== null && counter.upper <= budget) {
+    return { ok: true, tier: "certain", est: counter.est }
+  }
+  if (gate === "upper_bound" && counter.kind === "bounded" && counter.upper !== null && counter.upper > budget) {
+    // The bound is the admission, and it does not fit. A bound that fits is
+    // handled above; an array carrying media falls through to the estimate, which
+    // is the only tier an image can be admitted under.
+    return overBudget(counter, budget, gate, counter.upper)
+  }
+  if (counter.est <= budget) return { ok: true, tier: "estimated", est: counter.est }
+  return overBudget(counter, budget, gate, counter.est)
+}
+
+/** Structure and size together, on one array.
+ *
+ * `origin` names whose defect a violation is: the host's array is refused as
+ * `host_invalid`; an array that only broke after projection is `projection_invalid`
+ * and the caller discards the projection.
+ *
+ * A settled call with no result is not a violation: the host repairs it (P8), so it
+ * is carried as evidence. Under `origin: "projection"` the same shape *is* refused —
+ * the projection must not drop a result while keeping its call. */
+export function decide(
+  messages: unknown,
+  budget: number,
+  counter: Counter,
+  gate: SizeGate,
+  origin: "host" | "projection" = "host",
+): Verdict {
+  const structure = validateStructure(messages)
+  const blocking: Violation[] = structure.ok ? [] : [...structure.violations]
+  if (origin === "projection") {
+    // The host array was clean, so an unpaired call here is one the projection made.
+    for (const repair of structure.repairs) {
+      blocking.push({
+        rule: "unpaired_call",
+        message: repair.message,
+        messageId: repair.messageId,
+        part: repair.part,
+        partId: repair.partId,
+        callId: repair.callId,
+        detail: `the projection left ${repair.callId} without its result`,
+      })
+    }
+  }
+  if (blocking.length > 0) {
+    return {
+      ok: false,
+      reason: origin === "projection" ? "projection_invalid" : "host_invalid",
+      deficit: 0,
+      evidence: {
+        budget,
+        est: counter.est,
+        upper: counter.upper,
+        kind: counter.kind,
+        gate,
+        deciding: counter.est,
+        violations: blocking,
+        repairs: structure.repairs,
+      },
+    }
+  }
+  return decideSize(budget, counter, gate)
+}
+
+export interface TokenUsage {
+  readonly uncached: number
+  readonly cache_read: number
+  readonly cache_write: number
+}
+
+/** What the gate has learned about one (provider, model), in memory only.
+ *
+ * `ratio` already includes the safety factor. Nothing here is durable: calibration
+ * is evidence for this process, and a restart starts from the prior. */
+export interface Calibration {
+  readonly kind: ModelKind
+  readonly ratio: number
+  readonly overflows: number
+  readonly overflowStep: number
+  readonly safetyFactor: number
+  readonly maxOverflows: number
+}
+
+export interface CalibrationOptions {
+  readonly kind: ModelKind
+  /** `estimator_prior_tokens_per_char`, before the safety factor. */
+  readonly prior: number
+  readonly safetyFactor: number
+  readonly overflowStep: number
+  readonly maxOverflows: number
+}
+
+export function calibrationOf(options: CalibrationOptions): Calibration {
+  return {
+    kind: options.kind,
+    ratio: Math.min(1, options.prior * options.safetyFactor),
+    overflows: 0,
+    overflowStep: options.overflowStep,
+    safetyFactor: options.safetyFactor,
+    maxOverflows: options.maxOverflows,
+  }
+}
+
+/** A provider-reported input count for one request, paired with the characters
+ * measured for *that* request.
+ *
+ * The ratio is the running maximum and is never lowered: an observation that came
+ * in under the current ratio says nothing about unseen content, and lowering it
+ * would trade a guarantee for a number that is smaller today. Uncached, cache-read
+ * and cache-write tokens all count — the provider bills all three as input. */
+export function observeUsage(calibration: Calibration, chars: number, usage: TokenUsage): Calibration {
+  const tokens = (usage.uncached ?? 0) + (usage.cache_read ?? 0) + (usage.cache_write ?? 0)
+  if (!(chars > 0) || !(tokens > 0)) return calibration
+  // Clamped before it can reach the running maximum: a delta over one token per
+  // byte is a cache-accounting flip or a model switch, not text density (E2.3), and
+  // the running maximum is never lowered once it has been set.
+  const observed = Math.min(RATIO_CEILING, (tokens / chars) * calibration.safetyFactor)
+  return { ...calibration, ratio: Math.min(1, Math.max(calibration.ratio, observed)), overflows: 0 }
+}
+
+export interface OverflowInputs {
+  /** The window the provider rejected against. */
+  readonly limit: number
+  /** The count the provider stated in its error, when it stated one. */
+  readonly stated?: number | null
+}
+
+export interface OverflowResult {
+  readonly calibration: Calibration
+  readonly disposition: "retry" | "estimator_untrusted"
+}
+
+/** Learn from a provider overflow.
+ *
+ * A stated count is a true observation and is used directly. Otherwise the
+ * rejection proves only `tokens > limit`, a lower bound on the ratio, so the ratio
+ * becomes `max(limit / chars, ratio) * overflow_step` — escalating, capped by the
+ * byte bound at one token per byte. A `bounded` model cannot exceed that cap, so
+ * its streak ends in the certain tier; a `validated` or `unbounded` model has no
+ * such cap, and after `max_consecutive_overflows` the gate stops spending failed
+ * turns and refuses locally with `estimator_untrusted`. */
+export function observeOverflow(
+  calibration: Calibration,
+  chars: number,
+  inputs: OverflowInputs,
+): OverflowResult {
+  const width = chars > 0 ? chars : 1
+  const stated = inputs.stated
+  const next = Math.min(
+    RATIO_CEILING,
+    typeof stated === "number" && Number.isFinite(stated) && stated > 0
+      ? (stated / width) * calibration.safetyFactor
+      : Math.max(inputs.limit / width, calibration.ratio) * calibration.overflowStep,
+  )
+  const ratio = Math.min(1, Math.max(calibration.ratio, next))
+  const overflows = calibration.overflows + 1
+  const updated: Calibration = { ...calibration, ratio, overflows }
+  const disposition =
+    calibration.kind === "bounded" || overflows < calibration.maxOverflows ? "retry" : "estimator_untrusted"
+  return { calibration: updated, disposition }
+}
+
+/** The failure classes the host actually produces.
+ *
+ * Taken from the recorded session evidence (E4): the provider surfaces arrive as
+ * `provider.<class>`, and an aborted turn and a bare `finish = error` arrive with
+ * no error object at all. Naming them keeps a refusal readable and makes the one
+ * class the gate could mistake for a size problem — `provider.invalid-request`
+ * carrying a context-overflow message, which is terminal for the session — easy
+ * to single out. */
+export type FailureClass =
+  | "aborted"
+  | "provider.error"
+  | "provider.internal"
+  | "provider.invalid-request"
+  | "provider.auth"
+  | "provider.rate-limit"
+  | "provider.transport"
+  | "provider.unknown"
+  | "invalid-output"
+  | "unknown"
+
+export interface Failure {
+  readonly class: FailureClass
+  /** True when the message reads as a context-window rejection rather than a bug. */
+  readonly provider_overflow: boolean
+  readonly detail: string
+}
+
+const OVERFLOW_MESSAGE =
+  /context (length|window|limit)|maximum context|too many tokens|prompt is too long|exceed(s|ed)? (the )?(context|token)/i
+
+export function classifyFailure(error: unknown): Failure {
+  if (error === null || error === undefined) {
+    // `finish = error` without an error object, and an abort, both land here.
+    return { class: "unknown", provider_overflow: false, detail: "no error object" }
+  }
+  const record = (typeof error === "object" ? error : {}) as Record<string, unknown>
+  const name = String(record.name ?? "")
+  const detail = String(record.message ?? record.detail ?? error)
+  const haystack = `${name} ${detail}`
+  const klass: FailureClass = /abort/i.test(haystack)
+    ? "aborted"
+    : /invalid[- ]request|bad request|400/i.test(haystack)
+      ? "provider.invalid-request"
+      : /auth|401|403/i.test(haystack)
+        ? "provider.auth"
+        : /rate[- ]?limit|429/i.test(haystack)
+          ? "provider.rate-limit"
+          : /transport|network|ECONN|socket/i.test(haystack)
+            ? "provider.transport"
+            : /internal|500|502|503|504/i.test(haystack)
+              ? "provider.internal"
+              : /provider/i.test(haystack)
+                ? "provider.error"
+                : /invalid[- ]output|parse/i.test(haystack)
+                  ? "invalid-output"
+                  : "unknown"
+  return { class: klass, provider_overflow: OVERFLOW_MESSAGE.test(detail), detail }
+}

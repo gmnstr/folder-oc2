@@ -1,116 +1,180 @@
 /**
- * ACP for OpenCode v2 — transport only.
+ * ACP for OpenCode v2 — transport, the convergence loop and the admission gate.
  *
- * This file moves three things and decides nothing:
+ * This file moves three things and decides two:
  *
- *   1. the session's persisted rows go to the Rust backend (`acp-oc2d`),
- *   2. the backend's drop list and summary text come back and are applied to the
- *      outgoing request,
- *   3. when the backend asks for a summary, the model call is made here and the
- *      text handed back.
+ *   1. the session's persisted rows go to the Rust backend (`acp-oc2d`) and the
+ *      projection it answers with is materialised onto the outgoing request,
+ *   2. when the backend proposes a fold, the model call is made here and the text
+ *      handed back,
+ *   3. after every move the array that is about to be dispatched is validated and
+ *      measured — that is the only place the real request can be judged.
  *
  * Every ACP decision — when a fold is due, which span it covers, what the summary
  * prompt says, what is durable, how a revert is absorbed — lives in
- * `project/src/main.rs`.
+ * `project/src/main.rs`. The two decisions that stay here are the ones the daemon
+ * cannot make: whether the array the host built is structurally one a provider
+ * will accept (`plugin/admission.ts`), and whether what is left after every move
+ * actually fits the window.
  *
- * Two rules make this safe to leave enabled:
+ * Rules that make this safe to leave enabled:
  *
- *   - It never throws on a fault. OpenCode adapts async hook callbacks through
- *     `Effect.promise`, whose failure type is `never`: a rejected promise becomes
- *     a defect that propagates out of `hooks.trigger` and fails the model
- *     request. Daemon faults are therefore caught here. It *does* throw on a
- *     decision — a request measured above its window, or one that would send rows
- *     the session has already promised to withhold — because those are refusals
- *     the caller must see, not faults to be absorbed.
- *   - It fails open. No backend, a slow backend, a bad reply, an unknown message —
- *     the request goes out exactly as OpenCode built it. The cost of a missed
- *     fold is tokens; the cost of a broken request is the session. The exception
- *     is an obligation: once the daemon has written ahead that rows are withheld,
- *     the marker outlives any reply, so a turn that cannot honour the promise is
- *     refused rather than sent larger than the daemon measured.
+ *   - It never throws on a daemon fault. OpenCode adapts async hook callbacks
+ *     through `Effect.promise`, whose failure type is `never`: a rejected promise
+ *     becomes a defect that propagates out of `hooks.trigger` and fails the model
+ *     request. A backend that cannot be reached, or answers badly, therefore leaves
+ *     the request exactly as the host built it — unless that request is over
+ *     budget, in which case no amount of silence makes it dispatchable.
+ *   - It *does* throw on a decision: a structurally invalid array, or one measured
+ *     above its input budget after every move, is a refusal the caller must see.
+ *     P-S and P-Z(i) are properties of what leaves this hook, not of what the
+ *     daemon said.
+ *   - It enforces its own time. The host neither times out nor cancels a hanging
+ *     hook (E1.3), so `daemon_request_timeout_ms` and `summariser_timeout_ms` are
+ *     the only bounds there are, and `turn_work_budget_ms` is read between moves.
  */
 import { Plugin } from "@opencode/plugin"
-import { readFile } from "node:fs/promises"
 import { join } from "node:path"
-import { applyProjection } from "./projection"
+import { applyProjection, checkpointEnvelope, checkpointHandle, hasCheckpointEnvelope } from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
+import { readSettings } from "./settings"
+import type { ModelPolicy, Settings } from "./settings"
+import {
+  attribution,
+  calibrationOf,
+  countRequest,
+  decideSize,
+  estimateChars,
+  inputBudget,
+  measuredChars,
+  observeOverflow,
+  observeUsage,
+  outputLimit,
+  validateStructure,
+} from "./admission"
+import type { Calibration, Counter, Structure, Violation } from "./admission"
 
-export { applyProjection } from "./projection"
+export { applyProjection, checkpointEnvelope } from "./projection"
 export type { Message, ProjectionEntry } from "./projection"
+export { parseSettings, readSettings } from "./settings"
+export type { ModelPolicy, ModelKind, Settings } from "./settings"
 
 const DEFAULT_BACKEND = "acp-oc2d"
 const DEFAULT_STATE_DIR = ".acp-oc2"
-const CALL_TIMEOUT_MS = 10_000
-const SUMMARY_TIMEOUT_MS = 120_000
+
+/** The daemon's policy file, when the operator named none. Both sides read the
+ * same file; the plugin carries the path only, and reads it with the same strictness
+ * the daemon does. */
+function defaultSettingsFile(): string {
+  return join(import.meta.dir, "..", "project", "settings-v2.json")
+}
 
 interface Options {
   /** Path to the `acp-oc2d` binary. */
   backend?: string
-  /** Directory for journals, floor files and store ids. */
+  /** Directory for journals, lock files and store ids. */
   stateDir?: string
   /** Model context window, if it cannot be read from the model list. */
   contextLimit?: number
-  /** Versioned settings file the daemon reads once at startup. Absent means the
-   * daemon's shipped policy, and the file is validated by the daemon — this side
-   * only carries the path, so a bad file stops the backend rather than being
-   * second-guessed here. */
+  /** Versioned settings file. Absent means the shipped `project/settings-v2.json`. */
   settingsFile?: string
 }
 
-interface Reply {
-  readonly op: "ok"
-  readonly keep?: ReadonlyArray<string>
-  readonly drop?: ReadonlyArray<string>
-  /** The request, in order: what to carry and where each summary stands. The
-   * shim no longer reads a single top-level summary, because a projection may
-   * hold several and their order is part of the answer. */
+/** The daemon's reply to `sync`, v2. Fields the shim does not read are not
+ * modelled: an unknown field is the daemon's business, not a reason to fail. */
+export interface SyncReply {
+  readonly version: 2
+  readonly ok: true
+  readonly verb: "sync"
+  readonly tokens?: number
+  readonly target_tokens?: number
+  readonly state?: "within" | "over"
+  readonly est_tokens?: number
+  readonly reconciliation?: { readonly fold_token?: string; readonly applied?: boolean }
+  readonly moves?: ReadonlyArray<Record<string, unknown>>
+  readonly fold?: {
+    readonly token: string
+    readonly span?: ReadonlyArray<string>
+    readonly sources?: ReadonlyArray<string>
+    readonly bound_tokens?: number
+    /** The summariser prompt. PROTOCOL-V2.md does not list it; the brief requires
+     * the daemon to supply it, and a fold without one cannot be executed. */
+    readonly prompt?: string
+  } | null
   readonly projection?: ReadonlyArray<ProjectionEntry>
-  readonly fold?: { readonly id: string; readonly prompt: string } | null
-  /** Which way the daemon took a commit: a duplicate or a no-op is a successful
-   * reply that changed nothing, and the shim says so. */
-  readonly accept?: "committed" | "duplicate" | "noop"
-  readonly budget?: {
-    readonly dispatch?: string
-    readonly tokens?: number
-    readonly limit?: number
-    readonly note?: string
-    readonly fold?: string
-    readonly dispatch_tokens?: number
-    readonly request_tokens?: number | null
-    readonly request_safety?: string
-    readonly request_note?: string
-    readonly scope?: string
-    readonly observed?: { readonly chars: number; readonly tokens: number; readonly messages: number } | null
-    readonly overhead?: { readonly chars: number; readonly system: number; readonly tools: number } | null
+  readonly terminal?: {
+    readonly kind: "within" | "irreducible" | "not_converged" | "summariser_unavailable"
+    readonly certificate?: unknown
+    readonly progress?: unknown
+    readonly remaining?: unknown
+    readonly error?: string
+    readonly span?: ReadonlyArray<string>
   }
-  readonly detail?: string
-  readonly kind?: string
+}
+
+export interface CommitReply {
+  readonly version: 2
+  readonly ok: true
+  readonly verb: "commit"
+  readonly applied?: boolean
+}
+
+export type Reply = SyncReply | CommitReply | Record<string, unknown>
+
+/** A refusal this hook makes, as opposed to a fault it absorbs. The code is one
+ * of the stable reasons the plan names, so a log line can be matched exactly.
+ *
+ * OC2 2.2.5 types every session hook as `NoFailures<SessionHooks>` — a rejected
+ * promise is a plugin defect, not a supported refusal channel. Throwing this is
+ * therefore a deliberate abort: WP1a P4 shows the host turns it into a turn error
+ * `{type:"unknown", message:…}` and sends no provider request. The message must
+ * stand on its own, because it is all the operator sees. Refuse-vs-pass-through is
+ * still open with the operator; until it is decided this is the only channel. */
+export class Refusal extends Error {
+  constructor(
+    readonly code:
+      | "host_invalid"
+      | "projection_invalid"
+      | "projection_invalid_over_budget"
+      | "daemon_unavailable_over_budget"
+      | "commit_unresolved"
+      | "irreducible"
+      | "not_converged"
+      | "summariser_unavailable"
+      | "over_budget"
+      | "settings_invalid",
+    message: string,
+    readonly evidence?: unknown,
+  ) {
+    super(message)
+    this.name = "Refusal"
+  }
+}
+
+/** A daemon reply that says `ok:false`. The code is the protocol's stable string. */
+export class DaemonError extends Error {
+  constructor(
+    readonly code: string,
+    detail: string,
+  ) {
+    super(`${code}: ${detail}`)
+    this.name = "DaemonError"
+  }
 }
 
 /** The size of a request in the daemon's own basis: code points of the serialized
- * message array over four, the same `chars / 4` the daemon bills with, so the two
- * numbers can be compared without converting either. */
+ * message array over four, the same `chars / 4` the daemon bills with. */
 export interface Measurement {
   readonly chars: number
   readonly tokens: number
   readonly messages: number
 }
 
-/** Measure a message array the way the daemon would.
- *
- * This exists because the daemon counts the rows it was given and the request is
- * not the rows: a projection removes the rows it covers with a summary, and a
- * message without an id — a checkpoint, a system notice, anything appended after
- * the rows were read — is carried because nothing can attribute it to a row the
- * projection covered. Those bytes are dispatched and were never billed. Measuring
- * the array after the projection is the only size the daemon cannot work out for
- * itself. */
 export function measure(messages: ReadonlyArray<unknown>): Measurement {
   const chars = Array.from(JSON.stringify(messages) ?? "").length
   return { chars, tokens: Math.ceil(chars / 4), messages: messages.length }
 }
 
-/** The size of a value as JSON, in code points, or zero when it is absent. */
 function charsOf(value: unknown): number {
   if (value === undefined || value === null) return 0
   return Array.from(JSON.stringify(value) ?? "").length
@@ -126,41 +190,44 @@ export interface Overhead {
 /** Size the parts of this turn's request that are not messages.
  *
  * The context hook receives `system` and `tools` for the turn it is handling, so
- * this is same-turn evidence, unlike `measure`, which can only describe the turn
- * before. Only sizes cross the boundary: the prompt text and the tool schemas are
- * counted here and never sent to the daemon or written anywhere.
- *
- * It is an estimate on the hook's own JSON, not the provider's count. On the one
- * measured turn the two encodings differed in both directions — the hook carried
- * more `system` and less `tools` than the wire — so neither side bounds the other.
- * The figures are in README and in the staged evidence
- * (`EVIDENCE-frozen-k3732412.md`); they are one turn's, not constants. */
+ * this is same-turn evidence. Only sizes cross the boundary: the prompt text and
+ * the tool schemas are counted here and never sent to the daemon or written
+ * anywhere. It is an estimate on the hook's own JSON, not the provider's count. */
 export function overheadOf(event: any): Overhead {
   const system = charsOf(event?.system)
   const tools = charsOf(event?.tools)
   return { chars: system + tools, system, tools }
 }
 
+/** OC2 2.2.5 deprecated `ctx.generate` in favour of `ctx.experimental.generate`. */
+function generateText(ctx: ContextDeps["ctx"], prompt: string, model: unknown): unknown {
+  const experimental = ctx.experimental?.generate?.text
+  if (typeof experimental === "function") return experimental.call(ctx.experimental?.generate, { prompt, model })
+  return ctx.generate.text({ prompt, model })
+}
+
 export interface ContextDeps {
   /** Anything with the `Backend.call` shape — a stub in the checks. */
-  backend: { call(request: unknown, timeoutMs: number): Promise<Reply> }
+  backend: { call(request: unknown, timeoutMs: number): Promise<any> }
   ctx: {
     session: { context(args: { sessionID: string }): Promise<unknown> }
     generate: { text(args: { prompt: string; model: unknown }): unknown }
+    /** OC2 2.2.5 moved `generate` here; the old path still answers when absent. */
+    experimental?: { generate?: { text(args: { prompt: string; model: unknown }): unknown } }
   }
   options: Options
   windows: Map<string, number>
-  callTimeoutMs?: number
-  summaryTimeoutMs?: number
-  /** Size of the request dispatched last turn, per session, handed back on the
-   * next sync. The daemon cannot see a preserved message that never had a row, so
-   * this is the only report it gets of what actually left here for the message
-   * list. It is a previous-turn floor, not a measurement of the current turn:
-   * messages change between turns. The prompt and the tool schemas are sized
-   * separately and in the same turn, by `overheadOf`; that separation is an
-   * assumption about how the host builds a request, not something this plugin
-   * can observe. */
-  measured?: Map<string, Measurement>
+  settings: Settings
+  /** Per (provider, model) calibration, in memory for the life of the plugin. */
+  calibration?: Map<string, Calibration>
+  /** Admitted arrays, keyed by prepared request, so a retry of the same body is
+   * answered from memory instead of taking a second move (P6). */
+  requests?: Map<string, Message[]>
+  /** `false` when setup could not verify the environment; the hook then manages
+   * nothing and leaves every request as the host built it. */
+  enabled?: boolean
+  /** Override for the daemon request timeout, for checks. */
+  daemonTimeoutMs?: number
 }
 
 function log(message: string) {
@@ -209,79 +276,22 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
 }
 
-/** What the daemon wrote ahead about this session's withheld rows.
- *
- * The reply is not always available: a daemon that hangs, dies or answers with
- * something this hook cannot parse still holds a promise that the next request
- * must not carry certain rows. So the promise is also a file, the shim reads it
- * itself, and the three answers are kept apart — no file, a file it cannot
- * trust, and a list of rows with a total.
- *
- * `count` is everything the daemon withholds; `rows` are the ones it can name in
- * a request. When those differ the remainder is `unknown`, and a marker carrying
- * one cannot be checked against a request at all — the shim would be looking for
- * a subset of the withheld rows and calling a clean match a kept promise. */
-type Marker =
-  | { readonly state: "absent" }
-  | { readonly state: "unreadable"; readonly detail: string }
-  | {
-      readonly state: "present"
-      readonly rows: ReadonlyArray<string>
-      readonly count: number
-      readonly unknown: number
-    }
-
-function markerPath(stateDir: string, sessionID: string): string {
-  return join(stateDir, `${sessionID}.obligations`)
-}
-
-async function readMarker(path: string): Promise<Marker> {
-  let text: string
-  try {
-    text = await readFile(path, "utf8")
-  } catch (error) {
-    const code = (error as { code?: string }).code
-    // Only a missing file means "this session withholds nothing". Every other
-    // failure — a permission, a directory where a file belongs, a filesystem
-    // error — means the shim cannot tell, which is not the same answer.
-    if (code === "ENOENT") return { state: "absent" }
-    return { state: "unreadable", detail: asError(error).message }
-  }
-  let parsed: any
-  try {
-    parsed = JSON.parse(text)
-  } catch (error) {
-    return { state: "unreadable", detail: `the marker is not JSON: ${asError(error).message}` }
-  }
-  const rows = parsed?.rows
-  const count = Number(parsed?.count)
-  const unknown = Number(parsed?.unknown)
-  if (
-    !Array.isArray(rows) ||
-    !rows.every((row: unknown) => typeof row === "string" && row.length > 0) ||
-    !Number.isInteger(count) ||
-    count < 1 ||
-    !Number.isInteger(unknown) ||
-    unknown < 0 ||
-    rows.length + unknown !== count
-  ) {
-    // The daemon removes the file when the obligation is over, so a file that
-    // names nothing is a half-written record, not an empty promise — and a file
-    // whose total does not add up is one this hook cannot check a request
-    // against, which is the same answer.
-    return { state: "unreadable", detail: "the marker's rows and total do not describe one promise" }
-  }
-  return { state: "present", rows: rows as string[], count, unknown }
+function detailOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 /** One NDJSON child, one request in flight.
  *
  * The protocol carries no request id, so a reply belongs to the request that is
- * waiting when it arrives. That makes every transport fault fatal: a request
- * that timed out leaves its waiter behind, and the daemon's late answer would be
- * read as the next request's. Instead the child is dropped and the next `call`
- * spawns a fresh one — a lost session in the daemon costs a cold start, an
- * off-by-one reply costs a corrupted context. */
+ * waiting when it arrives. That makes every transport fault fatal: a request that
+ * timed out leaves its waiter behind, and the daemon's late answer would be read as
+ * the next request's. Instead the child is dropped and the next `call` spawns a
+ * fresh one — a lost session in the daemon costs a cold start, an off-by-one reply
+ * costs a corrupted context.
+ *
+ * Every request is stamped `version: 2` here, once, so no caller can forget it; a
+ * reply that does not carry `version: 2` means the daemon is not the one this shim
+ * speaks to, and the child is dropped for the rest of the plugin's life. */
 export class Backend {
   private process: Child | null = null
   private queue: Promise<unknown> = Promise.resolve()
@@ -313,20 +323,45 @@ export class Backend {
     const process = this.process
     const stdin = process?.stdin
     if (!process || !stdin) throw new Error("the backend did not start")
-    const parsed = (await this.exchange(process, stdin, JSON.stringify(request), timeoutMs)) as {
-      op?: string
-      kind?: string
-      detail?: string
+    const line = JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })
+    const parsed = (await this.exchange(process, stdin, line, timeoutMs)) as {
+      version?: unknown
+      ok?: unknown
+      error?: { code?: unknown; detail?: unknown }
     }
-    if (parsed?.op === "error") throw new Error(`${parsed.kind}: ${parsed.detail}`)
+    if (parsed === null || typeof parsed !== "object") {
+      const error = new Error("the backend answered with something that is not an object")
+      this.fail(process, error)
+      throw error
+    }
+    if (parsed.version !== 2) {
+      // The daemon this shim speaks to is v2 or it is not the daemon. A v1 reply
+      // would be silently misread, so the pipe is closed and the child killed.
+      const error = new Error(
+        `the backend answered with version ${JSON.stringify(parsed.version)}, not 2; ` +
+          `this shim speaks protocol v2 only, so the backend is unusable for this session`,
+      )
+      this.fail(process, error)
+      throw error
+    }
+    if (parsed.ok === false) {
+      const code = typeof parsed.error?.code === "string" ? parsed.error.code : "bad_request"
+      const detail = typeof parsed.error?.detail === "string" ? parsed.error.detail : "no detail"
+      throw new DaemonError(code, detail)
+    }
+    if (parsed.ok !== true) {
+      const error = new Error("the backend answered without an `ok` field")
+      this.fail(process, error)
+      throw error
+    }
     return parsed as Reply
   }
 
   private exchange(process: Child, stdin: Sink, line: string, timeoutMs: number): Promise<unknown> {
     return new Promise<unknown>((resolve, reject) => {
       let settled = false
-      // A timeout is fatal to the transport, never just to this request: the
-      // child will still write its answer, and a later request would read it.
+      // A timeout is fatal to the transport, never just to this request: the child
+      // will still write its answer, and a later request would read it.
       const timer = setTimeout(
         () => this.fail(process, new Error(`the backend did not answer within ${timeoutMs}ms`)),
         timeoutMs,
@@ -375,8 +410,8 @@ export class Backend {
     for (const waiter of waiters) waiter.reject(error)
   }
 
-  /** One reply per request: a line nobody is waiting for is a protocol fault,
-   * not something to buffer — buffering it would hand it to the next request. */
+  /** One reply per request: a line nobody is waiting for is a protocol fault, not
+   * something to buffer — buffering it would hand it to the next request. */
   private deliver(reply: unknown) {
     const waiter = this.waiters.shift()
     if (waiter) {
@@ -390,11 +425,7 @@ export class Backend {
     if (this.process) return
     const argv = [this.bin, this.stateDir]
     // The daemon validates the file before it answers anything, so a bad one ends
-    // the process with a message on stderr instead of running a policy nobody
-    // chose. The shipped argv stays exactly what it was when the option is absent.
-    // An empty string is still passed on: it is a path the operator stated, and the
-    // daemon refuses it by name — dropping it here would run the shipped policy
-    // against an option that says otherwise.
+    // the process with a message on stderr instead of running a policy nobody chose.
     if (this.settingsFile !== undefined) argv.push("--settings", this.settingsFile)
     const process = Bun.spawn(argv, {
       stdin: "pipe",
@@ -427,8 +458,8 @@ export class Backend {
         try {
           reply = JSON.parse(line)
         } catch {
-          // A line that is not JSON is a protocol error: it cannot be matched to
-          // a request, and leaving it in the stream would shift every later reply.
+          // A line that is not JSON cannot be matched to a request, and leaving it
+          // in the stream would shift every later reply.
           this.fail(process, new Error(`the backend wrote a line that is not JSON: ${line.slice(0, 120)}`))
           return
         }
@@ -438,12 +469,7 @@ export class Backend {
   }
 }
 
-/** Plain row projection: the id and the row exactly as OC2 holds it.
- *
- * Nothing is rendered, clipped or dropped here. A tool result is forwarded whole
- * and reasoning is kept, so a change past any display cap still reaches the daemon
- * as a change, and the kernel binds the bytes the host actually has. Rendering is
- * the daemon's business: it reads the row back out of what it stored. */
+/** Plain row projection: the id and the row exactly as OC2 holds it. */
 function rowsOf(messages: ReadonlyArray<any>) {
   return messages.map((message) => ({
     id: String(message?.id ?? ""),
@@ -452,8 +478,8 @@ function rowsOf(messages: ReadonlyArray<any>) {
   }))
 }
 
-/** Context windows, read once at load. A missing window is not an error: the
- * backend treats `limit: 0` as "no budget known" and proposes nothing. */
+/** Context windows, read once at load. A missing window is not an error: without
+ * one there is no budget, and the hook manages nothing for that model. */
 async function windowsOf(ctx: any): Promise<Map<string, number>> {
   const windows = new Map<string, number>()
   try {
@@ -466,322 +492,548 @@ async function windowsOf(ctx: any): Promise<Map<string, number>> {
       windows.set(key, context)
     }
   } catch (error) {
-    log(`model list unavailable: ${error instanceof Error ? error.message : String(error)}`)
+    log(`model list unavailable: ${detailOf(error)}`)
   }
   return windows
 }
 
+function modelKey(model: any): string {
+  return `${String(model?.providerID ?? "")}/${String(model?.id ?? "")}`
+}
+
+/** Characters carried by messages the projection cannot name — a checkpoint, a
+ * system notice, anything the host appended after the rows were read. The daemon
+ * cannot see them, so they are subtracted from the target it is given. */function carriedChars(messages: ReadonlyArray<Message>): number {
+  try {
+    const unbound = messages.filter((message) => typeof message?.id !== "string" || message.id.length === 0)
+    // Measured the way the counters measure: a base64 image inside a carried
+    // message is one flat image, not a megabyte of prose.
+    return measuredChars(unbound)
+  } catch {
+    return 0
+  }
+}
+
+/** Identity of one prepared request.
+ *
+ * P6: after a transport retry the host asks again with the same body, and the
+ * shim must not take a second move for it. Session, body length and a 64-bit hash
+ * of the body — a collision would have to repeat the session and the exact length
+ * as well, which a retry cannot do and a different request will not. */
+function preparedKey(sessionID: string, messages: ReadonlyArray<Message>): string {
+  let body = ""
+  try {
+    body = JSON.stringify(messages) ?? ""
+  } catch {
+    body = ""
+  }
+  return `${sessionID}\u0000${body.length}\u0000${Bun.hash(body).toString(16)}`
+}
+
+/** Wrap any summary that arrives without the envelope. The daemon adds it in
+ * `report()`; this is the shim's fallback, using the same constant bytes, so a
+ * condensed record is never placed as bare model-written text. */
+function enveloped(projection: ReadonlyArray<ProjectionEntry>): ProjectionEntry[] {
+  return projection.map((entry) => {
+    if (entry.kind !== "summary") return entry
+    const text = typeof entry.text === "string" ? entry.text : ""
+    if (hasCheckpointEnvelope(text)) return entry
+    return { ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text) }
+  })
+}
+
+function violationsDetail(violations: ReadonlyArray<Violation>): string {
+  return violations
+    .slice(0, 4)
+    .map((violation) => `${violation.rule} at message ${violation.message}${violation.callId ? ` (${violation.callId})` : ""}`)
+    .join("; ")
+}
+
+/** A structurally invalid host array is refused with evidence that the defect
+ * predates this adapter: the verdict, the offending call ids and their part state,
+ * the row ids, and the fact that no projection was applied. Never repaired — a
+ * synthesised tool result would be this hook inventing a conversation. */
+function hostInvalid(violations: ReadonlyArray<Violation>, messages: ReadonlyArray<Message>): Refusal {
+  return new Refusal(
+    "host_invalid",
+    `the request OpenCode built is structurally invalid before any projection ` +
+      `(${violationsDetail(violations)}); the provider would reject it, so this turn is refused ` +
+      `here and nothing was dispatched`,
+    {
+      violations,
+      rowIds: messages.map((message) => message?.id ?? null).filter((id): id is string => typeof id === "string"),
+      parts: violations.map((violation) => ({ rule: violation.rule, callId: violation.callId, partId: violation.partId })),
+      projectionApplied: false,
+      host: `opencode (version ${String((globalThis as any)?.process?.env?.OPENCODE_VERSION ?? "unknown")})`,
+    },
+  )
+}
+
+export interface FoldOutcome {
+  readonly result: "committed" | "abandoned" | "unresolved"
+  readonly detail?: string
+  /** The host's own class for a failed model move (E4), carried so the refusal a
+   *  `summariser_unavailable` terminal produces names what actually went wrong. */
+  readonly failure?: Failure
+}
+
+/** One model fold: ask the model, commit the text, or take the proposal back.
+ *
+ * A summariser that fails is not a turn-ending event: the proposal is abandoned
+ * and the loop asks the daemon again, which is what moves the ladder on to
+ * model-free work. A commit that gets no reply is different — the shim cannot know
+ * whether it landed, so it records the token and refuses the turn rather than
+ * admitting a projection it cannot confirm. */
+async function foldOnce(
+  deps: ContextDeps,
+  sessionID: string,
+  fold: NonNullable<SyncReply["fold"]>,
+  model: unknown,
+  timeoutMs: number,
+): Promise<FoldOutcome> {
+  const prompt = typeof fold.prompt === "string" ? fold.prompt.trim() : ""
+  if (prompt.length === 0) {
+    log("the daemon proposed a fold without a prompt; abandoning it")
+    await abandonFold(deps, sessionID, fold.token)
+    return { result: "abandoned", detail: "the fold carried no prompt" }
+  }
+  let text = ""
+  try {
+    const generated: any = await withTimeout(
+      Promise.resolve(generateText(deps.ctx, prompt, model)),
+      timeoutMs,
+      "the model did not answer",
+    )
+    text = typeof generated?.text === "string" ? generated.text.trim() : ""
+  } catch (error) {
+    const failure = classifyFailure(error)
+    log(
+      `the summary model failed (${failure.class}${failure.provider_overflow ? ", context overflow" : ""}); ` +
+        `abandoning fold ${fold.token}: ${failure.detail}`,
+    )
+    await abandonFold(deps, sessionID, fold.token)
+    return { result: "abandoned", detail: failure.detail, failure }
+  }
+  if (text.length === 0) {
+    log(`the summary model returned nothing; abandoning fold ${fold.token}`)
+    await abandonFold(deps, sessionID, fold.token)
+    return { result: "abandoned", detail: "the summariser returned empty text" }
+  }
+  try {
+    const reply = (await deps.backend.call(
+      { verb: "commit", session: sessionID, fold: fold.token, summary: text },
+      deps.settings.daemon_request_timeout_ms,
+    )) as CommitReply
+    if (reply.applied === false) info(`fold ${fold.token} was already committed; the journal says so`)
+    return { result: "committed" }
+  } catch (error) {
+    if (error instanceof DaemonError) {
+      if (error.code === "commit_unresolved") {
+        return { result: "unresolved", detail: error.message }
+      }
+      log(`the daemon refused the commit: ${error.message}`)
+      return { result: "abandoned", detail: error.message }
+    }
+    // No reply within the timeout. The commit may or may not be in the journal;
+    // only the next sync's reconciliation can say, and no admission may happen
+    // before that answer.
+    return { result: "unresolved", detail: detailOf(error) }
+  }
+}
+
+async function abandonFold(deps: ContextDeps, sessionID: string, token: string): Promise<void> {
+  try {
+    await deps.backend.call({ verb: "abandon", session: sessionID, fold: token }, deps.settings.daemon_request_timeout_ms)
+  } catch (error) {
+    log(`abandon failed: ${detailOf(error)}`)
+  }
+}
+
+function terminalRefusal(
+  terminal: NonNullable<SyncReply["terminal"]>,
+  lastFailure?: Failure,
+): Refusal {
+  if (terminal.kind === "irreducible") {
+    return new Refusal(
+      "irreducible",
+      `the daemon has no move of any class left: every row outside the protected minimum is condensed or ` +
+        `cannot be merged, split or rolled up. ${JSON.stringify(terminal.certificate ?? {})}`,
+      terminal,
+    )
+  }
+  if (terminal.kind === "not_converged") {
+    return new Refusal(
+      "not_converged",
+      `the work budget was spent between moves while work remained; this attempt is resumable from its ` +
+        `committed state (${JSON.stringify(terminal.progress ?? {})}, remaining ${JSON.stringify(terminal.remaining ?? {})})`,
+      terminal,
+    )
+  }
+  if (terminal.kind === "summariser_unavailable") {
+    return new Refusal(
+      "summariser_unavailable",
+      `model-free moves are exhausted, model moves remain, and the summariser failed ` +
+        `(${String(terminal.error ?? "no detail")}${lastFailure ? `; last model failure: ${lastFailure.class}` : ""}); ` +
+        `the span is still pending`,
+      terminal,
+    )
+  }
+  return new Refusal("over_budget", "the daemon reports a terminal state this hook cannot act on", terminal)
+}
+
 /** The context hook, extracted so a check can drive it without a live session.
  *
- * It decides nothing about *what* to send: persisted rows go to the daemon, the
- * model call the daemon asks for is made here, the text goes back, and the
- * projection that comes back is applied to the outgoing request. Every step
- * fails open — the request goes out as the host built it — with one exception:
- * after every move the daemon could make, this hook can measure the exact array
- * it is about to dispatch, and if that array is over the window the provider
- * enforces, sending it costs a failed turn and a retry at best. That case is
- * refused with an explicit error instead of dispatched hopefully. */
+ * The loop is the plan's §C5: `sync` → materialise → measure → if over and a fold
+ * is pending, generate and commit; if over and no fold is pending, `sync` again
+ * with the measured deficit; stop on admission or on a terminal state. The work
+ * budget is a cooperative stopping point read *between* moves: the first move is
+ * always allowed, an in-flight move is never interrupted, and only the budget (or
+ * a daemon that repeats itself) ends the loop without a terminal reason. */
 export async function handleContext(deps: ContextDeps, event: any): Promise<void> {
-  const { backend, ctx, options, windows } = deps
-  const callTimeoutMs = deps.callTimeoutMs ?? CALL_TIMEOUT_MS
-  const summaryTimeoutMs = deps.summaryTimeoutMs ?? SUMMARY_TIMEOUT_MS
-  // Set inside the guarded body, raised after it: the guards below must never
-  // turn a daemon fault into a thrown error, but a measured over-window request
-  // is not a fault, it is a decision, and it has to leave this function.
-  let refusal: Error | null = null
+  const { backend, ctx, options, windows, settings } = deps
+  if (deps.enabled === false) return
   const sessionID = String(event?.sessionID ?? "")
-  // Read before the daemon is asked anything, and outside the guarded body: the
-  // marker is the one fact this hook can learn without a reply, so a marker it
-  // cannot read is a decision, not a fault to be swallowed. A session with no
-  // marker is the only case that may fall through to the daemon's own answer.
-  const marker = sessionID
-    ? await readMarker(markerPath(options.stateDir ?? DEFAULT_STATE_DIR, sessionID))
-    : ({ state: "absent" } as Marker)
-  if (marker.state === "unreadable") {
-    const failure = new Error(
-      `this session holds a write-ahead obligation marker that cannot be read (${marker.detail}); ` +
-        `the daemon may be withholding rows this hook cannot see, so the turn is refused here ` +
-        `rather than dispatched as if the session owed nothing`,
-    )
-    log(failure.message)
-    throw failure
+  if (!sessionID) return
+  const model = event?.model ?? {}
+  const key = modelKey(model)
+  const limit = Number(options.contextLimit ?? 0) || windows.get(key) || 0
+  if (!(limit > 0)) {
+    log(`no context window known for ${key}; the request is left untouched`)
+    return
   }
-  // The marker read after the daemon has answered. Declared here so the fault
-  // path below can see it: a turn that failed *after* the daemon spoke must be
-  // judged against what the daemon said, not against the file from before it.
-  let current: Marker = marker
-  try {
-    const rows = rowsOf(await ctx.session.context({ sessionID }))
-    if (rows.length === 0) return
-    const model = event.model ?? {}
-    const limit =
-      Number(options.contextLimit ?? 0) ||
-      windows.get(`${String(model.providerID ?? "")}/${String(model.id ?? "")}`) ||
-      0
 
-    // What the last turn dispatched, if this plugin process measured one. Absent
-    // on the first turn and after a restart, which is a state the daemon has to
-    // read as unknown rather than as zero.
-    const measured = deps.measured?.get(sessionID)
-    // Same-turn sizes for the parts of the request that are not messages. Sending
-    // nothing when the host carries neither keeps absent distinct from zero, so
-    // the daemon reports `unknown` instead of a confident small number. A value
-    // that cannot be serialised is reported as no size at all: failing to size the
-    // turn is not a reason to leave the request untouched.
-    let overhead: Overhead | undefined
-    try {
-      const sized = overheadOf(event)
-      if (sized.chars > 0) overhead = sized
-    } catch (error) {
-      log(`overhead not measured: ${asError(error).message}`)
-    }
-    let reply = await backend.call(
-      {
-        op: "sync",
-        session: sessionID,
-        limit,
-        rows,
-        ...(measured ? { measured } : {}),
-        ...(overhead ? { overhead } : {}),
-      },
-      callTimeoutMs,
-    )
+  const messages = (Array.isArray(event?.messages) ? event.messages : []) as ReadonlyArray<Message>
+  if (messages.length === 0) return
 
-    // The daemon reconciles the marker with its own lineage when it opens a
-    // session, so the file read above may be older than the truth: a crash
-    // between the write-ahead and the lineage leaves a marker promising rows the
-    // store never recorded. Asking the daemon is what settles it, so once it has
-    // answered, the marker is read again and the second answer is the one that
-    // counts. A marker that is still there after the daemon has spoken is a real
-    // promise, and the request below has to keep it.
-    if (sessionID) {
-      current = await readMarker(markerPath(options.stateDir ?? DEFAULT_STATE_DIR, sessionID))
-      if (current.state === "unreadable") {
-        refusal = new Error(
-          `the obligation marker for this session could not be read after the daemon answered (${current.detail}); ` +
-            `the request cannot be checked against it, so the turn is refused here`,
-        )
-      }
-    }
-
-    const fold = reply.fold
-    if (fold) {
-      let generated: any
-      try {
-        generated = await withTimeout(
-          Promise.resolve(ctx.generate.text({ prompt: fold.prompt, model: event.model })),
-          summaryTimeoutMs,
-          "the model did not answer",
-        )
-      } catch (error) {
-        try { await backend.call({ op: "abandon", session: sessionID, fold: fold.id }, callTimeoutMs) }
-        catch (cleanup) { log(`abandon failed: ${asError(cleanup).message}`) }
-        // The fold is gone, but the projection that came with this reply is the
-        // daemon's committed state and is still the best request available: it
-        // carries every message the store holds under its blocks and summaries.
-        // Dispatching it is what the next sync would have produced anyway, and not
-        // dispatching it would drop the turn for a reason that has nothing to do
-        // with what the user asked. The failure is logged, not swallowed.
-        log(`the summary model failed, so the committed projection is dispatched instead: ${asError(error).message}`)
-      }
-      const summary = typeof generated?.text === "string" ? generated.text.trim() : ""
-      if (summary.length > 0) {
-        reply = await backend.call(
-          { op: "commit", session: sessionID, fold: fold.id, summary },
-          callTimeoutMs,
-        )
-        // A duplicate or a no-op is a successful commit that changed nothing;
-        // say so rather than leaving it invisible in the log.
-        if (reply.accept && reply.accept !== "committed") {
-          info(`fold ${fold.id} was not committed: accept=${reply.accept}`)
-        }
-      } else {
-        // The same tolerance the model-failure branch has: a daemon that cannot
-        // take the abandon must not turn "the model returned nothing" into a
-        // thrown error. The proposal lapses on its own lease either way.
-        try { await backend.call({ op: "abandon", session: sessionID, fold: fold.id }, callTimeoutMs) }
-        catch (cleanup) { log(`abandon failed: ${asError(cleanup).message}`) }
-      }
-    }
-
-    if (reply.budget?.dispatch === "unsafe") {
-      // The message verdict is the one a fold can act on; say so. The request
-      // verdict, when the turn reported sizes, is the one the provider judges —
-      // and the measurement below is what this hook refuses on.
-      const sized =
-        typeof reply.budget.request_safety === "string" && reply.budget.request_safety !== "unknown"
-          ? ` (request ~${reply.budget.request_tokens} tokens with this turn's prompt and tools: ${reply.budget.request_safety})`
-          : ""
-      log(
-        `the daemon reports ${reply.budget.tokens} tokens over a ${reply.budget.limit}-token window and has no further move${sized}: ${
-          reply.budget.note ?? reply.budget.fold
-        }`,
-      )
-    }
-
-    const projection = reply.projection
-    if (projection && projection.length > 0) {
-      // The projection is the request: rows it does not name are not sent, and a
-      // summary stands exactly where the rows it replaced stood. The system prompt
-      // belongs to OC2, so no summary is ever placed there: a historical summary
-      // in the system slot would read as standing instruction on every later turn.
-      const before = event.messages
-      const next = applyProjection(
-        event.messages as ReadonlyArray<Message>,
-        projection,
-      ) as typeof event.messages
-      event.messages = next
-      if (next === before) {
-        // The adapter refuses a projection it cannot materialise without guessing:
-        // an unknown or ambiguous id, a blank summary, a summary whose rows this
-        // request does not carry, or a materialisation that would orphan a result.
-        // The request is then the host's own, which is larger than the daemon
-        // advised — say so, because the measurement below will be the first honest
-        // size the daemon sees of it.
-        log("the projection was not applied; dispatching the request as the host built it")
-      }
-    }
-
-    // A withheld row is a promise, not a hint: the daemon left it out to fit the
-    // window, so a request that still carries one is a request the daemon believes
-    // it already shrank. Dispatching it would either overflow the window the
-    // daemon sized for, or hand the provider rows the store has stopped accounting
-    // for. Neither is a guess this hook is entitled to make, so the turn is
-    // refused with the reason attached.
-    //
-    // The source is the durable marker, not the reply: a reply is one turn's
-    // answer and the marker is the record the daemon wrote before it ever sent
-    // one. Where both exist they must agree — a marker that lists rows while the
-    // reply reports none is a daemon that has forgotten its own promise, and this
-    // hook cannot tell which of the two to believe.
-    //
-    // The marker is also the only source that can speak about rows it cannot
-    // name: an obligation whose rows have no host name is one the request cannot
-    // be searched for, so the turn is refused rather than checked against a
-    // subset and called clean.
-    const withheld = reply.withheld
-    const fromReply: string[] = Array.isArray(withheld?.ids)
-      ? withheld.ids.filter((id: unknown): id is string => typeof id === "string" && id.length > 0)
-      : []
-    const reportedRows = Number(withheld?.rows ?? 0)
-    if (current.state === "present" && current.unknown > 0) {
-      refusal = new Error(
-        `this session withholds ${current.count} rows and ${current.unknown} of them have no name in this request, ` +
-          `so the request cannot be checked against the promise; the turn is refused here rather than dispatched ` +
-          `as if the unnamed rows were gone`,
-      )
-    }
-    const promised = Array.from(
-      new Set([...(current.state === "present" ? current.rows : []), ...fromReply]),
-    )
-    if (promised.length > 0) {
-      const carriedRows = new Set(
-        (event.messages as ReadonlyArray<Message>)
-          .map((message) => message.id)
-          .filter((id): id is string => typeof id === "string" && id.length > 0),
-      )
-      const stillThere = promised.filter((id) => carriedRows.has(id))
-      const promiseMoved =
-        current.state === "present" && reportedRows > 0 && reportedRows !== current.count
-      const replyDisagrees = current.state === "present" && reportedRows === 0
-      if (replyDisagrees || promiseMoved || stillThere.length > 0) {
-        refusal = new Error(
-          `the daemon withheld ${promised.length} rows and this request still carries ${stillThere.length} of them` +
-            `${stillThere.length > 0 ? ` (${stillThere.slice(0, 4).join(", ")})` : ""}` +
-            `${replyDisagrees ? "; the durable marker lists them but this reply reports none withheld" : ""}` +
-            `${promiseMoved ? `; the marker counts ${current.count} rows and the reply ${reportedRows}` : ""}; ` +
-            `the projection could not be applied as promised, so the turn is refused here rather than sent at a size the daemon did not measure`,
-        )
-      }
-    }
-
-    // Measure the array this hook is about to hand on, after the projection: what
-    // is here is the message list the provider will read. The daemon counts rows,
-    // and a preserved message that never had a row is not in that count — this
-    // number is, and it travels back on the next sync. It is a previous-turn
-    // floor: the list changes between turns, so it can make the daemon's verdict
-    // more careful, never exact. The prompt and the tool schemas travel with this
-    // turn's request as `overhead` instead, assuming they are not already in
-    // `messages` — an assumption about the host's lowering, not an observation.
-    let sent: ReturnType<typeof measure> | null = null
-    try {
-      sent = measure(event.messages as ReadonlyArray<Message>)
-      deps.measured?.set(sessionID, sent)
-    } catch (error) {
-      log(`request not measured: ${asError(error).message}`)
-    }
-
-    // The one decision this hook makes. The daemon has already taken every legal
-    // move it has; what is left is either under the window or over it, and this is
-    // the only place that can tell which, because it is the only place holding the
-    // array that will actually be sent. `budget.limit` is the provider's window,
-    // not the daemon's three-quarter ceiling, so the estimate's error has room
-    // before it decides to refuse. When a reply carries no window — an error reply,
-    // or a daemon that reports a projection without a budget — the window this
-    // hook told the daemon at the top of the turn is the same number, so it is used
-    // instead of falling back to "unknown": the host gave it, it was not guessed,
-    // and a zero still means no window is known.
-    const reported = typeof reply.budget?.limit === "number" && reply.budget.limit > 0 ? reply.budget.limit : undefined
-    const window = reported ?? (limit > 0 ? limit : undefined)
-    // The prompt and the tool schemas are computed from the same turn and travel in
-    // the same request, so they belong in the size this hook compares against the
-    // window. The daemon adds them to `request_tokens` for the same reason. When the
-    // host carries neither, nothing is added — that is a gap in what this turn could
-    // measure, not a claim that the request has no prompt.
-    const carried = overhead ? Math.ceil(overhead.chars / 4) : 0
-    const total = sent ? sent.tokens + carried : 0
-    if (sent && window !== undefined && total > window) {
-      refusal = new Error(
-        `the request is ${total} tokens against a ${window}-token window after every move the daemon has ` +
-          `(${sent.tokens} in messages${carried > 0 ? `, ${carried} in the prompt and tool schemas` : ", overhead not sized"}); ` +
-          `sending it would be refused by the provider, so this turn is refused here with the size attached ` +
-          `(${reply.budget?.note ?? reply.budget?.fold ?? "no further move"})`,
-      )
-    }
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error)
-    // Fails open on an ordinary turn: a missing backend, a slow one, a reply this
-    // hook cannot parse — the request goes out as the host built it, and the cost
-    // is a missed fold. That is not true once the session owes something: the
-    // marker says rows were promised away, so dispatching the host's own array
-    // would send them back and undo the shrink the daemon already sized for. The
-    // obligation is durable, so silence about it is not consent to ignore it.
-    //
-    // The marker is read *again* here, and that is the point of this branch. The
-    // snapshot taken before the call says what was true before it; a daemon that
-    // withheld rows, wrote the marker and then died, stalled or answered with
-    // something unparseable leaves a promise that only a fresh read can see. Using
-    // the old snapshot would dispatch exactly the rows the daemon just promised
-    // away, in the one case where it had already committed to withholding them.
-    if (sessionID) {
-      try {
-        current = await readMarker(markerPath(options.stateDir ?? DEFAULT_STATE_DIR, sessionID))
-      } catch (reread) {
-        current = {
-          state: "unreadable",
-          detail: reread instanceof Error ? reread.message : String(reread),
-        }
-      }
-    }
-    if (current.state === "unreadable") {
-      refusal = new Error(
-        `the daemon could not be asked (${detail}) and this session's obligation marker cannot be read ` +
-          `(${current.detail}); whether rows were withheld is unknown, so the turn is refused here rather than ` +
-          `dispatched as if the session owed nothing`,
-      )
-    } else if (current.state === "present") {
-      refusal = new Error(
-        `the daemon could not be asked (${detail}) while this session's obligation marker still withholds ` +
-          `${current.count} rows (${current.rows.slice(0, 4).join(", ")}); ` +
-          `the request is refused here rather than dispatched at a size the daemon never measured`,
-      )
-    } else {
-      log(`left the request untouched: ${detail}`)
-    }
+  const policy: ModelPolicy | undefined = settings.models[key]
+  const kind = policy?.kind ?? "unbounded"
+  const framingChars = policy?.framing_chars ?? 0
+  if (policy === undefined) {
+    log(`no boundedness record for ${key}; counting it as unbounded and admitting in the estimated tier only`)
   }
-  if (refusal) {
+
+  const calibration =
+    deps.calibration?.get(key) ??
+    calibrationOf({
+      kind,
+      prior: settings.estimator_prior_tokens_per_char,
+      safetyFactor: settings.estimator_safety_factor,
+      overflowStep: settings.overflow_step,
+      maxOverflows: settings.max_consecutive_overflows,
+    })
+  deps.calibration?.set(key, calibration)
+  const count = (array: unknown): Counter => countRequest(array, { kind, ratio: calibration.ratio, framingChars })
+
+  const hostStructure: Structure = validateStructure(messages)
+  if (!hostStructure.ok) {
+    const refusal = hostInvalid(hostStructure.violations, messages)
     log(refusal.message)
     throw refusal
+  }
+
+  const overhead = overheadOf(event)
+  const overheadTokens = estimateChars(overhead.chars, calibration.ratio)
+  // F12: the host sized `options.maxTokens` from its *unprojected* history before
+  // this hook ran, so once a session's history has outgrown the window that field
+  // is the 1,024 floor and reading it would make the budget depend on a value this
+  // hook is about to overwrite. The reserve is taken from the catalog instead.
+  const hostMaxTokens = Number((event?.options as { maxTokens?: unknown } | undefined)?.maxTokens ?? 0) || 0
+  const catalogOutputLimit = Number(model?.limit?.output ?? 0) || 0
+  const budget = inputBudget({
+    contextLimit: limit,
+    outputLimit: catalogOutputLimit,
+    outputReserveFloor: settings.output_reserve_floor,
+    admissionMargin: settings.admission_margin,
+    overheadTokens,
+  })
+  if (!(budget > 0)) {
+    const refusal = new Refusal(
+      "over_budget",
+      `a ${limit}-token window reserves ${Math.max(catalogOutputLimit, settings.output_reserve_floor)} for the answer ` +
+        `and ${settings.admission_margin} as margin, leaving no room for a message list; this turn is refused here`,
+      { contextLimit: limit, catalogOutputLimit, hostMaxTokens, overheadTokens, reserve: settings.output_reserve_floor },
+    )
+    log(refusal.message)
+    throw refusal
+  }
+
+  /** C6.5: restate the output limit from the array that will actually be sent.
+   *
+   * Without this the host's pre-hook value (1,024 once history outgrows the window)
+   * is what the provider gets, and every reply is cut at the floor. `need` is how
+   * much input must still go before the answer can leave the floor. */
+  const setOutputLimit = (admittedInput: number): { ok: true } | { ok: false; need: number } => {
+    const room = outputLimit({
+      contextLimit: limit,
+      catalogOutputLimit: catalogOutputLimit > 0 ? catalogOutputLimit : limit,
+      admittedInput,
+      margin: settings.admission_margin,
+      floor: settings.output_floor_tokens,
+    })
+    if (!room.ok) return { ok: false, need: Math.max(1, Math.ceil(settings.output_floor_tokens - room.room)) }
+    const holder = (event as { options?: Record<string, unknown> } | undefined)?.options
+    if (holder !== undefined && holder !== null && typeof holder === "object") {
+      holder.maxTokens = room.maxTokens
+    } else {
+      log("the host's request carries no options object; the output limit is left as the host set it")
+    }
+    return { ok: true }
+  }
+  const target = Math.max(1, budget - estimateChars(carriedChars(messages), calibration.ratio))
+
+  // P6: the host runs this hook again for a transport retry with a byte-identical
+  // body (WP1a p6). Admission here is per-request, so the second invocation must
+  // not reach the daemon: a second sync would be a second move against state the
+  // first invocation already committed. The memo holds the array that was
+  // dispatched, and replaying it re-checks it against the same budget.
+  const requestKey = preparedKey(sessionID, messages)
+  const remembered = deps.requests?.get(requestKey)
+  if (remembered !== undefined) {
+    const replay = decideSize(budget, count(remembered), settings.size_gate)
+    if (replay.ok) {
+      const answer = setOutputLimit(replay.est + overheadTokens)
+      if (answer.ok) {
+        event.messages = remembered
+        info(
+          `replayed the decision for an identical request: ${replay.tier} tier, ` +
+            `${replay.est} estimated tokens against a ${budget}-token budget`,
+        )
+        return
+      }
+    }
+    log("an identical request was remembered but no longer admits; asking the daemon again")
+  }
+
+  const rows = rowsOf(await ctx.session.context({ sessionID }))
+  if (rows.length === 0) return
+
+  let deficit = 0
+  let previousSignature = ""
+  let foldToken: string | undefined
+  let folds = 0
+  let moves = 0
+  let lastFailure: Failure | undefined
+  const deadline = Date.now() + settings.turn_work_budget_ms
+  const maxMoves = settings.max_folds_per_turn + 4
+
+  for (;;) {
+    if (moves > 0 && Date.now() >= deadline) {
+      const refusal = new Refusal(
+        "not_converged",
+        `the turn's ${settings.turn_work_budget_ms}ms work budget was spent between moves while the request ` +
+          `is still ${deficit} tokens over target; the committed state is durable and the next attempt resumes from it`,
+      )
+      log(refusal.message)
+      throw refusal
+    }
+    if (moves >= maxMoves) {
+      const refusal = new Refusal(
+        "not_converged",
+        `${moves} moves produced no admission and the daemon offers no terminal state; the request is still ` +
+          `${deficit} tokens over target, so the turn is refused here`,
+      )
+      log(refusal.message)
+      throw refusal
+    }
+
+    const request: Record<string, unknown> = {
+      verb: "sync",
+      session: sessionID,
+      target_tokens: target,
+      deficit,
+      rows,
+    }
+    if (foldToken !== undefined) request.fold_token = foldToken
+
+    let reply: SyncReply
+    try {
+      reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+      moves++
+    } catch (error) {
+      // Fail-open is narrowed: the host's own array may still be dispatchable, but
+      // only if it passes the gate on its own. Silence is not permission to send an
+      // over-budget request.
+      const verdict = decideSize(budget, count(messages), settings.size_gate)
+      if (verdict.ok) {
+        if (!setOutputLimit(verdict.est + overheadTokens).ok) {
+          const refusal = new Refusal(
+            "daemon_unavailable_over_budget",
+            `the daemon could not be asked (${detailOf(error)}) and the host's own request leaves the answer ` +
+              `under its ${settings.output_floor_tokens}-token floor; this turn is refused here`,
+            { code: error instanceof DaemonError ? error.code : "unavailable", budget },
+          )
+          log(refusal.message)
+          throw refusal
+        }
+        log(`left the request untouched: ${detailOf(error)}`)
+        return
+      }
+      const code = error instanceof DaemonError ? error.code : "unavailable"
+      const refusal = new Refusal(
+        "daemon_unavailable_over_budget",
+        `the daemon could not be asked (${detailOf(error)}) and the host's own request is ` +
+          `${verdict.ok ? 0 : verdict.evidence.deciding} tokens against a ${budget}-token message budget; ` +
+          `dispatching it would spend a failed turn, so this turn is refused here`,
+        { code, budget, est: verdict.ok ? null : verdict.evidence.est, upper: verdict.ok ? null : verdict.evidence.upper },
+      )
+      if (error instanceof DaemonError && error.code === "state_dir_locked") {
+        log(`managing nothing: another daemon holds ${options.stateDir ?? DEFAULT_STATE_DIR}`)
+      }
+      log(refusal.message)
+      throw refusal
+    }
+
+    if (foldToken !== undefined) {
+      const reconciled = reply.reconciliation
+      if (reconciled?.applied === true) info(`fold ${foldToken} was committed before the reply was lost`)
+      else info(`fold ${foldToken} was not committed; the span is re-proposed`)
+      foldToken = undefined
+    }
+
+    const entries = enveloped(Array.isArray(reply.projection) ? reply.projection : [])
+    let final = messages
+    if (entries.length > 0) {
+      final = applyProjection(messages, entries)
+      if (final === (messages as unknown)) {
+        // The shim refuses a projection it cannot materialise without guessing. The
+        // request is then the host's own, which is larger than the daemon advised;
+        // it is gated on its own size rather than dispatched hopefully.
+        log("the daemon's projection could not be materialised; the host's own request is gated instead")
+        const verdict = decideSize(budget, count(messages), settings.size_gate)
+        if (verdict.ok) {
+          if (setOutputLimit(verdict.est + overheadTokens).ok) {
+            info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
+            return
+          }
+        }
+        const refusal = new Refusal(
+          "projection_invalid_over_budget",
+          `the projection could not be materialised and the host's own request is ${verdict.evidence.deciding} tokens ` +
+            `against a ${budget}-token budget; the turn is refused here`,
+          verdict.evidence,
+        )
+        log(refusal.message)
+        throw refusal
+      }
+    }
+
+    const finalStructure = validateStructure(final)
+    const origin = attribution(hostStructure, finalStructure)
+    if (origin.origin === "projection") {
+      // A projection may only break what it built. Discard it, and gate the host's
+      // array alone: valid and within budget means the host's request is dispatched
+      // unchanged; otherwise the turn is refused rather than sent at a size the
+      // daemon never measured.
+      log(`the projection introduced a structural violation (${violationsDetail(origin.introduced)}); discarding it`)
+      const verdict = decideSize(budget, count(messages), settings.size_gate)
+      if (verdict.ok) {
+        if (setOutputLimit(verdict.est + overheadTokens).ok) {
+          info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
+          return
+        }
+      }
+      const refusal = new Refusal(
+        "projection_invalid_over_budget",
+        `the projection broke the request's tool grammar and the host's own array is ` +
+          `${verdict.evidence.deciding} tokens against a ${budget}-token budget; the turn is refused here`,
+        { introduced: origin.introduced, ...verdict.evidence },
+      )
+      log(refusal.message)
+      throw refusal
+    }
+
+    const verdict = decideSize(budget, count(final), settings.size_gate)
+    if (verdict.ok) {
+      const answer = setOutputLimit(verdict.est + overheadTokens)
+      if (answer.ok) {
+        event.messages = final
+        deps.calibration?.set(key, calibration)
+        if (deps.requests !== undefined) {
+          // Bounded so a long session does not hold every admitted array; eight
+          // is more than a retry needs and less than a turn's worth of requests.
+          deps.requests.set(requestKey, final)
+          while (deps.requests.size > 8) {
+            const oldest = deps.requests.keys().next().value
+            if (oldest === undefined) break
+            deps.requests.delete(oldest)
+          }
+        }
+        info(
+          `${verdict.tier} tier: ${verdict.est} estimated tokens` +
+            `${verdict.tier === "certain" ? `, ${count(final).upper} upper bound` : ""} against a ${budget}-token budget`,
+        )
+        return
+      }
+      // The input fits the message budget but leaves the answer under its floor, so
+      // the turn would be truncated: treat it as over budget and let the next move
+      // make room instead of dispatching it.
+      info(`the answer could not leave its ${settings.output_floor_tokens}-token floor; asking for ${answer.need} more tokens of room`)
+      deficit = Math.max(deficit, answer.need)
+      previousSignature = ""
+      continue
+    }
+
+    if (reply.fold && folds < settings.max_folds_per_turn) {
+      folds++
+      const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms)
+      if (outcome.result === "unresolved") {
+        const refusal = new Refusal(
+          "commit_unresolved",
+          `a commit of fold ${reply.fold.token} was sent and no reply arrived within ` +
+            `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; no further move is taken ` +
+            `and the next attempt reconciles it with a sync before anything else`,
+          { fold_token: reply.fold.token, span: reply.fold.span ?? null, detail: outcome.detail ?? null },
+        )
+        log(refusal.message)
+        throw refusal
+      }
+      deficit = verdict.deficit
+      previousSignature = ""
+      if (outcome.failure) lastFailure = outcome.failure
+      continue
+    }
+
+    if (reply.terminal) {
+      const refusal = terminalRefusal(reply.terminal, lastFailure)
+      log(refusal.message)
+      throw refusal
+    }
+
+    // No fold, no terminal, still over: one more sync carrying the measured
+    // deficit. A daemon that answers the same thing twice has nothing left to say,
+    // and looping on it would burn the turn.
+    const signature = `${reply.state ?? "?"}/${reply.tokens ?? "?"}/${verdict.deficit}`
+    if (signature === previousSignature) {
+      const refusal = new Refusal(
+        "over_budget",
+        `the request is ${verdict.evidence.deciding} tokens against a ${budget}-token message budget and the daemon ` +
+          `repeated the same answer without a fold or a terminal state; the turn is refused here`,
+        verdict.evidence,
+      )
+      log(refusal.message)
+      throw refusal
+    }
+    previousSignature = signature
+    deficit = verdict.deficit
+  }
+}
+
+/** Whether native compaction is off, read from the effective config.
+ *
+ * The adapter and OC2's own compaction would both rewrite the history, and the
+ * adapter cannot tell which of them shrank a request. Absent, unreadable or `true`
+ * all mean "cannot verify" — and C9 says that is not a state to manage in. */
+async function compactionOff(ctx: any): Promise<{ ok: boolean; detail: string }> {
+  try {
+    const config = await ctx?.config?.get?.()
+    const auto = config?.compaction?.auto
+    if (auto === false) return { ok: true, detail: "compaction.auto is false" }
+    return {
+      ok: false,
+      detail: `compaction.auto is ${JSON.stringify(auto)}; native compaction must be off before this adapter manages a session`,
+    }
+  } catch (error) {
+    return { ok: false, detail: `the effective config could not be read: ${detailOf(error)}` }
   }
 }
 
@@ -789,13 +1041,35 @@ export const ACPOpenCode = Plugin.define({
   id: "acp-oc2",
   async setup(ctx: any) {
     const options = (ctx.options ?? {}) as Options
+    const settingsFile = options.settingsFile ?? defaultSettingsFile()
+    let settings: Settings
+    try {
+      settings = await readSettings(settingsFile)
+    } catch (error) {
+      log(`managing nothing: ${detailOf(error)}`)
+      return () => undefined
+    }
+    const compaction = await compactionOff(ctx)
+    if (!compaction.ok) {
+      log(`managing nothing: ${compaction.detail}`)
+      return () => undefined
+    }
     const backend = new Backend(
       options.backend ?? DEFAULT_BACKEND,
       options.stateDir ?? DEFAULT_STATE_DIR,
       options.settingsFile,
     )
     const windows = await windowsOf(ctx)
-    const deps: ContextDeps = { backend, ctx, options, windows }
+    const deps: ContextDeps = {
+      backend,
+      ctx,
+      options,
+      windows,
+      settings,
+      calibration: new Map(),
+      requests: new Map(),
+      enabled: true,
+    }
 
     await ctx.session.hook("context", (event: any) => handleContext(deps, event))
 
