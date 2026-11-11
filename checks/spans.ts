@@ -21,25 +21,96 @@ const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-spans-"))
 const LIMIT = 1000
 
+// Declared before the first `start()`: the reader captures it synchronously, so
+// a declaration below the call site would be read from its temporal dead zone.
+let generation = 0
 let proc: any
 proc = start(dir)
 
 let buffer = ""
+// The bound every call is held to. A request with no reply inside it fails and
+// names the verb and what was outstanding, so the report says what happened.
+const CALL_TIMEOUT_MS = 10_000
+
+interface Waiter {
+  readonly verb: string
+  settle(reply: any): void
+  fail(error: Error): void
+  done: boolean
+}
+
+// Bumped when the child that owns this `waiting` list is replaced, so the old
+// reader cannot settle or fail the replacement's waiters.
 let waiting: ((value: any) => void)[] = []
+
+// A call that is never answered fails inside a bound rather than hanging: a dead
+// or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+// rejects immediately with EPIPE, so that case never looks like a timeout.
+function verbOf(request: unknown): string {
+  const wire = request as Record<string, unknown> | null | undefined
+  if (typeof wire?.verb === "string") return wire.verb
+  if (typeof wire?.op === "string") return wire.op
+  return "request"
+}
+
+function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+  const waiter: Waiter = {
+    verb,
+    done: false,
+    settle(reply: any) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      resolve(reply)
+    },
+    fail(error: Error) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      reject(error)
+    },
+  }
+  const timer = setTimeout(() => {
+    waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+  }, CALL_TIMEOUT_MS)
+  waiting.push(waiter)
+}
+
+function deliver(reply: any, at: number): void {
+  if (at !== generation) return
+  const next = waiting.shift()
+  if (next) next.settle(reply)
+}
+
+function drain(reason: string): void {
+  const parked = waiting.splice(0, waiting.length)
+  for (const waiter of parked) {
+    waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+  }
+}
+
 const decoder = new TextDecoder()
 
 function start(at: string) {
   const child = Bun.spawn([BIN, at], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
   void (async () => {
+    const myGeneration = generation
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        if (myGeneration === generation) drain("the daemon closed its stdout")
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
         const line = buffer.slice(0, nl)
         buffer = buffer.slice(nl + 1)
-        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+        if (line.trim()) deliver(JSON.parse(line), myGeneration)
       }
     }
   })()
@@ -48,8 +119,8 @@ function start(at: string) {
 }
 
 function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
+  return new Promise((resolve, reject) => {
+    park(verbOf(request), resolve, reject)
     ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
     ;(proc.stdin as any).flush?.()
   })
@@ -81,7 +152,9 @@ const covers = (reply: any): string[] => summaries(reply).flatMap((entry: any) =
 const ids = (reply: any): string[] =>
   (reply.projection ?? []).filter((entry: any) => entry.kind === "message").map((entry: any) => entry.id)
 const ceilingOf = (reply: any, limit: number): number =>
-  Number(reply?.budget?.ceiling ?? Math.floor((limit * 3) / 4))
+  // v2 removed `budget`; the daemon applies its three-quarter soft ceiling to
+  // the window the request stated, and restates that window as `target_tokens`.
+  Math.floor((Number(reply?.target_tokens ?? limit) * 3) / 4)
 const whole = (reply: any, a: string, b: string): boolean => covers(reply).includes(a) === covers(reply).includes(b)
 
 // 1. The policy's prefix ends on a plain row, and an exchange sits inside it.
@@ -108,20 +181,32 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
     plain("msg_p_010", 10),
     plain("msg_p_011", 11),
   ]
-  const synced = await call({ op: "sync", session, limit: LIMIT, rows })
+  const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows })
   check(
     "the interior-exchange case is over the window, so a span is owed",
     Number(synced.tokens ?? 0) > ceilingOf(synced, LIMIT),
     `tokens=${synced.tokens} ceiling=${ceilingOf(synced, LIMIT)}`,
   )
   check("a span is still offered over the rows in front of the call", Boolean(synced.fold), JSON.stringify(synced.fold ?? null))
+  // v2 carries no `first_n`: the coverage is `sources` (the ordered row ids) and
+  // `span` is the two-id descriptor `[first, last]` derived from it.
+  const sources = synced.fold?.sources
   check(
     "the span stops before the call whose result stands in the tail",
-    Number(synced.fold?.first_n ?? -1) === 2,
-    `first_n=${synced.fold?.first_n}`,
+    Array.isArray(sources) && sources.length === 2,
+    `sources=${JSON.stringify(sources ?? null)}`,
+  )
+  check(
+    "and the span is the first and last row it covers",
+    Array.isArray(sources) &&
+      sources.length > 0 &&
+      Array.isArray(synced.fold?.span) &&
+      synced.fold.span[0] === sources[0] &&
+      synced.fold.span[1] === sources[sources.length - 1],
+    `sources=${JSON.stringify(sources ?? null)} span=${JSON.stringify(synced.fold?.span ?? null)}`,
   )
   const folded = synced.fold
-    ? await call({ op: "commit", session, fold: synced.fold.id, summary: "SUMMARY-SPAN-PREFIX" })
+    ? await call({ version: 2, verb: "commit", session, fold: synced.fold.token, summary: "SUMMARY-SPAN-PREFIX" })
     : synced
   check("the shortened span is accepted", folded.accept === "committed", String(folded.accept))
   check(
@@ -158,15 +243,15 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
     plain("msg_w_010", 10),
     plain("msg_w_011", 11),
   ]
-  const synced = await call({ op: "sync", session, limit: LIMIT, rows })
+  const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows })
   check("an exchange wholly inside the prefix is still folded", Boolean(synced.fold), JSON.stringify(synced.fold ?? null))
   check(
     "the whole prefix is the span when nothing in it is cut",
-    Number(synced.fold?.first_n ?? -1) === 8,
-    `first_n=${synced.fold?.first_n}`,
+    Array.isArray(synced.fold?.sources) && synced.fold.sources.length === 8,
+    `sources=${JSON.stringify(synced.fold?.sources ?? null)}`,
   )
   const folded = synced.fold
-    ? await call({ op: "commit", session, fold: synced.fold.id, summary: "SUMMARY-SPAN-WHOLE" })
+    ? await call({ version: 2, verb: "commit", session, fold: synced.fold.token, summary: "SUMMARY-SPAN-WHOLE" })
     : synced
   check("the full span is accepted", folded.accept === "committed", String(folded.accept))
   check(
@@ -199,9 +284,9 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
     plain("msg_h_010", 10),
     plain("msg_h_011", 11),
   ]
-  const first = await call({ op: "sync", session, limit: LIMIT, rows: base })
+  const first = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: base })
   const leaf = first.fold
-    ? await call({ op: "commit", session, fold: first.fold.id, summary: `SUMMARY-SPAN-HEAD ${"x".repeat(560)}` })
+    ? await call({ version: 2, verb: "commit", session, fold: first.fold.token, summary: `SUMMARY-SPAN-HEAD ${"x".repeat(560)}` })
     : first
   check("a leaf is committed under the block", leaf.accept === "committed", String(leaf.accept))
   check(
@@ -212,7 +297,7 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
 
   const narrow = 200
   const after = [...base, result("msg_h_res", "call_h", "the file contents")]
-  const turned = await call({ op: "sync", session, limit: narrow, rows: after })
+  const turned = await call({ version: 2, verb: "sync", session, target_tokens: narrow, deficit: 0, rows: after })
   check(
     "the narrow turn is over its window, so the block is tempted to grow",
     Number(turned.tokens ?? 0) > ceilingOf(turned, narrow),
@@ -253,8 +338,12 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
     plain("msg_a_010", 10),
     plain("msg_a_011", 11),
   ]
-  const synced = await call({ op: "sync", session, limit: LIMIT, rows })
-  check("the wall case is answered normally", synced.op === "ok", String(synced.op))
+  const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows })
+  check(
+    "the wall case is answered normally",
+    synced.version === 2 && synced.ok === true && !("op" in (synced as Record<string, unknown>)),
+    JSON.stringify({ version: synced.version, ok: synced.ok, aliasOp: "op" in (synced as Record<string, unknown>) }),
+  )
   check(
     "the wall case is over the window too, so the refusal is not an under-budget pass",
     Number(synced.tokens ?? 0) > ceilingOf(synced, LIMIT),

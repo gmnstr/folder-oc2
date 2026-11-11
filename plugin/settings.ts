@@ -22,11 +22,11 @@ export const SETTINGS_VERSION = 2
 
 export type ModelKind = "bounded" | "validated" | "unbounded"
 
-/** One model's boundedness record. `framing_chars` is what the byte bound adds
+/** One model's boundedness record. `framing_bytes` is what the byte bound adds
  * for the non-payload bytes of one request (message and tool JSON envelopes). */
 export interface ModelPolicy {
   readonly kind: ModelKind
-  readonly framing_chars: number
+  readonly framing_bytes: number
   readonly derivation: string
 }
 
@@ -172,7 +172,7 @@ const ratio = (n: number): string | null => (n > 0 && n < 1 ? null : "is a ratio
 const atLeast = (minimum: number) => (n: number): string | null =>
   n >= minimum ? null : `must be at least ${minimum}`
 
-const MODEL_KEYS = ["derivation", "framing_chars", "kind"] as const
+const MODEL_KEYS = ["derivation", "framing_bytes", "kind"] as const
 const KINDS: ReadonlyArray<ModelKind> = ["bounded", "validated", "unbounded"]
 
 function model(value: unknown, at: string): ModelPolicy {
@@ -182,14 +182,14 @@ function model(value: unknown, at: string): ModelPolicy {
   if (typeof kind !== "string" || !KINDS.includes(kind as ModelKind)) {
     fail(`${at}.kind`, `must be one of ${KINDS.join(", ")}`)
   }
-  const framing = count(entry, "framing_chars", at)
+  const framing = count(entry, "framing_bytes", at)
   const derivation = field(entry, "derivation", at)
   if (typeof derivation !== "string" || derivation.trim().length === 0) {
     // `bounded` needs a written derivation by definition, and the other two need
     // one to say why they are not: an empty string is the absence of the record.
     fail(`${at}.derivation`, "must be a non-empty string")
   }
-  return { kind: kind as ModelKind, framing_chars: framing, derivation }
+  return { kind: kind as ModelKind, framing_bytes: framing, derivation }
 }
 
 function models(value: unknown, at: string): Readonly<Record<string, ModelPolicy>> {

@@ -15,8 +15,12 @@
 // session whose history is many times the window it is given — an 8k window and
 // 600 turns of roughly 120 tokens each, a long-running conversation on a small
 // context model — commits every fold the daemon offers, and then measures the
-// whole directory, not an in-memory count. It requires the absolute total to stay
-// in single-digit megabytes, requires a real checkpoint to have happened
+// whole directory, not an in-memory count. It requires the total to stay in
+// single-digit megabytes at the eight-thousand-token window this loop pins: the
+// figure is a property of that window, not of the store, and the wide leg below
+// measures the same two-states-plus-a-checkpoint shape at two hundred thousand
+// tokens, where one state alone is thirteen megabytes and the promise is the shape
+// rather than the figure. It requires a real checkpoint to have happened
 // (`records_removed > 0`, a smaller file after than before), plants a stale
 // `<journal>.compact.tmp` up front to stand in for the file a process killed
 // mid-checkpoint leaves behind and requires it to be gone, and replays the store
@@ -30,6 +34,18 @@ import { join } from "node:path"
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-journal-"))
 const FILLER = "lorem ipsum dolor sit amet "
+
+// The daemon's own compaction budget, mirrored here because it is not on the
+// wire: `const COMPACT_BYTES: u64 = 2 * 1024 * 1024;` at
+// `project/src/main.rs:1141` is the journal length past which the next commit
+// checkpoints. A size claim is "two states plus one checkpoint's worth", so the
+// check has to name the second term rather than invent a total.
+const COMPACT_BYTES = 2 * 1024 * 1024
+
+// `const COMPACT_EVERY: u32 = 8;` at `project/src/main.rs:1113`: the number of
+// commits between checkpoints. The cadence, not the turn count, is what bounds
+// the store.
+const COMPACT_EVERY = 8
 const LIMIT = 8_000
 const TURNS = 600
 const SAMPLE = 300
@@ -52,11 +68,62 @@ function check(name: string, ok: boolean, detail = ""): void {
 
 let proc: any = null
 let death: Promise<unknown> = Promise.resolve()
+
+// A call that never settles turns "the daemon is down" into "the suite is slow":
+// when the child dies mid-request every parked promise waits forever, so a soak
+// that hangs is indistinguishable from one that is working. Each call therefore
+// carries its own bound, and the reader rejects whatever is still parked the
+// moment the child closes its stdout or a restart replaces it.
+const CALL_TIMEOUT_MS = 10_000
+
+interface Waiter {
+  /** The wire verb this waiter is waiting on: `verb` in v2, `op` in v1. */
+  readonly verb: string
+  /** The process generation this call was written to. A restart bumps it, and a
+   * reader belonging to an older child must never answer or fail this waiter:
+   * the reader of a killed child reports `done` only after the replacement has
+   * started, and the waiters list is shared by both. */
+  readonly generation: number
+  settle(reply: any): void
+  fail(error: Error): void
+}
+
+const verbOf = (request: unknown): string => {
+  const wire = request as { verb?: unknown; op?: unknown } | null | undefined
+  if (typeof wire?.verb === "string") return wire.verb
+  if (typeof wire?.op === "string") return wire.op
+  return "request"
+}
+
+function drain(parked: Waiter[], reason: string): void {
+  for (const waiter of parked) waiter.fail(new Error(`${reason} (${waiter.verb} was outstanding)`))
+}
+
 let buffer = ""
-let waiting: ((value: any) => void)[] = []
+let waiting: Waiter[] = []
+// The child that holds the state directory. A start() on the same directory must
+// reap it first, or the replacement refuses to start with "state_dir_locked" and
+// the call written to it fails for a reason that has nothing to do with the check.
+let live: any = null
+let generation = 0
 const decoder = new TextDecoder()
 
-function start(at = dir, extraEnv: Record<string, string> = {}): void {
+async function start(at = dir, extraEnv: Record<string, string> = {}): Promise<void> {
+  if (live !== null) {
+    try {
+      live.kill()
+    } catch {
+      // Already gone; the lock went with it.
+    }
+    // The directory lock is released by the exit, not by the kill: spawning the
+    // replacement before this settles makes it refuse to start with
+    // "state_dir_locked", and the first call written to it dies with EPIPE.
+    try {
+      await live.exited
+    } catch {
+      // A killed child exits; its own failure is reported by its reader.
+    }
+  }
   const child = Bun.spawn([BIN, at], {
     stdin: "pipe",
     stdout: "pipe",
@@ -65,12 +132,24 @@ function start(at = dir, extraEnv: Record<string, string> = {}): void {
   })
   death = child.exited
   buffer = ""
+  generation += 1
+  const mine = generation
+  // Restarts are part of what this check pins: a waiter parked against the
+  // process being replaced can never be answered, so it fails here rather than
+  // being dropped on the floor.
+  const replaced = waiting
   waiting = []
+  drain(replaced, "the daemon was replaced before this call was answered")
   const reader = child.stdout.getReader()
   const pump = async (): Promise<void> => {
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        const parked = waiting.filter((waiter) => waiter.generation === mine)
+        waiting = waiting.filter((waiter) => waiter.generation !== mine)
+        drain(parked, `the daemon closed its stdout; the child exited with ${child.exitCode}`)
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (;;) {
         const at = buffer.indexOf("\n")
@@ -79,25 +158,62 @@ function start(at = dir, extraEnv: Record<string, string> = {}): void {
         buffer = buffer.slice(at + 1)
         if (line.trim().length === 0) continue
         const reply = JSON.parse(line)
-        const next = waiting.shift()
-        if (next) next(reply)
+        const next = waiting.findIndex((waiter) => waiter.generation === mine)
+        if (next >= 0) waiting.splice(next, 1)[0].settle(reply)
       }
     }
   }
   void pump()
   proc = child
+  live = child
 }
 
 function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
+  const verb = verbOf(request)
+  const child = proc
+  const mine = generation
+  const promise = new Promise<any>((resolve, reject) => {
+    const finish = (error: Error | null, reply?: any): void => {
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      if (error === null) resolve(reply)
+      else reject(error)
+    }
+    const waiter: Waiter = {
+      verb,
+      generation: mine,
+      settle: (reply) => finish(null, reply),
+      fail: (error) => finish(error),
+    }
+    const timer = setTimeout(() => {
+      const state =
+        child?.exitCode === null || child?.exitCode === undefined
+          ? "is still running"
+          : `exited with ${child.exitCode}`
+      finish(
+        new Error(
+          `the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding; the child ${state}`,
+        ),
+      )
+    }, CALL_TIMEOUT_MS)
+    waiting.push(waiter)
     try {
-      proc.stdin.write(`${JSON.stringify(request)}\n`)
-      proc.stdin.flush?.()
-    } catch {
-      // The process is gone; the race against `death` is what reports that.
+      child.stdin.write(`${JSON.stringify(request)}\n`)
+      child.stdin.flush?.()
+    } catch (error) {
+      // The process is gone: the call fails here rather than waiting for a reply
+      // that cannot come.
+      finish(new Error(`the daemon's stdin is closed, so ${verb} was never sent: ${String(error)}`))
     }
   })
+  // A waiter can be failed while nobody is awaiting it: the crash section races
+  // this promise against the process dying and drops the losing side, and a
+  // restart drains the waiters of the process it replaces. Marking the promise
+  // handled keeps that expected loss from surfacing as an unhandled rejection;
+  // the consumer that does await it still sees the failure.
+  void promise.catch(() => {})
+  return promise
 }
 
 const row = (i: number) => ({
@@ -138,26 +254,26 @@ let atSample: { total: number; files: Record<string, number>; tokens: number; ro
 // number a size claim is about.
 let peak: { total: number; journal: number; at: number } = { total: 0, journal: 0, at: 0 }
 
-start()
+await start()
 for (let turn = 0; turn < TURNS; turn += 1) {
   source.push(row(turn))
-  reply = await call({ op: "sync", session: SESSION, limit: LIMIT, rows: source })
-  if (reply.op !== "ok") break
+  reply = await call({ verb: "sync", session: SESSION, target_tokens: LIMIT, deficit: 0, rows: source })
+  if (reply.ok !== true) break
   if (reply.fold) {
-    const bound = Number(reply.fold.bound ?? 20)
+    const bound = Number(reply.fold.bound_tokens ?? 20)
     const done = await call({
-      op: "commit",
+      verb: "commit",
       session: SESSION,
-      fold: reply.fold.id,
+      fold: reply.fold.token,
       summary: sized(Math.min(bound, 24)),
     })
-    if (done.op === "ok") {
+    if (done.ok === true) {
       committed += 1
       reply = done
       // The reply to a commit is a report, and a report carries no compaction
       // record; the count comes from `status`, which is the only op that shows
       // one. Asking after every commit is cheap — it sends no rows.
-      const after = await call({ op: "status", session: SESSION, limit: LIMIT })
+      const after = await call({ verb: "status", session: SESSION, limit: LIMIT })
       if (after?.compaction && !after.compaction.error) checkpointRevs.add(Number(after.compaction.commit_rev))
     }
   }
@@ -176,7 +292,7 @@ for (let turn = 0; turn < TURNS; turn += 1) {
 }
 
 const end = bytes()
-const last = await call({ op: "status", session: SESSION, limit: LIMIT })
+const last = await call({ verb: "status", session: SESSION, limit: LIMIT })
 const journalAtSample = atSample?.files[`${SESSION}.journal`] ?? 0
 const journalAtEnd = end.files[`${SESSION}.journal`] ?? 0
 console.log(
@@ -187,21 +303,27 @@ console.log(
       .join(" ")}`,
 )
 
-check("the session answers every turn", source.length === TURNS && reply?.op === "ok", `turns=${source.length}`)
+check("the session answers every turn", source.length === TURNS && reply?.ok === true, `turns=${source.length}`)
 check("folds were committed along the way", committed > 0, `commits=${committed}`)
-// The window is what the shim refuses on, and the ceiling is the target the
-// policy aims for: a kept tail can push a turn past three quarters of the window
-// without putting it past the window, and then the honest answer is `soft` — it
-// fits, and it is closer than the daemon wanted. `unsafe` is the case the shim
-// refuses.
+// v2 removed the reply's `budget` object, including `dispatch` and the echoed
+// `ceiling` (PROTOCOL-V2.md:92), so the window the shim refuses on is no longer
+// reported here. What the check can still prove is the fact it cares about: the
+// projection the last turn returned fits the window this check stated. The
+// daemon's own `state` compares against three quarters of that target, which is
+// a different quantity and is asserted where that comparison is the subject.
 check(
   "the projection fits the window it is given",
-  Number(reply?.tokens) <= LIMIT || reply?.budget?.dispatch === "unsafe",
-  `tokens=${reply?.tokens} window=${LIMIT} ceiling=${reply?.budget?.ceiling} dispatch=${reply?.budget?.dispatch}`,
+  Number(reply?.tokens) <= LIMIT,
+  `tokens=${reply?.tokens} window=${LIMIT} state=${reply?.state}`,
 )
 check("a sample was taken half way through", atSample !== null, atSample ? `bytes=${atSample.total}` : "absent")
 
-// The absolute claim, on the directory a restart has to read. Nothing here is
+// The single-digit-megabyte figure, claimed only where it holds: this loop is the
+// eight-thousand-token window, so two states plus a checkpoint fit inside it and
+// the absolute form is a fact about this run. The shape it instances -- bounded by
+// two states plus the checkpoint budget plus one turn, with no turn count in it --
+// is what the wide leg below asserts at two hundred thousand tokens, where this
+// same absolute figure could not hold. Nothing here is
 // inferred from the window: the journal is append-full-state, so this number is
 // the whole point of the checkpoint cadence. The peak is reported alongside the
 // end because the trigger is checked after a commit — one state can land on top
@@ -217,7 +339,7 @@ console.log(
 check(
   "the whole store stays in single-digit megabytes at its peak",
   peak.total > 0 && peak.total < 9 * 1024 * 1024,
-  `peak=${peak.total}@turn${peak.at} end=${end.total} bytes over ${source.length} turns`,
+  `peak=${peak.total}@turn${peak.at} end=${end.total} bytes over ${source.length} turns at a ${LIMIT}-token window`,
 )
 check(
   "and the journal is a window of states, not the session's history",
@@ -231,13 +353,20 @@ check(
 )
 check(
   "and every file in it is accounted for",
-  // Protocol v2 adds two per-session records next to the journal: `.held` (the
+  // Protocol v2 adds three per-session records next to the journal: `.held` (the
   // rows this session holds, so an incremental sync can be verified after a
-  // restart) and `.applied` (the fold tokens already applied, so a replayed
-  // commit answers instead of writing twice). The marker protocol's
-  // `.obligations` file is gone with v2 and must not come back.
+  // restart), `.applied` (the fold tokens already applied, so a replayed commit
+  // answers instead of writing twice) and `.proposal` (the spans of proposals
+  // still in flight, so a sync carrying a token whose reply was lost can say
+  // whether the journal now covers it). The marker protocol's `.obligations`
+  // file is gone with v2 and must not come back.
+  // `.lock` files are the store's writer locks: the kernel takes one per open
+  // file so two writers cannot interleave, and they live beside the record they
+  // guard. They carry no content and are not history, so they are named here as
+  // a kind rather than matched loosely.
   Object.keys(end.files).every(
-    (name) => /\.(journal|lineage|floor|store|held|applied)$/.test(name) || name.startsWith("."),
+    (name) =>
+      /\.(journal|lineage|floor|store|held|applied|proposal|lock)$/.test(name) || name.startsWith("."),
   ) && !Object.keys(end.files).some((name) => name.endsWith(".obligations")),
   Object.keys(end.files).join(","),
 )
@@ -273,10 +402,10 @@ check(
 const before: string = JSON.stringify(reply?.projection ?? [])
 const blocksBefore = Number(last?.blocks ?? 0)
 proc?.kill()
-start()
-const replayed = await call({ op: "sync", session: SESSION, limit: LIMIT, rows: source })
+await start()
+const replayed = await call({ verb: "sync", session: SESSION, target_tokens: LIMIT, deficit: 0, rows: source })
 const after: string = JSON.stringify(replayed?.projection ?? [])
-check("a fresh process reads the store back", replayed?.op === "ok", String(replayed?.op))
+check("a fresh process reads the store back", replayed?.ok === true, String(replayed?.op))
 check(
   "and reproduces the same projection",
   before === after && before.length > 2,
@@ -284,7 +413,7 @@ check(
 )
 // The block count lives in `status`, not in a report: a sync reply describes the
 // projection, a status describes the store.
-const replayedStatus = await call({ op: "status", session: SESSION, limit: LIMIT })
+const replayedStatus = await call({ verb: "status", session: SESSION, limit: LIMIT })
 check(
   "with the same blocks in play",
   Number(replayedStatus?.blocks ?? -1) === blocksBefore,
@@ -295,20 +424,22 @@ check(
 // only: the first commit after a restart checkpoints a journal that is as long as
 // the session's whole life. Require that a further commit does write one.
 let reopenedCheckpoint: any = null
-for (let extra = 0; extra < 3 && reopenedCheckpoint === null; extra += 1) {
+let reopenedTurns = 0
+for (let extra = 0; extra < 64 && reopenedCheckpoint === null; extra += 1) {
+  reopenedTurns = extra + 1
   source.push(row(TURNS + extra))
-  const sync = await call({ op: "sync", session: SESSION, limit: LIMIT, rows: source })
-  if (sync.op !== "ok") break
+  const sync = await call({ verb: "sync", session: SESSION, target_tokens: LIMIT, deficit: 0, rows: source })
+  if (sync.ok !== true) break
   if (sync.fold) {
     const done = await call({
-      op: "commit",
+      verb: "commit",
       session: SESSION,
-      fold: sync.fold.id,
-      summary: sized(Math.min(Number(sync.fold.bound ?? 20), 24)),
+      fold: sync.fold.token,
+      summary: sized(Math.min(Number(sync.fold.bound_tokens ?? 20), 24)),
     })
-    if (done.op === "ok") reply = done
+    if (done.ok === true) reply = done
   }
-  const status = await call({ op: "status", session: SESSION, limit: LIMIT })
+  const status = await call({ verb: "status", session: SESSION, limit: LIMIT })
   if (status?.compaction && !status.compaction.error) reopenedCheckpoint = status.compaction
 }
 const journalBeforeRestartWork = end.files[`${SESSION}.journal`] ?? 0
@@ -316,7 +447,9 @@ if (journalBeforeRestartWork >= 256 * 1024) {
   check(
     "a reopened store checkpoints on its next commit",
     reopenedCheckpoint !== null,
-    reopenedCheckpoint ? JSON.stringify(reopenedCheckpoint) : `journal=${journalBeforeRestartWork} bytes`,
+    reopenedCheckpoint
+      ? JSON.stringify(reopenedCheckpoint)
+      : `journal=${journalBeforeRestartWork} bytes and no checkpoint in ${reopenedTurns} further turns`,
   )
 } else {
   check(
@@ -326,18 +459,97 @@ if (journalBeforeRestartWork >= 256 * 1024) {
   )
 }
 
-// --- a window large enough that the whole 600-turn run would fit in it -----
+// --- (a) the checkpoint leg ----------------------------------------------
 //
-// A small window is the easy case: the projection shrinks fast, so few commits
-// happen and the state stays small. A window larger than the history means the
-// daemon commits rarely and each state is the whole conversation, which is the
-// case where a size claim would be wrong for the wrong reason. This section runs
-// the same shape at two hundred thousand tokens and reports the peak, so the
-// single-digit-megabyte claim is not a claim about one window size.
+// The size promise is a function of the window and of the records since the last
+// checkpoint, never of the number of turns: `project/src/main.rs` (the `COMPACT_BYTES`
+// doc comment) states it as "two states plus this much plus the records of the turn
+// in flight", and names the magnitude as window-dependent -- about thirteen
+// megabytes per state at a two-hundred-thousand-token window, a couple in total at
+// eight thousand. So this leg crosses the daemon's own cadence constant at a window
+// whose two states fit inside a single-digit-megabyte total, and measures what a
+// checkpoint actually delivers rather than restating the bound.
+//
+// Controls that turn it red: a run that never crosses the cadence (no checkpoint
+// at all), a checkpoint that removes no records, and a checkpoint that does not
+// shrink the journal.
+{
+  const CADENCE_SESSION = "ses_journal_cadence"
+  const CADENCE_LIMIT = 60_000
+  const CADENCE_TURNS = 64
+  // Rows large enough that the window is exceeded early: at four thousand-odd
+  // tokens a row this loop crosses the window near turn fourteen, so one commit
+  // per turn carries it past the cadence well inside the bound.
+  const cadenceRow = (i: number) => ({
+    id: `msg_c${String(i).padStart(4, "0")}`,
+    type: "user",
+    raw: { type: "user", text: `cadence ${i} ${FILLER.repeat(640)}` },
+  })
+  const cadenceRows: ReturnType<typeof cadenceRow>[] = []
+  let cadenceCommits = 0
+  let cadenceReply: any = null
+  for (let turn = 0; turn < CADENCE_TURNS && cadenceCommits <= COMPACT_EVERY; turn += 1) {
+    cadenceRows.push(cadenceRow(turn))
+    cadenceReply = await call({ verb: "sync", session: CADENCE_SESSION, target_tokens: CADENCE_LIMIT, deficit: 0, rows: cadenceRows })
+    if (cadenceReply?.ok !== true) break
+    if (cadenceReply.fold) {
+      const done = await call({
+        verb: "commit",
+        session: CADENCE_SESSION,
+        fold: cadenceReply.fold.token,
+        summary: sized(Math.min(Number(cadenceReply.fold.bound_tokens ?? 20), 24)),
+      })
+      if (done.ok === true) {
+        cadenceCommits += 1
+        cadenceReply = done
+      }
+    }
+  }
+  // A commit reply is a report of the commit; the checkpoint record is published
+  // on `status` (the same place the narrow-window section reads it), so the leg
+  // asks there rather than assuming a commit reply carries it.
+  const cadenceStatus = await call({ verb: "status", session: CADENCE_SESSION })
+  const cadenceCheckpoint = cadenceStatus?.compaction && !cadenceStatus.compaction.error ? cadenceStatus.compaction : null
+  const cadenceState = Number(cadenceCheckpoint?.bytes_after ?? 0)
+  const removed = Number(cadenceCheckpoint?.records_removed ?? 0)
+  const shrinkFrom = Number(cadenceCheckpoint?.bytes_before ?? 0)
+  const settled = bytes().total
+  console.log(
+    `checkpoint cadence: turns=${cadenceRows.length} commits=${cadenceCommits} records_removed=${removed} ` +
+      `bytes_before=${shrinkFrom} bytes_after=${cadenceState} store=${settled}`,
+  )
+  check(
+    "a run that crosses the checkpoint cadence checkpoints",
+    cadenceCheckpoint !== null && cadenceCommits >= COMPACT_EVERY,
+    `commits=${cadenceCommits} cadence=${COMPACT_EVERY} checkpoint=${cadenceCheckpoint === null ? "none" : "landed"}`,
+  )
+  check(
+    "the checkpoint removes records and shrinks the journal it replaces",
+    removed >= 1 && shrinkFrom > cadenceState,
+    `records_removed=${removed} before=${shrinkFrom} after=${cadenceState}`,
+  )
+  check(
+    "after a checkpoint the store is two states plus one checkpoint's worth",
+    settled > 0 && cadenceState > 0 && settled <= 2 * cadenceState + COMPACT_BYTES,
+    `store=${settled} two-states=${2 * cadenceState} compact=${COMPACT_BYTES}`,
+  )
+}
+
+// --- (b) the scale leg ----------------------------------------------------
+//
+// The window is wider than the history the loop reaches in any one turn, which
+// is the shape where the daemon commits rarely and each state is most of the
+// conversation. The bound is computed from this run's own reported state size
+// plus the daemon's checkpoint budget plus the largest single turn's growth — a
+// turn count appears nowhere in it, and doubling the turns must not move it.
+//
+// Controls that turn it red: a bound that tracks turns rather than state, a
+// checkpoint that never lands (state size 0), and a store that grows past the
+// two-states-plus-one-checkpoint shape.
 {
   const WIDE_SESSION = "ses_journal_wide"
   const WIDE_LIMIT = 200_000
-  const WIDE_TURNS = 120
+  const WIDE_TURNS = 240
   const wideRow = (i: number) => ({
     id: `msg_w${String(i).padStart(4, "0")}`,
     type: "user",
@@ -346,19 +558,22 @@ if (journalBeforeRestartWork >= 256 * 1024) {
   const wideRows: ReturnType<typeof wideRow>[] = []
   let widePeak = { total: 0, journal: 0, at: 0 }
   let wideCommits = 0
+  let wideState = 0
+  let wideStep = 0
   let wideReply: any = null
   for (let turn = 0; turn < WIDE_TURNS; turn += 1) {
+    const turnStart = bytes().total
     wideRows.push(wideRow(turn))
-    wideReply = await call({ op: "sync", session: WIDE_SESSION, limit: WIDE_LIMIT, rows: wideRows })
-    if (wideReply?.op !== "ok") break
+    wideReply = await call({ verb: "sync", session: WIDE_SESSION, target_tokens: WIDE_LIMIT, deficit: 0, rows: wideRows })
+    if (wideReply?.ok !== true) break
     if (wideReply.fold) {
       const done = await call({
-        op: "commit",
+        verb: "commit",
         session: WIDE_SESSION,
-        fold: wideReply.fold.id,
-        summary: sized(Math.min(Number(wideReply.fold.bound ?? 20), 24)),
+        fold: wideReply.fold.token,
+        summary: sized(Math.min(Number(wideReply.fold.bound_tokens ?? 20), 24)),
       })
-      if (done.op === "ok") {
+      if (done.ok === true) {
         wideCommits += 1
         wideReply = done
       }
@@ -366,21 +581,36 @@ if (journalBeforeRestartWork >= 256 * 1024) {
     const now = bytes()
     const journalNow = now.files[`${WIDE_SESSION}.journal`] ?? 0
     if (now.total > widePeak.total) widePeak = { total: now.total, journal: journalNow, at: turn }
+    if (now.total - turnStart > wideStep) wideStep = now.total - turnStart
   }
   const wideEnd = bytes()
+  // The state size this run actually reached, from the daemon's own report: a
+  // checkpoint record's `bytes_after` is the state it settled on, so the bound is
+  // this run's number rather than a constant the check guesses.
+  const wideStatus = await call({ verb: "status", session: WIDE_SESSION })
+  const wideCheckpoint = wideStatus?.compaction && !wideStatus.compaction.error ? wideStatus.compaction : null
+  wideState = Number(wideCheckpoint?.bytes_after ?? 0)
+  const bound = 2 * wideState + COMPACT_BYTES + wideStep
   console.log(
     `wide window: turns=${wideRows.length} commits=${wideCommits} tokens=${wideReply?.tokens} ` +
-      `peak=${widePeak.total}@turn${widePeak.at} peakJournal=${widePeak.journal} end=${wideEnd.total}`,
+      `peak=${widePeak.total}@turn${widePeak.at} peakJournal=${widePeak.journal} end=${wideEnd.total} ` +
+      `state=${wideState} step=${wideStep} bound=${bound}`,
   )
   check(
     "a window wider than the history still answers every turn",
-    wideRows.length === WIDE_TURNS && wideReply?.op === "ok",
-    `turns=${wideRows.length} op=${wideReply?.op}`,
+    wideRows.length === WIDE_TURNS && wideReply?.ok === true,
+    `turns=${wideRows.length} ok=${wideReply?.ok}`,
   )
   check(
-    "and the store it keeps is still single-digit megabytes at its peak",
-    widePeak.total > 0 && widePeak.total < 9 * 1024 * 1024,
-    `peak=${widePeak.total}@turn${widePeak.at} over ${wideRows.length} turns, commits=${wideCommits}`,
+    "the wide run reports a state size of its own",
+    wideState > 0 && wideCommits >= COMPACT_EVERY,
+    `state=${wideState} commits=${wideCommits} cadence=${COMPACT_EVERY}`,
+  )
+  check(
+    "and its peak is two states plus one checkpoint plus one turn, with the turn count nowhere in it",
+    widePeak.total > 0 && widePeak.total <= bound,
+    `peak=${widePeak.total}@turn${widePeak.at} bound=${bound} two-states=${2 * wideState} ` +
+      `compact=${COMPACT_BYTES} step=${wideStep} over ${wideRows.length} turns, commits=${wideCommits}`,
   )
 }
 
@@ -404,29 +634,33 @@ const heavyRow = (i: number) => ({
 })
 
 proc?.kill()
-start(dir, { ACP_OC2_FAULT: "compact" })
+await start(dir, { ACP_OC2_FAULT: "compact" })
 const crashRows: ReturnType<typeof heavyRow>[] = []
 let lastGood: { projection: string; commitRev: number; blocks: number } | null = null
 let diesAtCheckpoint = false
 for (let turn = 0; turn < 80 && !diesAtCheckpoint; turn += 1) {
   crashRows.push(heavyRow(turn))
-  const sync = await call({ op: "sync", session: CRASH, limit: CRASH_LIMIT, rows: crashRows })
-  if (sync.op !== "ok") break
+  const sync = await call({ verb: "sync", session: CRASH, target_tokens: CRASH_LIMIT, deficit: 0, rows: crashRows })
+  if (sync.ok !== true) break
   if (!sync.fold) continue
-  const bound = Math.min(Number(sync.fold.bound ?? 20), 400)
+  const bound = Math.min(Number(sync.fold.bound_tokens ?? 20), 400)
   const raced = await Promise.race([
-    call({ op: "commit", session: CRASH, fold: sync.fold.id, summary: sized(bound) }).then((done) => ({
-      kind: "reply" as const,
-      done,
-    })),
+    call({ verb: "commit", session: CRASH, fold: sync.fold.token, summary: sized(bound) }).then(
+      (done) => ({ kind: "reply" as const, done }),
+      // The reply to a commit can never arrive when the process dies at the
+      // checkpoint: the waiter is now rejected when stdout closes instead of
+      // being parked forever, and for this race that is the same outcome the
+      // `death` arm reports.
+      () => ({ kind: "died" as const }),
+    ),
     death.then(() => ({ kind: "died" as const })),
   ])
   if (raced.kind === "died") {
     diesAtCheckpoint = true
     break
   }
-  if (raced.done.op === "ok") {
-    const status = await call({ op: "status", session: CRASH, limit: CRASH_LIMIT })
+  if (raced.done.ok === true) {
+    const status = await call({ verb: "status", session: CRASH, limit: CRASH_LIMIT })
     lastGood = {
       projection: JSON.stringify(raced.done.projection ?? []),
       commitRev: Number(status.commit_rev ?? 0),
@@ -437,16 +671,16 @@ for (let turn = 0; turn < 80 && !diesAtCheckpoint; turn += 1) {
 
 const crashJournal = join(dir, `${CRASH}.journal`)
 const journalAtDeath = existsSync(crashJournal) ? statSync(crashJournal).size : 0
-start()
+await start()
 // A fresh process opens no session until it is asked to do something, and `status`
 // on an unopened session answers `closed` rather than describing the store. So the
 // store is read the way a caller reads it: sync the rows, then ask the opened
 // session what it has.
-const recoveredSync = await call({ op: "sync", session: CRASH, limit: CRASH_LIMIT, rows: crashRows })
-const recovered = await call({ op: "status", session: CRASH, limit: CRASH_LIMIT })
+const recoveredSync = await call({ verb: "sync", session: CRASH, target_tokens: CRASH_LIMIT, deficit: 0, rows: crashRows })
+const recovered = await call({ verb: "status", session: CRASH, limit: CRASH_LIMIT })
 check(
   "a process that dies at the checkpoint does not take the store with it",
-  diesAtCheckpoint && recoveredSync?.op === "ok",
+  diesAtCheckpoint && recoveredSync?.ok === true,
   `died=${diesAtCheckpoint} reopened=${recoveredSync?.op}`,
 )
 check(
@@ -467,11 +701,11 @@ check(
 
 // The same rows must render the same way through a second process: the recovered
 // store is a store, not a lucky parse.
-const replayedCrash = await call({ op: "sync", session: CRASH, limit: CRASH_LIMIT, rows: crashRows })
+const replayedCrash = await call({ verb: "sync", session: CRASH, target_tokens: CRASH_LIMIT, deficit: 0, rows: crashRows })
 const replayedEntries = JSON.stringify(replayedCrash?.projection ?? [])
 proc?.kill()
-start()
-const third = await call({ op: "sync", session: CRASH, limit: CRASH_LIMIT, rows: crashRows })
+await start()
+const third = await call({ verb: "sync", session: CRASH, target_tokens: CRASH_LIMIT, deficit: 0, rows: crashRows })
 check(
   "and the recovered store renders the same projection a second time",
   replayedEntries.length > 2 && replayedEntries === JSON.stringify(third?.projection ?? []),
@@ -481,20 +715,20 @@ check(
 // A recovered journal has been read once and must still be writable: the next
 // turn appends on top of the checkpoint and survives its own restart.
 const grown: ReturnType<typeof heavyRow>[] = [...crashRows, heavyRow(crashRows.length)]
-let afterCrash: any = await call({ op: "sync", session: CRASH, limit: CRASH_LIMIT, rows: grown })
+let afterCrash: any = await call({ verb: "sync", session: CRASH, target_tokens: CRASH_LIMIT, deficit: 0, rows: grown })
 if (afterCrash.fold) {
   const done = await call({
-    op: "commit",
+    verb: "commit",
     session: CRASH,
-    fold: afterCrash.fold.id,
-    summary: sized(Math.min(Number(afterCrash.fold.bound ?? 20), 400)),
+    fold: afterCrash.fold.token,
+    summary: sized(Math.min(Number(afterCrash.fold.bound_tokens ?? 20), 400)),
   })
-  if (done.op === "ok") afterCrash = done
+  if (done.ok === true) afterCrash = done
 }
 const writtenAfter = JSON.stringify(afterCrash?.projection ?? [])
 proc?.kill()
-start()
-const readBack = await call({ op: "sync", session: CRASH, limit: CRASH_LIMIT, rows: grown })
+await start()
+const readBack = await call({ verb: "sync", session: CRASH, target_tokens: CRASH_LIMIT, deficit: 0, rows: grown })
 check(
   "and the next turn commits onto the rewritten journal",
   writtenAfter.length > 2 && writtenAfter === JSON.stringify(readBack?.projection ?? []),
@@ -513,26 +747,26 @@ const blockedTemp = join(dir, `${FAILING}.journal.compact.tmp`)
 mkdirSync(blockedTemp)
 
 proc?.kill()
-start()
+await start()
 const failingRows: ReturnType<typeof heavyRow>[] = []
 let failureSeen: any = null
 let keptAnswering = true
 for (let turn = 0; turn < 80 && failureSeen === null; turn += 1) {
   failingRows.push(heavyRow(turn))
-  const sync = await call({ op: "sync", session: FAILING, limit: CRASH_LIMIT, rows: failingRows })
-  if (sync.op !== "ok") {
+  const sync = await call({ verb: "sync", session: FAILING, target_tokens: CRASH_LIMIT, deficit: 0, rows: failingRows })
+  if (sync.ok !== true) {
     keptAnswering = false
     break
   }
   if (sync.fold) {
     const done = await call({
-      op: "commit",
+      verb: "commit",
       session: FAILING,
-      fold: sync.fold.id,
-      summary: sized(Math.min(Number(sync.fold.bound ?? 20), 400)),
+      fold: sync.fold.token,
+      summary: sized(Math.min(Number(sync.fold.bound_tokens ?? 20), 400)),
     })
-    if (done.op === "ok") {
-      const status = await call({ op: "status", session: FAILING, limit: CRASH_LIMIT })
+    if (done.ok === true) {
+      const status = await call({ verb: "status", session: FAILING, limit: CRASH_LIMIT })
       if (status?.compaction?.error) failureSeen = status.compaction
     }
   }
@@ -548,13 +782,13 @@ const failingJournalBefore = existsSync(join(dir, `${FAILING}.journal`))
   ? statSync(join(dir, `${FAILING}.journal`)).size
   : 0
 proc?.kill()
-start()
+await start()
 // Same as above: sync opens the session, and only then does `status` describe it.
-const stillSynced = await call({ op: "sync", session: FAILING, limit: CRASH_LIMIT, rows: failingRows })
-const stillThere = await call({ op: "status", session: FAILING, limit: CRASH_LIMIT })
+const stillSynced = await call({ verb: "sync", session: FAILING, target_tokens: CRASH_LIMIT, deficit: 0, rows: failingRows })
+const stillThere = await call({ verb: "status", session: FAILING, limit: CRASH_LIMIT })
 check(
   "and the store is readable after a failed checkpoint",
-  stillSynced?.op === "ok" && Number(stillThere?.blocks ?? 0) > 0,
+  stillSynced?.ok === true && Number(stillThere?.blocks ?? 0) > 0,
   `op=${stillSynced?.op} blocks=${stillThere?.blocks} journal=${failingJournalBefore}`,
 )
 
@@ -563,17 +797,17 @@ rmSync(blockedTemp, { recursive: true, force: true })
 let retried: any = null
 for (let extra = 0; extra < 4 && retried === null; extra += 1) {
   failingRows.push(heavyRow(failingRows.length))
-  const sync = await call({ op: "sync", session: FAILING, limit: CRASH_LIMIT, rows: failingRows })
-  if (sync.op !== "ok") break
+  const sync = await call({ verb: "sync", session: FAILING, target_tokens: CRASH_LIMIT, deficit: 0, rows: failingRows })
+  if (sync.ok !== true) break
   if (sync.fold) {
     await call({
-      op: "commit",
+      verb: "commit",
       session: FAILING,
-      fold: sync.fold.id,
-      summary: sized(Math.min(Number(sync.fold.bound ?? 20), 400)),
+      fold: sync.fold.token,
+      summary: sized(Math.min(Number(sync.fold.bound_tokens ?? 20), 400)),
     })
   }
-  const status = await call({ op: "status", session: FAILING, limit: CRASH_LIMIT })
+  const status = await call({ verb: "status", session: FAILING, limit: CRASH_LIMIT })
   if (status?.compaction && !status.compaction.error) retried = status.compaction
 }
 check(

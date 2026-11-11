@@ -24,7 +24,9 @@ const big = FILLER.repeat(120)
 
 interface Daemon {
   call(request: unknown): Promise<any>
-  kill(): void
+  // Awaiting the exit is what releases the state-directory lock: a sleep was
+  // standing in for it, which turned a slow exit into a flaky restart.
+  kill(): Promise<void>
 }
 
 function start(dir: string, fault?: string): Daemon {
@@ -35,31 +37,110 @@ function start(dir: string, fault?: string): Daemon {
     env: fault ? { ...process.env, ACP_OC2_FAULT: fault } : process.env,
   })
   let buffer = ""
+  // The bound every call is held to. A request with no reply inside it fails and
+  // names the verb and what was outstanding, so the report says what happened.
+  const CALL_TIMEOUT_MS = 10_000
+
+  interface Waiter {
+    readonly verb: string
+    settle(reply: any): void
+    fail(error: Error): void
+    done: boolean
+  }
+
+  // Bumped when the child that owns this `waiting` list is replaced, so the old
+  // reader cannot settle or fail the replacement's waiters.
+  let generation = 0
   const waiting: ((value: any) => void)[] = []
+
+  // A call that is never answered fails inside a bound rather than hanging: a dead
+  // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+  // rejects immediately with EPIPE, so that case never looks like a timeout.
+  function verbOf(request: unknown): string {
+    const wire = request as Record<string, unknown> | null | undefined
+    if (typeof wire?.verb === "string") return wire.verb
+    if (typeof wire?.op === "string") return wire.op
+    return "request"
+  }
+
+  function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+    const waiter: Waiter = {
+      verb,
+      done: false,
+      settle(reply: any) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        resolve(reply)
+      },
+      fail(error: Error) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        reject(error)
+      },
+    }
+    const timer = setTimeout(() => {
+      waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+    }, CALL_TIMEOUT_MS)
+    waiting.push(waiter)
+  }
+
+  function deliver(reply: any, at: number): void {
+    if (at !== generation) return
+    const next = waiting.shift()
+    if (next) next.settle(reply)
+  }
+
+  function drain(reason: string): void {
+    const parked = waiting.splice(0, waiting.length)
+    for (const waiter of parked) {
+      waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+    }
+  }
+
   const decoder = new TextDecoder()
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
   void (async () => {
+    const myGeneration = generation
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        // The daemon is gone (it can refuse to start, e.g. `state_dir_locked`
+        // while a previous process still holds the directory). Answer every
+        // outstanding call in the v2 failure shape instead of waiting forever.
+        for (const waiter of waiting.splice(0, waiting.length)) {
+          waiter.settle({
+            ok: false,
+            verb: "unknown",
+            error: { code: "daemon_exit", detail: "the daemon closed the pipe before answering" },
+          })
+        }
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
         const line = buffer.slice(0, nl)
         buffer = buffer.slice(nl + 1)
-        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+        if (line.trim()) deliver(JSON.parse(line), myGeneration)
       }
     }
   })()
   return {
     call(request: unknown) {
-      return new Promise((resolve) => {
-        waiting.push(resolve)
+      return new Promise((resolve, reject) => {
+        park(verbOf(request), resolve, reject)
         ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
         ;(proc.stdin as any).flush?.()
       })
     },
-    kill() {
+    async kill() {
       proc.kill()
+      await proc.exited
     },
   }
 }
@@ -89,47 +170,77 @@ const summarySlots = (reply: any) =>
   (reply.projection ?? []).filter((entry: any) => entry.kind === "summary")
 const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the conversation summaries below")
 
-// --- 1. A floor failure after an exclusion must not poison the next exclusion.
+// --- 1. A floor failure during a withdrawal must not poison the next withdrawal.
 {
-  const dir = mkdtempSync(join(tmpdir(), "acp-fault-exclude-"))
-  const session = "ses_fault_exclude"
-  const d = start(dir, "floor")
-  // Two exchanges with real payload: the first one is excluded, the floor write
-  // fails, and the second one has to be excludable afterwards.
-  const rowsA = [
-    user("msg_a0", `opening ${FILLER.repeat(12)}`),
-    callRow("msg_a1", "call_a", big),
-    resultRow("msg_a2", "call_a", big),
-    callRow("msg_a3", "call_b", big),
-    resultRow("msg_a4", "call_b", big),
-    ...rows(12, "msg_tail"),
-  ]
-  const first = await d.call({ op: "sync", session, limit: WIDE, rows: rowsA })
-  check("the rows load without a structural move", first.op === "ok" && !first.structural, `${first.op}/${first.structural?.kind ?? "none"}`)
-  // Only the kernel's own exclusion commits, so only it writes a floor: a policy
-  // omission records an obligation and never reaches the kernel. The fault has to
-  // be armed against the path that actually commits.
-  const excluded = await d.call({ op: "exclude", session, rows: ["msg_a1", "msg_a2"] })
-  // The move itself is made before the floor write: the reply is the floor
-  // failure, not a missing structural key.
+  const dir = mkdtempSync(join(tmpdir(), "acp-fault-withdraw-"))
+  const session = "ses_fault_withdraw"
+  const narrow = 400
+  const base = rows(9, "msg_w")
+  // Protocol v2 has no host-side drop verb (PLAN.md:182): a row the host stops
+  // sending is withdrawn, and the daemon answers with `rewrite`. A withdrawal of
+  // rows no block covers changes no disposition and commits nothing, so the fault
+  // has to be armed against the path that actually commits: the re-projection a
+  // withdrawn row forces when it invalidates the block that covered it. Hence a
+  // fold first, unarmed, then the withdrawal under the armed fault.
+  //
+  // The fault is `reconcile`, not `floor`: the re-projection persists the floor
+  // itself (`project/src/main.rs:2686-2698`) and never passes through `advance()`,
+  // where `fault_once(&FAULT_FLOOR)` lives (`:4018-4025`), so `ACP_OC2_FAULT=floor`
+  // cannot fail a withdrawal's floor write. `dirsync` is no use either — it fires
+  // on the `.inflight` marker write and answers `durability` before the rewrite is
+  // recorded. `reconcile` is the fault this path really has: the rewrite is in
+  // memory and nothing is recorded, which is exactly the state the recovery below
+  // has to repair.
+  const d = start(dir)
+  const first = await d.call({ version: 2, verb: "sync", session, limit: narrow, rows: base })
+  check("a fold is offered over the rows about to be withdrawn", Boolean(first.fold), JSON.stringify(first.fold ?? null))
+  const covered = (first.fold?.sources ?? []) as string[]
+  check("the fold covers more than one row", covered.length >= 2, `sources=${covered.length}`)
+  const committed = await d.call({ version: 2, verb: "commit", session, fold: first.fold?.token, summary: "WITHDRAW-SUMMARY" })
+  check("the fold commits before the withdrawal", committed.ok === true && committed.verb === "commit", `${committed.ok}/${committed.error?.code ?? ""}`)
+  await d.kill()
+  const faulty = start(dir, "reconcile")
+  const withdrawn = await faulty.call({
+    version: 2,
+    verb: "sync",
+    session,
+    limit: narrow,
+    rows: base.filter((row) => row.id !== covered[0]),
+  })
+  // The rewrite reaches the kernel and is refused before anything is recorded.
   check(
-    "a crowded request stops at the floor",
-    excluded.op === "error" && excluded.kind === "floor",
-    `${excluded.op}/${excluded.kind ?? ""}`,
+    "a withdrawal that fails in reconcile is refused",
+    withdrawn.ok === false && withdrawn.error?.code === "reconcile",
+    `${withdrawn.ok}/${withdrawn.error?.code ?? ""} ${String(withdrawn.error?.detail ?? "").slice(0, 100)}`,
   )
   check(
-    "the exclusion went through before the floor failed",
-    String(excluded.detail ?? "").includes("is applied"),
-    String(excluded.detail ?? "").slice(0, 120),
+    "the refusal says the rewrite was in memory and nothing was recorded",
+    String(withdrawn.error?.detail ?? "").includes("the rewrite is in memory and nothing is recorded"),
+    String(withdrawn.error?.detail ?? "").slice(0, 120),
   )
-  const second = await d.call({ op: "exclude", session, rows: ["msg_a3", "msg_a4"] })
-  check("the session still answers", second.op === "ok", String(second.kind ?? ""))
+  faulty.kill()
+  // The next boot finds the marker the failed withdrawal left behind, replays it,
+  // and the withdrawal is then served: the failure poisoned no durable state.
+  const recovered = start(dir)
+  const second = await recovered.call({
+    version: 2,
+    verb: "sync",
+    session,
+    limit: narrow,
+    rows: base.filter((row) => !covered.slice(0, 2).includes(row.id)),
+  })
+  check("the session still answers", second.ok === true && second.verb === "sync", `${second.ok}/${second.error?.code ?? ""}`)
   check(
-    "the next exclusion is committed under a fresh proposal id",
-    second.kind === "exclude" && second.accept === "committed",
-    JSON.stringify(second ?? null),
+    "the marker the failed withdrawal left is cleared on the next boot",
+    second.transition?.marker === "cleared",
+    JSON.stringify(second.transition ?? null),
   )
-  d.kill()
+  check(
+    "the next withdrawal is served and reports its drop",
+    second.rewrite?.dropped === 2 && second.rewrite?.reproject?.mode === "committed",
+    JSON.stringify(second.rewrite ?? null),
+  )
+  recovered.kill()
   rmSync(dir, { recursive: true, force: true })
 }
 
@@ -152,11 +263,11 @@ const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the
   let settled = rows(9)
   for (let n = 9; n <= 80 && merges < 2; n += 1) {
     settled = rows(n)
-    const synced = await d.call({ op: "sync", session, limit: BIG, rows: settled })
+    const synced = await d.call({ version: 2, verb: "sync", session, limit: BIG, rows: settled })
     if (!synced.fold) continue
     const rollup = isRollup(synced.fold)
-    const committed = await d.call({ op: "commit", session, fold: synced.fold.id, summary: text(rollup ? Number(synced.fold.bound) : 100) })
-    if (rollup && committed.op === "ok") merges += 1
+    const committed = await d.call({ version: 2, verb: "commit", session, fold: synced.fold.token, summary: text(rollup ? Number(synced.fold.bound_tokens) : 100) })
+    if (rollup && committed.ok === true) merges += 1
   }
   check("two merges are built for the split fixture", merges === 2, String(merges))
 
@@ -168,33 +279,46 @@ const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the
   // hundred — still over, so the retry has a split of its own to make, under a
   // fresh proposal id.
   const TIGHT = 350
-  d.kill()
+  // The directory lock is released when the killed process has actually exited,
+  // so the restart waits for that rather than for a sleep.
+  await d.kill()
   const faulty = start(dir, "floor")
-  const shrunk = await faulty.call({ op: "sync", session, limit: TIGHT, rows: settled })
-  // Same shape as the exclusion case: the split is made, the floor write fails,
+  const shrunk = await faulty.call({ version: 2, verb: "sync", session, limit: TIGHT, rows: settled })
+  // Same shape as the withdrawal case: the split is made, the floor write fails,
   // and the reply is the floor failure rather than the structural move.
-  check("the shrunken window stops at the floor", shrunk.op === "error" && shrunk.kind === "floor", `${shrunk.op}/${shrunk.kind ?? ""}`)
+  check("the shrunken window stops at the floor", shrunk.ok === false && shrunk.error?.code === "floor", `${shrunk.ok}/${shrunk.error?.code ?? ""}`)
   check(
     "the split went through before the floor failed",
-    String(shrunk.detail ?? "").includes("is applied"),
-    String(shrunk.detail ?? "").slice(0, 120),
+    String(shrunk.error?.detail ?? "").includes("is applied"),
+    String(shrunk.error?.detail ?? "").slice(0, 120),
   )
   // A split consumes the block it splits and leaves copies that hold no
   // children, so the session has no second split to offer. What it still has is
-  // the proposal counter: the next structural move of any kind must be made
-  // under a fresh id. A payload that arrives now gives it one.
+  // the proposal counter: the next commit of any kind must be made under a fresh
+  // id, and the commit this turn is offered is the one that proves it.
   const crowded = [
     callRow("msg_late_1", "call_late", `read ${FILLER.repeat(4)}`),
     resultRow("msg_late_2", "call_late", `payload ${big}`),
     ...settled,
   ]
-  const retried = await faulty.call({ op: "sync", session, limit: TIGHT, rows: crowded })
-  check("the crowded turn still answers", retried.op === "ok", `${retried.op}/${retried.kind ?? ""} tokens=${retried.tokens}`)
-  const moved = await faulty.call({ op: "exclude", session, rows: ["msg_late_1", "msg_late_2"] })
+  const retried = await faulty.call({ version: 2, verb: "sync", session, limit: TIGHT, rows: crowded })
+  check("the crowded turn still answers", retried.ok === true && retried.verb === "sync", `${retried.ok}/${retried.error?.code ?? ""} tokens=${retried.tokens}`)
+  // The withdrawal has to invalidate a block: withdrawing a row no block covers
+  // changes no disposition and commits nothing, so the row to withdraw is one the
+  // merge commit named in its `covers` (recorded while the fixture was built; a
+  // sync reply states no block coverage). That invalidation forces the
+  // re-projection, and that re-projection is the commit made under the counter
+  // the failed split advanced.
+  check("the crowded turn offers a fold to commit", Boolean(retried.fold), JSON.stringify(retried.fold ?? retried.error ?? null))
+  // The token is the one this turn was offered. If the failed split had left the
+  // counter where it was, the kernel would refuse it as a reused proposal; instead
+  // it is applied. That is the same claim the v1 check made by sending a
+  // structural move — the counter advanced past the split that failed.
+  const moved = await faulty.call({ version: 2, verb: "commit", session, fold: retried.fold?.token, summary: text(120) })
   check(
-    "the next structural move after the failed split uses a fresh proposal id",
-    moved.kind === "exclude" && moved.accept === "committed",
-    JSON.stringify(moved ?? null),
+    "a commit after the failed split is applied under a fresh proposal id",
+    moved.ok === true && moved.verb === "commit" && moved.accept === "committed" && moved.applied === true,
+    JSON.stringify({ ok: moved.ok, accept: moved.accept, applied: moved.applied, error: moved.error ?? null }),
   )
   faulty.kill()
   rmSync(dir, { recursive: true, force: true })
@@ -210,19 +334,19 @@ const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the
   const d = start(dir)
   const narrow = 400
   const base = rows(9, "msg_base")
-  const first = await d.call({ op: "sync", session, limit: narrow, rows: base })
+  const first = await d.call({ version: 2, verb: "sync", session, limit: narrow, rows: base })
   check("a fold is offered before the structural move", Boolean(first.fold), JSON.stringify(first.fold ?? null))
-  const stale = first.fold?.id
-  // The payload arrives and is excluded in the same sync: the pending prompt
+  const stale = first.fold?.token
+  // The payload arrives and is withheld in the same sync: the pending prompt
   // described a projection that no longer exists.
   const crowded = [callRow("msg_pay_1", "call_pay", big), resultRow("msg_pay_2", "call_pay", big), ...base]
-  const moved = await d.call({ op: "sync", session, limit: narrow, rows: crowded })
+  const moved = await d.call({ version: 2, verb: "sync", session, limit: narrow, rows: crowded })
   check("the payload is withheld from the projection", moved.structural?.kind === "omit", JSON.stringify(moved.structural ?? null))
-  const late = await d.call({ op: "commit", session, fold: stale, summary: "LATE" })
+  const late = await d.call({ version: 2, verb: "commit", session, fold: stale, summary: "LATE" })
   check(
     "the pre-move proposal is not honoured",
-    late.kind === "no_fold" || late.kind === "stale_fold",
-    `${late.op}/${late.kind ?? ""}`,
+    late.ok === false && (late.error?.code === "no_fold" || late.error?.code === "stale_fold"),
+    `${late.ok}/${late.error?.code ?? ""}`,
   )
   d.kill()
   rmSync(dir, { recursive: true, force: true })

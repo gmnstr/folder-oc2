@@ -23,26 +23,97 @@ const FILLER = "lorem ipsum dolor sit amet "
 const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
+// The bound every call is held to. A request with no reply inside it fails and
+// names the verb and what was outstanding, so the report says what happened.
+const CALL_TIMEOUT_MS = 10_000
+
+interface Waiter {
+  readonly verb: string
+  settle(reply: any): void
+  fail(error: Error): void
+  done: boolean
+}
+
+// Bumped when the child that owns this `waiting` list is replaced, so the old
+// reader cannot settle or fail the replacement's waiters.
+let generation = 0
 const waiting: ((value: any) => void)[] = []
+
+// A call that is never answered fails inside a bound rather than hanging: a dead
+// or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+// rejects immediately with EPIPE, so that case never looks like a timeout.
+function verbOf(request: unknown): string {
+  const wire = request as Record<string, unknown> | null | undefined
+  if (typeof wire?.verb === "string") return wire.verb
+  if (typeof wire?.op === "string") return wire.op
+  return "request"
+}
+
+function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+  const waiter: Waiter = {
+    verb,
+    done: false,
+    settle(reply: any) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      resolve(reply)
+    },
+    fail(error: Error) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      reject(error)
+    },
+  }
+  const timer = setTimeout(() => {
+    waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+  }, CALL_TIMEOUT_MS)
+  waiting.push(waiter)
+}
+
+function deliver(reply: any, at: number): void {
+  if (at !== generation) return
+  const next = waiting.shift()
+  if (next) next.settle(reply)
+}
+
+function drain(reason: string): void {
+  const parked = waiting.splice(0, waiting.length)
+  for (const waiter of parked) {
+    waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+  }
+}
+
 const decoder = new TextDecoder()
 const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
 void (async () => {
+  const myGeneration = generation
   for (;;) {
     const { done, value } = await reader.read()
-    if (done) return
+    if (done) {
+      if (myGeneration === generation) drain("the daemon closed its stdout")
+      return
+    }
     buffer += decoder.decode(value, { stream: true })
     for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
       const line = buffer.slice(0, nl)
       buffer = buffer.slice(nl + 1)
-      if (line.trim()) waiting.shift()?.(JSON.parse(line))
+      if (line.trim()) deliver(JSON.parse(line), myGeneration)
     }
   }
 })()
 
 function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
-    ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
+  return new Promise((resolve, reject) => {
+    park(verbOf(request), resolve, reject)
+    // Protocol v2: every request states its version once, here, and the envelope
+    // carries `verb` — the v1 `op` field is gone.
+    ;(proc.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
     ;(proc.stdin as any).flush?.()
   })
 }
@@ -67,8 +138,8 @@ const summaries = (reply: any): any[] => (reply.projection ?? []).filter((e: any
 // 1. The old store opens, and the fold it already holds renders where its rows
 //    stood: one summary in place of the ten messages that were dropped, with the
 //    two rows the block never covered after it.
-const opened = await call({ op: "sync", session, limit: 1_000_000, rows: rows(12) })
-check("the old store opens", opened.op === "ok", JSON.stringify(opened).slice(0, 240))
+const opened = await call({ verb: "sync", session, limit: 1_000_000, rows: rows(12) })
+check("the old store opens", opened.ok === true && opened.verb === "sync", JSON.stringify(opened).slice(0, 240))
 const carried = summaries(opened)
 check("the old fold is still a summary", carried.length === 1, JSON.stringify(summaries(opened)))
 check("the summary keeps its text", carried[0]?.text === "SUMMARY-ONE-V1", String(carried[0]?.text))
@@ -77,37 +148,37 @@ check("the summary names the rows it covers", (carried[0]?.covers ?? []).length 
 check("the rows it never covered follow it", JSON.stringify(ids(opened)) === JSON.stringify(["msg_010", "msg_011"]), JSON.stringify(ids(opened)))
 check("nothing was dropped on the way", opened.drop?.length === 10 && opened.keep?.length === 2, JSON.stringify({ drop: opened.drop, keep: opened.keep }))
 
-const before = await call({ op: "status", session })
+const before = await call({ verb: "status", session })
 check("the old state is intact", before.messages === 12 && before.blocks === 1 && before.commit_rev >= 1, JSON.stringify(before))
 
 // 2. New rows append onto the recovered store, exactly as they would have
 //    before the upgrade: no rewrite, no second copy of the history.
-const grown = await call({ op: "sync", session, limit: 1_000_000, rows: rows(14) })
-check("new rows append to the old store", grown.op === "ok" && !grown.rewrite, JSON.stringify(grown.rewrite ?? null))
+const grown = await call({ verb: "sync", session, limit: 1_000_000, rows: rows(14) })
+check("new rows append to the old store", grown.ok === true && grown.verb === "sync" && !grown.rewrite, JSON.stringify(grown.rewrite ?? null))
 check("the old summary survives the append", summaries(grown).some((e: any) => e.text === "SUMMARY-ONE-V1"), JSON.stringify(summaries(grown)))
 check("the new rows are the last two", JSON.stringify(ids(grown).slice(-2)) === JSON.stringify(["msg_012", "msg_013"]), JSON.stringify(ids(grown)))
-const afterAppend = await call({ op: "status", session })
+const afterAppend = await call({ verb: "status", session })
 check("the append added messages and no block", afterAppend.messages === 14 && afterAppend.blocks === 1, JSON.stringify(afterAppend))
 
 // 2b. The lineage this store was recovered from was written before groups were
 // recorded, so it carries no group field at all. Recovering it must reproduce the
 // rows exactly — a replay that invented or dropped a grouping would make the very
 // next sync compare unequal and rewrite a history nobody changed.
-const replayAgain = await call({ op: "sync", session, limit: 1_000_000, rows: rows(14) })
-const afterReplay = await call({ op: "status", session })
+const replayAgain = await call({ verb: "sync", session, limit: 1_000_000, rows: rows(14) })
+const afterReplay = await call({ verb: "status", session })
 check(
   "a lineage written before groups replays to the same rows",
-  replayAgain.op === "ok" && !replayAgain.rewrite && afterReplay.messages === 14,
+  replayAgain.ok === true && replayAgain.verb === "sync" && !replayAgain.rewrite && afterReplay.messages === 14,
   JSON.stringify({ rewrite: replayAgain.rewrite ?? null, messages: afterReplay.messages }),
 )
 
 // 3. A fold committed after the upgrade joins the summary that was already
 //    there instead of replacing it — the old projection is a starting point,
 //    not something to be rewritten away.
-const synced = await call({ op: "sync", session, limit: 40, rows: rows(14) })
-check("the recovered store still asks for folds", Boolean(synced.fold), JSON.stringify(synced.budget?.note ?? null))
+const synced = await call({ verb: "sync", session, limit: 40, rows: rows(14) })
+check("the recovered store still asks for folds", Boolean(synced.fold), JSON.stringify(synced.fold?.token ?? synced.error ?? "no fold offered"))
 if (synced.fold) {
-  const committed = await call({ op: "commit", session, fold: synced.fold.id, summary: "SUMMARY-TWO" })
+  const committed = await call({ verb: "commit", session, fold: synced.fold.token, summary: "SUMMARY-TWO" })
   check("a fold after the upgrade is accepted", committed.accept === "committed", String(committed.accept ?? committed.kind))
   const texts = summaries(committed).map((e: any) => String(e.text))
   check("the older summary was not replaced", texts.includes("SUMMARY-ONE-V1"), JSON.stringify(texts))

@@ -168,7 +168,7 @@ function expectedPolicy(file: any) {
     models: Object.fromEntries(
       Object.entries(file.models).map(([name, policy]: [string, any]) => [
         name,
-        { kind: policy.kind, framing_chars: policy.framing_chars, derivation: policy.derivation },
+        { kind: policy.kind, framing_bytes: policy.framing_bytes, derivation: policy.derivation },
       ]),
     ),
   }
@@ -300,8 +300,8 @@ const CANONICAL = {
   size_gate: "estimate",
   expand_max_tokens: 8_000,
   models: {
-    "openai/gpt-5.1": { kind: "unbounded", framing_chars: 0, derivation: "provider docs: context 400000; no count endpoint" },
-    "anthropic/claude-opus-4-6": { kind: "validated", framing_chars: 16, derivation: "capture-only; admits the estimated tier" },
+    "openai/gpt-5.1": { kind: "unbounded", framing_bytes: 0, derivation: "provider docs: context 400000; no count endpoint" },
+    "anthropic/claude-opus-4-6": { kind: "validated", framing_bytes: 16, derivation: "capture-only; admits the estimated tier" },
   },
 }
 
@@ -316,7 +316,7 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
   check("the summariser input budget is read", settings.summariser_input_tokens === 200_000)
   check("the size gate is read", settings.size_gate === "estimate")
   check("a null tier share stays null", settings.tier_mass_share.t3 === null)
-  check("the model policy keeps its kind and framing", settings.models["anthropic/claude-opus-4-6"].kind === "validated" && settings.models["anthropic/claude-opus-4-6"].framing_chars === 16)
+  check("the model policy keeps its kind and framing", settings.models["anthropic/claude-opus-4-6"].kind === "validated" && settings.models["anthropic/claude-opus-4-6"].framing_bytes === 16)
 }
 
 // 6. The shipped file, when it is there.
@@ -350,7 +350,7 @@ const broken: ReadonlyArray<{ name: string; mutate: (file: Record<string, any>) 
   {
     name: "a bounded model with no derivation",
     mutate: (f) => {
-      f.models["openai/gpt-5.1"] = { kind: "bounded", framing_chars: 0, derivation: "" }
+      f.models["openai/gpt-5.1"] = { kind: "bounded", framing_bytes: 0, derivation: "" }
     },
   },
   { name: "a share that is not a number", mutate: (f) => (f.tier_mass_share.t3 = "0.2") },
@@ -372,6 +372,37 @@ for (const item of broken) {
     message = error instanceof Error ? error.message : String(error)
   }
   check(`the loader refuses ${item.name}`, message !== "", JSON.stringify(message))
+}
+
+// 7a'. The G3 errata renamed the model framing allowance from characters to
+// bytes (`framing_chars` → `framing_bytes`): the number is counted against a
+// UTF-8 byte bound, so the name says what it is. A document that still carries
+// the old spelling must be refused rather than read as an unknown-ignored key —
+// otherwise an operator keeps a file whose allowance the loader no longer sees,
+// and the bound silently loses its slack. No number changes in the rename.
+{
+  const file = clone(CANONICAL) as Record<string, any>
+  file.models["anthropic/claude-opus-4-6"] = {
+    kind: "validated",
+    framing_chars: 16,
+    derivation: "capture-only; admits the estimated tier",
+  }
+  let message = ""
+  try {
+    parseSettings(file)
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error)
+  }
+  check(
+    "the loader refuses a model entry that still says framing_chars",
+    message !== "" && /unknown field/.test(message),
+    JSON.stringify(message),
+  )
+  check(
+    "and the refusal names the spelling it does not know",
+    /framing_chars/.test(message) && /framing_bytes/.test(message),
+    JSON.stringify(message),
+  )
 }
 
 // 7b. A version 1 document is refused for being version 1. The version is decided

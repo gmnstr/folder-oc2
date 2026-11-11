@@ -54,10 +54,13 @@ function check(name: string, ok: boolean, detail = "") {
 }
 try {
   console.error = () => {}
-  const held = await backend.call({ op: "sync", session: "ses_valid_pending", limit: 1000, rows: wireRows }, 10000)
+  const held = await backend.call({ version: 2, verb: "sync", session: "ses_valid_pending", target_tokens: 1000, deficit: 0, rows: wireRows }, 10000)
   check("a valid pending proposal is created", Boolean(held.fold))
   for (const mode of ["timeout", "reject", "empty"] as const) {
     let proposed = 0
+    // The token each session's last sync proposed: v2's abandon names the fold it
+    // abandons, so a session cannot be cleared by naming only the session.
+    const pending = new Map<string, string>()
     for (let i = 0; i < 32; i++) {
       const sessionID = `ses_${mode}_${i}`
       // The hook reads the host's messages, not `ctx.session.context`: an empty
@@ -73,8 +76,12 @@ try {
       try { await handleContext({
         backend: { call: async (request, timeout) => {
           const reply = await backend.call(request, timeout)
-          // v2 names the verb `verb`; the direct calls still say `op`.
-          if (((request as any).op ?? (request as any).verb) === "sync" && reply.fold) proposed++
+          // The shim speaks v2 and stamps `version` itself; the daemon answers the
+          // same verb, so the request names it in `verb` and nowhere else.
+          if (((request as any).verb) === "sync" && reply.fold) {
+            proposed++
+            if (typeof reply.fold.token === "string") pending.set((request as any).session, reply.fold.token)
+          }
           return reply
         } },
         ctx: {
@@ -87,30 +94,34 @@ try {
       // abandons what the attempt left behind. Without it, 96 sessions hold a
       // proposal each and capacity (SESSION_CAP = 32) fails closed, which is
       // exactly what checks/hardening.ts pins.
-      await backend.call({ op: "abandon", session: sessionID, fold: "ses_left_behind" }, 10000)
+      const token = pending.get(sessionID)
+      if (token !== undefined) {
+        try { await backend.call({ version: 2, verb: "abandon", session: sessionID, fold: token }, 10000) } catch {}
+        pending.delete(sessionID)
+      }
     }
-    const admitted = await backend.call({ op: "sync", session: `ses_admit_${mode}`, limit: 1000, rows: wireRows.slice(0, 2) }, 10000)
+    const admitted = await backend.call({ version: 2, verb: "sync", session: `ses_admit_${mode}`, target_tokens: 1000, deficit: 0, rows: wireRows.slice(0, 2) }, 10000)
     // The hook retries a turn once after abandoning a proposal, so an attempt
     // yields two proposals: the count is a lower bound, the property is that all
     // 32 were abandoned and the daemon still admits a fresh session afterwards.
-    check(`${mode}: 32 proposals abandoned and another session admitted`, proposed >= 32 && admitted.op === "ok",
-      `proposed=${proposed} op=${String(admitted.op)} notes=${notes.slice(-3).join(" | ")}`)
+    check(`${mode}: 32 proposals abandoned and another session admitted`, proposed >= 32 && admitted.ok === true,
+      `proposed=${proposed} ok=${String(admitted.ok)} notes=${notes.slice(-3).join(" | ")}`)
   }
   // Capacity is 32 resident sessions and the loop above parks more than that, so
   // the daemon reclaims the least recently used proposal; the commit below is
   // therefore made against a proposal this session holds now, and still proves
   // that a session's fold is not cleared by other sessions' abandonment.
-  const renewed = await backend.call({ op: "sync", session: "ses_valid_pending", limit: 1000, rows: wireRows }, 10000)
-  const committed = await backend.call({ op: "commit", session: "ses_valid_pending", fold: renewed.fold?.token ?? renewed.fold?.id, summary: "A valid summary" }, 10000)
-  check("unrelated valid pending proposal still commits", committed.op === "ok" && committed.accept === "committed")
-  const old = await backend.call({ op: "sync", session: "ses_stale", limit: 1000, rows: wireRows }, 10000)
-  await backend.call({ op: "abandon", session: "ses_stale", fold: old.fold?.id }, 10000)
-  const newer = await backend.call({ op: "sync", session: "ses_stale", limit: 1000, rows: wireRows }, 10000)
+  const renewed = await backend.call({ version: 2, verb: "sync", session: "ses_valid_pending", target_tokens: 1000, deficit: 0, rows: wireRows }, 10000)
+  const committed = await backend.call({ version: 2, verb: "commit", session: "ses_valid_pending", fold: renewed.fold?.token, summary: "A valid summary" }, 10000)
+  check("unrelated valid pending proposal still commits", committed.ok === true && committed.accept === "committed")
+  const old = await backend.call({ version: 2, verb: "sync", session: "ses_stale", target_tokens: 1000, deficit: 0, rows: wireRows }, 10000)
+  await backend.call({ version: 2, verb: "abandon", session: "ses_stale", fold: old.fold?.token }, 10000)
+  const newer = await backend.call({ version: 2, verb: "sync", session: "ses_stale", target_tokens: 1000, deficit: 0, rows: wireRows }, 10000)
   let rejected = false
-  try { await backend.call({ op: "commit", session: "ses_stale", fold: old.fold?.id, summary: "stale" }, 10000) }
+  try { await backend.call({ version: 2, verb: "commit", session: "ses_stale", fold: old.fold?.token, summary: "stale" }, 10000) }
   catch (error) { rejected = String(error).includes("stale_fold") }
-  check("a late commit cannot consume a replacement proposal", rejected && old.fold?.id !== newer.fold?.id)
-  const fresh = await backend.call({ op: "commit", session: "ses_stale", fold: newer.fold?.id, summary: "fresh" }, 10000)
+  check("a late commit cannot consume a replacement proposal", rejected && old.fold?.token !== newer.fold?.token)
+  const fresh = await backend.call({ version: 2, verb: "commit", session: "ses_stale", fold: newer.fold?.token, summary: "fresh" }, 10000)
   check("the replacement proposal remains committable", fresh.accept === "committed")
 
   // The committed projection when only `generate.text` fails. A model failure is
@@ -140,9 +151,9 @@ try {
     // which is never asked answered.
     const rows = projectionRows
     const wire = rows.map(row => ({ id: row.id, type: row.type, raw: row }))
-    const seeded = await backend.call({ op: "sync", session: sessionID, limit: 480, rows: wire }, 10000)
+    const seeded = await backend.call({ version: 2, verb: "sync", session: sessionID, target_tokens: 480, deficit: 0, rows: wire }, 10000)
     check(`${mode}: a block is offered before the model is asked`, Boolean(seeded.fold))
-    const first = await backend.call({ op: "commit", session: sessionID, fold: seeded.fold?.id, summary: "FIRST-BLOCK" }, 10000)
+    const first = await backend.call({ version: 2, verb: "commit", session: sessionID, fold: seeded.fold?.token, summary: "FIRST-BLOCK" }, 10000)
     check(`${mode}: and the first summary is committed`, first.accept === "committed")
     const callRows = mode === "failure" ? rows : [...rows, ...Array.from({ length: 24 }, (_, i) => ({
       id: `msg_${String(i + 14).padStart(3, "0")}`,
@@ -155,11 +166,15 @@ try {
       .flatMap((entry: any) => (entry.covers ?? []).map(String))
     const event: any = { sessionID, model: {}, messages: asMessages(callRows) }
     if (mode === "success") {
-      const probe = await backend.call({ op: "sync", session: sessionID, limit: 480, rows: callWire }, 10000)
+      const probe = await backend.call({ version: 2, verb: "sync", session: sessionID, target_tokens: 480, deficit: 0, rows: callWire }, 10000)
       check(
         "success: the daemon still offers a fold for the hook's turn",
         Boolean(probe.fold),
-        `tokens=${probe.tokens} fold=${probe.fold?.id ?? "null"} ceiling=${probe.budget?.ceiling}`,
+        // `budget.ceiling` is one of the v1 reply fields PROTOCOL-V2.md:92 removes;
+        // v2 reports the same fact as `state`, measured against the ceiling the
+        // daemon derives from the target the request names — so the diagnostic
+        // prints the state and the target it was judged against.
+        `tokens=${probe.tokens} fold=${probe.fold?.token ?? "null"} state=${probe.state} target=480`,
       )
     }
     let threw: string | null = null

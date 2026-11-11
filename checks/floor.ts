@@ -25,24 +25,93 @@ const LIMIT = 1000
 function daemon(dir: string) {
   const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
+  // The bound every call is held to. A request with no reply inside it fails and
+  // names the verb and what was outstanding, so the report says what happened.
+  const CALL_TIMEOUT_MS = 10_000
+
+  interface Waiter {
+    readonly verb: string
+    settle(reply: any): void
+    fail(error: Error): void
+    done: boolean
+  }
+
+  // Bumped when the child that owns this `waiting` list is replaced, so the old
+  // reader cannot settle or fail the replacement's waiters.
+  let generation = 0
   const waiting: ((value: any) => void)[] = []
+
+  // A call that is never answered fails inside a bound rather than hanging: a dead
+  // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+  // rejects immediately with EPIPE, so that case never looks like a timeout.
+  function verbOf(request: unknown): string {
+    const wire = request as Record<string, unknown> | null | undefined
+    if (typeof wire?.verb === "string") return wire.verb
+    if (typeof wire?.op === "string") return wire.op
+    return "request"
+  }
+
+  function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+    const waiter: Waiter = {
+      verb,
+      done: false,
+      settle(reply: any) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        resolve(reply)
+      },
+      fail(error: Error) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        reject(error)
+      },
+    }
+    const timer = setTimeout(() => {
+      waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+    }, CALL_TIMEOUT_MS)
+    waiting.push(waiter)
+  }
+
+  function deliver(reply: any, at: number): void {
+    if (at !== generation) return
+    const next = waiting.shift()
+    if (next) next.settle(reply)
+  }
+
+  function drain(reason: string): void {
+    const parked = waiting.splice(0, waiting.length)
+    for (const waiter of parked) {
+      waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+    }
+  }
+
   const decoder = new TextDecoder()
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
   const pump = (async () => {
+  const myGeneration = generation
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        if (myGeneration === generation) drain("the daemon closed its stdout")
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
         const line = buffer.slice(0, nl)
         buffer = buffer.slice(nl + 1)
-        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+        if (line.trim()) deliver(JSON.parse(line), myGeneration)
       }
     }
   })()
   const call = (request: unknown): Promise<any> =>
-    new Promise((resolve) => {
-      waiting.push(resolve)
+    new Promise((resolve, reject) => {
+      park(verbOf(request), resolve, reject)
       ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
       ;(proc.stdin as any).flush?.()
     })
@@ -65,6 +134,20 @@ let failures = 0
 function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
   if (!ok) failures++
+}
+
+// A refusal arrives as a reply the caller can inspect — `{ok:false,
+// error:{code,detail}}` (project/src/main.rs:435-448) — so `attempt` normally
+// returns it untouched; the catch keeps a transport failure readable in the same
+// shape. v2 publishes the code at `error.code`; there is no `kind`.
+async function attempt(call: (request: unknown) => Promise<any>, request: Record<string, unknown>) {
+  try {
+    return await call(request)
+  } catch (error: any) {
+    const code = typeof error?.code === "string" ? error.code : "transport"
+    const detail = String(error?.detail ?? error?.message ?? error)
+    return { ok: false, detail, error: { code, detail } }
+  }
 }
 
 // A floor that cannot be read: `advance` reads it before writing, and a read of a
@@ -95,27 +178,27 @@ function unblockFloor(dir: string, session: string) {
   const dir = mkdtempSync(join(tmpdir(), "acp-floor-commit-"))
   const session = "ses_floor_commit"
   const daemonOne = daemon(dir)
-  const first = await daemonOne.call({ op: "sync", session, limit: LIMIT, rows: rows(12) })
+  const first = await daemonOne.call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(12) })
   check("the session proposes a fold", Boolean(first.fold), `tokens=${first.tokens}`)
   const committed = first.fold
-    ? await daemonOne.call({ op: "commit", session, fold: first.fold.id, summary: "a short summary" })
-    : { op: "error" }
-  check("the first fold commits", committed.op === "ok", committed.detail ?? "")
+    ? await daemonOne.call({ version: 2, verb: "commit", session, fold: first.fold.token, summary: "a short summary" })
+    : { ok: false, fold: null }
+  check("the first fold commits", committed.ok === true, committed.detail ?? "")
 
   blockFloor(dir, session)
   // The first fold shrinks the projection, so a fixed row count may sit under the
   // budget again. Grow until a fold is due, and reuse that count for the replay.
   let grown = 16
-  let sync: any = { op: "ok" }
+  let sync: any = { ok: true }
   for (; grown <= 40 && !sync.fold; grown += 2) {
-    sync = await daemonOne.call({ op: "sync", session, limit: LIMIT, rows: rows(grown) })
+    sync = await daemonOne.call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(grown) })
   }
   check("a later sync proposes a fold", Boolean(sync.fold), `rows=${grown} tokens=${sync.tokens}`)
   const blocked = sync.fold
-    ? await daemonOne.call({ op: "commit", session, fold: sync.fold.id, summary: "a second short summary" })
-    : { op: "error" }
-  check("a commit whose floor cannot be read fails", blocked.op === "error", blocked.detail ?? "")
-  check("the failure is reported as a floor failure", blocked.kind === "floor", `kind=${blocked.kind}`)
+    ? await attempt(daemonOne.call, { version: 2, verb: "commit", session, fold: sync.fold.token, summary: "a second short summary" })
+    : { ok: false, fold: null }
+  check("a commit whose floor cannot be read fails", blocked.ok === false, blocked.detail ?? "")
+  check("the failure is reported as a floor failure", blocked.error?.code === "floor", `code=${blocked.error?.code} detail=${blocked.detail ?? ""}`)
   check(
     "the failure is the read step, not the write",
     readSide(blocked.detail),
@@ -127,17 +210,17 @@ function unblockFloor(dir: string, session: string) {
     blocked.detail ?? "",
   )
 
-  const after = await daemonOne.call({ op: "status", session })
-  check("the daemon still answers after a failed floor", after.op === "ok", after.detail ?? "")
+  const after = await daemonOne.call({ version: 2, verb: "status", session })
+  check("the daemon still answers after a failed floor", after.ok === true, after.detail ?? "")
 
   // The fold is in the kernel, so the daemon must not present the spent token
   // again: a cleared pending fold yields a different id, or none at all.
-  const resent = await daemonOne.call({ op: "sync", session, limit: LIMIT, rows: rows(grown) })
-  check("the daemon does not re-propose the applied fold", resent.fold?.id !== sync.fold?.id, `was=${sync.fold?.id} now=${resent.fold?.id ?? "none"}`)
+  const resent = await daemonOne.call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(grown) })
+  check("the daemon does not re-propose the applied fold", resent.fold?.token !== sync.fold?.token, `was=${sync.fold?.token} now=${resent.fold?.token ?? "none"}`)
 
   unblockFloor(dir, session)
-  const healed = await daemonOne.call({ op: "status", session })
-  check("status works once the floor is writable again", healed.op === "ok", healed.detail ?? "")
+  const healed = await daemonOne.call({ version: 2, verb: "status", session })
+  check("status works once the floor is writable again", healed.ok === true, healed.detail ?? "")
   await daemonOne.stop()
   rmSync(dir, { recursive: true, force: true })
 }
@@ -147,10 +230,10 @@ function unblockFloor(dir: string, session: string) {
   const dir = mkdtempSync(join(tmpdir(), "acp-floor-rewrite-"))
   const session = "ses_floor_rewrite"
   const daemonTwo = daemon(dir)
-  const first = await daemonTwo.call({ op: "sync", session, limit: LIMIT, rows: rows(12) })
+  const first = await daemonTwo.call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(12) })
   check("the rewrite session proposes a fold", Boolean(first.fold), `tokens=${first.tokens}`)
   if (first.fold) {
-    await daemonTwo.call({ op: "commit", session, fold: first.fold.id, summary: "a short summary" })
+    await daemonTwo.call({ version: 2, verb: "commit", session, fold: first.fold.token, summary: "a short summary" })
   }
 
   const changed = rows(12)
@@ -159,9 +242,9 @@ function unblockFloor(dir: string, session: string) {
     raw: { ...changed[3].raw, text: `${changed[3].raw.text} and one more sentence about the same message` },
   }
   blockFloor(dir, session)
-  const rewrite = await daemonTwo.call({ op: "sync", session, limit: LIMIT, rows: changed })
-  check("a rewrite whose floor cannot be read fails", rewrite.op === "error", rewrite.detail ?? "")
-  check("the rewrite failure is a floor failure", rewrite.kind === "floor", `kind=${rewrite.kind}`)
+  const rewrite = await attempt(daemonTwo.call, { version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: changed })
+  check("a rewrite whose floor cannot be read fails", rewrite.ok === false, rewrite.detail ?? "")
+  check("the rewrite failure is a floor failure", rewrite.error?.code === "floor", `code=${rewrite.error?.code} detail=${rewrite.detail ?? ""}`)
   check(
     "the rewrite failure is the read step, not the write",
     readSide(rewrite.detail),
@@ -171,9 +254,9 @@ function unblockFloor(dir: string, session: string) {
   unblockFloor(dir, session)
   // The rewrite is applied, so replaying the same rows must not look like a second
   // rewrite: the daemon's id map has to describe the history that was written.
-  const replay = await daemonTwo.call({ op: "sync", session, limit: LIMIT, rows: changed })
+  const replay = await daemonTwo.call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: changed })
   check("the replay of a drifted history is not a rewrite", replay.rewrite === undefined, JSON.stringify(replay.rewrite ?? null))
-  check("the replay still answers", replay.op === "ok", replay.detail ?? "")
+  check("the replay still answers", replay.ok === true, replay.detail ?? "")
   await daemonTwo.stop()
   rmSync(dir, { recursive: true, force: true })
 }

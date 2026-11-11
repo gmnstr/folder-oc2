@@ -91,7 +91,17 @@ try {
   check("the daemon offers a fold to expand", !!first.fold, first.fold ?? first);
   check("the reply states where it stands", first.state === "over" || first.state === "within", first.state);
 
-  const folded = await daemon.call({ version: 2, verb: "commit", session: "ses_expand", fold: first.fold.token, summary: first.fold.span.length + " rows in order, verbatim" });
+  // PROTOCOL-V2: `sources` is the covered set; `span` is the two-id descriptor, so
+  // the row count comes from `sources` and the descriptor is checked against it.
+  const sources: string[] = Array.isArray(first.fold?.sources) ? first.fold.sources.map(String) : [];
+  const span: string[] = Array.isArray(first.fold?.sources) ? first.fold.span.map(String) : [];
+  check(
+    "the fold's span descriptor bounds its covered sources",
+    sources.length === 0 ? span.length === 0 : span.length === 2 && span[0] === sources[0] && span[1] === sources[sources.length - 1],
+    { span, covered: sources.length },
+  );
+
+  const folded = await daemon.call({ version: 2, verb: "commit", session: "ses_expand", fold: first.fold.token, summary: sources.length + " rows in order, verbatim" });
   check("the fold commits", folded.applied === true, folded);
 
   const after = await daemon.call({ version: 2, verb: "status", session: "ses_expand" });
@@ -101,9 +111,10 @@ try {
   // --- G5: a full expansion is the original row rendering, byte for byte -------
   const expanded = await daemon.call({ version: 2, verb: "expand", session: "ses_expand", handle: `b${block?.id}`, depth: "full", max_tokens: 100_000 });
   const items: any[] = expanded.items ?? [];
-  check("expand names every row the block covers", items.length === first.fold.span.length, {
+  check("expand names every row the block covers", items.length === sources.length, {
     items: items.length,
-    span: first.fold.span.length,
+    sources: sources.length,
+    span: span.length,
   });
   const bySeq = new Map(items.map((item) => [item.handle, item.text]));
   const originals = new Map(

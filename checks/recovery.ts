@@ -24,24 +24,93 @@ const session = "ses_recovery_checks"
 function daemon(dir: string) {
   const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
+  // The bound every call is held to. A request with no reply inside it fails and
+  // names the verb and what was outstanding, so the report says what happened.
+  const CALL_TIMEOUT_MS = 10_000
+
+  interface Waiter {
+    readonly verb: string
+    settle(reply: any): void
+    fail(error: Error): void
+    done: boolean
+  }
+
+  // Bumped when the child that owns this `waiting` list is replaced, so the old
+  // reader cannot settle or fail the replacement's waiters.
+  let generation = 0
   const waiting: ((value: any) => void)[] = []
+
+  // A call that is never answered fails inside a bound rather than hanging: a dead
+  // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+  // rejects immediately with EPIPE, so that case never looks like a timeout.
+  function verbOf(request: unknown): string {
+    const wire = request as Record<string, unknown> | null | undefined
+    if (typeof wire?.verb === "string") return wire.verb
+    if (typeof wire?.op === "string") return wire.op
+    return "request"
+  }
+
+  function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+    const waiter: Waiter = {
+      verb,
+      done: false,
+      settle(reply: any) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        resolve(reply)
+      },
+      fail(error: Error) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        reject(error)
+      },
+    }
+    const timer = setTimeout(() => {
+      waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+    }, CALL_TIMEOUT_MS)
+    waiting.push(waiter)
+  }
+
+  function deliver(reply: any, at: number): void {
+    if (at !== generation) return
+    const next = waiting.shift()
+    if (next) next.settle(reply)
+  }
+
+  function drain(reason: string): void {
+    const parked = waiting.splice(0, waiting.length)
+    for (const waiter of parked) {
+      waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+    }
+  }
+
   const decoder = new TextDecoder()
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
   const pump = (async () => {
+  const myGeneration = generation
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        if (myGeneration === generation) drain("the daemon closed its stdout")
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
         const line = buffer.slice(0, nl)
         buffer = buffer.slice(nl + 1)
-        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+        if (line.trim()) deliver(JSON.parse(line), myGeneration)
       }
     }
   })()
   const call = (request: unknown): Promise<any> =>
-    new Promise((resolve) => {
-      waiting.push(resolve)
+    new Promise((resolve, reject) => {
+      park(verbOf(request), resolve, reject)
       ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
       ;(proc.stdin as any).flush?.()
     })
@@ -61,7 +130,7 @@ const rows = (n: number) =>
   Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `turn ${i}: ${"detail ".repeat(20)}`))
 
 const sync = (call: (request: unknown) => Promise<any>, payload: unknown[]) =>
-  call({ op: "sync", session, limit: LIMIT, rows: payload })
+  call({ version: 2, verb: "sync", session, limit: LIMIT, rows: payload })
 
 const stale = (dir: string) => readdirSync(dir).filter((name) => name.includes(".stale-"))
 
@@ -89,12 +158,12 @@ const meta = join(dir, `${session}.store`)
 {
   const d = daemon(dir)
   const opened = await sync(d.call, rows(4))
-  check("a fresh directory bootstraps", opened.op === "ok" && opened.drop.length === 0, opened.detail ?? "")
+  check("a fresh directory bootstraps", opened.ok === true && opened.verb === "sync" && opened.drop.length === 0, opened.error?.detail ?? "")
   check("the journal is written", statSync(journal).size > 0, String(statSync(journal).size))
   check("the identity is written", statSync(meta).size > 0, String(statSync(meta).size))
-  const folded = await d.call({ op: "sync", session, limit: 40, rows: rows(12) })
-  const committed = await d.call({ op: "commit", session, fold: folded.fold?.id, summary: "RECOVERY-SUMMARY" })
-  check("a fold commits before the corruption", committed.op === "ok", committed.detail ?? "")
+  const folded = await d.call({ version: 2, verb: "sync", session, limit: 40, rows: rows(12) })
+  const committed = await d.call({ version: 2, verb: "commit", session, fold: folded.fold?.token, summary: "RECOVERY-SUMMARY" })
+  check("a fold commits before the corruption", committed.ok === true && committed.verb === "commit", committed.error?.detail ?? "")
   check("the floor is written after a commit", statSync(floor).size > 0, String(statSync(floor).size))
   await d.stop()
 }
@@ -108,8 +177,8 @@ writeFileSync(journal, corruptJournal)
 {
   const d = daemon(dir)
   const reply = await sync(d.call, rows(4))
-  check("a corrupt journal is reported as a recovery failure", reply.op === "error" && reply.kind === "recovery", JSON.stringify(reply))
-  check("the detail names the unreadable journal", String(reply.detail ?? "").includes("journal unreadable"), String(reply.detail ?? ""))
+  check("a corrupt journal is reported as a recovery failure", reply.ok === false && reply.error?.code === "recovery", JSON.stringify(reply))
+  check("the detail names the unreadable journal", String(reply.error?.detail ?? "").includes("journal unreadable"), String(reply.error?.detail ?? ""))
   check("the journal is left untouched", bytes(journal)?.toString("utf8") === corruptJournal)
   check("the floor is left untouched", bytes(floor)?.equals(corruptFloorCopy) === true)
   check("no stale side file is created", stale(dir).length === 0, JSON.stringify(stale(dir)))
@@ -124,8 +193,8 @@ rmSync(meta, { force: true })
 {
   const d = daemon(dir)
   const reply = await sync(d.call, rows(4))
-  check("a missing identity is a recovery failure", reply.op === "error" && reply.kind === "recovery", JSON.stringify(reply))
-  check("the detail names the missing identity", String(reply.detail ?? "").includes("identity missing"), String(reply.detail ?? ""))
+  check("a missing identity is a recovery failure", reply.ok === false && reply.error?.code === "recovery", JSON.stringify(reply))
+  check("the detail names the missing identity", String(reply.error?.detail ?? "").includes("identity missing"), String(reply.error?.detail ?? ""))
   check("no stale side file is created for it", stale(dir).length === 0, JSON.stringify(stale(dir)))
   check("no fresh store is bootstrapped over the journal", bytes(journal)?.toString("utf8") === corruptJournal)
   await d.stop()
@@ -136,13 +205,13 @@ rmSync(meta, { force: true })
 {
   const d = daemon(dir)
   const before = stale(dir).length
-  const reply = await d.call({ op: "reset", session, rows: rows(4) })
-  check("reset is accepted", reply.op === "ok" && reply.ok === true, JSON.stringify(reply))
+  const reply = await d.call({ version: 2, verb: "reset", session, rows: rows(4) })
+  check("reset is accepted", reply.ok === true && reply.verb === "reset", JSON.stringify(reply))
   check("reset names the retired journal", String(reply.stale ?? "").includes(".stale-"), String(reply.stale ?? ""))
   check("the old journal appears under a stale name", stale(dir).length === before + 1, JSON.stringify(stale(dir)))
   check("reset reports the seeded rows", reply.messages === 4, String(reply.messages))
   const revived = await sync(d.call, rows(4))
-  check("a sync after reset succeeds", revived.op === "ok", JSON.stringify(revived))
+  check("a sync after reset succeeds", revived.ok === true && revived.verb === "sync", JSON.stringify(revived))
   check("the session is usable again", Array.isArray(revived.keep) && revived.keep.length === 4, JSON.stringify(revived.keep ?? null))
   await d.stop()
 }

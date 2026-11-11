@@ -48,9 +48,77 @@ function sizeOf(messages: ReadonlyArray<unknown>) {
 // --- the request shape this defect lives in ---------------------------------
 //
 // One compaction row and one shell row, both lowered to id-less `system`
-// messages, folded together with the rows around them.
+// messages. Under R29 the compaction row is a fold barrier
+// (project/src/rows.rs:302-319), so a fold stops in front of it.
+//
+// R31: the shipped policy stands a proposal down below its growth floor
+// (`nudge_growth_tokens` / `min_growth_floor` 8000, project/settings-v2.json:6-7,
+// read at project/src/main.rs:3266-3274), so the run the fold takes has to be
+// material: four readable rows of ~12 KB each, about 48 KB and ~15 000 tokens by
+// the daemon's estimate. The prose differs per row, so nothing can collapse it.
+const PROSE_SUBJECTS = [
+  "ledger", "carriage", "tundra", "meridian", "quarry", "cipher", "lantern", "lattice",
+  "harbor", "copper", "thistle", "orchard", "pilot", "garnet", "willow", "basalt",
+]
+const prose = (label: string, index: number): string => {
+  const lines: string[] = []
+  let size = 0
+  for (let n = 0; size < 12_000; n++) {
+    const line =
+      `${label} record ${index}.${n}: the ${PROSE_SUBJECTS[(index * 7 + n * 3) % PROSE_SUBJECTS.length]} was checked at step ${n}, ` +
+      `and the ${PROSE_SUBJECTS[(index * 5 + n * 11) % PROSE_SUBJECTS.length]} moved by ${n + index} units ` +
+      `before the ${PROSE_SUBJECTS[(index * 3 + n * 17) % PROSE_SUBJECTS.length]} was filed.`
+    lines.push(line)
+    size += line.length + 1
+  }
+  return lines.join("\n")
+}
 
 const rows = [
+  { id: "msg_u0", type: "user", raw: { type: "user", text: prose("user", 0) } },
+  { id: "msg_a1", type: "assistant", raw: { type: "assistant", content: [{ type: "text", text: prose("assistant", 1) }] } },
+  { id: "msg_u2", type: "user", raw: { type: "user", text: prose("user", 2) } },
+  { id: "msg_a2", type: "assistant", raw: { type: "assistant", content: [{ type: "text", text: prose("assistant", 3) }] } },
+  // The two shadow rows go over the wire unnamed, exactly as an id-less host
+  // message is sent (`rowsOf`, plugin/index.ts:553-559): the daemon then names
+  // neither of them in a projection and the shim carries both where they stood.
+  {
+    id: "",
+    type: "compaction",
+    raw: { type: "compaction", status: "completed", summary: "CHECKPOINT-TEXT: earlier we renamed a.ts to b.ts" },
+  },
+  {
+    id: "",
+    type: "shell",
+    raw: { type: "shell", command: "ls -la /src", status: "completed", output: { output: "SHELL-OUTPUT: b.ts" } },
+  },
+  { id: "msg_a3", type: "assistant", raw: { type: "assistant", content: [{ type: "text", text: "the tail stands" }] } },
+  { id: "msg_u3", type: "user", raw: { type: "user", text: "keep this tail" } },
+  { id: "msg_a4", type: "assistant", raw: { type: "assistant", content: [{ type: "text", text: "tail acknowledged" }] } },
+]
+
+// The rows the policy can take: everything in front of the barrier, and nothing
+// behind it (R31's run of four). `keep_recent: 3` leaves the three readable tail
+// rows alone, so the oldest run is the only one a fold may name.
+const FOLD_RUN = ["msg_u0", "msg_a1", "msg_u2", "msg_a2"]
+
+const messages = [
+  { id: "msg_u0", role: "user", content: [{ type: "text", text: prose("user", 0) }] },
+  { id: "msg_a1", role: "assistant", content: [{ type: "text", text: prose("assistant", 1) }] },
+  { id: "msg_u2", role: "user", content: [{ type: "text", text: prose("user", 2) }] },
+  { id: "msg_a2", role: "assistant", content: [{ type: "text", text: prose("assistant", 3) }] },
+  { role: "system", content: [{ type: "text", text: "CHECKPOINT-TEXT: earlier we renamed a.ts to b.ts" }] },
+  { role: "system", content: [{ type: "text", text: "SHELL-OUTPUT: b.ts" }] },
+  { id: "msg_a3", role: "assistant", content: [{ type: "text", text: "the tail stands" }] },
+  { id: "msg_u3", role: "user", content: [{ type: "text", text: "keep this tail" }] },
+  { id: "msg_a4", role: "assistant", content: [{ type: "text", text: "tail acknowledged" }] },
+]
+
+// The control's own history, unchanged by R31: five small rows, no settings file.
+// The checkpoint at index 1 leaves no run of two readable rows outside the kept
+// tail, so the default policy's answer is the tail protection itself rather than
+// a proposal: this is the no-settings configuration R30 keeps as the control.
+const controlRows = [
   { id: "msg_u0", type: "user", raw: { type: "user", text: "please tidy the tree" } },
   {
     id: "msg_cp",
@@ -66,14 +134,6 @@ const rows = [
   { id: "msg_u1", type: "user", raw: { type: "user", text: "thanks" } },
 ]
 
-const messages = [
-  { id: "msg_u0", role: "user", content: [{ type: "text", text: "please tidy the tree" }] },
-  { role: "system", content: [{ type: "text", text: "CHECKPOINT-TEXT: earlier we renamed a.ts to b.ts" }] },
-  { role: "system", content: [{ type: "text", text: "SHELL-OUTPUT: b.ts" }] },
-  { id: "msg_a1", role: "assistant", content: [{ type: "text", text: "done" }] },
-  { id: "msg_u1", role: "user", content: [{ type: "text", text: "thanks" }] },
-]
-
 Bun.plugin({
   name: "stub-accounting-opencode-plugin",
   setup(build) {
@@ -86,241 +146,349 @@ Bun.plugin({
 
 const { applyProjection, enveloped, handleContext, measure, overheadOf } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 
-// --- (1) the daemon sizes its verdict by the shim's measurement -------------
+// --- (1) what a turn costs, and which object the number describes -----------
+//
+// Three different objects are in play here and they are not interchangeable:
+//
+//   1. the dispatched array — the lowered messages the provider receives, after
+//      `applyProjection` and after the checkpoint envelope is rendered around a
+//      summary; it still carries the id-less `system` rows no projection can name;
+//   2. the projection      — the same array before that envelope exists;
+//   3. the daemon's estimate — priced per item from the raw stored rows, with a
+//      summary billed as envelope + body (`summary_tokens`,
+//      project/src/main.rs:4688). Advisory only (R8): the shim bills what it sends.
+//
+// This block used to compare (3) with (2) and call the difference a budget. On
+// these fixtures the daemon says 114 and the shim's pre-envelope array is 102, and
+// neither number is the other's expected value — they count different objects.
+// Every line below names the object it counted for exactly that reason.
 
-const dir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-oc2-accounting-"))
-const child = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
-const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
-const decoder = new TextDecoder()
-let buffer = ""
-const pending: ((line: string) => void)[] = []
-void (async () => {
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    for (;;) {
-      const newline = buffer.indexOf("\n")
-      if (newline === -1) break
-      const line = buffer.slice(0, newline).trim()
-      buffer = buffer.slice(newline + 1)
-      if (!line) continue
-      const waiter = pending.shift()
-      if (!waiter) throw new Error(`a reply arrived with no request waiting: ${line.slice(0, 120)}`)
-      waiter(line)
+const { createHash } = await import("node:crypto")
+
+async function newestUnder(root: string): Promise<{ file: string; mtimeMs: number }> {
+  let best = { file: "", mtimeMs: 0 }
+  const walk = async (here: string) => {
+    for (const entry of await fs.readdir(here, { withFileTypes: true })) {
+      const full = path.join(here, entry.name)
+      if (entry.isDirectory()) {
+        await walk(full)
+        continue
+      }
+      const info = await fs.stat(full)
+      if (info.mtimeMs > best.mtimeMs) best = { file: path.relative(ROOT, full), mtimeMs: info.mtimeMs }
     }
   }
-})()
-const call = async (request: unknown): Promise<any> => {
-  const answer = new Promise<string>((resolve) => pending.push(resolve))
-  child.stdin.write(`${JSON.stringify(request)}\n`)
-  await child.stdin.flush()
-  return JSON.parse(await answer)
+  await walk(root)
+  return best
 }
 
-try {
-  const first = await call({ op: "sync", session: "ses_accounting", limit: LIMIT, rows })
-  check("the first sync proposes a fold", Boolean(first.fold), JSON.stringify(first.fold))
-  check("nothing has been measured yet", (first.budget?.observed ?? null) === null, JSON.stringify(first.budget?.observed))
+// Block (1) spawns the daemon, so its verdicts are only worth something against a
+// binary built from this tree. A checked-in binary answers with fields that never
+// existed, which reads exactly like a protocol regression — that is how ten of the
+// sixteen reds this block once carried were manufactured.
+async function freshness(): Promise<{ ok: boolean; detail: string }> {
+  const binary = await fs.stat(BIN).catch(() => null)
+  if (!binary) return { ok: false, detail: `no daemon binary at ${BIN}; build it with cargo build --offline` }
+  const newest = await newestUnder(path.join(ROOT, "project/src"))
+  const hash = createHash("sha256").update(await fs.readFile(BIN)).digest("hex")
+  const ok = binary.mtimeMs >= newest.mtimeMs
+  return {
+    ok,
+    detail: `binary: sha256=${hash.slice(0, 16)} mtime=${new Date(binary.mtimeMs).toISOString()} newest-source=${newest.file}@${new Date(newest.mtimeMs).toISOString()}`,
+  }
+}
 
-  const summary = "tidied up; a.ts is b.ts"
-  const commit = await call({ op: "commit", session: "ses_accounting", fold: first.fold?.id, summary })
-  const drop = new Set<string>(commit.drop ?? [])
-  const request = applyProjection(messages as any, commit.projection ?? []) as typeof messages
-  const dispatched = sizeOf(request)
+const fresh = await freshness()
+console.log(fresh.detail)
+check("the daemon binary is newer than every file under project/src", fresh.ok, fresh.detail)
+if (!fresh.ok) console.log("skip  block (1): the daemon binary is older than project/src; rebuild it (cargo build --offline)")
 
-  check("the drop list names the folded rows", drop.has("msg_u0") && drop.has("msg_cp"), JSON.stringify([...drop]))
-  // An ordered projection names the rows it keeps, but a lowered row has no id to
-  // name. Nothing attributes the checkpoint or the shell output to the row the
-  // daemon folded, so the shim carries them: dropping content on a guess is the
-  // one thing a projection may not do. The consequence is honest and visible —
-  // the request is larger than the daemon's own projection, and the measurement
-  // the shim hands back is what the next verdict is sized by.
-  check(
-    "a lowered row the projection cannot name is carried, not dropped",
-    request.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").startsWith("CHECKPOINT-TEXT"))),
-    JSON.stringify(request),
-  )
-  check(
-    "the summary stands where the shadows stood",
-    request.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").includes("a.ts is b.ts"))),
-    JSON.stringify(request),
-  )
-  // The block covers two rows the request cannot name (the lowered checkpoint and
-  // shell output). Its stated position is still the named row in front of them,
-  // which is the row the kernel rendered it at — the anchor the shim uses.
-  check(
-    "the position it names is the first row it covers, which this request carries",
-    (commit.projection ?? []).filter((e: any) => e.kind === "summary")[0]?.at === "msg_u0" &&
-      (commit.projection ?? []).filter((e: any) => e.kind === "summary")[0]?.covers?.[0] === "msg_u0",
-    JSON.stringify((commit.projection ?? []).filter((e: any) => e.kind === "summary")[0]),
-  )
-  check(
-    "the projection is smaller than the request the shim dispatches",
-    typeof commit.budget?.tokens === "number" && commit.budget.tokens < dispatched.tokens,
-    `projection=${commit.budget?.tokens} request=${dispatched.tokens}`,
-  )
-  check("the check's request is over the window it sets", dispatched.tokens > LIMIT, `request=${dispatched.tokens} limit=${LIMIT}`)
+/** One line-JSON daemon child, with the request/reply plumbing this file needs.
+ *
+ * `settingsPath` is not decoration: a daemon started without `--settings` uses
+ * the compiled default `KEEP_RECENT = 8` (project/src/main.rs:83, :1467), which
+ * protects a short history entirely. The shipped file states `keep_recent: 3`
+ * (project/settings-v2.json:14, asserted at project/src/config.rs:804). */
+function openDaemon(dir: string, settingsPath?: string) {
+  const argv = settingsPath ? [BIN, "--settings", settingsPath, dir] : [BIN, dir]
+  const child = Bun.spawn(argv, { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+  const pending: ((line: string) => void)[] = []
+  void (async () => {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      for (;;) {
+        const newline = buffer.indexOf("\n")
+        if (newline === -1) break
+        const line = buffer.slice(0, newline).trim()
+        buffer = buffer.slice(newline + 1)
+        if (!line) continue
+        const waiter = pending.shift()
+        if (!waiter) throw new Error(`a reply arrived with no request waiting: ${line.slice(0, 120)}`)
+        waiter(line)
+      }
+    }
+  })()
+  const call = async (request: unknown): Promise<any> => {
+    const answer = new Promise<string>((resolve) => pending.push(resolve))
+    child.stdin.write(`${JSON.stringify(request)}\n`)
+    await child.stdin.flush()
+    return JSON.parse(await answer)
+  }
+  return { child, call }
+}
 
-  // The shim reports the size of the request it dispatched on the previous turn.
-  const second = await call({ op: "sync", session: "ses_accounting", limit: LIMIT, rows, measured: dispatched })
-  const budget = second.budget
-  check(
-    "the daemon keeps its own projection",
-    budget?.tokens === commit.budget?.tokens,
-    `projection=${budget?.tokens} commit=${commit.budget?.tokens}`,
-  )
-  check(
-    "the shim's measurement is reported beside it",
-    budget?.observed?.tokens === dispatched.tokens && budget?.observed?.chars === dispatched.chars && budget?.observed?.messages === dispatched.messages,
-    JSON.stringify(budget?.observed),
-  )
-  check(
-    "dispatch is sized by the request, not by the rows",
-    budget?.dispatch_tokens === dispatched.tokens,
-    `dispatch_tokens=${budget?.dispatch_tokens} request=${dispatched.tokens}`,
-  )
-  check(
-    "an over-window request is called unsafe",
-    budget?.dispatch === "unsafe",
-    `dispatch=${budget?.dispatch} dispatch_tokens=${budget?.dispatch_tokens} limit=${budget?.limit}`,
-  )
+if (fresh.ok) {
+  const SESSION = "ses_accounting"
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-oc2-accounting-"))
+  // R30: run the shipped policy. Without --settings the default keep_recent: 8
+  // protects eight tail rows — more than this fixture has — and no fold is proposed.
+  const { child, call } = openDaemon(dir, `${import.meta.dir}/../project/settings-v2.json`)
+  const sync = (extra: Record<string, unknown> = {}) =>
+    call({ version: 2, verb: "sync", session: SESSION, target_tokens: LIMIT, deficit: 0, rows, ...extra })
 
-  // The verdict on the turn the fold landed had no measurement to work from, so it
-  // was sized on the daemon's own projection — an estimate over the rows it holds,
-  // not the request the provider received. That is the first-turn gap, and it is a
-  // gap in the advice, not a hard budget: nothing here refuses a dispatch, and the
-  // only hard limit is the provider's window, which this daemon cannot see.
-  check(
-    "the turn the fold landed had no measurement of the request",
-    (commit.budget?.observed ?? null) === null,
-    JSON.stringify(commit.budget?.observed),
-  )
-  check(
-    "that verdict measured the projection, not the request",
-    commit.budget?.dispatch_tokens === commit.budget?.tokens && dispatched.tokens > (commit.budget?.dispatch_tokens ?? 0),
-    `dispatch_tokens=${commit.budget?.dispatch_tokens} projection=${commit.budget?.tokens} request=${dispatched.tokens}`,
-  )
-  check(
-    "its scope says which of the two it counted",
-    commit.budget?.scope === "hook-visible messages" && commit.budget?.basis === "chars/4 estimate",
-    JSON.stringify({ scope: commit.budget?.scope, basis: commit.budget?.basis }),
-  )
+  try {
+    const first = await sync()
+    check("the first sync proposes a fold", Boolean(first.fold?.token), JSON.stringify(first.fold))
+    // v2: `sources` is the ordered list of every row the fold covers, and `span`
+    // is only the two-id descriptor `[sources[0], sources[last]]` that bounds it.
+    // The list is checked against the rows this request actually sent, and the
+    // descriptor is derived from the list, so neither a truncated list nor a
+    // descriptor that has drifted from its list can pass. R29: the compaction
+    // row is a barrier, so the span stops in front of it; R31: the run it may
+    // take is the four readable rows there, and nothing behind the barrier.
+    const sentIds = new Set(rows.map((row) => row.id))
+    const sources: string[] = Array.isArray(first.fold?.sources) ? first.fold.sources.map(String) : []
+    check(
+      "the fold names the rows it would replace, and stops at the checkpoint",
+      first.ok === true &&
+        sources.length === FOLD_RUN.length &&
+        sources.every((id) => sentIds.has(id)) &&
+        JSON.stringify(sources) === JSON.stringify(FOLD_RUN) &&
+        !sources.includes("") &&
+        Array.isArray(first.fold?.span) &&
+        first.fold.span.length === 2 &&
+        first.fold.span[0] === sources[0] &&
+        first.fold.span[1] === sources[sources.length - 1],
+      JSON.stringify({ span: first.fold?.span, sources }),
+    )
+    check(
+      "the fold states what its summary may cost",
+      Number.isInteger(first.fold?.bound_tokens) && first.fold.bound_tokens > 0,
+      String(first.fold?.bound_tokens),
+    )
+    check(
+      "the fold carries the prompt its summary must answer",
+      typeof first.fold?.prompt === "string" && first.fold.prompt.length > 0,
+      JSON.stringify(first.fold?.prompt),
+    )
 
-  // A measurement that is not a sane size is ignored, not guessed at: the last
-  // good measurement stands and the projection keeps describing the rows.
-  const bogus = await call({ op: "sync", session: "ses_accounting", limit: LIMIT, rows, measured: { tokens: 5, chars: 20, messages: 0 } })
-  check(
-    "an unusable measurement is not believed",
-    bogus.budget?.observed?.tokens === dispatched.tokens,
-    JSON.stringify(bogus.budget?.observed),
-  )
+    const summary = "tidied up; a.ts is b.ts"
+    const commit = await call({ version: 2, verb: "commit", session: SESSION, fold: first.fold?.token, summary })
+    check("the fold commits", commit.ok === true && commit.accept === "committed", JSON.stringify({ accept: commit.accept, error: commit.error }))
 
-  // A request inside the window stays safe, so the verdict is not simply "unsafe
-  // whenever a measurement exists".
-  const roomy = await call({ op: "sync", session: "ses_accounting", limit: 100_000, rows, measured: dispatched })
-  check("a measured request inside the window is safe", roomy.budget?.dispatch === "safe", JSON.stringify(roomy.budget && { dispatch: roomy.budget.dispatch, tokens: roomy.budget.tokens, dispatch_tokens: roomy.budget.dispatch_tokens, limit: roomy.budget.limit }))
+    const drop = new Set<string>(commit.drop ?? [])
+    const entries = commit.projection ?? []
+    // Two objects, counted separately and named as such: the shim renders the
+    // checkpoint envelope around a summary entry *before* it applies the
+    // projection, which is exactly where the two arrays stop being the same size.
+    const projection = applyProjection(messages as any, entries) as typeof messages
+    const dispatchedArray = applyProjection(messages as any, enveloped(entries) as any) as typeof messages
+    const projected = sizeOf(projection)
+    const dispatched = sizeOf(dispatchedArray)
 
-  // --- the same-turn overhead: prompt and tool schemas ---------------------
-  //
-  // These bytes have no row and no message: they arrive on the hook the request
-  // comes from, so they are same-turn evidence and not a constant.
+    check(
+      "the drop list names the folded rows and only them",
+      drop.size === FOLD_RUN.length && FOLD_RUN.every((id) => drop.has(id)) && !drop.has(""),
+      JSON.stringify([...drop]),
+    )
+    // An ordered projection names the rows it keeps, but a lowered row has no id to
+    // name. Nothing attributes the checkpoint or the shell output to the row the
+    // daemon folded, so the shim carries them: dropping content on a guess is the
+    // one thing a projection may not do.
+    check(
+      "a lowered row the projection cannot name is carried, not dropped",
+      projection.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").startsWith("CHECKPOINT-TEXT"))),
+      JSON.stringify(projection),
+    )
+    check(
+      "the summary stands where the rows it replaced stood",
+      projection.some((m: any) => m.content?.some((p: any) => String(p.text ?? "").includes("a.ts is b.ts"))),
+      JSON.stringify(projection),
+    )
+    // The block's stated position is the first row it covers — the row the kernel
+    // rendered the summary at, and the anchor the shim uses. R29 keeps the
+    // checkpoint out of the cover entirely, so the anchor is always a named row.
+    check(
+      "the position it names is the first row it covers, which this request carries",
+      (commit.projection ?? []).filter((e: any) => e.kind === "summary")[0]?.at === sources[0] &&
+        (commit.projection ?? []).filter((e: any) => e.kind === "summary")[0]?.covers?.[0] === sources[0],
+      JSON.stringify((commit.projection ?? []).filter((e: any) => e.kind === "summary")[0]),
+    )
+    // The reason the shim's count cannot be reproduced from the projection alone:
+    // the summary entry carries no id, and two lowered rows survive in the request
+    // that no projection entry names at all.
+    const unnamed = projection.filter((m: any) => typeof m.id !== "string").length
+    check(
+      "the array the shim dispatches carries rows no projection names",
+      unnamed === 3 && projection.length === messages.length - sources.length + 1,
+      `unnamed=${unnamed} (the summary entry and the two shadow rows) projected=${projection.length} expected=${messages.length - sources.length + 1} request-had=${messages.length} covered=${sources.length} entries=${entries.length}`,
+    )
 
-  check(
-    "a turn that reported no overhead is unknown, not zero",
-    (roomy.budget?.overhead ?? null) === null && roomy.budget?.request_safety === "unknown" && roomy.budget?.request_tokens === null,
-    JSON.stringify({ overhead: roomy.budget?.overhead, request_safety: roomy.budget?.request_safety, request_tokens: roomy.budget?.request_tokens }),
-  )
+    // R8: the shim's count of the array it dispatches is the size proof; the
+    // daemon's estimate is advisory and is never the expected value here.
+    check(
+      "the shim counts the array it will dispatch, envelope included",
+      dispatched.tokens > projected.tokens,
+      `shim count of the dispatched array=${dispatched.tokens} tokens (${dispatched.chars} chars, ${dispatched.messages} messages) vs shim count of the bare projection=${projected.tokens} tokens (${projected.chars} chars)`,
+    )
+    check(
+      "the daemon's estimate is advisory, not the size of the array the provider reads",
+      typeof commit.tokens === "number" && commit.tokens !== dispatched.tokens,
+      `daemon commit tokens (advisory)=${commit.tokens} shim count of the dispatched array=${dispatched.tokens}`,
+    )
 
-  const overhead = { chars: 1200, system: 800, tools: 400 }
-  const sized = await call({ op: "sync", session: "ses_accounting", limit: LIMIT, rows, measured: dispatched, overhead })
-  const sizedRequest = dispatched.tokens + Math.ceil(overhead.system / 4) + Math.ceil(overhead.tools / 4)
-  check(
-    "the overhead is reported for this turn",
-    sized.budget?.overhead?.chars === overhead.chars && sized.budget?.overhead?.system === overhead.system && sized.budget?.overhead?.tools === overhead.tools,
-    JSON.stringify(sized.budget?.overhead),
-  )
-  check(
-    "the request is the messages plus the overhead, counted once",
-    sized.budget?.request_tokens === sizedRequest && sized.budget?.dispatch_tokens === dispatched.tokens,
-    `request=${sized.budget?.request_tokens} expected=${sizedRequest} dispatch_tokens=${sized.budget?.dispatch_tokens}`,
-  )
-  check("an over-window request is unsafe", sized.budget?.request_safety === "unsafe", `request_safety=${sized.budget?.request_safety}`)
+    // The target the shim sends is the number the daemon measures its state
+    // against: a target it cannot meet is `over`, a target it can is `within`.
+    // Both directions are asserted so neither a stuck `within` nor a stuck `over`
+    // passes.
+    const tight = await sync({ target_tokens: 5 })
+    check(
+      "a target the daemon cannot meet is reported over",
+      tight.state === "over",
+      `state=${tight.state} daemon tokens (advisory)=${tight.tokens} target=5`,
+    )
+    const roomy = await sync({ target_tokens: 100_000 })
+    check(
+      "a target the daemon can meet is reported within",
+      roomy.state === "within",
+      `state=${roomy.state} daemon tokens (advisory)=${roomy.tokens} target=100000`,
+    )
 
-  // The host builds its tool set per turn; a schemas change has to move the number.
-  const grown = await call({ op: "sync", session: "ses_accounting", limit: LIMIT, rows, measured: dispatched, overhead: { chars: 5200, system: 800, tools: 4400 } })
-  check(
-    "a grown tool set moves the request estimate",
-    grown.budget?.request_tokens === dispatched.tokens + Math.ceil(800 / 4) + Math.ceil(4400 / 4),
-    `request=${grown.budget?.request_tokens}`,
-  )
+    // The shim's count travels on the next sync. In v2 the reply no longer echoes
+    // it (PROTOCOL-V2.md:92 removes `observed`), so what this block asserts is
+    // that the request is accepted and that the daemon's own numbers — est_tokens,
+    // target_tokens and terminal — are stated and restated.
+    const measured = { chars: dispatched.chars, tokens: dispatched.tokens, messages: dispatched.messages }
+    const carried = await sync({ measured })
+    check(
+      "a sync carrying the shim's count is accepted",
+      carried.ok === true && carried.verb === "sync" && typeof carried.tokens === "number",
+      JSON.stringify({ ok: carried.ok, verb: carried.verb, tokens: carried.tokens, error: carried.error }),
+    )
+    check(
+      "a sync that made no structural move reports no moves",
+      carried.moves === undefined || (Array.isArray(carried.moves) && carried.moves.length === 0),
+      JSON.stringify(carried.moves),
+    )
 
-  // A report whose parts do not add to its total is refused, and the turn then has
-  // no overhead evidence — which is unknown, never "nearly zero".
-  const sloppy = await call({ op: "sync", session: "ses_accounting", limit: LIMIT, rows, measured: dispatched, overhead: { chars: 10, system: 800, tools: 400 } })
-  check(
-    "an overhead that does not add up is refused",
-    (sloppy.budget?.overhead ?? null) === null && sloppy.budget?.request_safety === "unknown" && sloppy.budget?.dispatch_tokens === dispatched.tokens,
-    JSON.stringify({ overhead: sloppy.budget?.overhead, request_safety: sloppy.budget?.request_safety }),
-  )
+    // est_tokens is the daemon's estimate for the projection it returned: `tokens`
+    // under the name protocol v2 promises, equal by construction
+    // (project/src/main.rs:1589-1594). It is deliberately not the shim's count —
+    // the two numbers answer different questions, and the field exists so a reader
+    // can compare them.
+    check(
+      "the reply states its estimate, and it is the projection's number, not the shim's count",
+      carried.ok === true &&
+        typeof carried.est_tokens === "number" &&
+        carried.est_tokens === carried.tokens &&
+        carried.est_tokens !== dispatched.tokens,
+      `est_tokens=${carried.est_tokens} tokens=${carried.tokens} shim count=${dispatched.tokens}; reddens if project/src/main.rs:1639 offers a second estimate, drops the key, or copies the request's measured count`,
+    )
 
-  // Even inside the window the request is not called safe: the estimate is of the
-  // hook's JSON, and the provider lowers it differently.
-  const roomyOverhead = await call({ op: "sync", session: "ses_accounting", limit: 100_000, rows, measured: dispatched, overhead })
-  check(
-    "a request inside the window is under, never safe",
-    roomyOverhead.budget?.request_safety === "under" && roomyOverhead.budget?.dispatch === "safe",
-    JSON.stringify({ request_safety: roomyOverhead.budget?.request_safety, dispatch: roomyOverhead.budget?.dispatch }),
-  )
+    // target_tokens is restated so a reader can see which target the verdict was
+    // measured against without holding the request (project/src/main.rs:1595-1598,
+    // echoed at :1640). Two different targets are asserted so the echo cannot be a
+    // constant.
+    check(
+      "the reply restates the target it was measured against, exactly as sent",
+      tight.ok === true && tight.target_tokens === 5 && roomy.ok === true && roomy.target_tokens === 100_000,
+      `tight.target_tokens=${tight.target_tokens} (sent 5) roomy.target_tokens=${roomy.target_tokens} (sent 100000); reddens if project/src/main.rs:1640 echoes a different value or the default window`,
+    )
 
-  // Absent after a turn that reported sizes: unknown again, not the old number.
-  const quiet = await call({ op: "sync", session: "ses_accounting", limit: 100_000, rows, measured: dispatched })
-  check(
-    "an absent overhead does not stand in for the last one",
-    (quiet.budget?.overhead ?? null) === null && quiet.budget?.request_safety === "unknown",
-    JSON.stringify({ overhead: quiet.budget?.overhead, request_safety: quiet.budget?.request_safety }),
-  )
+    // terminal names a stop and only a stop (project/src/main.rs:1600-1626): a turn
+    // that proposed a fold carries no terminal, a turn inside its target carries
+    // `within`, and an over-target turn that proposed nothing and did nothing
+    // carries the fact that stood in the way, with its certificate.
+    check(
+      "a turn that proposed a fold carries no terminal",
+      first.ok === true && Boolean(first.fold) && first.terminal === undefined,
+      `terminal=${JSON.stringify(first.terminal)}; reddens if project/src/main.rs:1600-1626 stops excluding turns that proposed a fold`,
+    )
+    check(
+      "a turn inside its target carries terminal kind within",
+      roomy.ok === true && roomy.terminal?.kind === "within",
+      `state=${roomy.state} terminal=${JSON.stringify(roomy.terminal)}; reddens if project/src/main.rs:1600 returns None or another kind for tokens <= ceiling`,
+    )
+    // The over-target stop is asserted against the default policy in the control
+    // block below: with the shipped file the same turn can propose a fold, so the
+    // stop claim is only decidable where the tail protection is the reason.
 
-  // --- a fold lapses the measurement ---------------------------------------
-  //
-  // The number describes the request the old history produced. A commit rewrites
-  // that history, so the number must not survive it: the reply that reports the
-  // new history has to speak for itself rather than inherit a size from before.
+    // Deleted rather than rewritten, with the reason each one carried:
+    //
+    // - the whole overhead cluster ("a turn that reported no overhead is unknown,
+    //   not zero", "the overhead is reported for this turn", "the request is the
+    //   messages plus the overhead, counted once", "a grown tool set moves the
+    //   request estimate", "an overhead that does not add up is refused", "a
+    //   request inside the window is under, never safe", "an absent overhead does
+    //   not stand in for the last one") read `budget.overhead`, `budget.
+    //   request_tokens` and `budget.request_safety`, all v1 reply fields that
+    //   PROTOCOL-V2.md:92 removes. v2 has no replacement: the daemon no longer
+    //   takes an `overhead` block at all, and the shim's own prompt-and-schema
+    //   accounting is measured in blocks (2) and (3) of this file. Inventing a
+    //   stand-in would assert a field that does not exist.
+    // - "a fold lapses the measurement instead of ageing it" read `budget.observed`,
+    //   also removed. The v2 replacement would be the observation being dropped when
+    //   the revision it described is gone, which would show as est_tokens rising back
+    //   to tokens — but est_tokens *is* tokens by construction (asserted above), so a
+    //   lapse cannot be read from the reply at all. The claim is retired, not owed.
+    // - "dispatch is sized by the request, not by the rows" compared the daemon's
+    //   dispatch_tokens with the shim's count and called any difference a defect.
+    //   It is a difference of referents (see the header), so the pair of assertions
+    //   above states the two numbers, each named, instead.
+  } finally {
+    child.kill()
+    void fs.rm(dir, { recursive: true, force: true })
+  }
+}
 
-  // The fold above took everything before the kept tail, so a second fold needs
-  // new material as well as a tight window: the rows that already stand inside a
-  // block are not offered for folding again.
-  const grownRows = [
-    ...rows,
-    { id: "msg_u2", type: "user", raw: { type: "user", text: "and the tests in b.ts pass now that the rename landed" } },
-    { id: "msg_u3", type: "user", raw: { type: "user", text: "next: update the imports that still name a.ts" } },
-  ]
-  const tight = await call({ op: "sync", session: "ses_accounting", limit: LIMIT, rows: grownRows, measured: dispatched })
-  check("a fold is due again once the window is tight", Boolean(tight.fold), JSON.stringify(tight.fold))
-  const afterFold = await call({
-    op: "commit",
-    session: "ses_accounting",
-    fold: tight.fold?.id,
-    // The bound here is a handful of tokens: this fold stands for a small
-    // section of a tight window, so the summary has to be as short as the label
-    // it carries. A longer one is refused as over bound, which is the behaviour
-    // `bound.ts` covers; this section is about what a commit does to a
-    // measurement, so it needs a commit to land.
-    summary: "second pass",
-  })
-  check("the second fold commits", afterFold.accept === "committed", String(afterFold.accept))
-  check(
-    "a fold lapses the measurement instead of ageing it",
-    (afterFold.budget?.observed ?? null) === null && afterFold.budget?.dispatch_tokens === afterFold.budget?.tokens,
-    JSON.stringify({
-      observed: afterFold.budget?.observed,
-      tokens: afterFold.budget?.tokens,
-      dispatch_tokens: afterFold.budget?.dispatch_tokens,
-    }),
-  )
-} finally {
-  child.kill()
-  void fs.rm(dir, { recursive: true, force: true })
+// --- the policy control: the same rows under the default settings -----------
+//
+// R30: the tail protection is a policy answer, not a missing fold. A daemon
+// started without `--settings` uses KEEP_RECENT = 8 (project/src/main.rs:83,
+// :1467) and stops on `open > 0 && open <= keep` (:1782-1788); with every row
+// open, all of them are the protected tail, so the over-target turn is a stop
+// whose certificate names the protection — while the shipped file, which states
+// keep_recent: 3, folds the run in front of the checkpoint.
+if (fresh.ok) {
+  const SESSION = "ses_accounting_default"
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-oc2-accounting-default-"))
+  // R30 control: no --settings on purpose. This is the configuration nobody
+  // ships; the default keep_recent: 8 protects eight tail rows, which is why the
+  // shipped-policy run above folds and this one is a policy stop.
+  const { child, call } = openDaemon(dir)
+  try {
+    const plain = await call({ version: 2, verb: "sync", session: SESSION, target_tokens: 5, deficit: 0, rows: controlRows })
+    check(
+      "the default policy protects the tail instead of folding it",
+      plain.ok === true &&
+        plain.fold == null &&
+        plain.state === "over" &&
+        plain.terminal?.kind === "irreducible" &&
+        plain.terminal?.certificate?.reason === "the rows still open are the protected recent tail" &&
+        plain.terminal?.certificate?.keep_recent === 8 &&
+        plain.terminal?.certificate?.open === controlRows.length,
+      JSON.stringify({ state: plain.state, fold: plain.fold ?? null, terminal: plain.terminal }) +
+        `; reddens if project/src/main.rs:83/:1467 stops defaulting keep_recent to 8, or :1782-1788 stops answering with the protected tail`,
+    )
+  } finally {
+    child.kill()
+    void fs.rm(dir, { recursive: true, force: true })
+  }
 }
 
 // --- (2) the shim measures the request it dispatches ------------------------
@@ -340,8 +508,14 @@ function scripted(replies: any[]): Scripted {
       if (next === undefined) throw new Error("no scripted reply left")
       if (next instanceof Error) throw next
       // Every reply states the protocol version: the shim refuses a line that
-      // does not, and these fixtures predate that envelope.
-      return { version: 2, ok: true, verb: "sync", ...(next as Record<string, unknown>) }
+      // does not. A fixture that still carries a v1 field is refused here, so a
+      // leftover spelling fails loudly instead of decorating an object nothing
+      // reads: v2 removed `budget` (PROTOCOL-V2.md:96-99) and never had `op`.
+      const shape = next as Record<string, unknown>
+      if ("op" in shape || "budget" in shape) {
+        throw new Error(`a scripted reply carries a v1 field: ${JSON.stringify(Object.keys(shape))}`)
+      }
+      return { version: 2, ok: true, verb: "sync", ...shape }
     },
   }
 }
@@ -389,9 +563,9 @@ const WHOLE = [
 {
   const measured = new Map<string, any>()
   const backend = scripted([
-    { op: "ok", projection: FOLDED, fold: { token: 1, id: 1, prompt: "P" } },
-    { op: "ok", accept: "committed", projection: FOLDED, fold: null },
-    { op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } },
+    { projection: FOLDED, fold: { token: "f1", sources: ["msg_a"], span: ["msg_a", "msg_a"], prompt: "P" } },
+    { accept: "committed", projection: FOLDED },
+    { projection: WHOLE },
   ])
   const first = event()
   await handleContext(deps(backend, measured), first)
@@ -440,7 +614,7 @@ const WHOLE = [
 
 {
   // A caller that keeps no measurement sends no size: the field is optional.
-  const backend = scripted([{ op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
+  const backend = scripted([{ projection: WHOLE }])
   await handleContext(deps(backend), event())
   check("a caller without a measurement map behaves as before", backend.calls.length === 1 && backend.calls[0]?.request?.measured === undefined)
 }
@@ -458,7 +632,7 @@ const WHOLE = [
     JSON.stringify(sizes),
   )
 
-  const backend = scripted([{ op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
+  const backend = scripted([{ projection: WHOLE }])
   await handleContext(deps(backend), withParts as any)
   check(
     "the sizes cross the boundary, not the bytes",
@@ -470,7 +644,7 @@ const WHOLE = [
   // The tool set is built per turn and the prompt can change with it: a later
   // turn must report its own sizes, never inherit the previous turn's.
   const grownTools = { ...event(), system: prompt, tools: { ...tools, write: { description: "write a file".repeat(80) } } }
-  const growing = scripted([{ op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
+  const growing = scripted([{ projection: WHOLE }])
   await handleContext(deps(growing), grownTools as any)
   const grownSizes = overheadOf(grownTools as any)
   check(
@@ -481,7 +655,7 @@ const WHOLE = [
 
   // A host that carries neither part sends nothing, so the daemon can say unknown.
   const bare = { ...event(), system: undefined, tools: undefined }
-  const bareBackend = scripted([{ op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } }])
+  const bareBackend = scripted([{ projection: WHOLE }])
   await handleContext(deps(bareBackend), bare as any)
   check(
     "a hook with neither part reports nothing rather than zero",
@@ -506,9 +680,9 @@ const WHOLE = [
   // The id-less checkpoint is carried automatically, in the place it arrived in,
   // so the projection names only the row the summary stands for.
   const kept = [{ kind: "summary", block: 1, text: "S", at: "msg_a", covers: ["msg_a"] }]
-  const reply = (extra: Record<string, unknown> = {}) => ({ op: "ok", projection: kept, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 }, ...extra })
+  const reply = (extra: Record<string, unknown> = {}) => ({ projection: kept, ...extra })
   const backend = scripted([
-    reply({ fold: { token: 1, id: 1, prompt: "P" } }),
+    reply({ fold: { token: "f1", sources: ["msg_a"], span: ["msg_a", "msg_a"], prompt: "P" } }),
     reply({ accept: "committed" }),
     reply(),
     reply(),

@@ -33,25 +33,94 @@ const dir = mkdtempSync(join(tmpdir(), "acp-pair-starvation-"))
 const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
+// The bound every call is held to. A request with no reply inside it fails and
+// names the verb and what was outstanding, so the report says what happened.
+const CALL_TIMEOUT_MS = 10_000
+
+interface Waiter {
+  readonly verb: string
+  settle(reply: any): void
+  fail(error: Error): void
+  done: boolean
+}
+
+// Bumped when the child that owns this `waiting` list is replaced, so the old
+// reader cannot settle or fail the replacement's waiters.
+let generation = 0
 const waiting: ((value: any) => void)[] = []
+
+// A call that is never answered fails inside a bound rather than hanging: a dead
+// or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+// rejects immediately with EPIPE, so that case never looks like a timeout.
+function verbOf(request: unknown): string {
+  const wire = request as Record<string, unknown> | null | undefined
+  if (typeof wire?.verb === "string") return wire.verb
+  if (typeof wire?.op === "string") return wire.op
+  return "request"
+}
+
+function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+  const waiter: Waiter = {
+    verb,
+    done: false,
+    settle(reply: any) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      resolve(reply)
+    },
+    fail(error: Error) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      reject(error)
+    },
+  }
+  const timer = setTimeout(() => {
+    waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+  }, CALL_TIMEOUT_MS)
+  waiting.push(waiter)
+}
+
+function deliver(reply: any, at: number): void {
+  if (at !== generation) return
+  const next = waiting.shift()
+  if (next) next.settle(reply)
+}
+
+function drain(reason: string): void {
+  const parked = waiting.splice(0, waiting.length)
+  for (const waiter of parked) {
+    waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+  }
+}
+
 const decoder = new TextDecoder()
 const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
 void (async () => {
+  const myGeneration = generation
   for (;;) {
     const { done, value } = await reader.read()
-    if (done) return
+    if (done) {
+      if (myGeneration === generation) drain("the daemon closed its stdout")
+      return
+    }
     buffer += decoder.decode(value, { stream: true })
     for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
       const line = buffer.slice(0, nl)
       buffer = buffer.slice(nl + 1)
-      if (line.trim()) waiting.shift()?.(JSON.parse(line))
+      if (line.trim()) deliver(JSON.parse(line), myGeneration)
     }
   }
 })()
 
 function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
+  return new Promise((resolve, reject) => {
+    park(verbOf(request), resolve, reject)
     ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
     ;(proc.stdin as any).flush?.()
   })
@@ -85,13 +154,32 @@ const SMALL = 200
 const LEAF = 40
 
 const tierShape = async (session: string, limit: number) => {
-  const status = await call({ op: "status", session, limit })
+  const status = await call({ version: 2, verb: "status", session, target_tokens: limit, deficit: 0 })
   const tiers: any[] = Array.isArray(status.tiers) ? status.tiers : []
   return {
     blocks: Number(status.blocks ?? 0),
     active: tiers.filter((entry) => entry.active),
     parents: tiers.filter((entry) => entry.active && (entry.children ?? []).length > 0),
   }
+}
+
+// Protocol v2 has no `fold.parent` flag: identity is `fold.sources` — a leaf names
+// the rows it covers, a rollup's material is blocks. The prompt is what the daemon
+// states either way, and `namesRows` is what makes the leaf case refutable.
+const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the conversation summaries below")
+const namesRows = (fold: any) =>
+  Array.isArray(fold?.sources) && fold.sources.length > 0 && fold.sources.every((source: any) => /^msg_/.test(String(source)))
+// v2 removed `budget` and `withheld`: the soft ceiling is three quarters of the
+// window the request stated, and a withheld row is one the reply puts in `drop`
+// without naming anywhere in the projection (`keep` excludes it by construction).
+const ceilingOf = (reply: any, limit: number): number => Math.floor((Number(reply?.target_tokens ?? limit) * 3) / 4)
+const withheldCount = (reply: any): number => {
+  const shown = new Set<string>()
+  for (const entry of reply?.projection ?? []) {
+    if (entry.kind === "message") shown.add(String(entry.id))
+    else if (entry.kind === "summary") for (const id of entry.covers ?? []) shown.add(String(id))
+  }
+  return (reply?.drop ?? []).filter((id: string) => !shown.has(String(id))).length
 }
 
 // The ladder the daemon itself builds: fold, fold, merge the pair, fold, … Each
@@ -109,27 +197,27 @@ async function buildLadder(
   let leaves = 0
   const trace: string[] = []
   for (let round = 0; round < 20 && (merges < wantMerges || leaves < wantLeaves); round += 1) {
-    const synced = await call({ op: "sync", session, limit: BUILD, rows: source })
+    const synced = await call({ version: 2, verb: "sync", session, target_tokens: BUILD, deficit: 0, rows: source })
     const fold = synced.fold
     if (!fold) {
       trace.push(`round ${round}: no proposal tokens=${synced.tokens}`)
       source = [...source, ...rows(source.length, 8)]
       continue
     }
-    const isMerge = fold.parent === true
+    const isMerge = isRollup(fold)
     // A leaf is written at forty tokens; a merge is written at exactly what its
     // two children stand for, so taking it apart later is neutral rather than
     // larger — the bound is a hundred, so eighty fits.
-    const summary = text(isMerge ? Math.min(Number(fold.bound ?? LEAF), 2 * LEAF) : LEAF)
-    const committed = await call({ op: "commit", session, fold: fold.id, summary })
+    const summary = text(isMerge ? Math.min(Number(fold.bound_tokens ?? LEAF), 2 * LEAF) : LEAF)
+    const committed = await call({ version: 2, verb: "commit", session, fold: fold.token, summary })
     if (committed.accept !== "committed") {
-      trace.push(`round ${round}: commit ${committed.accept ?? committed.kind}`)
+      trace.push(`round ${round}: commit ${committed.error?.code ?? committed.accept}`)
       source = [...source, ...rows(source.length, 8)]
       continue
     }
     if (isMerge) merges += 1
     else leaves += 1
-    trace.push(`round ${round}: ${isMerge ? "merge" : "leaf"} bound=${fold.bound}`)
+    trace.push(`round ${round}: ${isMerge ? "merge" : "leaf"} bound=${fold.bound_tokens}`)
     source = [...source, ...rows(source.length, 8)]
   }
   return { source, merges, leaves, trace }
@@ -147,11 +235,16 @@ try {
     )
     const shape = await tierShape(session, BUILD)
     check("and it has two blocks of the same tier side by side", shape.active.length === 2, `active=${shape.active.length} tiers=${shape.active.map((entry) => entry.tier).join(",")}`)
-    const offered = await call({ op: "sync", session, limit: BUILD, rows: built.source })
+    const offered = await call({ version: 2, verb: "sync", session, target_tokens: BUILD, deficit: 0, rows: built.source })
     check(
       "and the pair they make is offered for merging",
-      offered.fold?.parent === true,
-      `parent=${offered.fold?.parent ?? "none"}`,
+      Boolean(offered.fold) && isRollup(offered.fold) && !namesRows(offered.fold),
+      `sources=${JSON.stringify(offered.fold?.sources ?? null)} bound=${offered.fold?.bound_tokens ?? "-"}`,
+    )
+    check(
+      "the daemon answers a v2 sync reply, not the v1 envelope",
+      offered.version === 2 && offered.ok === true && offered.op === undefined && Array.isArray(offered.projection),
+      JSON.stringify({ version: offered.version, ok: offered.ok, op: offered.op }),
     )
   }
 
@@ -168,11 +261,11 @@ try {
   )
 
   // A window neither merge can stand in: the older one is taken apart into copies.
-  const shrunk = await call({ op: "sync", session, limit: SMALL, rows: built.source })
+  const shrunk = await call({ version: 2, verb: "sync", session, target_tokens: SMALL, deficit: 0, rows: built.source })
   check(
     "the older merge is taken apart when the window shrinks",
     shrunk.structural?.kind === "decompose",
-    `structural=${shrunk.structural?.kind ?? "none"} parts=${shrunk.structural?.parts ?? "-"} tokens=${shrunk.tokens} ceiling=${shrunk.budget?.ceiling} withheld=${shrunk.withheld?.rows ?? 0} exhausted=${shrunk.exhausted ?? "-"} moves=${shrunk.moves ?? "-"}`,
+    `structural=${shrunk.structural?.kind ?? "none"} parts=${shrunk.structural?.parts ?? "-"} tokens=${shrunk.tokens} ceiling=${ceilingOf(shrunk, SMALL)} withheld=${withheldCount(shrunk)} exhausted=${shrunk.exhausted ?? "-"} moves=${shrunk.moves ?? "-"}`,
   )
   const afterSplit = await tierShape(session, SMALL)
   check("the split leaves three blocks standing", afterSplit.active.length === 3, `active=${afterSplit.active.length}`)
@@ -183,11 +276,11 @@ try {
   // copy and the leaf that followed, is legal: same tier, adjacent, not withheld.
   // A pair search that stops at the first candidate finds only the remembered
   // ones and offers a leaf fold instead; one that skips refused pairs offers this.
-  const same = await call({ op: "sync", session, limit: SMALL, rows: built.source })
+  const same = await call({ version: 2, verb: "sync", session, target_tokens: SMALL, deficit: 0, rows: built.source })
   check(
     "the pair behind the refused one is still offered",
-    same.fold?.parent === true,
-    `parent=${same.fold?.parent ?? "none"} bound=${same.fold?.bound ?? "-"} tokens=${same.tokens} ceiling=${same.budget?.ceiling}`,
+    Boolean(same.fold) && isRollup(same.fold) && !namesRows(same.fold),
+    `sources=${JSON.stringify(same.fold?.sources ?? null)} bound=${same.fold?.bound_tokens ?? "-"} tokens=${same.tokens} ceiling=${ceilingOf(same, SMALL)}`,
   )
 
   // New rows on top, so the turn is over budget again and a move has to be chosen.
@@ -197,7 +290,7 @@ try {
   const evidence: string[] = []
   for (let round = 0; round < 8; round += 1) {
     source = [...source, ...rows(source.length, 6)]
-    const offered = await call({ op: "sync", session, limit: SMALL, rows: source })
+    const offered = await call({ version: 2, verb: "sync", session, target_tokens: SMALL, deficit: 0, rows: source })
     if (offered.structural?.kind === "decompose") {
       evidence.push(`round ${round}: split parts=${offered.structural.parts}`)
       continue
@@ -206,16 +299,17 @@ try {
       evidence.push(`round ${round}: no proposal tokens=${offered.tokens}`)
       continue
     }
-    if (offered.fold.parent === true) merges += 1
+    if (isRollup(offered.fold)) merges += 1
     else folds += 1
-    evidence.push(`round ${round}: parent=${offered.fold.parent === true} bound=${offered.fold.bound}`)
+    evidence.push(`round ${round}: rollup=${isRollup(offered.fold)} bound=${offered.fold.bound_tokens}`)
     const committed = await call({
-      op: "commit",
+      version: 2,
+      verb: "commit",
       session,
-      fold: offered.fold.id,
-      summary: text(Math.min(Number(offered.fold.bound ?? LEAF), 80)),
+      fold: offered.fold.token,
+      summary: text(Math.min(Number(offered.fold.bound_tokens ?? LEAF), 80)),
     })
-    if (committed.op !== "ok") evidence.push(`round ${round}: commit ${committed.kind ?? committed.op}`)
+    if (committed.ok !== true) evidence.push(`round ${round}: commit ${committed.error?.code ?? committed.accept}`)
   }
   check(
     "a refused pair does not hide the pair behind it",

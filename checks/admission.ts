@@ -134,7 +134,7 @@ const asciiChars = JSON.stringify(ascii).length
   )
 }
 {
-  const bounded = countRequest(ascii, { kind: "bounded", ratio: 0.3, framingChars: 16 })
+  const bounded = countRequest(ascii, { kind: "bounded", ratio: 0.3, framingBytes: 16 })
   const bytes = new TextEncoder().encode(JSON.stringify(ascii)).length
   check("estimator: a bounded model gets a byte bound plus framing", bounded.upper === bytes + 16, `${bounded.upper}`)
   check("estimator: the estimate never exceeds the bound it sits under", bounded.est <= bounded.upper!)
@@ -142,7 +142,7 @@ const asciiChars = JSON.stringify(ascii).length
   check("estimator: framing defaults to nothing", noFraming.upper === bytes)
   check(
     "estimator: a validated model gets the same byte bound",
-    countRequest(ascii, { kind: "validated", ratio: 0.3, framingChars: 16 }).upper === bytes + 16,
+    countRequest(ascii, { kind: "validated", ratio: 0.3, framingBytes: 16 }).upper === bytes + 16,
   )
 }
 {
@@ -626,7 +626,7 @@ for (const test of controlCases) {
   let threw = false
   try {
     validateStructure(frozen)
-    countRequest(frozen, { kind: "bounded", ratio: 0.3125, framingChars: 16 })
+    countRequest(frozen, { kind: "bounded", ratio: 0.3125, framingBytes: 16 })
     decide(frozen, 1_000, countRequest(frozen, { kind: "unbounded", ratio: 0.3125 }), "estimate")
   } catch (error) {
     threw = true

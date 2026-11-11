@@ -41,12 +41,12 @@
   "models": {
     "openai/gpt-5.1": {
       "kind": "unbounded",
-      "framing_chars": 0,
+      "framing_bytes": 0,
       "derivation": "provider docs: context 400000; no count endpoint"
     },
     "anthropic/claude-opus-4-6": {
       "kind": "validated",
-      "framing_chars": 16,
+      "framing_bytes": 16,
       "derivation": "capture-only; admits the estimated tier"
     }
   }

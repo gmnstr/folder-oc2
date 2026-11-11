@@ -310,6 +310,27 @@ so:
 identity, bootstraps a fresh store from the supplied rows and reports the side file.
 Nothing else retires a journal.
 
+### One daemon per state directory
+
+Two daemons on one state directory would interleave journal writes, and a journal two
+processes append to is not a log. At start the daemon takes an exclusive advisory lock on
+`<state_dir>/.lock` (`flock(LOCK_EX|LOCK_NB)`, the crate's only libc call) before it opens
+any journal. A second daemon on the same directory prints one line —
+
+```
+[acp-oc2d] refusing to start: state_dir_locked: /home/op/.acp-oc2
+```
+
+— and exits `3` without answering a single request, so a caller sees a refusal rather than
+a process that is running and silent. The lock is released when the process exits, on any
+path including EOF and a signal; the file stays behind and carries `pid <n> started <unix
+seconds>` for diagnosis only — its contents are never read to decide whether the lock is
+held, because a file a crashed process left behind proves nothing. `status` reports the
+absolute `state_dir` it opened and `lock:{"path":…,"held":true}`, so a caller that named a
+relative directory can tell which one is in use. `checks/lock.ts` drives a real daemon:
+second daemon exits `3` with the reason, the holder keeps answering, and the directory is
+taken by a third daemon once the first exits.
+
 ### The lineage sidecar
 
 Beside the journal the daemon keeps `<session>.lineage`:
@@ -491,7 +512,7 @@ one of them required. Copy it and change the numbers.
 | `output_reserve_floor`, `output_floor_tokens`, `admission_margin` | the room a request leaves for the answer: the reserve floor, the smallest answer the adapter accepts, and the margin between an admitted estimate and the window |
 | `estimator_prior_tokens_per_char`, `estimator_safety_factor`, `overflow_step`, `max_consecutive_overflows`, `size_gate` | how a request is measured and admitted: the prior tokens per character, the factor applied to it, the growth per overflow and how many are tolerated, and whether admission demands a provable upper bound or accepts the estimate |
 | `expand_max_tokens` | the budget a retrieval expansion may spend |
-| `models` | per model, keyed `<provider>/<model>`: `kind` (`bounded`, `validated` or `unbounded`), `framing_chars` and a written `derivation`. A `bounded` model is refused without one, and the table may not be empty |
+| `models` | per model, keyed `<provider>/<model>`: `kind` (`bounded`, `validated` or `unbounded`), `framing_bytes` and a written `derivation`. A `bounded` model is refused without one, and the table may not be empty |
 
 Tiers keep the numbers they are stored with: a leaf is tier `0`, and the policy's rungs
 start above it — a stored tier `n` is judged at rung `n + 1`, so leaves are judged by `t1`

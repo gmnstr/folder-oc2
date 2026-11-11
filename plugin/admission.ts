@@ -71,7 +71,7 @@ export interface CountOptions {
   /** Operating ratio: the learned maximum already multiplied by the safety factor. */
   readonly ratio: number
   /** Non-payload bytes the byte bound adds for one request. Bounded models only. */
-  readonly framingChars?: number
+  readonly framingBytes?: number
 }
 
 export interface Violation {
@@ -333,7 +333,7 @@ export function countRequest(messages: unknown, options: CountOptions): Counter 
   // derivation says how loose it is), so only a `bounded` model may spend it on
   // the certain tier; see `decideSize`. Media add their flat cost to the bound
   // too, because no byte-level derivation covers an image.
-  const upper = measured.bytes + Math.max(0, options.framingChars ?? 0) + media.tokens
+  const upper = measured.bytes + Math.max(0, options.framingBytes ?? 0) + media.tokens
   if (media.parts === 0) return { upper, est, kind: options.kind }
   return { upper, est, kind: options.kind, media: media.parts }
 }

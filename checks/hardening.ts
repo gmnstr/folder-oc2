@@ -103,14 +103,14 @@ const rows = (n: number) =>
   const one = daemon()
   const started = Date.now()
   const reply = await Promise.race([
-    one.call({ op: "sync", session, limit: LIMIT, rows: rows(4) }),
-    new Promise((resolve) => setTimeout(() => resolve({ op: "timeout" }), 5_000)),
+    one.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: rows(4) }),
+    new Promise((resolve) => setTimeout(() => resolve({ ok: false, verb: "sync", error: { code: "timeout", detail: "the daemon did not answer within 5 000 ms" } }), 5_000)),
   ])
   const elapsed = Date.now() - started
   await one.stop()
   check(
     "a lineage claiming billions of appends is refused",
-    reply.op === "error" && /lineage/.test(String(reply.detail)) && /bound|revision|replay/.test(String(reply.detail)),
+    reply.ok === false && /lineage/.test(String(reply.error?.detail)) && /bound|revision|replay/.test(String(reply.error?.detail)),
     JSON.stringify(reply).slice(0, 400),
   )
   check("the refusal does not replay the claimed work", elapsed < 2_000, `${elapsed}ms`)
@@ -123,8 +123,8 @@ const rows = (n: number) =>
   writeFileSync(join(dir, `${session}.journal`), "")
   writeFileSync(join(dir, `${session}.lineage`), JSON.stringify({next_id:100001, epoch:100000, rev:199999, items:[]}))
   const one = daemon()
-  const reply = await Promise.race([one.call({op:"sync", session, limit:LIMIT, rows:rows(2)}), new Promise<any>(resolve => setTimeout(() => resolve({op:"timeout"}), 2000))])
-  check("intermediate replay work is bounded", reply.op === "error" && /bound/.test(String(reply.detail)), JSON.stringify(reply))
+  const reply = await Promise.race([one.call({version:2, verb:"sync", session, limit:LIMIT, rows:rows(2)}), new Promise<any>(resolve => setTimeout(() => resolve({ok:false, verb:"sync", error:{code:"timeout", detail:"the daemon did not answer within 2 000 ms"}}), 2000))])
+  check("intermediate replay work is bounded", reply.ok === false && /bound/.test(String(reply.error?.detail)), JSON.stringify(reply))
   await one.stop()
 }
 
@@ -133,11 +133,11 @@ const rows = (n: number) =>
   const a = "ses/a b"
   const b = "ses_a_b-a34bdc5f8042feac"
   const one = daemon()
-  const first = await one.call({ op: "sync", session: a, limit: LIMIT, rows: rows(3) })
-  const second = await one.call({ op: "sync", session: b, limit: LIMIT, rows: rows(5) })
+  const first = await one.call({ version: 2, verb: "sync", session: a, limit: LIMIT, rows: rows(3) })
+  const second = await one.call({ version: 2, verb: "sync", session: b, limit: LIMIT, rows: rows(5) })
   await one.stop()
-  check("unsafe legacy id is refused", first.kind === "invalid_session", JSON.stringify(first))
-  check("ambiguous legacy filename is refused", second.kind === "invalid_session", JSON.stringify(second))
+  check("unsafe legacy id is refused", first.ok === false && first.error?.code === "invalid_session", JSON.stringify(first))
+  check("ambiguous legacy filename is refused", second.ok === false && second.error?.code === "invalid_session", JSON.stringify(second))
   check("neither creates shared state", !readdirSync(dir).some(name => name.startsWith(b)), JSON.stringify(readdirSync(dir)))
 }
 
@@ -145,10 +145,10 @@ const rows = (n: number) =>
 {
   const one = daemon()
   const session = "ses_pending_pressure"
-  const proposed = await one.call({op:"sync", session, limit:LIMIT, rows:rows(12)})
-  for (let i = 0; i < 40; i++) await one.call({op:"sync", session:`ses_pressure_${i}`, limit:LIMIT, rows:rows(2)})
-  const result = await one.call({op:"commit", session, fold:proposed.fold?.id, summary:"A short summary"})
-  check("pending fold survives eviction pressure", Boolean(proposed.fold) && result.op === "ok", JSON.stringify(result))
+  const proposed = await one.call({version:2, verb:"sync", session, limit:LIMIT, rows:rows(12)})
+  for (let i = 0; i < 40; i++) await one.call({version:2, verb:"sync", session:`ses_pressure_${i}`, limit:LIMIT, rows:rows(2)})
+  const result = await one.call({version:2, verb:"commit", session, fold:proposed.fold?.token, summary:"A short summary"})
+  check("pending fold survives eviction pressure", Boolean(proposed.fold) && result.ok === true && result.verb === "commit", JSON.stringify(result))
   await one.stop()
 }
 
@@ -157,28 +157,28 @@ const rows = (n: number) =>
   let pending = true
   let firstFold: string | undefined
   for (let i = 0; i < 32; i++) {
-    const r = await one.call({op:"sync", session:`ses_pending_full_${i}`, limit:LIMIT, rows:rows(12)})
-    if (i === 0) firstFold = r.fold?.id
+    const r = await one.call({version:2, verb:"sync", session:`ses_pending_full_${i}`, limit:LIMIT, rows:rows(12)})
+    if (i === 0) firstFold = r.fold?.token
     pending &&= Boolean(r.fold)
   }
-  const overflow = await one.call({op:"sync", session:"ses_pending_overflow", limit:LIMIT, rows:rows(2)})
-  const committed = await one.call({op:"commit", session:"ses_pending_full_0", fold:firstFold, summary:"A short summary"})
-  check("capacity fails closed when every session has a pending fold", pending && overflow.kind === "session_capacity", JSON.stringify(overflow))
-  check("capacity refusal leaves existing pending fold intact", committed.op === "ok", JSON.stringify(committed))
+  const overflow = await one.call({version:2, verb:"sync", session:"ses_pending_overflow", limit:LIMIT, rows:rows(2)})
+  const committed = await one.call({version:2, verb:"commit", session:"ses_pending_full_0", fold:firstFold, summary:"A short summary"})
+  check("capacity fails closed when every session has a pending fold", pending && overflow.ok === false && overflow.error?.code === "session_capacity", JSON.stringify(overflow))
+  check("capacity refusal leaves existing pending fold intact", committed.ok === true && committed.verb === "commit", JSON.stringify(committed))
   await one.stop()
 }
 
 // Looking is not using: a status request must not evict a live session.
 {
   const one = daemon()
-  for (let i = 0; i < 32; i++) await one.call({op:"sync", session:`ses_look_${i}`, limit:LIMIT, rows:rows(2)})
-  const before = await one.call({op:"status", session:"ses_look_0"})
-  const peek = await one.call({op:"status", session:"ses_look_absent"})
-  const after = await one.call({op:"status", session:"ses_look_0"})
-  const synced = await one.call({op:"sync", session:"ses_look_absent", limit:LIMIT, rows:rows(2)})
-  check("a status request at capacity is refused, not served by eviction", peek.kind === "session_capacity", JSON.stringify(peek).slice(0, 200))
+  for (let i = 0; i < 32; i++) await one.call({version:2, verb:"sync", session:`ses_look_${i}`, limit:LIMIT, rows:rows(2)})
+  const before = await one.call({version:2, verb:"status", session:"ses_look_0"})
+  const peek = await one.call({version:2, verb:"status", session:"ses_look_absent"})
+  const after = await one.call({version:2, verb:"status", session:"ses_look_0"})
+  const synced = await one.call({version:2, verb:"sync", session:"ses_look_absent", limit:LIMIT, rows:rows(2)})
+  check("a status request at capacity is refused, not served by eviction", peek.ok === false && peek.error?.code === "session_capacity", JSON.stringify(peek).slice(0, 200))
   check("the refusal leaves the resident count where it was", before.open === 32 && after.open === 32, `${before.open} -> ${after.open}`)
-  check("a sync may still take the slot", synced.op === "ok", JSON.stringify(synced).slice(0, 200))
+  check("a sync may still take the slot", synced.ok === true && synced.verb === "sync", JSON.stringify(synced).slice(0, 200))
   await one.stop()
 }
 
@@ -240,16 +240,16 @@ const rows = (n: number) =>
 {
   const one = daemon()
   for (let i = 0; i < 40; i += 1) {
-    await one.call({ op: "sync", session: `ses_hardening_cap_${i}`, limit: LIMIT, rows: rows(2) })
+    await one.call({ version: 2, verb: "sync", session: `ses_hardening_cap_${i}`, limit: LIMIT, rows: rows(2) })
   }
   // The oldest session was evicted, so asking for its rows again reopens it from
   // disk; that is exactly what the plugin does on the next request.
-  const again = await one.call({ op: "sync", session: "ses_hardening_cap_0", limit: LIMIT, rows: rows(2) })
-  const status = await one.call({ op: "status", session: "ses_hardening_cap_0" })
+  const again = await one.call({ version: 2, verb: "sync", session: "ses_hardening_cap_0", limit: LIMIT, rows: rows(2) })
+  const status = await one.call({ version: 2, verb: "status", session: "ses_hardening_cap_0" })
   await one.stop()
   check("the daemon reports how many sessions it holds", typeof status.open === "number", JSON.stringify(status).slice(0, 200))
   check("the resident session count stays bounded", status.open <= 32, String(status.open))
-  check("a session dropped from memory reopens from disk", again.op === "ok" && status.op === "ok", JSON.stringify([again.op, status.op]))
+  check("a session dropped from memory reopens from disk", again.ok === true && again.verb === "sync" && status.ok === true && status.verb === "status", JSON.stringify([again.error ?? again.ok, status.error ?? status.ok]))
 }
 
 rmSync(dir, { recursive: true, force: true })

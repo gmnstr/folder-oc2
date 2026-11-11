@@ -83,7 +83,12 @@ function defaultSettingsFile(): string {
  * lets attempt *n+1* inherit what attempt *n* could not confirm. */
 export interface Unresolved {
   readonly fold_token: string
+  /** The covered row ids, when the reply named them (`fold.sources`). */
   readonly span?: ReadonlyArray<string>
+  /** The range descriptor the daemon sent (`fold.span`), kept for evidence only. */
+  readonly span_descriptor?: ReadonlyArray<string> | null
+  /** How many rows the fold covered, when `fold.sources` was present. */
+  readonly count?: number
 }
 
 /** By session: one plugin process talks to one daemon about many sessions. */
@@ -118,7 +123,11 @@ export interface SyncReply {
   readonly moves?: ReadonlyArray<Record<string, unknown>>
   readonly fold?: {
     readonly token: string
+    /** The two ids that bound the covered range: `[first, last]`, equal for a
+     * one-row leaf. A descriptor, never the set — see `foldCoverage`. */
     readonly span?: ReadonlyArray<string>
+    /** The ordered list of every row id the fold covers. This is what a commit
+     * covers; `span` only says where the range starts and ends. */
     readonly sources?: ReadonlyArray<string>
     readonly bound_tokens?: number
     /** The summariser prompt. PROTOCOL-V2.md does not list it; the brief requires
@@ -126,6 +135,12 @@ export interface SyncReply {
     readonly prompt?: string
   } | null
   readonly projection?: ReadonlyArray<ProjectionEntry>
+  /** C10: the daemon's prefix over the rows it holds, computed by the daemon over
+   * its own stored bytes (R11). The shim echoes it and never computes one. */
+  readonly held?: { readonly count?: number; readonly digest?: string }
+  /** Only present on the `ok:false` resync reply, which the backend raises as a
+   * DaemonError carrying the whole reply. */
+  readonly resync?: boolean
   readonly terminal?: {
     readonly kind: "within" | "irreducible" | "not_converged" | "summariser_unavailable"
     readonly certificate?: unknown
@@ -180,10 +195,33 @@ export class DaemonError extends Error {
   constructor(
     readonly code: string,
     detail: string,
+    /** The whole reply. `resync` is a reconciliation, not a fault, and the pair it
+     * carries is the only place the daemon states what it actually holds, so the
+     * caller needs the reply and not just the code. */
+    readonly reply?: Record<string, unknown>,
   ) {
     super(`${code}: ${detail}`)
     this.name = "DaemonError"
   }
+}
+
+/** The pair the daemon publishes about the rows it holds (C10/R11). */
+export interface HeldPair {
+  readonly count: number
+  readonly digest: string
+}
+
+/** Read a `held` pair out of a reply or out of a resync error's reply. A malformed
+ * pair is treated as absent: sending everything is always correct, and a pair this
+ * shim cannot reproduce is worse than no pair at all. */
+function heldOf(reply: unknown): HeldPair | undefined {
+  const held = (reply as { held?: unknown } | null | undefined)?.held
+  if (held === null || typeof held !== "object") return undefined
+  const count = (held as { count?: unknown }).count
+  const digest = (held as { digest?: unknown }).digest
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return undefined
+  if (typeof digest !== "string" || digest.length === 0) return undefined
+  return { count, digest }
 }
 
 /** The size of a request in the daemon's own basis: code points of the serialized
@@ -266,6 +304,10 @@ export interface ContextDeps {
    * the wire against the request rather than the rows it kept. Optional: a caller
    * without a map behaves as before, and only dispatched turns are recorded. */
   measured?: Map<string, Measurement>
+  /** C10: the daemon's own `held` pair per session, echoed on the next sync so the
+   * daemon can skip row transfer. The daemon computes it; this shim only carries it
+   * back and drops it when the daemon says the prefix moved (R11). */
+  held?: Map<string, HeldPair>
 }
 
 function log(message: string) {
@@ -385,7 +427,7 @@ export class Backend {
     if (parsed.ok === false) {
       const code = typeof parsed.error?.code === "string" ? parsed.error.code : "bad_request"
       const detail = typeof parsed.error?.detail === "string" ? parsed.error.detail : "no detail"
-      throw new DaemonError(code, detail)
+      throw new DaemonError(code, detail, parsed as Record<string, unknown>)
     }
     if (parsed.ok !== true) {
       const error = new Error("the backend answered without an `ok` field")
@@ -644,6 +686,26 @@ export interface FoldOutcome {
   readonly failure?: Failure
 }
 
+/** What a fold actually covers, read from the reply in one place.
+ *
+ * `sources` is the ordered list of covered row ids — the thing a commit covers.
+ * `span` is a two-id descriptor `[first, last]`; a daemon that sent only a span
+ * (or only two ids) still yields a usable key, but the covered count is only known
+ * when `sources` is present, so `count` is `undefined` rather than a guess. */
+export function foldCoverage(fold: NonNullable<SyncReply["fold"]>): {
+  readonly sources: ReadonlyArray<string>
+  readonly span: ReadonlyArray<string> | null
+  readonly key: string
+  readonly count: number | undefined
+} {
+  const sources = (fold.sources ?? []).map(String).filter((id) => id.length > 0)
+  const rawSpan = (fold.span ?? []).map(String).filter((id) => id.length > 0)
+  const span = rawSpan.length > 0 ? rawSpan : null
+  const key = (sources.length > 0 ? sources : (span ?? [])).join(",")
+  const count = sources.length > 0 ? sources.length : undefined
+  return { sources, span, key, count }
+}
+
 /** One model fold: ask the model, commit the text, or take the proposal back.
  *
  * A summariser that fails is not a turn-ending event: the proposal is abandoned
@@ -860,7 +922,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
 
   const policy: ModelPolicy | undefined = settings.models[key]
   const kind = policy?.kind ?? "unbounded"
-  const framingChars = policy?.framing_chars ?? 0
+  const framingBytes = policy?.framing_bytes ?? 0
   if (policy === undefined) {
     log(`no boundedness record for ${key}; counting it as unbounded and admitting in the estimated tier only`)
   }
@@ -892,7 +954,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   }
   const count = (array: unknown): Counter => {
     try {
-      return countRequest(array, { kind, ratio: calibration.ratio, framingChars })
+      return countRequest(array, { kind, ratio: calibration.ratio, framingBytes })
     } catch (error) {
       if (!(error instanceof Unmeasurable)) throw error
       return unmeasurable(error)
@@ -1140,6 +1202,11 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
     }
 
     const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
+    // C10: the pair the daemon published for this session last turn, so it can skip
+    // transferring rows it already holds. Absent on a first turn, after a resync, and
+    // after a session change — which is exactly "send everything", today's behaviour.
+    const heldPair = deps.held?.get(sessionID)
+    if (heldPair !== undefined) request.held = { count: heldPair.count, digest: heldPair.digest }
     if (pending !== undefined) request.fold_token = pending.fold_token
     if (serveFresh && served !== undefined) {
       request.measured = { chars: served.chars, tokens: served.tokens, messages: served.messages }
@@ -1150,7 +1217,33 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
 
     let reply: SyncReply
     try {
-      reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+      try {
+        reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+      } catch (error) {
+        if (!(error instanceof DaemonError) || error.code !== "resync") throw error
+        // C10/R11: the daemon's prefix and the one this shim echoed disagree. That is
+        // a reconciliation, not a fault, so the pair is dropped and every row goes
+        // again in this same turn. A second resync is not something a retry can fix,
+        // so it falls through to the unavailable path with its reason intact.
+        const pair = heldOf(error.reply)
+        deps.held?.delete(sessionID)
+        deps.events?.append("resync", sessionID, {
+          count: pair?.count ?? null,
+          digest: pair?.digest.slice(0, 12) ?? null,
+          echoed: heldPair?.count ?? null,
+          detail: detailOf(error),
+        })
+        info(
+          `the daemon's held prefix does not match the one sent; sending every row again` +
+            (pair !== undefined ? ` (it holds ${pair.count}, digest ${pair.digest.slice(0, 12)})` : ""),
+        )
+        delete request.held
+        reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+      }
+      // The daemon states what it now holds; the next sync echoes exactly this.
+      const pair = heldOf(reply)
+      if (pair !== undefined) deps.held?.set(sessionID, pair)
+      else deps.held?.delete(sessionID)
       moves++
     } catch (error) {
       // C5 (c): with a commit outstanding the daemon's state is unknown, so no
@@ -1352,20 +1445,31 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         // the commit and the measurement describing the same history step. The
         // dispatch itself uses the projection this reply carried, unchanged.
         if (reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn) {
-          const span = (reply.fold.span ?? []).map(String)
-          const spanKey = span.join(",")
+          const coverage = foldCoverage(reply.fold)
+          const span = coverage.sources
+          const spanKey = coverage.key
           if (spanKey.length === 0 || !tried.has(spanKey)) {
             folds++
             if (spanKey.length > 0) tried.add(spanKey)
             const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms)
             if (outcome.result === "unresolved") {
-              lost.set(sessionID, { fold_token: reply.fold.token, span: span.length > 0 ? span : undefined })
+              lost.set(sessionID, {
+                fold_token: reply.fold.token,
+                span: span.length > 0 ? span : undefined,
+                count: coverage.count,
+              })
               const refusal = new Refusal(
                 "commit_unresolved",
                 `a commit of fold ${reply.fold.token} was sent and no reply arrived within ` +
                   `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; nothing is admitted on ` +
                   `this projection, and the next attempt reconciles it with a sync first`,
-                { fold_token: reply.fold.token, span: span.length > 0 ? span : null, detail: outcome.detail ?? null },
+                {
+                  fold_token: reply.fold.token,
+                  span: span.length > 0 ? span : null,
+                  span_descriptor: coverage.span,
+                  count: coverage.count ?? null,
+                  detail: outcome.detail ?? null,
+                },
               )
               log(refusal.message)
               throw refusal
@@ -1464,8 +1568,9 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
     }
 
     if (reply.fold) {
-      const span = (reply.fold.span ?? []).map(String)
-      const spanKey = span.join(",")
+      const coverage = foldCoverage(reply.fold)
+      const span = coverage.sources
+      const spanKey = coverage.key
       if (spanKey.length > 0 && tried.has(spanKey)) {
         // C5 (a): the turn must not quietly retry a span the summariser already
         // failed on. Retrying it would produce the same failure and spend the turn.
@@ -1505,13 +1610,23 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         if (outcome.result === "unresolved") {
           // C5 (c): the commit may be durable and may not be. The record is what
           // makes the next attempt safe, so it is written before the refusal.
-          lost.set(sessionID, { fold_token: token, span: span.length > 0 ? span : undefined })
+          lost.set(sessionID, {
+            fold_token: token,
+            span: span.length > 0 ? span : undefined,
+            count: coverage.count,
+          })
           const refusal = new Refusal(
             "commit_unresolved",
             `a commit of fold ${token} was sent and no reply arrived within ` +
               `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; no further move is taken, ` +
               `nothing is admitted on this projection, and the next attempt reconciles it with a sync first`,
-            { fold_token: token, span: span.length > 0 ? span : null, detail: outcome.detail ?? null },
+            {
+              fold_token: token,
+              span: span.length > 0 ? span : null,
+              span_descriptor: coverage.span,
+              count: coverage.count ?? null,
+              detail: outcome.detail ?? null,
+            },
           )
           log(refusal.message)
           throw refusal
@@ -1624,6 +1739,7 @@ export const ACPOpenCode = Plugin.define({
       calibration: new Map(),
       requests: new Map(),
       measured: new Map(),
+      held: new Map(),
       enabled: true,
       events,
     }

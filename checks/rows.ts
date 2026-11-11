@@ -10,8 +10,11 @@
 //     cover whole, so `fold.prompt` is where the daemon's rendering is
 //     observable; each block is compared byte for byte with the declaration.
 //   * Payload omission. A row only becomes a withholdable payload when it
-//     carries tool output, so `withheld.ids` must only ever name rows the
-//     fixtures declare `carries: true`.
+//     carries tool output, so the rows this check reads off a reply as withheld
+//     must only ever name rows the fixtures declare `carries: true`. Protocol v2
+//     removed the v1 `withheld` object from the reply (PROTOCOL-V2.md:89-92), so
+//     the rows are derived from the reply's own lists — absent from the
+//     projection, not in `keep`, named in `drop` — by `withheldIds` below.
 //
 // Classification itself (kind, settled, opaque-never-foldable, split halves) is
 // not on the wire and is asserted in `project/src/rows.rs` tests over the same
@@ -97,12 +100,38 @@ class Daemon {
     return JSON.parse(line)
   }
 
-  stop() {
+  // A state dir is locked for as long as the daemon that owns it is alive, and
+  // `kill` only asks. Without waiting for the exit, the next fixture's daemon is
+  // spawned into a dir the previous one still holds: it refuses to start
+  // (state_dir_locked), the first write goes nowhere (EPIPE) and the send reads
+  // as a ten-second daemon timeout instead of the shape it was meant to observe.
+  async stop(): Promise<void> {
     this.process.kill()
+    await this.process.exited
   }
 }
 
 type Block = { id: string; label: string; text: string }
+
+// The rows a v2 reply names as part of the projection: message entries and the
+// coverage of every summary block. A withheld row appears in neither.
+function shownIds(reply: any): Set<string> {
+  const shown = new Set<string>()
+  for (const entry of reply?.projection ?? []) {
+    if (entry.kind === "message") shown.add(String(entry.id))
+    else if (entry.kind === "summary") for (const id of entry.covers ?? []) shown.add(String(id))
+  }
+  return shown
+}
+
+// A withheld row is absent from the projection, not in `keep`, and in `drop`.
+// v2 publishes no `withheld` object (PROTOCOL-V2.md:89-92), so reading
+// `reply.withheld?.ids ?? []` would turn the removed field into a silent empty
+// list and make the assertions below vacuous.
+function withheldIds(reply: any): string[] {
+  const shown = shownIds(reply)
+  return (reply?.drop ?? []).map(String).filter((id: string) => !shown.has(id))
+}
 
 /** The rows a fold would cover, as the prompt body spells them. */
 function blocks(prompt: string): Block[] {
@@ -168,18 +197,18 @@ async function capture(): Promise<Session[]> {
         const wire = [SINK, ...fixture.rows, ...FILLER, ...ANCHORS].map((row) => ({ id: row.id, type: row.type, raw: row.raw }))
         const session = `ses_rows_${fixture.name}`
         // 1. Roomy: the whole projection fits, nothing is withheld, no fold.
-        const roomy = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: wire })
+        const roomy = await daemon.send({ version: 2, verb: "sync", session, target_tokens: 1_000_000, deficit: 0, rows: wire })
         const total = Number(roomy?.tokens ?? 0)
         // 2. Overflow: the payload row is withheld instead of the fixture rows.
-        const sink = await daemon.send({ op: "sync", session, limit: Math.max(2, Math.floor(total / 2)), rows: wire })
+        const sink = await daemon.send({ version: 2, verb: "sync", session, target_tokens: Math.max(2, Math.floor(total / 2)), deficit: 0, rows: wire })
         const after = Number(sink?.tokens ?? total)
         // 3. At the post-omission size the projection is over its own ceiling but
         //    inside the window, which is where a leaf is proposed.
         let limit = 0
         let got: Block[] = []
-        let withheld: string[] = (sink?.withheld?.ids ?? []).map(String)
+        let withheld: string[] = withheldIds(sink)
         for (const candidate of [after, after + 1, Math.ceil(after * 1.1)]) {
-          const attempt = await daemon.send({ op: "sync", session, limit: Math.max(2, candidate), rows: wire })
+          const attempt = await daemon.send({ version: 2, verb: "sync", session, target_tokens: Math.max(2, candidate), deficit: 0, rows: wire })
           if (process.env.ROWS_DEBUG) {
             console.log(
               "debug",
@@ -190,8 +219,9 @@ async function capture(): Promise<Session[]> {
                   after,
                   candidate,
                   tokens: attempt?.tokens,
-                  withheld: attempt?.withheld?.ids,
-                  fold: attempt?.fold ? attempt.fold.id : null,
+                  state: attempt?.state,
+                  withheld: withheldIds(attempt),
+                  fold: attempt?.fold ? attempt.fold.token : null,
                   blocks: attempt?.fold?.prompt ? blocks(String(attempt.fold.prompt)).map((b) => b.id) : [],
                 }),
               ).slice(0, 300),
@@ -200,13 +230,13 @@ async function capture(): Promise<Session[]> {
           if (attempt?.fold?.prompt) {
             limit = candidate
             got = blocks(String(attempt.fold.prompt))
-            withheld = (attempt.withheld?.ids ?? []).map(String)
+            withheld = withheldIds(attempt)
             break
           }
         }
         sessions.push({ name: fixture.name, limit, blocks: got, withheld })
       } finally {
-        daemon.stop()
+        await daemon.stop()
       }
     }
   } finally {
@@ -216,6 +246,39 @@ async function capture(): Promise<Session[]> {
 }
 
 const first = await capture()
+
+// The shape guard for the whole file. v1 answered `{ op: "ok", withheld: {...} }`
+// with no `version`; v2 answers `version`, `ok` and the `projection`/`keep`/`drop`
+// lists. A daemon that regressed to the v1 envelope — or one that answered `{}` to
+// everything — fails here instead of leaving every derivation below reading fields
+// that are not there.
+{
+  const dir = mkdtempSync(join(tmpdir(), "acp-rows-shape-"))
+  const daemon = new Daemon(dir)
+  try {
+    const reply = await daemon.send({
+      version: 2,
+      verb: "sync",
+      session: "ses_rows_shape",
+      target_tokens: 1_000_000,
+      deficit: 0,
+      rows: [SINK, ...ANCHORS].map((row) => ({ id: row.id, type: row.type, raw: row.raw })),
+    })
+    check(
+      "the daemon answers a v2 sync reply, not the v1 envelope",
+      reply.version === 2 &&
+        reply.ok === true &&
+        reply.op === undefined &&
+        Array.isArray(reply.projection) &&
+        Array.isArray(reply.keep) &&
+        Array.isArray(reply.drop),
+      JSON.stringify({ version: reply.version, ok: reply.ok, op: reply.op, keys: Object.keys(reply ?? {}) }),
+    )
+  } finally {
+    await daemon.stop()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
 
 // Every row whose rendering is declared and whose shape a fold may cover has to
 // appear with exactly the text the pre-model renderer produced.

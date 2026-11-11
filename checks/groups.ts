@@ -23,24 +23,88 @@ const LIMIT = 1000
 // Restarts are part of the contract these checks pin, so the child is held in a
 // variable `start` reassigns: `call` always writes to the process that is live.
 let proc: any
+// `buffer`, `waiting` and `generation` are declared before the first `start`
+// call: `start` bumps `generation` synchronously, and a `let` below that call
+// would be in its temporal dead zone.
+let buffer = ""
+let waiting: Waiter[] = []
+let generation = 0
+// One live daemon per state directory: the daemon takes a lock on its directory,
+// so a second start against a directory whose process is still alive exits with
+// `state_dir_locked` and every later call would wait for a reply that cannot come.
+// Starting a directory again therefore stops the child that holds it first.
+const children = new Map<string, any>()
+const decoder = new TextDecoder()
 proc = start(dir)
 
-let buffer = ""
-let waiting: ((value: any) => void)[] = []
-const decoder = new TextDecoder()
+// A call that never settles turns "the daemon is down" into "the suite is slow":
+// when the child dies mid-request every parked promise waits forever, so a soak
+// that hangs is indistinguishable from one that is working. Each call therefore
+// carries its own bound, and the reader rejects whatever is still parked the
+// moment the child closes its stdout.
+const CALL_TIMEOUT_MS = 10_000
 
+interface Waiter {
+  /** The wire verb this waiter is waiting on: `verb` in v2, `op` in v1. */
+  readonly verb: string
+  /** The process generation this call was written to. A restart bumps it, and a
+   * reader belonging to an older child must never answer or fail this waiter:
+   * the reader of a killed child reports `done` only after the replacement has
+   * started, and the waiters list is shared by both. */
+  readonly generation: number
+  settle(reply: any): void
+  fail(error: Error): void
+}
+
+const verbOf = (request: unknown): string => {
+  const wire = request as { verb?: unknown; op?: unknown } | null | undefined
+  if (typeof wire?.verb === "string") return wire.verb
+  if (typeof wire?.op === "string") return wire.op
+  return "request"
+}
+
+// One live daemon per state directory: the daemon takes a lock on its directory,
+// so a second start against a directory whose process is still alive exits with
+// `state_dir_locked` and every later call would wait for a reply that cannot come.
+// Starting a directory again therefore stops the child that holds it first.
 function start(at: string) {
+  const previous = children.get(at)
+  if (previous) {
+    try {
+      previous.kill()
+    } catch {
+      // It is already gone, which is what this is for.
+    }
+  }
   const child = Bun.spawn([BIN, at], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  children.set(at, child)
+  generation += 1
+  const mine = generation
+  buffer = ""
   const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
   void (async () => {
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        const parked = waiting.filter((waiter) => waiter.generation === mine)
+        waiting = waiting.filter((waiter) => waiter.generation !== mine)
+        for (const waiter of parked) {
+          waiter.fail(
+            new Error(
+              `the daemon closed its stdout before answering ${waiter.verb}; ${parked.length} call(s) were outstanding and the child exited with ${child.exitCode}`,
+            ),
+          )
+        }
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
         const line = buffer.slice(0, nl)
         buffer = buffer.slice(nl + 1)
-        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+        if (line.trim()) {
+          const next = waiting.findIndex((waiter) => waiter.generation === mine)
+          if (next >= 0) waiting.splice(next, 1)[0].settle(JSON.parse(line))
+        }
       }
     }
   })()
@@ -49,11 +113,58 @@ function start(at: string) {
 }
 
 function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
-    ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-    ;(proc.stdin as any).flush?.()
+  const verb = verbOf(request)
+  const child = proc
+  const mine = generation
+  return new Promise((resolve, reject) => {
+    // Settling removes the waiter itself, so a late reply cannot be handed to a
+    // call that already failed, and a timer that fires after a reply is cleared.
+    const finish = (error: Error | null, reply?: any): void => {
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      if (error === null) resolve(reply)
+      else reject(error)
+    }
+    const waiter: Waiter = {
+      verb,
+      generation: mine,
+      settle: (reply) => finish(null, reply),
+      fail: (error) => finish(error),
+    }
+    const timer = setTimeout(() => {
+      const state =
+        child?.exitCode === null || child?.exitCode === undefined
+          ? "is still running"
+          : `exited with ${child.exitCode}`
+      finish(
+        new Error(
+          `the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding; the child ${state}`,
+        ),
+      )
+    }, CALL_TIMEOUT_MS)
+    waiting.push(waiter)
+    try {
+      // The daemon speaks protocol v2 only: every request names its version and
+      // its verb, and a line without one is refused before it is read.
+      ;(child.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as object) })}\n`)
+      ;(child.stdin as any).flush?.()
+    } catch (error) {
+      finish(new Error(`the daemon's stdin is closed, so ${verb} was never sent: ${String(error)}`))
+    }
   })
+}
+
+// v2 answers a refusal by throwing (plugin/index.ts send()), so a call that
+// expects one is made through this wrapper and read as `{ok:false, code}`.
+async function attempt(request: Record<string, unknown>): Promise<any> {
+  try {
+    return await call(request)
+  } catch (error: any) {
+    const code = typeof error?.code === "string" ? error.code : "transport"
+    const detail = String(error?.detail ?? error?.message ?? error)
+    return { ok: false, code, kind: code, detail, error: { code, detail } }
+  }
 }
 
 const filler = "lorem ipsum dolor sit amet "
@@ -85,7 +196,15 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) failures++
 }
 
+// v2 answers a refusal by throwing, so a reply that arrives at all is `ok`. Each
+// section states that once before it reads anything from the reply: when this
+// file spoke v1 the daemon refused every request and the assertions below these
+// lines were satisfied by the refusal, which is how the drift survived a sweep.
+const answered = (name: string, reply: any): void =>
+  check(name, reply?.ok === true, JSON.stringify(reply ?? null).slice(0, 200))
+
 const summaries = (reply: any): any[] => (reply.projection ?? []).filter((entry: any) => entry.kind === "summary")
+
 const covers = (reply: any): string[] => summaries(reply).flatMap((entry: any) => entry.covers ?? [])
 const ids = (reply: any): string[] =>
   (reply.projection ?? []).filter((entry: any) => entry.kind === "message").map((entry: any) => entry.id)
@@ -97,10 +216,12 @@ const exchange = [
   result("msg_002", "call_a", "the file contents"),
   ...rows(12).slice(3),
 ]
-const synced = await call({ op: "sync", session, limit: LIMIT, rows: exchange })
-check("a fold is proposed over the exchange", Boolean(synced.fold), JSON.stringify(synced.fold?.first_n))
-const folded = synced.fold ? await call({ op: "commit", session, fold: synced.fold.id, summary: "SUMMARY-WITH-CALL" }) : synced
+const synced = await call({ verb: "sync", session, limit: LIMIT, rows: exchange })
+answered("section 1: the daemon answered the opening sync", synced)
+check("a fold is proposed over the exchange", Boolean(synced.fold), JSON.stringify(synced.fold?.span ?? null))
+const folded = synced.fold ? await call({ version: 2, verb: "commit", session, fold: synced.fold.token, summary: "SUMMARY-WITH-CALL" }) : synced
 const taken = covers(folded)
+answered("section 1: the daemon answered the commit", folded)
 const callTaken = taken.includes("msg_001")
 const resultTaken = taken.includes("msg_002")
 check(
@@ -126,9 +247,11 @@ const late = [
   ...exchange,
   result("msg_late", "call_a", "a second result for the same call"),
 ]
-const rewritten = await call({ op: "sync", session, limit: LIMIT_SAFE(), rows: late })
+const rewritten = await call({ verb: "sync", session, limit: LIMIT_SAFE(), rows: late })
+answered("section 2: the daemon answered the late-result sync", rewritten)
 check("a late result forces a rewrite", Boolean(rewritten.rewrite), JSON.stringify(rewritten.rewrite?.changed ?? null))
-check("the rewrite does not fail the session", rewritten.op === "ok", String(rewritten.kind ?? ""))
+// v2 replies carry ok; `op` was its v1 spelling and this path does not set it.
+check("the rewrite does not fail the session", rewritten.ok === true, JSON.stringify(rewritten).slice(0, 200))
 // The claims below are stated separately on purpose. The tolerant branch this
 // replaces asserted neither and passed either way.
 const order = (rewritten.projection ?? []).map((entry: any) => (entry.kind === "summary" ? "summary" : entry.id))
@@ -168,7 +291,7 @@ const oversized = [
   result("msg_big_2", "call_big", huge),
   ...rows(4).map((r, i) => ({ ...r, id: `msg_tail_${i}` })),
 ]
-const excluded = await call({ op: "sync", session: "ses_group_exclusion", limit: LIMIT, rows: oversized })
+const excluded = await call({ verb: "sync", session: "ses_group_exclusion", limit: LIMIT, rows: oversized })
 check("an oversized exchange is withheld whole", excluded.structural?.kind === "omit", JSON.stringify(excluded.structural ?? null))
 check("the whole exchange goes, not one row of it", excluded.structural?.rows === 2, `rows=${excluded.structural?.rows}`)
 check(
@@ -176,7 +299,8 @@ check(
   !ids(excluded).includes("msg_big_1") && !ids(excluded).includes("msg_big_2"),
   ids(excluded).join(","),
 )
-const again = await call({ op: "sync", session: "ses_group_exclusion", limit: LIMIT, rows: oversized })
+const again = await call({ verb: "sync", session: "ses_group_exclusion", limit: LIMIT, rows: oversized })
+answered("section 3: the daemon answered the repeat sync", again)
 // "Not twice" has to mean the rows are still gone *and* no second exclusion is
 // offered: a check that only compared the reply's kind passed on a daemon that
 // had re-offered a different structural move over the same request.
@@ -197,7 +321,7 @@ const stale = "ses_group_stale"
 const base = rows(12)
 let offered: any = null
 for (const n of [9, 10, 11, 12]) {
-  const reply = await call({ op: "sync", session: stale, limit: 400, rows: base.slice(0, n) })
+  const reply = await call({ verb: "sync", session: stale, limit: 400, rows: base.slice(0, n) })
   if (reply.fold) {
     offered = reply.fold
     break
@@ -206,21 +330,24 @@ for (const n of [9, 10, 11, 12]) {
 check("a fold is offered before the material changes", Boolean(offered), JSON.stringify(offered ?? null))
 if (offered) {
   const changed = base.map((row, index) => (index === 3 ? { ...row, raw: { ...row.raw, text: "rewritten after the proposal" } } : row))
-  const rewrite = await call({ op: "sync", session: stale, limit: 400, rows: changed })
+  const rewrite = await call({ verb: "sync", session: stale, limit: 400, rows: changed })
+  answered("section 4: the daemon answered the rewrite sync", rewrite)
   check("the change is absorbed as a rewrite", Boolean(rewrite.rewrite), JSON.stringify(rewrite.rewrite?.changed ?? null))
-  const refused = await call({ op: "commit", session: stale, fold: offered!.id, summary: "SUMMARY OVER MOVED MATERIAL" })
-  check("a stale proposal is refused, not applied", refused.op === "error", JSON.stringify(refused).slice(0, 240))
+  const refused = await attempt({ version: 2, verb: "commit", session: stale, fold: offered!.token, summary: "SUMMARY OVER MOVED MATERIAL" })
+  check("a stale proposal is refused, not applied", refused.ok === false, JSON.stringify(refused).slice(0, 240))
   // Exactly two refusals are possible here: the rewrite replaced `pending`
   // (`stale_fold`) or cleared it (`no_fold`). A broader list would accept a
   // refusal that named some other stage.
-  check("the refusal names a known failure", ["stale_fold", "no_fold"].includes(String(refused.kind)), String(refused.kind))
-  const after = await call({ op: "sync", session: stale, limit: 400, rows: changed })
-  check("the session keeps working after the refusal", after.op === "ok", JSON.stringify(after).slice(0, 200))
+  check("the refusal names a known failure", ["stale_fold", "no_fold"].includes(String(refused.code)), String(refused.code))
+  const after = await call({ verb: "sync", session: stale, limit: 400, rows: changed })
+  answered("section 4: the daemon answered the sync after the refusal", after)
+  check("the session keeps working after the refusal", after.ok === true, JSON.stringify(after).slice(0, 200))
 }
 
 // 5. Nothing about the exchange is lost silently: the daemon still holds every
 //    row it was given, so a later reset can be fed them back.
-const status = await call({ op: "status", session })
+const status = await call({ verb: "status", session })
+answered("section 5: the daemon answered the status", status)
 check("the daemon holds the rows it was given", status.messages === late.length, `messages=${status.messages} sent=${late.length}`)
 
 // 6. Grouping does not depend on which field names the role. OpenCode rows carry
@@ -248,7 +375,8 @@ const mixed = [
   },
   ...rows(9).map((row, i) => ({ ...row, id: `msg_mix_tail_${i}` })),
 ]
-const mixedReply = await call({ op: "sync", session: "ses_group_mixed", limit: LIMIT, rows: mixed })
+const mixedReply = await call({ verb: "sync", session: "ses_group_mixed", limit: LIMIT, rows: mixed })
+answered("section 6: the daemon answered the mixed-role sync", mixedReply)
 check(
   "an exchange spelled with role and type is still one exchange",
   mixedReply.structural?.kind === "omit" && mixedReply.structural?.rows === 2,
@@ -275,10 +403,14 @@ const crowded = [
   result("msg_pack_5", "call_pack_b", big),
   ...rows(12).map((row) => ({ ...row, id: `msg_pack_${row.id}` })),
 ]
-const packed = await call({ op: "sync", session: "ses_group_packed", limit: LIMIT, rows: crowded })
+const packed = await call({ verb: "sync", session: "ses_group_packed", limit: LIMIT, rows: crowded })
+answered("section 7: the daemon answered the crowded sync", packed)
 check(
   "a crowded request gives up more than one exchange in one turn",
-  packed.structural?.kind === "omit" && packed.structural?.moves === 2,
+  // The count inside the structural descriptor is `planned`: the daemon renamed it
+  // from `moves`, which it still uses for the plan list at the top of the reply, so
+  // one key no longer carries two meanings.
+  packed.structural?.kind === "omit" && packed.structural?.planned === 2,
   JSON.stringify(packed.structural ?? null),
 )
 check(
@@ -291,7 +423,8 @@ check(
 // makes this a claim about the moves: the packed turn must be smaller by roughly
 // the two payloads that were taken (each `big` is ~810 tokens), which a turn that
 // gave up only one exchange — or none — cannot satisfy.
-const control = await call({ op: "sync", session: "ses_group_packed_control", limit: 1_000_000, rows: crowded })
+const control = await call({ verb: "sync", session: "ses_group_packed_control", limit: 1_000_000, rows: crowded })
+answered("section 7: the daemon answered the control sync", control)
 check(
   "the two excluded exchanges are what made the request smaller",
   Number(control.tokens ?? 0) - Number(packed.tokens ?? 0) >= 1_500,
@@ -311,10 +444,11 @@ const many = [
   ]).flat(),
   ...rows(12).map((row) => ({ ...row, id: `msg_wide_${row.id}` })),
 ]
-const wide = await call({ op: "sync", session: "ses_group_wide", limit: LIMIT, rows: many })
+const wide = await call({ verb: "sync", session: "ses_group_wide", limit: LIMIT, rows: many })
+answered("section 8: the daemon answered the wide sync", wide)
 check(
   "every legal move is taken in the turn that needs it",
-  wide.structural?.kind === "omit" && wide.structural?.moves === 6,
+  wide.structural?.kind === "omit" && wide.structural?.planned === 6,
   JSON.stringify(wide.structural ?? null),
 )
 check(
@@ -342,8 +476,21 @@ check(
     result("msg_r2", "call_r", `payload ${filler.repeat(120)}`),
     ...rows(10).map((row) => ({ ...row, id: row.id.replace("msg_", "msg_r") })),
   ]
-  const beforeRestart = await call({ op: "sync", session: keep, limit: LIMIT, rows: exchange })
-  check("the restart fixture opens", beforeRestart.op === "ok", String(beforeRestart.kind ?? ""))
+  const beforeRestart = await call({ verb: "sync", session: keep, limit: LIMIT, rows: exchange })
+  answered("section 9: the daemon answered the sync before the restart", beforeRestart)
+  check("the restart fixture opens", beforeRestart.ok === true, JSON.stringify(beforeRestart).slice(0, 200))
+  // The lock under this restart is what used to hang this file: a replacement
+  // spawned on the directory the original still held refused to start, and the
+  // call waiting for its line parked forever. That refusal is a fact this
+  // section depends on, so it is asserted rather than absorbed.
+  const rival = Bun.spawn([BIN, restartDir], { stdout: "pipe", stderr: "pipe" })
+  const rivalExit = await rival.exited
+  const rivalSaid = (await new Response(rival.stderr).text()) + (await new Response(rival.stdout).text())
+  check(
+    "a second daemon on a held state directory refuses to start",
+    rivalExit !== 0 && /state_dir_locked/.test(rivalSaid),
+    `exit=${rivalExit} said=${rivalSaid.trim().slice(0, 160)}`,
+  )
   d.kill()
   d = start(restartDir)
   // A second exchange arrives after the restart. The first one is already
@@ -356,8 +503,9 @@ check(
     result("msg_s2", "call_s", `payload ${filler.repeat(120)}`),
     ...rows(10).map((row) => ({ ...row, id: row.id.replace("msg_", "msg_s") })),
   ]
-  const afterRestart = await call({ op: "sync", session: keep, limit: LIMIT, rows: [...exchange, ...second] })
-  check("the recovered session answers", afterRestart.op === "ok", String(afterRestart.kind ?? ""))
+  const afterRestart = await call({ verb: "sync", session: keep, limit: LIMIT, rows: [...exchange, ...second] })
+  answered("section 9: the daemon answered the sync after the restart", afterRestart)
+  check("the recovered session answers", afterRestart.ok === true, JSON.stringify(afterRestart).slice(0, 200))
   check(
     "a restart does not rewrite the same rows",
     Number(afterRestart.rewrite?.changed ?? 0) === 0,
@@ -407,7 +555,7 @@ check(
     result("msg_br_5", "call_b", big),
     ...rows(10).map((row) => ({ ...row, id: row.id.replace("msg_", "msg_br_s") })),
   ]
-  const synced = await call({ op: "sync", session: bridge, limit: LIMIT, rows: message })
+  const synced = await call({ verb: "sync", session: bridge, limit: LIMIT, rows: message })
   check(
     "a bridge row makes one exchange of every row it joins",
     synced.structural?.kind === "omit" && synced.structural?.rows === 5,
@@ -433,7 +581,7 @@ check(
   const probeChars = 4_000
   const probe = "msg_floor_probe"
   const measured = await call({
-    op: "sync",
+    verb: "sync",
     session: "ses_group_floor_base",
     limit: 1_000_000,
     rows: [
@@ -452,17 +600,24 @@ check(
   const fixed = 4 * probeTokens - probeChars
   const charsFor = (tokens: number) => 4 * tokens - fixed
 
-  const ceilingOf = (reply: any): number => Number(reply?.budget?.ceiling ?? Math.floor((LIMIT * 3) / 4))
+  // v2 removed the reply's `budget` object (PROTOCOL-V2.md:92), so the ceiling is
+  // not echoed back: the daemon applies 3/4 of the target when no settings file is
+  // loaded (CEILING_NUM/CEILING_DEN at project/src/main.rs:75-76, read by
+  // ceiling_tokens at :1537). The target is the one this check states, so the
+  // ceiling below is the daemon's own arithmetic applied to a number the check
+  // chose, not a number the check invents.
+  const ceilingOf = (_reply: any, target: number): number => Math.floor((target * 3) / 4)
   // The floor belongs to the window the checks below run in, not to the probe's:
-  // the probe used a window of its own to measure a row, and `ceiling` is
-  // reported per turn.
+  // the probe used a window of its own to measure a row, and the ceiling is
+  // stated per target.
   const windowProbe = await call({
-    op: "sync",
+    verb: "sync",
     session: "ses_group_floor_window",
     limit: LIMIT,
     rows: [user("msg_floor_window", "one row")],
   })
-  const window = ceilingOf(windowProbe)
+  answered("section 11: the daemon answered the window probe", windowProbe)
+  const window = ceilingOf(windowProbe, LIMIT)
   const floor = Math.floor(window / 2)
   check("the turn's window is the one the daemon reports", window > 1, `window=${window}`)
   check("the floor is half of it", floor > 1, `floor=${floor}`)
@@ -485,30 +640,30 @@ check(
 
   const below = "msg_floor_below"
   const under = await call({
-    op: "sync",
+    verb: "sync",
     session: "ses_group_floor_under",
     limit: LIMIT,
     rows: crowded(payload(below, charsFor(floor - 2))),
   })
   check(
     "the sub-floor turn is over the window, so the move was there to take",
-    Number(under.tokens ?? 0) > ceilingOf(under),
-    `tokens=${under.tokens} ceiling=${ceilingOf(under)}`,
+    Number(under.tokens ?? 0) > ceilingOf(under, LIMIT),
+    `tokens=${under.tokens} ceiling=${ceilingOf(under, LIMIT)}`,
   )
   check("a payload below half the working window is not excluded", under.structural === null || under.structural === undefined, JSON.stringify(under.structural ?? null))
   check("the sub-floor payload is still projected", ids(under).includes(below), JSON.stringify(ids(under)))
 
   const above = "msg_floor_above"
   const over = await call({
-    op: "sync",
+    verb: "sync",
     session: "ses_group_floor_over",
     limit: LIMIT,
     rows: crowded(payload(above, charsFor(floor + 2))),
   })
   check(
     "the over-floor turn is over the window too",
-    Number(over.tokens ?? 0) > ceilingOf(over),
-    `tokens=${over.tokens} ceiling=${ceilingOf(over)}`,
+    Number(over.tokens ?? 0) > ceilingOf(over, LIMIT),
+    `tokens=${over.tokens} ceiling=${ceilingOf(over, LIMIT)}`,
   )
   check(
     "a payload above half the working window is excluded whole",
@@ -521,15 +676,15 @@ check(
   // larger than", so a payload of exactly half the working window is taken.
   const atFloor = "msg_floor_at"
   const at = await call({
-    op: "sync",
+    verb: "sync",
     session: "ses_group_floor_at",
     limit: LIMIT,
     rows: crowded(payload(atFloor, charsFor(floor))),
   })
   check(
     "the at-floor turn is over the window too",
-    Number(at.tokens ?? 0) > ceilingOf(at),
-    `tokens=${at.tokens} ceiling=${ceilingOf(at)}`,
+    Number(at.tokens ?? 0) > ceilingOf(at, LIMIT),
+    `tokens=${at.tokens} ceiling=${ceilingOf(at, LIMIT)}`,
   )
   check(
     "a payload of exactly half the working window is excluded",

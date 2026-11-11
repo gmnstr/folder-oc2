@@ -95,10 +95,10 @@ const event = () => ({
   // a commit that read the v1 field pass, because the two names would hold the same
   // value (F14).
   const backend = scripted([
-    { op: "ok", fold: { token: "tok_7", prompt: "PLEASE SUMMARISE" } },
-    { op: "ok", verb: "commit", applied: true },
+    { ok: true, fold: { token: "tok_7", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, verb: "commit", applied: true },
     {
-      op: "ok",
+      ok: true,
       state: "within",
       tokens: 40,
       target_tokens: 1_000,
@@ -133,7 +133,7 @@ const event = () => ({
 
 // (b) A model call that rejects leaves the request untouched and does not throw.
 {
-  const backend = scripted([{ op: "ok", fold: { token: "one", id: "one", prompt: "P" } }, { op: "ok" }])
+  const backend = scripted([{ ok: true, fold: { token: "one", id: "one", prompt: "P" } }, { ok: true }])
   const request = deps(backend, () => Promise.reject(new Error("model unavailable")))
   const ev = event()
   let threw = false
@@ -145,12 +145,12 @@ const event = () => ({
   check("a rejected model call does not throw", threw === false)
   check("a rejected model call leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
   check("a rejected model call leaves the system block untouched", ev.system.length === 0)
-  check("a rejected model call abandons its fold", ((backend.calls[1]?.request?.op ?? backend.calls[1]?.request?.verb) === "abandon") && backend.calls[1]?.request?.fold === "one")
+  check("a rejected model call abandons its fold", backend.calls[1]?.request?.verb === "abandon" && backend.calls[1]?.request?.fold === "one")
 }
 
 // (c) A model call that never settles is cut off by the summary timeout.
 {
-  const backend = scripted([{ op: "ok", fold: { token: "two", id: "two", prompt: "P" } }, { op: "ok" }])
+  const backend = scripted([{ ok: true, fold: { token: "two", id: "two", prompt: "P" } }, { ok: true }])
   const request = deps(backend, () => new Promise(() => {}), 25)
   const ev = event()
   const started = Date.now()
@@ -158,21 +158,21 @@ const event = () => ({
   const elapsed = Date.now() - started
   check("a hung model call is cut off", elapsed < 2_000, `${elapsed}ms`)
   check("a hung model call leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
-  check("a hung model call abandons its fold", ((backend.calls[1]?.request?.op ?? backend.calls[1]?.request?.verb) === "abandon") && backend.calls[1]?.request?.fold === "two")
+  check("a hung model call abandons its fold", backend.calls[1]?.request?.verb === "abandon" && backend.calls[1]?.request?.fold === "two")
 }
 
 // Empty output is also an abandoned proposal, not a commit.
 {
-  const backend = scripted([{ op: "ok", fold: { token: "empty", id: "empty", prompt: "P" } }, { op: "ok" }])
+  const backend = scripted([{ ok: true, fold: { token: "empty", id: "empty", prompt: "P" } }, { ok: true }])
   await handleContext(deps(backend, () => Promise.resolve({ text: "  " })), event())
-  check("an empty summary abandons its fold", ((backend.calls[1]?.request?.op ?? backend.calls[1]?.request?.verb) === "abandon") && backend.calls[1]?.request?.fold === "empty")
+  check("an empty summary abandons its fold", backend.calls[1]?.request?.verb === "abandon" && backend.calls[1]?.request?.fold === "empty")
 }
 
 // An abandon the daemon refuses must not turn "the model returned nothing" into
 // a thrown hook: the proposal lapses on its own lease, and the request is still
 // the one the host built.
 {
-  const backend = scripted([{ op: "ok", fold: { token: "lapsed", id: "lapsed", prompt: "P" } }, new Error("abandon refused")])
+  const backend = scripted([{ ok: true, fold: { token: "lapsed", id: "lapsed", prompt: "P" } }, new Error("abandon refused")])
   const ev = event()
   let threw = false
   try {
@@ -184,15 +184,15 @@ const event = () => ({
   check("a refused abandon leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
   check(
     "a refused abandon was attempted before giving up",
-    ((backend.calls[1]?.request?.op ?? backend.calls[1]?.request?.verb) === "abandon") && backend.calls[1]?.request?.fold === "lapsed",
+    backend.calls[1]?.request?.verb === "abandon" && backend.calls[1]?.request?.fold === "lapsed",
   )
-  check("a refused abandon does not commit", backend.calls.every((call) => call.request?.op !== "commit"))
+  check("a refused abandon does not commit", backend.calls.every((call) => call.request?.verb !== "commit"))
 }
 
 {
   const backend = scripted([
     {
-      op: "ok",
+      ok: true,
       fold: null,
       budget: { dispatch: "unsafe", tokens: 900, limit: 500, note: "over", fold: null },
     },
@@ -210,7 +210,7 @@ const event = () => ({
 {
   const backend = scripted([
     {
-      op: "ok",
+      ok: true,
       fold: null,
       projection: [{ kind: "message", id: "msg_b" }],
       budget: { dispatch: "unsafe", tokens: 900, limit: 500, note: "over", fold: null },
@@ -240,7 +240,7 @@ const event = () => ({
     options: { contextLimit: 500 },
   })
 
-  const backend = scripted([{ op: "ok", fold: null, projection: null }])
+  const backend = scripted([{ ok: true, fold: null, projection: null }])
   const ev: any = { ...event(), messages: bigMessages() }
   let refused: Error | null = null
   try {
@@ -265,7 +265,7 @@ const event = () => ({
   // dispatched is the shrunken array the measurement saw.
   const shrinking = scripted([
     {
-      op: "ok",
+      ok: true,
       fold: null,
       state: "over",
       tokens: 2_000,
@@ -288,7 +288,7 @@ const event = () => ({
   // Unknown window: no refusal, because an estimate without a limit is not
   // evidence of anything. The host states none here either, so the fallback in
   // the hook has nothing to fall back to.
-  const unknown = scripted([{ op: "ok", fold: null, projection: null }])
+  const unknown = scripted([{ ok: true, fold: null, projection: null }])
   const loose: any = { ...event(), messages: bigMessages() }
   let unknownRefused: Error | null = null
   try {
@@ -318,7 +318,7 @@ const event = () => ({
   })
 
   // No budget in the reply at all, but the host stated a 500-token window.
-  const bare = scripted([{ op: "ok", fold: null, projection: null }])
+  const bare = scripted([{ ok: true, fold: null, projection: null }])
   const bareEvent: any = { ...event(), messages: oneBigRow() }
   let bareRefused: Error | null = null
   try {
@@ -340,7 +340,7 @@ const event = () => ({
 
   // Messages alone fit a 1 500-token window; the system prompt does not.
   const prompt = "s".repeat(4_000) // ~1 000 tokens of prompt
-  const heave = scripted([{ op: "ok", fold: null, projection: null }])
+  const heave = scripted([{ ok: true, fold: null, projection: null }])
   const overheadEvent: any = { ...event(), messages: oneBigRow(), system: [{ type: "text", text: prompt }] }
   let overheadRefused: Error | null = null
   try {
@@ -363,7 +363,7 @@ const event = () => ({
 
   // The same messages with no prompt at all stay under the same window: the
   // refusal is not "any large row", it is the summed request.
-  const light = scripted([{ op: "ok", fold: null, projection: null }])
+  const light = scripted([{ ok: true, fold: null, projection: null }])
   const lightEvent: any = { ...event(), messages: oneBigRow(), system: [] }
   let lightRefused: Error | null = null
   try {
@@ -376,7 +376,7 @@ const event = () => ({
   // Neither the reply nor the host names a window: nothing is claimed about the
   // provider, and the request goes out as the host built it — while the size this
   // turn measured still travels back, because that is what the daemon learns from.
-  const unnamed = scripted([{ op: "ok", fold: null, projection: null }])
+  const unnamed = scripted([{ ok: true, fold: null, projection: null }])
   const unnamedEvent: any = { ...event(), messages: oneBigRow() }
   const seen = new Map()
   let unnamedRefused: Error | null = null
@@ -453,7 +453,7 @@ const event = () => ({
   // Unknown window: exactly one size_gate event, naming the session and the reason.
   {
     const log = EventLog.open(dir)
-    const backend = scripted([{ op: "ok", fold: null, projection: null }])
+    const backend = scripted([{ ok: true, fold: null, projection: null }])
     await handleContext(
       { ...deps(backend, () => Promise.resolve({ text: "" })), options: { contextLimit: 0 }, events: log },
       { ...event(), messages: [{ id: "msg_u", role: "user", content: [{ type: "text", text: "hello" }] }] } as any,
@@ -471,7 +471,7 @@ const event = () => ({
   {
     const other = mkdtempSync(join(tmpdir(), "acp-hook-gate-known-"))
     const log = EventLog.open(other)
-    const backend = scripted([{ op: "ok", fold: null, projection: null }])
+    const backend = scripted([{ ok: true, fold: null, projection: null }])
     await handleContext(
       { ...deps(backend, () => Promise.resolve({ text: "" })), events: log },
       { ...event(), messages: [{ id: "msg_u", role: "user", content: [{ type: "text", text: "hello" }] }] } as any,
@@ -496,8 +496,8 @@ const event = () => ({
 {
   const tight = { ...settings, output_floor_tokens: 5_000, admission_margin: 0, output_reserve_floor: 0, max_folds_per_turn: 8 }
   const backend = scripted([
-    { op: "ok", fold: { token: "f1", prompt: "PLEASE SUMMARISE" }, projection: null },
-    { op: "ok", fold: { token: "f2", prompt: "PLEASE SUMMARISE" }, projection: null },
+    { ok: true, fold: { token: "f1", prompt: "PLEASE SUMMARISE" }, projection: null },
+    { ok: true, fold: { token: "f2", prompt: "PLEASE SUMMARISE" }, projection: null },
   ])
   const request: ContextDeps = {
     ...deps(backend, () => Promise.resolve({ text: "the summary" })),
@@ -539,7 +539,7 @@ const event = () => ({
 // two can drift and a request is admitted against a reserve the answer never gets.
 {
   const run = async (catalog: number | null, withOptions: boolean, overrides: Record<string, unknown> = {}) => {
-    const backend = scripted([{ op: "ok", fold: null, projection: null }])
+    const backend = scripted([{ ok: true, fold: null, projection: null }])
     const model: any = { providerID: "prov", id: "model" }
     if (catalog !== null) model.limit = { output: catalog }
     const request: ContextDeps = {

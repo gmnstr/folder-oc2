@@ -36,25 +36,94 @@ const FILLER = "lorem ipsum dolor sit amet "
 const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
+// The bound every call is held to. A request with no reply inside it fails and
+// names the verb and what was outstanding, so the report says what happened.
+const CALL_TIMEOUT_MS = 10_000
+
+interface Waiter {
+  readonly verb: string
+  settle(reply: any): void
+  fail(error: Error): void
+  done: boolean
+}
+
+// Bumped when the child that owns this `waiting` list is replaced, so the old
+// reader cannot settle or fail the replacement's waiters.
+let generation = 0
 const waiting: ((value: any) => void)[] = []
+
+// A call that is never answered fails inside a bound rather than hanging: a dead
+// or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+// rejects immediately with EPIPE, so that case never looks like a timeout.
+function verbOf(request: unknown): string {
+  const wire = request as Record<string, unknown> | null | undefined
+  if (typeof wire?.verb === "string") return wire.verb
+  if (typeof wire?.op === "string") return wire.op
+  return "request"
+}
+
+function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+  const waiter: Waiter = {
+    verb,
+    done: false,
+    settle(reply: any) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      resolve(reply)
+    },
+    fail(error: Error) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      reject(error)
+    },
+  }
+  const timer = setTimeout(() => {
+    waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+  }, CALL_TIMEOUT_MS)
+  waiting.push(waiter)
+}
+
+function deliver(reply: any, at: number): void {
+  if (at !== generation) return
+  const next = waiting.shift()
+  if (next) next.settle(reply)
+}
+
+function drain(reason: string): void {
+  const parked = waiting.splice(0, waiting.length)
+  for (const waiter of parked) {
+    waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+  }
+}
+
 const decoder = new TextDecoder()
 const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
 void (async () => {
+  const myGeneration = generation
   for (;;) {
     const { done, value } = await reader.read()
-    if (done) return
+    if (done) {
+      if (myGeneration === generation) drain("the daemon closed its stdout")
+      return
+    }
     buffer += decoder.decode(value, { stream: true })
     for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
       const line = buffer.slice(0, nl)
       buffer = buffer.slice(nl + 1)
-      if (line.trim()) waiting.shift()?.(JSON.parse(line))
+      if (line.trim()) deliver(JSON.parse(line), myGeneration)
     }
   }
 })()
 
 function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
+  return new Promise((resolve, reject) => {
+    park(verbOf(request), resolve, reject)
     ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
     ;(proc.stdin as any).flush?.()
   })
@@ -81,19 +150,24 @@ const text = (tokens: number) => `SUMMARY ${"detail ".repeat(Math.ceil((tokens *
 
 // 1. Two leaves are built side by side, then merged by a rollup.
 let n = 9
-let last = await call({ op: "sync", session, limit: BIG, rows: rows(n) })
-check("a leaf is proposed", Boolean(last.fold) && !isRollup(last.fold), JSON.stringify(last.fold ?? last.budget?.note ?? null))
+let last = await call({ version: 2, verb: "sync", session, target_tokens: BIG, deficit: 0, rows: rows(n) })
+check(
+  "the daemon answers a v2 sync reply, not the v1 envelope",
+  last.version === 2 && last.ok === true && last.op === undefined && Array.isArray(last.projection),
+  JSON.stringify({ version: last.version, ok: last.ok, op: last.op }),
+)
+check("a leaf is proposed", Boolean(last.fold) && !isRollup(last.fold), JSON.stringify(last.fold ?? last.terminal ?? null))
 if (!last.fold) {
   proc.kill()
   rmSync(dir, { recursive: true, force: true })
   console.log(`FAIL (${failures + 1}) no proposal to drive the structural checks with`)
   process.exit(1)
 }
-last = await call({ op: "commit", session, fold: last.fold.id, summary: text(100) })
+last = await call({ version: 2, verb: "commit", session, fold: last.fold.token, summary: text(100) })
 let leaves = 1
 let merged = false
 for (n = 12; n <= 60; n++) {
-  const synced = await call({ op: "sync", session, limit: BIG, rows: rows(n) })
+  const synced = await call({ version: 2, verb: "sync", session, target_tokens: BIG, deficit: 0, rows: rows(n) })
   if (!synced.fold) {
     last = synced
     continue
@@ -101,22 +175,37 @@ for (n = 12; n <= 60; n++) {
   if (isRollup(synced.fold)) {
     merged = true
     check("a rollup is proposed once two leaves stand", leaves >= 2, `leaves=${leaves}`)
-    check("the rollup does not read a row again", synced.fold.parent === true)
+    // v2 has no `fold.parent` flag: identity is `fold.sources`, and a rollup's
+    // material is blocks rather than rows, so none of its sources may be a row id
+    // this check sent. The daemon currently publishes an empty source list here
+    // (product finding, recorded in the migration report: a host cannot tell which
+    // blocks a rollup replaces); the ruling on it is that the daemon will emit one
+    // block handle per child and `span` `[first, last]`. This assertion is
+    // deliberately left in the reading that holds both before and after that
+    // change — no source is ever a row this check sent — and it becomes
+    // discriminating once the handles land: a daemon that regressed to naming rows
+    // for a merge fails it, and so does one that answers `{}`.
+    const rowIds = new Set(rows(n).map((entry) => entry.id))
+    check(
+      "the rollup does not read a row again",
+      Array.isArray(synced.fold.sources) && !synced.fold.sources.some((source: any) => rowIds.has(String(source))),
+      `sources=${JSON.stringify(synced.fold.sources)} span=${JSON.stringify(synced.fold.span)}`,
+    )
     // The bound a merge is held to is the same number the splitter calls
     // oversized: a third of the working window, not a third of the material. A
     // merge accepted above it would be split on the next sync and offered again,
     // so the two numbers are asserted here rather than only in the unit test.
-    const window = Number(synced.budget?.ceiling ?? Math.floor((BIG * 3) / 4))
+    const window = Math.floor((Number(synced.target_tokens ?? BIG) * 3) / 4)
     check(
       "the rollup's bound is the splitter's own threshold",
-      Number(synced.fold.bound) <= Math.floor(window / 3),
-      `bound=${synced.fold.bound} ceiling=${window}`,
+      Number(synced.fold.bound_tokens) <= Math.floor(window / 3),
+      `bound=${synced.fold.bound_tokens} ceiling=${window}`,
     )
-    last = await call({ op: "commit", session, fold: synced.fold.id, summary: text(200) })
+    last = await call({ version: 2, verb: "commit", session, fold: synced.fold.token, summary: text(200) })
     check("the rollup is accepted", last.accept === "committed", String(last.accept))
     break
   }
-  last = await call({ op: "commit", session, fold: synced.fold.id, summary: text(100) })
+  last = await call({ version: 2, verb: "commit", session, fold: synced.fold.token, summary: text(100) })
   leaves++
 }
 check("two leaves were built before the merge", leaves >= 2, `leaves=${leaves}`)
@@ -124,8 +213,8 @@ check("a rollup was offered by the end of the ladder", merged, `leaves=${leaves}
 
 // 2. Shrinking the window below the rollup's own size splits it back into its
 //    children instead of unfolding it into rows.
-const beforeSplit = await call({ op: "status", session })
-const shrunk = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
+const beforeSplit = await call({ version: 2, verb: "status", session })
+const shrunk = await call({ version: 2, verb: "sync", session, target_tokens: SMALL, deficit: 0, rows: rows(40) })
 check("a rollup larger than its bound is split", shrunk.structural?.kind === "decompose", JSON.stringify(shrunk.structural ?? null))
 check("the split keeps both children", shrunk.structural?.parts === 2, `parts=${shrunk.structural?.parts}`)
 check(
@@ -134,7 +223,7 @@ check(
   String(shrunk.structural?.accept),
 )
 if (shrunk.structural?.kind === "decompose") {
-  const afterSplit = await call({ op: "status", session })
+  const afterSplit = await call({ version: 2, verb: "status", session })
   check(
     "the split puts one more block where one stood",
     afterSplit.active_blocks === beforeSplit.active_blocks + 1,
@@ -154,13 +243,13 @@ if (shrunk.structural?.kind === "decompose") {
 //     pins the rule, its cap and its restart behaviour; the claim here is the
 //     silence on this turn, asserted twice so it is not one turn's accident.
 {
-  const quiet = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
+  const quiet = await call({ version: 2, verb: "sync", session, target_tokens: SMALL, deficit: 0, rows: rows(40) })
   check(
     "a split's rows are not offered for merging again",
     !quiet.fold || !isRollup(quiet.fold),
     JSON.stringify(quiet.fold?.prompt ?? null).slice(0, 40),
   )
-  const again = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
+  const again = await call({ version: 2, verb: "sync", session, target_tokens: SMALL, deficit: 0, rows: rows(40) })
   check(
     "and the next turn does not offer it either",
     !again.fold || !isRollup(again.fold),
@@ -173,21 +262,21 @@ if (shrunk.structural?.kind === "decompose") {
 //    Under the shrunken window the daemon may offer a leaf rather than a merge —
 //    the refusal path is the same one, sized by `Plan::bound`, so the check does
 //    not require which of the two it is; it requires that a fold is offered.
-const offered = await call({ op: "sync", session, limit: SMALL, rows: rows(40) })
+const offered = await call({ version: 2, verb: "sync", session, target_tokens: SMALL, deficit: 0, rows: rows(40) })
 check(
   "a fold that cannot fit its bound is offered",
   Boolean(offered.fold),
   JSON.stringify(offered.fold?.prompt ?? null).slice(0, 40),
 )
 {
-  const refused = await call({ op: "commit", session, fold: offered.fold?.id, summary: text(10_000) })
-  check("an over-bound summary is refused", refused.kind === "over_bound", String(refused.kind ?? refused.op))
+  const refused = await call({ version: 2, verb: "commit", session, fold: offered.fold?.token, summary: text(10_000) })
+  check("an over-bound summary is refused", refused.ok === false && refused.error?.code === "over_bound", String(refused.error?.code ?? refused.ok))
   // The refusal drops the proposal, whatever kind it was. A merge is additionally
   // remembered as an obligation of the history (`Suppression`, written ahead to the
   // lineage as `merge_memory`), which `checks/review_split_remerge.ts` pins; here the
   // claim is the one that holds for every plan: the spent token cannot be used again.
-  const after = await call({ op: "commit", session, fold: offered.fold?.id, summary: text(10) })
-  check("the refused proposal cannot be committed afterwards", after.kind === "no_fold", String(after.kind ?? after.op))
+  const after = await call({ version: 2, verb: "commit", session, fold: offered.fold?.token, summary: text(10) })
+  check("the refused proposal cannot be committed afterwards", after.ok === false && after.error?.code === "no_fold", String(after.error?.code ?? after.ok))
 }
 
 // 4. The control for 2b. A history with no split behind it stops at nothing: the
@@ -197,17 +286,17 @@ check(
   const control = "ses_structure_control"
   let reached = false
   for (let step = 0; step < 40; step++) {
-    const built = await call({ op: "sync", session: control, limit: BIG, rows: rows(9 + step) })
+    const built = await call({ version: 2, verb: "sync", session: control, target_tokens: BIG, deficit: 0, rows: rows(9 + step) })
     if (!built.fold) continue
     const merge = isRollup(built.fold)
-    const answer = await call({ op: "commit", session: control, fold: built.fold.id, summary: text(merge ? 200 : 100) })
+    const answer = await call({ version: 2, verb: "commit", session: control, fold: built.fold.token, summary: text(merge ? 200 : 100) })
     if (merge && answer.accept === "committed") {
       reached = true
       break
     }
   }
   check("a fresh session reaches a merge", reached, reached ? "" : "no merge was committed")
-  const tight = await call({ op: "sync", session: control, limit: SMALL, rows: rows(40) })
+  const tight = await call({ version: 2, verb: "sync", session: control, target_tokens: SMALL, deficit: 0, rows: rows(40) })
   check(
     "and that merge is split at the window the other session went quiet at",
     tight.structural?.kind === "decompose" && Number(tight.structural?.parts) === 2,
@@ -222,13 +311,13 @@ check(
 //    counter that never moves would pass the first on its own.
 {
   const quiet = "ses_structure_quiet"
-  const small = await call({ op: "sync", session: quiet, limit: BIG, rows: rows(6) })
+  const small = await call({ version: 2, verb: "sync", session: quiet, target_tokens: BIG, deficit: 0, rows: rows(6) })
   const before = Number(small.views ?? -1)
-  const again = await call({ op: "sync", session: quiet, limit: BIG, rows: rows(6) })
+  const again = await call({ version: 2, verb: "sync", session: quiet, target_tokens: BIG, deficit: 0, rows: rows(6) })
   check("the wire reports how many views the session has taken", before >= 0, String(small.views))
   check("a quiet turn issues no view", before >= 0 && Number(again.views) === before, `${before} -> ${again.views}`)
   check("and it offers nothing to commit", !again.fold, JSON.stringify(again.fold ?? null))
-  const loaded = await call({ op: "sync", session: quiet, limit: SMALL, rows: rows(40) })
+  const loaded = await call({ version: 2, verb: "sync", session: quiet, target_tokens: SMALL, deficit: 0, rows: rows(40) })
   check("a turn that has to decide issues one", Number(loaded.views) > before, `${before} -> ${loaded.views}`)
 }
 

@@ -277,28 +277,14 @@ impl<'a> Classified<'a> {
 /// per-row half of the same answer.
 /// Whether a *model* fold may cover this run.
 ///
-/// A model reads what a row states, so a row this daemon cannot digest itself
-/// (an opaque checkpoint, a compaction window the row does not spell out) is
-/// still summarisable: the prompt renders the text the row carries. What a model
-/// may not be handed is a row whose tool call has not finished — its output will
-/// change under the summary — or one half of a split legacy exchange.
-pub fn span_summarisable(rows: &[&Classified<'_>]) -> bool {
-    if rows.is_empty() {
-        return false;
-    }
-    let mut calls: Vec<&str> = Vec::new();
-    let mut results: Vec<&str> = Vec::new();
-    for row in rows {
-        match row.kind {
-            Kind::LegacyCall => calls.extend(row.call_ids.iter().copied()),
-            Kind::LegacyResult => results.extend(row.result_ids.iter().copied()),
-            _ if !row.settled => return false,
-            _ => {}
-        }
-    }
-    calls.iter().all(|id| results.contains(id)) && results.iter().all(|id| calls.contains(id))
-}
-
+/// Whether a run of rows may be handed to a model as one span.
+///
+/// There is one row rule, not two. A model span and a digest leaf stand for the
+/// same material, so both take exactly `foldable()`: a row must be settled, must
+/// not be half of a split legacy exchange, and must not be opaque. An opaque row
+/// is a barrier for the same reason an unsettled one is — the daemon cannot read
+/// what it states, so it can neither digest it nor promise a summary stands for
+/// it; it is billed, kept verbatim, and bounds the run on either side.
 pub fn span_foldable(rows: &[&Classified<'_>]) -> bool {
     if rows.is_empty() {
         return false;

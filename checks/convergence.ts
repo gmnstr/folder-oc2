@@ -490,14 +490,31 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
   // Attempt 1: the commit request never gets an answer.
   const first: World = {
     ...base,
-    syncs: [{ version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }],
+    syncs: [{ version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", sources: ["u1"], span: ["u1", "u1"], prompt: "Condense row one." } }],
     commitFn: () => {
       throw new Error("the backend did not answer within 120000ms")
     },
   }
   const lost = await attempt(first, "ses_lost")
   check("S6: a commit with no reply refuses the turn", !lost.ok && lost.refusal?.code === "commit_unresolved", String(lost.refusal?.code ?? "admitted"))
-  check("S6: the refusal names the token and the span", lost.refusal?.evidence?.fold_token === "f1" && JSON.stringify(lost.refusal?.evidence?.span) === JSON.stringify(["u1"]), JSON.stringify(lost.refusal?.evidence?.span))
+  // v2 evidence: `span` is the covered row ids, `span_descriptor` the
+  // `[first,last]` pair, `count` how many rows that is. All three are asserted so
+  // a refusal that names the token but loses the coverage cannot pass.
+  const lostEvidence = (lost.refusal?.evidence ?? {}) as {
+    fold_token?: unknown
+    span?: unknown
+    span_descriptor?: unknown
+    count?: unknown
+  }
+  check(
+    "S6: the refusal names the token and the row it covered",
+    lostEvidence.fold_token === "f1" &&
+      Array.isArray(lostEvidence.span) &&
+      lostEvidence.span.includes("u1") &&
+      JSON.stringify(lostEvidence.span_descriptor) === JSON.stringify(["u1", "u1"]) &&
+      lostEvidence.count === 1,
+    JSON.stringify({ span: lostEvidence.span, span_descriptor: lostEvidence.span_descriptor, count: lostEvidence.count }),
+  )
   check("S6: the lost attempt admitted nothing", JSON.stringify(lost.event.messages) === JSON.stringify(messages))
 
   // Attempt 2: the same session. The first request must be the reconciliation.
@@ -528,7 +545,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     ...base,
     syncFn: (_request, index) => {
       if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [], reconciliation: { fold_token: "f1", applied: false } }
-      if (index === 1) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f2", span: ["u1"], prompt: "Condense row one." } }
+      if (index === 1) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f2", sources: ["u1"], span: ["u1", "u1"], prompt: "Condense row one." } }
       if (index === 2) return { version: 2, ok: true, verb: "sync", state: "within", moves: [], projection, terminal: { kind: "within" } }
       throw new Error("the check scripted no further sync reply")
     },
@@ -571,7 +588,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     verb: "sync",
     state: "over",
     moves: [{ kind: "fold", span: ["u1"] }],
-    fold: { token, span: ["u1"], prompt: "Condense row one." },
+    fold: { token, sources: ["u1"], span: ["u1", "u1"], prompt: "Condense row one." },
   })
   const world: World = {
     settings: policy({ ...SMALL_OVERRIDES }),
@@ -582,10 +599,14 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
   const run = await attempt(world, "ses_span")
   check("S7: the span is summarised once, not once per proposal", run.generateCalls === 1, `${run.generateCalls} summariser call(s)`)
   check("S7: the repeat is refused over_budget", run.refusal?.code === "over_budget", String(run.refusal?.code ?? "admitted"))
+  // v2 evidence: `span` is the covered row ids the repeat guard refused. That
+  // guard (plugin/index.ts:1577-1582) names `span`; it does not carry the
+  // `span_descriptor`/`count` pair the in-band commit refusal does.
+  const runEvidence = (run.refusal?.evidence ?? {}) as { span?: unknown }
   check(
     "S7: the refusal names the span that was already moved",
-    JSON.stringify(run.refusal?.evidence?.span) === JSON.stringify(["u1"]),
-    JSON.stringify(run.refusal?.evidence?.span ?? null),
+    Array.isArray(runEvidence.span) && JSON.stringify(runEvidence.span) === JSON.stringify(["u1"]),
+    JSON.stringify(runEvidence.span ?? null),
   )
   check("S7: the second proposal was not committed", run.commitRequests.length === 1, `${run.commitRequests.length} commit(s)`)
   check("S7: nothing was admitted on the unconfirmed projection", JSON.stringify(run.event.messages) === JSON.stringify(messages))

@@ -12,6 +12,10 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+// `fold.replaces`/`fold.bound` were v1 names for quantities protocol v2 states in
+// the prompt and in `bound_tokens`. The prompt is the daemon's own sentence, so it
+// is read back rather than inferred: "this fold stands for N tokens of history".
+const standsFor = (fold: any): number => Number(/stands for (\d+) tokens/.exec(String(fold?.prompt ?? ""))?.[1] ?? 0)
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-bound-"))
 const session = "ses_bound_checks"
@@ -60,26 +64,26 @@ function check(name: string, ok: boolean, detail = "") {
 }
 
 const nine = rows(9)
-const synced = await call({ op: "sync", session, limit: LIMIT, rows: nine })
+const synced = await call({ verb: "sync", session, target_tokens: LIMIT, rows: nine })
 check("a fold is proposed", Boolean(synced.fold))
 
 // The leaf bound is a quarter of the window; ten times that cannot be accepted.
-const refused = await call({ op: "commit", session, fold: synced.fold.id, summary: text(5000) })
-check("an over-bound summary is refused", refused.kind === "over_bound", String(refused.kind ?? refused.op))
+const refused = await call({ verb: "commit", session, fold: synced.fold.token, summary: text(5000) })
+check("an over-bound summary is refused", refused.error?.code === "over_bound", JSON.stringify(refused.error ?? null))
 check("the refusal names the size and the bound", /tokens; this proposal allowed \d+/.test(String(refused.detail ?? "")), String(refused.detail ?? ""))
 
-const after = await call({ op: "status", session })
+const after = await call({ verb: "status", session })
 check("the refused proposal is gone", !after.pending_fold, String(after.pending_fold))
 check("no block was added", after.blocks === 0, `blocks=${after.blocks}`)
 check("the history is untouched", after.messages === 9, `messages=${after.messages}`)
 
-const again = await call({ op: "commit", session, fold: synced.fold.id, summary: "SUMMARY" })
-check("the dropped proposal cannot be committed later", again.kind === "no_fold", String(again.kind ?? again.op))
+const again = await call({ verb: "commit", session, fold: synced.fold.token, summary: "SUMMARY" })
+check("the dropped proposal cannot be committed later", again.error?.code === "no_fold", JSON.stringify(again.error ?? null))
 
 // The same fold is offered again on the next sync, and this time it lands.
-const retry = await call({ op: "sync", session, limit: LIMIT, rows: nine })
+const retry = await call({ verb: "sync", session, target_tokens: LIMIT, rows: nine })
 check("the fold is offered again", Boolean(retry.fold))
-const accepted = await call({ op: "commit", session, fold: retry.fold.id, summary: text(60) })
+const accepted = await call({ verb: "commit", session, fold: retry.fold.token, summary: text(60) })
 check("a summary inside the bound is accepted", accepted.accept === "committed", String(accepted.accept))
 check("the accepted summary is in the projection", (accepted.projection ?? []).some((e: any) => e.kind === "summary"))
 
@@ -91,15 +95,22 @@ const swollenSession = "ses_bound_tail"
 const huge = [
   { id: "msg_huge", type: "user", raw: { type: "user", text: `message huge ${FILLER.repeat(200)}` } },
 ]
-const stalled = await call({ op: "sync", session: swollenSession, limit: 400, rows: huge })
+const stalled = await call({ verb: "sync", session: swollenSession, target_tokens: 400, rows: huge })
 check("nothing is folded beside a single oversized row", !stalled.fold, JSON.stringify(stalled.fold ?? null))
-check("the request is reported unsafe", stalled.budget?.dispatch === "unsafe", JSON.stringify(stalled.budget?.dispatch))
-check("the note explains the window", stalled.budget?.note === "a single message fills the window", JSON.stringify(stalled.budget?.note))
+// v2 publishes no `budget.dispatch`/`note` (PROTOCOL-V2.md:89-92): the same fact —
+// the request is over its window and the daemon says it cannot fix that — is read
+// from `state` and from `terminal`'s certificate, which counts what is in the way.
+check("the request is reported over its window", stalled.state === "over", String(stalled.state))
+check(
+  "and the daemon says nothing it may do would change that",
+  stalled.terminal?.kind === "irreducible" && Number(stalled.terminal?.certificate?.rows) === 1,
+  JSON.stringify(stalled.terminal ?? null),
+)
 check("the row is still in the request", (stalled.projection ?? []).some((e: any) => e.id === "msg_huge"), JSON.stringify(stalled.projection))
 check("no structural move was invented", stalled.structural === undefined, JSON.stringify(stalled.structural ?? null))
-const repeated = await call({ op: "sync", session: swollenSession, limit: 400, rows: huge })
+const repeated = await call({ verb: "sync", session: swollenSession, target_tokens: 400, rows: huge })
 check("a second turn does not exclude it either", (repeated.projection ?? []).some((e: any) => e.id === "msg_huge"), JSON.stringify(repeated.projection))
-check("it is still reported unsafe", repeated.budget?.dispatch === "unsafe", JSON.stringify(repeated.budget?.dispatch))
+check("it is still reported over its window", repeated.state === "over", String(repeated.state))
 
 // --- material far larger than the window: the cap must be the window, not a fraction
 // of the material.
@@ -118,17 +129,24 @@ const fatRows = (n: number) =>
     raw: { type: "user", text: `message ${i} ${FILLER.repeat(90)}` },
   }))
 {
-  const synced = await call({ op: "sync", session: oversizeSession, limit: LIMIT, rows: fatRows(20) })
+  const synced = await call({ verb: "sync", session: oversizeSession, target_tokens: LIMIT, rows: fatRows(20) })
   const fold = synced.fold
-  check("a fold is proposed over material far larger than the window", Boolean(fold), JSON.stringify(fold?.replaces ?? null))
-  check("the fold replaces several times the window", (fold?.replaces ?? 0) >= 4 * ((LIMIT * 3) / 4), `replaces=${fold?.replaces}`)
-  check("the bound is the window's ceiling, not a share of the material", fold?.bound === Math.floor((LIMIT * 3) / 4), `bound=${fold?.bound} ceiling=${Math.floor((LIMIT * 3) / 4)}`)
-  check("a quarter of the material would have allowed more", Math.floor((fold?.replaces ?? 0) / 4) > (fold?.bound ?? 0), `quarter=${Math.floor((fold?.replaces ?? 0) / 4)} bound=${fold?.bound}`)
-  const refused = await call({ op: "commit", session: oversizeSession, fold: fold?.id, summary: text(900) })
-  check("a summary above the window is refused", refused.kind === "over_bound", JSON.stringify(refused))
-  check("the refusal names the window bound", String(refused.detail ?? "").includes(String(fold?.bound)), String(refused.detail ?? ""))
-  const again = await call({ op: "sync", session: oversizeSession, limit: LIMIT, rows: fatRows(20) })
-  const accepted = await call({ op: "commit", session: oversizeSession, fold: again.fold?.id, summary: text(700) })
+  check("a fold is proposed over material far larger than the window", Boolean(fold), JSON.stringify(standsFor(fold) ?? null))
+  check("the fold replaces several times the window", (standsFor(fold) ?? 0) >= 4 * ((LIMIT * 3) / 4), `replaces=${standsFor(fold)}`)
+  check("the bound is the window's ceiling, not a share of the material", fold?.bound_tokens === Math.floor((LIMIT * 3) / 4), `bound=${fold?.bound_tokens} ceiling=${Math.floor((LIMIT * 3) / 4)}`)
+  check("a quarter of the material would have allowed more", Math.floor((standsFor(fold) ?? 0) / 4) > (fold?.bound_tokens ?? 0), `quarter=${Math.floor((standsFor(fold) ?? 0) / 4)} bound=${fold?.bound_tokens}`)
+  const refused = await call({ verb: "commit", session: oversizeSession, fold: fold?.token, summary: text(900) })
+  check("a summary above the window is refused", refused.ok === false && refused.error?.code === "over_bound", JSON.stringify(refused))
+  // The reply's own words, quoted back rather than a remembered sentence: the
+  // refusal states `the summary is {size} tokens; this proposal allowed {bound}`
+  // (project/src/main.rs:3586-3589), and that bound is the window's ceiling.
+  check(
+    "the refusal names the window bound it enforced",
+    String(refused.detail ?? "").includes(`this proposal allowed ${String(fold?.bound_tokens)}`),
+    String(refused.detail ?? ""),
+  )
+  const again = await call({ verb: "sync", session: oversizeSession, target_tokens: LIMIT, rows: fatRows(20) })
+  const accepted = await call({ verb: "commit", session: oversizeSession, fold: again.fold?.token, summary: text(700) })
   check("a summary inside the window is accepted", accepted.accept === "committed", JSON.stringify(accepted.detail ?? accepted.accept))
 }
 
@@ -185,8 +203,17 @@ const longHistory = chatty(50, 4_000) // 200,000 characters, 50 rows
   const shipped = await withSettings("shipped", () => {})
   const first = await shipped.ask({ verb: "sync", session: "ses_c2_shipped", target_tokens: 1000, rows: longHistory })
   const prompt = String(first.fold?.prompt ?? "")
-  const covered = Array.isArray(first.fold?.span) ? first.fold.span.length : 0
+  // PROTOCOL-V2: `sources` is the covered set, `span` the two-id descriptor that
+  // bounds it. Counting `span` would count a descriptor, not the work.
+  const firstSources: string[] = Array.isArray(first.fold?.sources) ? first.fold.sources.map(String) : []
+  const firstSpan: string[] = Array.isArray(first.fold?.sources) ? first.fold.span.map(String) : []
+  const covered = firstSources.length
   check("C2: a fold is proposed over a history larger than the prompt bound", Boolean(first.fold), `covered=${covered}`)
+  check(
+    "C2: the span descriptor bounds the covered sources",
+    covered === 0 ? firstSpan.length === 0 : firstSpan.length === 2 && firstSpan[0] === firstSources[0] && firstSpan[1] === firstSources[covered - 1],
+    `span=${JSON.stringify(firstSpan)} sources=${covered}`,
+  )
   check("C2: the shipped cap cuts the span, it does not take the whole history", covered > 0 && covered < longHistory.length, `covered=${covered} of ${longHistory.length}`)
   check("C2: the shipped prompt fits summary_prompt_chars", prompt.length > 0 && prompt.length <= 120_000 + 4_000, `chars=${prompt.length} bound=120000`)
   check("C2: the shipped bound is the cap, not the whole summariser window", prompt.length <= 124_000, `chars=${prompt.length} window=800000`)
@@ -198,7 +225,7 @@ const longHistory = chatty(50, 4_000) // 200,000 characters, 50 rows
   })
   const second = await loose.ask({ verb: "sync", session: "ses_c2_share", target_tokens: 1000, rows: longHistory })
   const sharePrompt = String(second.fold?.prompt ?? "")
-  const shareCovered = Array.isArray(second.fold?.span) ? second.fold.span.length : 0
+  const shareCovered = Array.isArray(second.fold?.sources) ? second.fold.sources.length : 0
   check("C2: the share cuts the span when the cap is looser", shareCovered > 0 && shareCovered < covered, `covered=${shareCovered} cap=${covered}`)
   check("C2: the share prompt fits 0.1 x 200000 x 4", sharePrompt.length > 0 && sharePrompt.length <= 80_000 + 4_000, `chars=${sharePrompt.length} bound=80000`)
   loose.stop()
@@ -219,7 +246,14 @@ const longHistory = chatty(50, 4_000) // 200,000 characters, 50 rows
   })
   const third = await tightCap.ask({ verb: "sync", session: "ses_c2_cap", target_tokens: 1000, rows: longHistory })
   const capPrompt = String(third.fold?.prompt ?? "")
-  const capCovered = Array.isArray(third.fold?.span) ? third.fold.span.length : 0
+  const capCovered = Array.isArray(third.fold?.sources) ? third.fold.sources.length : 0
+  const capSpan: string[] = Array.isArray(third.fold?.sources) ? third.fold.span.map(String) : []
+  const capSources: string[] = Array.isArray(third.fold?.sources) ? third.fold.sources.map(String) : []
+  check(
+    "C2: the cap's span descriptor bounds its covered sources",
+    capCovered === 0 ? capSpan.length === 0 : capSpan.length === 2 && capSpan[0] === capSources[0] && capSpan[1] === capSources[capCovered - 1],
+    `span=${JSON.stringify(capSpan)} sources=${capCovered}`,
+  )
   check("C2: the cap cuts the span when the share is looser", capCovered > 0 && capCovered < shareCovered, `covered=${capCovered} share=${shareCovered}`)
   check("C2: the capped prompt fits summary_prompt_chars 10000", capPrompt.length > 0 && capPrompt.length <= 10_000 + 4_000, `chars=${capPrompt.length} bound=10000`)
   tightCap.stop()

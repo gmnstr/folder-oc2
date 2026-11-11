@@ -39,25 +39,96 @@ function daemon(env: Record<string, string> = {}) {
       env: { ...process.env, ...env },
     })
     let buffer = ""
+    // The bound every call is held to. A request with no reply inside it fails and
+    // names the verb and what was outstanding, so the report says what happened.
+    const CALL_TIMEOUT_MS = 10_000
+
+    interface Waiter {
+      readonly verb: string
+      settle(reply: any): void
+      fail(error: Error): void
+      done: boolean
+    }
+
+    // Bumped when the child that owns this `waiting` list is replaced, so the old
+    // reader cannot settle or fail the replacement's waiters.
+    let generation = 0
     const waiting: ((value: any) => void)[] = []
+
+    // A call that is never answered fails inside a bound rather than hanging: a dead
+    // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+    // rejects immediately with EPIPE, so that case never looks like a timeout.
+    function verbOf(request: unknown): string {
+      const wire = request as Record<string, unknown> | null | undefined
+      if (typeof wire?.verb === "string") return wire.verb
+      if (typeof wire?.op === "string") return wire.op
+      return "request"
+    }
+
+    function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+      const waiter: Waiter = {
+        verb,
+        done: false,
+        settle(reply: any) {
+          if (waiter.done) return
+          waiter.done = true
+          clearTimeout(timer)
+          const at = waiting.indexOf(waiter)
+          if (at >= 0) waiting.splice(at, 1)
+          resolve(reply)
+        },
+        fail(error: Error) {
+          if (waiter.done) return
+          waiter.done = true
+          clearTimeout(timer)
+          const at = waiting.indexOf(waiter)
+          if (at >= 0) waiting.splice(at, 1)
+          reject(error)
+        },
+      }
+      const timer = setTimeout(() => {
+        waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+      }, CALL_TIMEOUT_MS)
+      waiting.push(waiter)
+    }
+
+    function deliver(reply: any, at: number): void {
+      if (at !== generation) return
+      const next = waiting.shift()
+      if (next) next.settle(reply)
+    }
+
+    function drain(reason: string): void {
+      const parked = waiting.splice(0, waiting.length)
+      for (const waiter of parked) {
+        waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+      }
+    }
+
     const decoder = new TextDecoder()
     const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
     const pump = (async () => {
+  const myGeneration = generation
       for (;;) {
         const { done, value } = await reader.read()
-        if (done) return
+        if (done) {
+          if (myGeneration === generation) drain("the daemon closed its stdout")
+          return
+        }
         buffer += decoder.decode(value, { stream: true })
         for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
           const line = buffer.slice(0, nl)
           buffer = buffer.slice(nl + 1)
-          if (line.trim()) waiting.shift()?.(JSON.parse(line))
+          if (line.trim()) deliver(JSON.parse(line), myGeneration)
         }
       }
     })()
     const call = (request: unknown): Promise<any> =>
-      new Promise((resolve) => {
-        waiting.push(resolve)
-        ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
+      new Promise((resolve, reject) => {
+        park(verbOf(request), resolve, reject)
+        // Protocol v2: the version is stated once, here, and the envelope carries
+        // `verb` — the v1 `op` field is gone.
+        ;(proc.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
         ;(proc.stdin as any).flush?.()
       })
     const stop = async () => {
@@ -105,6 +176,14 @@ const marker = (dir: string) => join(dir, `${session}.inflight`)
   const reopened = await clean.call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(6) })
   await clean.stop()
   check("the directory still opens on a clean run", reopened?.ok === true, JSON.stringify(reopened))
+  // The shape itself: a v1 daemon answers `{"op":"ok",...}` and this file would
+  // then read `ok` as undefined and pass the line above by accident on a
+  // refusal. Stated here so the file cannot be satisfied by the old envelope.
+  check(
+    "and the answer is a v2 sync reply, not the v1 envelope",
+    reopened?.version === 2 && reopened?.ok === true && !("op" in (reopened ?? {})) && Array.isArray(reopened?.projection),
+    JSON.stringify({ version: reopened?.version, ok: reopened?.ok, hasOp: "op" in (reopened ?? {}), keys: Object.keys(reopened ?? {}) }),
+  )
 }
 
 // 2. A marker left by a completed transition must not replay it.

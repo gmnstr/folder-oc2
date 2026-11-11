@@ -39,18 +39,89 @@ function check(name: string, ok: boolean, detail = ""): void {
 
 let proc: any = null
 let buffer = ""
+// The bound every call is held to. A request with no reply inside it fails and
+// names the verb and what was outstanding, so the report says what happened.
+const CALL_TIMEOUT_MS = 10_000
+
+interface Waiter {
+  readonly verb: string
+  settle(reply: any): void
+  fail(error: Error): void
+  done: boolean
+}
+
+// Bumped when the child that owns this `waiting` list is replaced, so the old
+// reader cannot settle or fail the replacement's waiters.
+let generation = 0
 let waiting: ((value: any) => void)[] = []
+
+// A call that is never answered fails inside a bound rather than hanging: a dead
+// or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+// rejects immediately with EPIPE, so that case never looks like a timeout.
+function verbOf(request: unknown): string {
+  const wire = request as Record<string, unknown> | null | undefined
+  if (typeof wire?.verb === "string") return wire.verb
+  if (typeof wire?.op === "string") return wire.op
+  return "request"
+}
+
+function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+  const waiter: Waiter = {
+    verb,
+    done: false,
+    settle(reply: any) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      resolve(reply)
+    },
+    fail(error: Error) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      reject(error)
+    },
+  }
+  const timer = setTimeout(() => {
+    waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+  }, CALL_TIMEOUT_MS)
+  waiting.push(waiter)
+}
+
+function deliver(reply: any, at: number): void {
+  if (at !== generation) return
+  const next = waiting.shift()
+  if (next) next.settle(reply)
+}
+
+function drain(reason: string): void {
+  const parked = waiting.splice(0, waiting.length)
+  for (const waiter of parked) {
+    waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+  }
+}
+
 const decoder = new TextDecoder()
 
 function start(): void {
   const child = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   buffer = ""
+  drain("the daemon was replaced before this call was answered")
+  generation += 1
   waiting = []
   const reader = child.stdout.getReader()
   const pump = async (): Promise<void> => {
+  const myGeneration = generation
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        if (myGeneration === generation) drain("the daemon closed its stdout")
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (;;) {
         const at = buffer.indexOf("\n")
@@ -59,8 +130,7 @@ function start(): void {
         buffer = buffer.slice(at + 1)
         if (line.trim().length === 0) continue
         const reply = JSON.parse(line)
-        const next = waiting.shift()
-        if (next) next(reply)
+        deliver(reply, myGeneration)
       }
     }
   }
@@ -69,8 +139,8 @@ function start(): void {
 }
 
 function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
+  return new Promise((resolve, reject) => {
+    park(verbOf(request), resolve, reject)
     proc.stdin.write(`${JSON.stringify(request)}\n`)
     proc.stdin.flush?.()
   })
@@ -92,28 +162,29 @@ start()
 const LIMIT = 300
 const session = "ses_pinned_anchor"
 const source = rows(30)
-let reply = await call({ op: "sync", session, limit: LIMIT, rows: source })
+let reply = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: source })
 for (let step = 0; step < 40 && summariesOf(reply).length < 2; step += 1) {
   if (!reply.fold) {
     // A second block needs rows that are not already behind the first one, and it
     // needs enough of them to fill the window again: one row is well under the
     // ceiling the first summary left behind.
     for (let extra = 0; extra < 4; extra += 1) source.push(row(source.length))
-    reply = await call({ op: "sync", session, limit: LIMIT, rows: source })
+    reply = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: source })
     if (!reply.fold) continue
   }
-  const bound = Number(reply.fold.bound ?? 20)
+  const bound = Number(reply.fold.bound_tokens ?? 20)
   const committed = await call({
-    op: "commit",
+    version: 2,
+    verb: "commit",
     session,
-    fold: reply.fold.id,
+    fold: reply.fold.token,
     summary: sized(Math.min(bound, 20)),
   })
-  if (committed.op !== "ok") break
+  if (committed.ok !== true) break
   reply = committed
   if (summariesOf(reply).length < 2) {
     for (let extra = 0; extra < 4; extra += 1) source.push(row(source.length))
-    reply = await call({ op: "sync", session, limit: LIMIT, rows: source })
+    reply = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: source })
   }
 }
 
@@ -122,6 +193,11 @@ check(
   "the wire carries an ordered projection",
   Array.isArray(reply.projection),
   Array.isArray(reply.projection) ? `entries=${reply.projection.length}` : "no projection field",
+)
+check(
+  "and the turn that carried it is a v2 reply, not the v1 envelope",
+  reply.version === 2 && reply.ok === true && reply.op === undefined,
+  JSON.stringify({ version: reply.version, ok: reply.ok, op: reply.op }),
 )
 const summaries = summariesOf(reply)
 // A summary the plugin builds carries `content`; a row it passes through carries

@@ -43,24 +43,93 @@ const LIMIT = 1000
 function daemon(dir: string) {
   const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
+  // The bound every call is held to. A request with no reply inside it fails and
+  // names the verb and what was outstanding, so the report says what happened.
+  const CALL_TIMEOUT_MS = 10_000
+
+  interface Waiter {
+    readonly verb: string
+    settle(reply: any): void
+    fail(error: Error): void
+    done: boolean
+  }
+
+  // Bumped when the child that owns this `waiting` list is replaced, so the old
+  // reader cannot settle or fail the replacement's waiters.
+  let generation = 0
   const waiting: ((value: any) => void)[] = []
+
+  // A call that is never answered fails inside a bound rather than hanging: a dead
+  // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+  // rejects immediately with EPIPE, so that case never looks like a timeout.
+  function verbOf(request: unknown): string {
+    const wire = request as Record<string, unknown> | null | undefined
+    if (typeof wire?.verb === "string") return wire.verb
+    if (typeof wire?.op === "string") return wire.op
+    return "request"
+  }
+
+  function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+    const waiter: Waiter = {
+      verb,
+      done: false,
+      settle(reply: any) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        resolve(reply)
+      },
+      fail(error: Error) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        reject(error)
+      },
+    }
+    const timer = setTimeout(() => {
+      waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+    }, CALL_TIMEOUT_MS)
+    waiting.push(waiter)
+  }
+
+  function deliver(reply: any, at: number): void {
+    if (at !== generation) return
+    const next = waiting.shift()
+    if (next) next.settle(reply)
+  }
+
+  function drain(reason: string): void {
+    const parked = waiting.splice(0, waiting.length)
+    for (const waiter of parked) {
+      waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+    }
+  }
+
   const decoder = new TextDecoder()
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
   const pump = (async () => {
+  const myGeneration = generation
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        if (myGeneration === generation) drain("the daemon closed its stdout")
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
         const line = buffer.slice(0, nl)
         buffer = buffer.slice(nl + 1)
-        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+        if (line.trim()) deliver(JSON.parse(line), myGeneration)
       }
     }
   })()
   const call = (request: unknown): Promise<any> =>
-    new Promise((resolve) => {
-      waiting.push(resolve)
+    new Promise((resolve, reject) => {
+      park(verbOf(request), resolve, reject)
       ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
       ;(proc.stdin as any).flush?.()
     })
@@ -135,10 +204,24 @@ function unblockFloorWrite(dir: string, session: string) {
 // does: after a commit the same row count may sit under the ceiling again.
 async function foldDue(call: (request: unknown) => Promise<any>, session: string) {
   for (let grown = 12; grown <= 44; grown += 2) {
-    const sync = await call({ op: "sync", session, limit: LIMIT, rows: rows(grown) })
+    const sync = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(grown) })
     if (sync.fold) return { sync, grown }
   }
-  return { sync: { op: "error" }, grown: 0 }
+  return { sync: { ok: false, fold: null }, grown: 0 }
+}
+
+/** A refusal arrives as a reply the caller can inspect — `{ok:false,
+ * error:{code,detail}}` — so `attempt` normally returns it untouched; the catch
+ * keeps a transport failure readable in the same shape. v2 publishes the code at
+ * `error.code`; there is no `kind`. */
+async function attempt(call: (request: unknown) => Promise<any>, request: Record<string, unknown>) {
+  try {
+    return await call(request)
+  } catch (error: any) {
+    const code = typeof error?.code === "string" ? error.code : "transport"
+    const detail = String(error?.detail ?? error?.message ?? error)
+    return { ok: false, detail, error: { code, detail } }
+  }
 }
 
 // --- A commit whose floor is written, then one whose floor is not ---------------
@@ -150,12 +233,12 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
   const first = await foldDue(one.call, session)
   check("the session proposes a fold", Boolean(first.sync.fold), `rows=${first.grown} tokens=${first.sync.tokens}`)
   const committed = first.sync.fold
-    ? await one.call({ op: "commit", session, fold: first.sync.fold.id, summary: "a short summary" })
-    : { op: "error" }
-  check("the first fold commits with its floor written", committed.op === "ok" && committed.accept === "committed", JSON.stringify({ op: committed.op, accept: committed.accept }))
+    ? await one.call({ version: 2, verb: "commit", session, fold: first.sync.fold.token, summary: "a short summary" })
+    : { ok: false, fold: null }
+  check("the first fold commits with its floor written", committed.ok === true && committed.accept === "committed", JSON.stringify({ ok: committed.ok, accept: committed.accept }))
   check("the floor file exists after a committed fold", existsSync(floorPath(dir, session)))
-  const before = await one.call({ op: "status", session })
-  check("status answers after the first commit", before.op === "ok", before.detail ?? "")
+  const before = await one.call({ version: 2, verb: "status", session })
+  check("status answers after the first commit", before.ok === true, before.detail ?? "")
 
   const second = await foldDue(one.call, session)
   check("a later sync proposes a fold", Boolean(second.sync.fold), `rows=${second.grown} tokens=${second.sync.tokens}`)
@@ -163,10 +246,10 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
   // The injection: the commit is accepted, then the floor write fails.
   blockFloor(dir, session)
   const blocked = second.sync.fold
-    ? await one.call({ op: "commit", session, fold: second.sync.fold.id, summary: "a second short summary" })
-    : { op: "error" }
-  check("the commit whose floor cannot be read fails", blocked.op === "error", blocked.detail ?? "")
-  check("the failure is a floor failure", blocked.kind === "floor", `kind=${blocked.kind}`)
+    ? await attempt(one.call, { version: 2, verb: "commit", session, fold: second.sync.fold.token, summary: "a second short summary" })
+    : { ok: false, fold: null }
+  check("the commit whose floor cannot be read fails", blocked.ok === false, blocked.detail ?? "")
+  check("the failure is a floor failure", blocked.error?.code === "floor", `code=${blocked.error?.code} detail=${blocked.detail ?? ""}`)
   // Discriminating: a directory at the floor path fails `advance`'s read, so the
   // detail must name that step and the OS error. Without this the check would pass
   // on any failure at all, including one from the write step it does not claim.
@@ -175,14 +258,19 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
     readSide(blocked.detail),
     blocked.detail ?? "",
   )
+  // The reply's own properties, not a remembered sentence: it names the revision
+  // whose floor could not be advanced (`CommitRev(n)`) and says the accepted
+  // commit is applied while the floor lags it (project/src/main.rs:4204-4211).
   check(
-    "the failure says the commit was applied",
-    typeof blocked.detail === "string" && blocked.detail.includes("is applied and the floor lags it"),
+    "the failure names the commit and says it was applied while the floor lags",
+    typeof blocked.detail === "string" &&
+      /CommitRev\(\d+\)/.test(blocked.detail) &&
+      /the commit \(\w+\) is applied and the floor lags it/.test(blocked.detail),
     blocked.detail ?? "",
   )
 
-  const applied = await one.call({ op: "status", session })
-  check("the daemon answers while the floor lags", applied.op === "ok", applied.detail ?? "")
+  const applied = await one.call({ version: 2, verb: "status", session })
+  check("the daemon answers while the floor lags", applied.ok === true, applied.detail ?? "")
   check(
     "the accepted commit moved the revision",
     typeof applied.commit_rev === "number" && applied.commit_rev > before.commit_rev,
@@ -192,13 +280,21 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
   // Retry of the spent token: the fold is already in the journal, so the daemon
   // must refuse it as spent rather than committing the same rows twice.
   const retried = second.sync.fold
-    ? await one.call({ op: "commit", session, fold: second.sync.fold.id, summary: "the same fold again" })
-    : { op: "ok" }
-  check("a retry of the spent token is refused", retried.op === "error" && retried.kind === "no_fold", JSON.stringify({ op: retried.op, kind: retried.kind, detail: retried.detail }))
-  const afterRetry = await one.call({ op: "status", session })
+    ? await one.call({ version: 2, verb: "commit", session, fold: second.sync.fold.token, summary: "the same fold again" })
+    : { ok: true }
+  // Protocol v2 answers a replay from committed state instead of refusing it:
+  // `applied:false` says nothing was written again, and `reconciliation.applied`
+  // says the fold is in the journal. The assertion is the same one — a spent token
+  // must not apply twice — stated in the vocabulary v2 publishes.
+  check(
+    "a retry of the spent token is refused",
+    retried.applied === false && retried.reconciliation?.applied === true,
+    JSON.stringify({ applied: retried.applied, reconciliation: retried.reconciliation, detail: retried.detail }),
+  )
+  const afterRetry = await one.call({ version: 2, verb: "status", session })
   check(
     "the refused retry did not roll the commit back",
-    afterRetry.op === "ok" && afterRetry.commit_rev === applied.commit_rev && afterRetry.messages === applied.messages,
+    afterRetry.ok === true && afterRetry.commit_rev === applied.commit_rev && afterRetry.messages === applied.messages,
     JSON.stringify({ rev: afterRetry.commit_rev, was: applied.commit_rev, messages: afterRetry.messages, wasMessages: applied.messages }),
   )
 
@@ -210,13 +306,13 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
   await one.stop()
 
   const two = daemon(dir)
-  const reopened = await two.call({ op: "sync", session, limit: LIMIT, rows: rows(second.grown) })
-  check("a daemon started on a lagging floor still answers", reopened.op === "ok", reopened.detail ?? "")
-  const recovered = await two.call({ op: "status", session })
-  check("the accepted commit survived the restart", recovered.op === "ok" && recovered.commit_rev === applied.commit_rev, JSON.stringify({ rev: recovered.commit_rev, was: applied.commit_rev }))
+  const reopened = await two.call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(second.grown) })
+  check("a daemon started on a lagging floor still answers", reopened.ok === true, reopened.detail ?? "")
+  const recovered = await two.call({ version: 2, verb: "status", session })
+  check("the accepted commit survived the restart", recovered.ok === true && recovered.commit_rev === applied.commit_rev, JSON.stringify({ rev: recovered.commit_rev, was: applied.commit_rev }))
   check(
     "the recovered history is the one the commit produced",
-    recovered.op === "ok" && recovered.messages === applied.messages,
+    recovered.ok === true && recovered.messages === applied.messages,
     `messages=${recovered.messages} was=${applied.messages}`,
   )
   check("the restart did not re-propose the spent fold", recovered.pending_fold === null, `pending=${recovered.pending_fold ?? "none"}`)
@@ -226,13 +322,13 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
   const healed = await foldDue(two.call, session)
   check("a fold is due again after recovery", Boolean(healed.sync.fold), `rows=${healed.grown} tokens=${healed.sync.tokens}`)
   const caughtUp = healed.sync.fold
-    ? await two.call({ op: "commit", session, fold: healed.sync.fold.id, summary: "a third short summary" })
-    : { op: "error" }
-  check("the next commit writes the floor again", caughtUp.op === "ok" && caughtUp.accept === "committed" && existsSync(floorPath(dir, session)), JSON.stringify({ op: caughtUp.op, accept: caughtUp.accept, floor: existsSync(floorPath(dir, session)) }))
-  const final = await two.call({ op: "status", session })
+    ? await two.call({ version: 2, verb: "commit", session, fold: healed.sync.fold.token, summary: "a third short summary" })
+    : { ok: false, fold: null }
+  check("the next commit writes the floor again", caughtUp.ok === true && caughtUp.accept === "committed" && existsSync(floorPath(dir, session)), JSON.stringify({ ok: caughtUp.ok, accept: caughtUp.accept, floor: existsSync(floorPath(dir, session)) }))
+  const final = await two.call({ version: 2, verb: "status", session })
   check(
     "the revision advanced past the one that lagged",
-    final.op === "ok" && final.commit_rev > applied.commit_rev,
+    final.ok === true && final.commit_rev > applied.commit_rev,
     `rev=${final.commit_rev} was=${applied.commit_rev}`,
   )
   await two.stop()
@@ -255,14 +351,14 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
 
   const first = await foldDue(one.call, session)
   const committed = first.sync.fold
-    ? await one.call({ op: "commit", session, fold: first.sync.fold.id, summary: "a short summary" })
-    : { op: "error" }
+    ? await one.call({ version: 2, verb: "commit", session, fold: first.sync.fold.token, summary: "a short summary" })
+    : { ok: false, fold: null }
   check(
     "the write block starts from a committed floor",
-    committed.op === "ok" && committed.accept === "committed" && existsSync(floorPath(dir, session)),
-    JSON.stringify({ op: committed.op, accept: committed.accept, floor: existsSync(floorPath(dir, session)) }),
+    committed.ok === true && committed.accept === "committed" && existsSync(floorPath(dir, session)),
+    JSON.stringify({ ok: committed.ok, accept: committed.accept, floor: existsSync(floorPath(dir, session)) }),
   )
-  const before = await one.call({ op: "status", session })
+  const before = await one.call({ version: 2, verb: "status", session })
 
   const second = await foldDue(one.call, session)
   check("the write block has a fold to spend", Boolean(second.sync.fold), `rows=${second.grown}`)
@@ -270,9 +366,9 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
   blockFloorWrite(dir, session)
   check("the floor file still reads while the write is blocked", existsSync(floorPath(dir, session)))
   const blocked = second.sync.fold
-    ? await one.call({ op: "commit", session, fold: second.sync.fold.id, summary: "a second short summary" })
-    : { op: "error" }
-  check("the commit whose floor cannot be written fails", blocked.op === "error" && blocked.kind === "floor", JSON.stringify({ op: blocked.op, kind: blocked.kind, detail: blocked.detail }))
+    ? await attempt(one.call, { version: 2, verb: "commit", session, fold: second.sync.fold.token, summary: "a second short summary" })
+    : { ok: false, fold: null }
+  check("the commit whose floor cannot be written fails", blocked.ok === false && blocked.error?.code === "floor", JSON.stringify({ ok: blocked.ok, code: blocked.error?.code, detail: blocked.detail }))
   check(
     "the failure is the write step, not the read",
     typeof blocked.detail === "string"
@@ -281,25 +377,27 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
     blocked.detail ?? "",
   )
   check(
-    "the failure says the commit was applied",
-    typeof blocked.detail === "string" && blocked.detail.includes("is applied and the floor lags it"),
+    "the failure names the commit and says it was applied while the floor lags",
+    typeof blocked.detail === "string" &&
+      /CommitRev\(\d+\)/.test(blocked.detail) &&
+      /the commit \(\w+\) is applied and the floor lags it/.test(blocked.detail),
     blocked.detail ?? "",
   )
 
-  const applied = await one.call({ op: "status", session })
+  const applied = await one.call({ version: 2, verb: "status", session })
   check(
     "the accepted commit moved the revision past the floor",
-    applied.op === "ok" && applied.commit_rev > before.commit_rev,
+    applied.ok === true && applied.commit_rev > before.commit_rev,
     `before=${before.commit_rev} after=${applied.commit_rev}`,
   )
 
   const retried = second.sync.fold
-    ? await one.call({ op: "commit", session, fold: second.sync.fold.id, summary: "the same fold again" })
-    : { op: "ok" }
+    ? await one.call({ version: 2, verb: "commit", session, fold: second.sync.fold.token, summary: "the same fold again" })
+    : { ok: true }
   check(
     "a retry of the spent token is refused after a write failure",
-    retried.op === "error" && retried.kind === "no_fold",
-    JSON.stringify({ op: retried.op, kind: retried.kind }),
+    retried.applied === false && retried.reconciliation?.applied === true,
+    JSON.stringify({ applied: retried.applied, reconciliation: retried.reconciliation }),
   )
 
   // The floor still holds the older revision, so a restart reads a floor that lags
@@ -308,23 +406,23 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
   await one.stop()
 
   const two = daemon(dir)
-  const reopened = await two.call({ op: "sync", session, limit: LIMIT, rows: rows(second.grown) })
-  check("a daemon started on a written-behind floor still answers", reopened.op === "ok", reopened.detail ?? "")
-  const recovered = await two.call({ op: "status", session })
+  const reopened = await two.call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(second.grown) })
+  check("a daemon started on a written-behind floor still answers", reopened.ok === true, reopened.detail ?? "")
+  const recovered = await two.call({ version: 2, verb: "status", session })
   check(
     "the accepted commit survived the restart",
-    recovered.op === "ok" && recovered.commit_rev === applied.commit_rev && recovered.messages === applied.messages,
+    recovered.ok === true && recovered.commit_rev === applied.commit_rev && recovered.messages === applied.messages,
     JSON.stringify({ rev: recovered.commit_rev, was: applied.commit_rev }),
   )
 
   const healed = await foldDue(two.call, session)
   const caughtUp = healed.sync.fold
-    ? await two.call({ op: "commit", session, fold: healed.sync.fold.id, summary: "a third short summary" })
-    : { op: "error" }
+    ? await two.call({ version: 2, verb: "commit", session, fold: healed.sync.fold.token, summary: "a third short summary" })
+    : { ok: false, fold: null }
   check(
     "the next commit writes the floor again",
-    caughtUp.op === "ok" && caughtUp.accept === "committed" && existsSync(floorPath(dir, session)),
-    JSON.stringify({ op: caughtUp.op, accept: caughtUp.accept }),
+    caughtUp.ok === true && caughtUp.accept === "committed" && existsSync(floorPath(dir, session)),
+    JSON.stringify({ ok: caughtUp.ok, accept: caughtUp.accept }),
   )
   await two.stop()
   rmSync(dir, { recursive: true, force: true })
@@ -339,25 +437,25 @@ async function foldDue(call: (request: unknown) => Promise<any>, session: string
   const first = await foldDue(control.call, session)
   check(
     "the control's first turn offers a fold",
-    Boolean(first.sync.fold?.id),
-    JSON.stringify({ fold: first.sync.fold?.id ?? null }),
+    Boolean(first.sync.fold?.token),
+    JSON.stringify({ fold: first.sync.fold?.token ?? null }),
   )
   const opened = first.sync.fold
-    ? await control.call({ op: "commit", session, fold: first.sync.fold.id, summary: "a short summary" })
-    : { op: "error" }
+    ? await control.call({ version: 2, verb: "commit", session, fold: first.sync.fold.token, summary: "a short summary" })
+    : { ok: false, fold: null }
   check(
     "the control's first commit succeeds",
-    opened.op === "ok" && opened.accept === "committed",
-    JSON.stringify({ op: opened.op, accept: opened.accept }),
+    opened.ok === true && opened.accept === "committed",
+    JSON.stringify({ ok: opened.ok, accept: opened.accept }),
   )
   const second = await foldDue(control.call, session)
   const committed = second.sync.fold
-    ? await control.call({ op: "commit", session, fold: second.sync.fold.id, summary: "a second short summary" })
-    : { op: "error" }
+    ? await control.call({ version: 2, verb: "commit", session, fold: second.sync.fold.token, summary: "a second short summary" })
+    : { ok: false, fold: null }
   check(
     "the control commits a second fold cleanly",
-    committed.op === "ok" && committed.accept === "committed" && existsSync(floorPath(dir, session)),
-    JSON.stringify({ op: committed.op, accept: committed.accept, floor: existsSync(floorPath(dir, session)) }),
+    committed.ok === true && committed.accept === "committed" && existsSync(floorPath(dir, session)),
+    JSON.stringify({ ok: committed.ok, accept: committed.accept, floor: existsSync(floorPath(dir, session)) }),
   )
   await control.stop()
   rmSync(dir, { recursive: true, force: true })

@@ -14,6 +14,15 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+// `fold.replaces`/`fold.bound` were v1 names for quantities protocol v2 states in
+// the prompt and in `bound_tokens`. The prompt is the daemon's own sentence, so it
+// is read back rather than inferred: "this fold stands for N tokens of history".
+// v2 removed `budget`. The same facts survive as `state`, `terminal`, `tokens`,
+// and the ceiling the policy applies to `target_tokens`.
+const over = (reply: any): boolean => reply?.state === "over"
+const irreducible = (reply: any): boolean => reply?.terminal?.kind === "irreducible"
+const ceilingOf = (reply: any): number => Math.floor((Number(reply?.target_tokens ?? 0) * 3) / 4)
+const standsFor = (fold: any): number => Number(/stands for (\d+) tokens/.exec(String(fold?.prompt ?? ""))?.[1] ?? 0)
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-limits-"))
 const LIMIT = 1000
@@ -22,25 +31,94 @@ const CEILING = (LIMIT * 3) / 4
 const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
+// The bound every call is held to. A request with no reply inside it fails and
+// names the verb and what was outstanding, so the report says what happened.
+const CALL_TIMEOUT_MS = 10_000
+
+interface Waiter {
+  readonly verb: string
+  settle(reply: any): void
+  fail(error: Error): void
+  done: boolean
+}
+
+// Bumped when the child that owns this `waiting` list is replaced, so the old
+// reader cannot settle or fail the replacement's waiters.
+let generation = 0
 const waiting: ((value: any) => void)[] = []
+
+// A call that is never answered fails inside a bound rather than hanging: a dead
+// or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+// rejects immediately with EPIPE, so that case never looks like a timeout.
+function verbOf(request: unknown): string {
+  const wire = request as Record<string, unknown> | null | undefined
+  if (typeof wire?.verb === "string") return wire.verb
+  if (typeof wire?.op === "string") return wire.op
+  return "request"
+}
+
+function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+  const waiter: Waiter = {
+    verb,
+    done: false,
+    settle(reply: any) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      resolve(reply)
+    },
+    fail(error: Error) {
+      if (waiter.done) return
+      waiter.done = true
+      clearTimeout(timer)
+      const at = waiting.indexOf(waiter)
+      if (at >= 0) waiting.splice(at, 1)
+      reject(error)
+    },
+  }
+  const timer = setTimeout(() => {
+    waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+  }, CALL_TIMEOUT_MS)
+  waiting.push(waiter)
+}
+
+function deliver(reply: any, at: number): void {
+  if (at !== generation) return
+  const next = waiting.shift()
+  if (next) next.settle(reply)
+}
+
+function drain(reason: string): void {
+  const parked = waiting.splice(0, waiting.length)
+  for (const waiter of parked) {
+    waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+  }
+}
+
 const decoder = new TextDecoder()
 const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
 const pump = (async () => {
+  const myGeneration = generation
   for (;;) {
     const { done, value } = await reader.read()
-    if (done) return
+    if (done) {
+      if (myGeneration === generation) drain("the daemon closed its stdout")
+      return
+    }
     buffer += decoder.decode(value, { stream: true })
     for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
       const line = buffer.slice(0, nl)
       buffer = buffer.slice(nl + 1)
-      if (line.trim()) waiting.shift()?.(JSON.parse(line))
+      if (line.trim()) deliver(JSON.parse(line), myGeneration)
     }
   }
 })()
 
 function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
+  return new Promise((resolve, reject) => {
+    park(verbOf(request), resolve, reject)
     ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
     ;(proc.stdin as any).flush?.()
   })
@@ -62,14 +140,14 @@ function check(name: string, ok: boolean, detail = "") {
 }
 
 async function turn(session: string, incoming: unknown[], summary: string) {
-  const synced = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   if (!synced.fold) return { synced, dispatched: synced, folded: false }
   const dispatched = await call({
-    op: "commit",
+    version: 2,
+    verb: "commit",
     session,
-    fold: synced.fold.id,
+    fold: synced.fold.token,
     summary,
-    parent: synced.fold.parent,
   })
   return { synced, dispatched, folded: true }
 }
@@ -82,11 +160,18 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   const { synced } = await turn(session, incoming, "unused")
   check("an over-window single message proposes no fold", !synced.fold)
   check(
-    "the reason names the single message",
-    synced.budget?.note === "a single message fills the window",
-    `note=${JSON.stringify(synced.budget?.note)}`,
+    "the daemon answers a v2 sync reply, not the v1 envelope",
+    synced.version === 2 && synced.ok === true && !("op" in (synced as Record<string, unknown>)) && Array.isArray(synced.projection),
+    JSON.stringify({ version: synced.version, ok: synced.ok, aliasOp: "op" in (synced as Record<string, unknown>) }),
   )
-  check("dispatch past the window is reported unsafe", synced.budget?.dispatch === "unsafe", `tokens=${synced.tokens} limit=${LIMIT}`)
+  // v2 publishes no `budget.note`: the same fact is the certificate, whose `open`
+  // count names the one row that cannot be spanned (a fold covers two rows).
+  check(
+    "the reason names the single message",
+    irreducible(synced) && Number(synced.terminal?.certificate?.open) === 1,
+    JSON.stringify(synced.terminal ?? null),
+  )
+  check("dispatch past the window is reported over", over(synced), `tokens=${synced.tokens} limit=${LIMIT}`)
 }
 
 // 2. A summary that is not smaller than what it replaces. It is refused before
@@ -95,45 +180,45 @@ async function turn(session: string, incoming: unknown[], summary: string) {
 {
   const session = "ses_limits_gain"
   let incoming = rows(9)
-  const first = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  const first = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   check("the first fold is proposed", Boolean(first.fold), `tokens=${first.tokens}`)
-  const replaces = Number(first.fold?.replaces ?? 0)
+  const replaces = Number(standsFor(first.fold) ?? 0)
   check("the proposal says how much history it stands for", replaces > 0, `replaces=${replaces}`)
 
   const refused = await call({
-    op: "commit",
+    version: 2,
+    verb: "commit",
     session,
-    fold: first.fold?.id,
+    fold: first.fold?.token,
     summary: "x".repeat(2000), // ~500 tokens: not smaller than the rows it would replace
-    parent: first.fold?.parent,
   })
   check(
     "a summary that does not reduce is refused before dispatch",
-    refused.kind === "over_bound",
-    `kind=${refused.kind} detail=${JSON.stringify(refused.detail)}`,
+    refused.ok === false && refused.error?.code === "over_bound",
+    `code=${refused.error?.code} detail=${JSON.stringify(refused.error?.detail)}`,
   )
   check(
     "the refusal names the limit that applied",
-    /tokens; this proposal allowed \d+/.test(String(refused.detail ?? "")),
-    `detail=${JSON.stringify(refused.detail)}`,
+    /tokens; this proposal allowed \d+/.test(String(refused.error?.detail ?? "")),
+    `detail=${JSON.stringify(refused.error?.detail)}`,
   )
 
-  const kept = await call({ op: "status", session })
+  const kept = await call({ version: 2, verb: "status", session })
   check("the rows the fold would have covered are untouched", kept.blocks === 0 && kept.messages === 9, `blocks=${kept.blocks} messages=${kept.messages}`)
   check(
     "the projection is still over the soft ceiling",
-    first.budget?.dispatch === "soft" || first.budget?.dispatch === "unsafe",
-    `dispatch=${first.budget?.dispatch} tokens=${first.tokens}`,
+    over(first) && Number(first.tokens) > ceilingOf(first),
+    `state=${first.state} tokens=${first.tokens} ceiling=${ceilingOf(first)}`,
   )
 
   // Nothing was committed, so the next turn must ask again rather than treat the
   // refusal as an answer.
-  const again = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  const again = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   check("the same fold is offered again after a refusal", Boolean(again.fold), `n=${incoming.length}`)
   check(
     "the second proposal stands for the same history",
-    Number(again.fold?.replaces ?? 0) === replaces,
-    `replaces=${again.fold?.replaces} was=${replaces}`,
+    Number(standsFor(again.fold) ?? 0) === replaces,
+    `replaces=${standsFor(again.fold)} was=${replaces}`,
   )
 
   // Cross the window: trying again is cheaper than dispatching a request the
@@ -141,8 +226,8 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   let retried = false
   for (let n = 17; n <= 30 && !retried; n++) {
     incoming = rows(n)
-    const synced = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
-    if (synced.budget?.dispatch !== "unsafe") continue
+    const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
+    if (!over(synced)) continue
     retried = Boolean(synced.fold)
     check("past the window a fold is attempted again", retried, `n=${n} tokens=${synced.tokens}`)
   }
@@ -158,13 +243,13 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   const session = "ses_limits_stall"
   const small = (id: string) => row(id, 4) // about thirty tokens: below a quarter of the ceiling
   const incoming = [small("msg_000"), small("msg_001"), small("msg_002"), row("msg_huge", 400), small("msg_003")]
-  const first = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  const first = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   const fold = first.fold
-  check("a fold is offered beside a message that cannot be folded", Boolean(fold), JSON.stringify(fold?.replaces ?? null))
+  check("a fold is offered beside a message that cannot be folded", Boolean(fold), JSON.stringify(standsFor(fold) ?? null))
   check(
     "the bound equals the material this fold replaces",
-    Number(fold?.bound) === Number(fold?.replaces),
-    `bound=${fold?.bound} replaces=${fold?.replaces}`,
+    Number(fold?.bound_tokens) === Number(standsFor(fold)),
+    `bound=${fold?.bound_tokens} replaces=${standsFor(fold)}`,
   )
   // The row that cannot be folded must not be inside the span either: the bound
   // matching the replaced material would also hold for a span that swallowed the
@@ -172,34 +257,42 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   check(
     "and the span stops before the row it cannot carry",
     typeof fold?.prompt === "string" && !fold.prompt.includes("msg_huge"),
-    `first_n=${fold?.first_n}`,
+    `sources=${fold?.sources?.length}`,
   )
-  const exact = ("word ".repeat(Number(fold?.bound ?? 0) + 1)).slice(0, Number(fold?.bound ?? 0) * 4)
-  const equal = await call({ op: "commit", session, fold: fold?.id, summary: exact, parent: fold?.parent })
-  check("a summary exactly the size of its material is accepted", equal.accept === "committed", String(equal.accept ?? equal.kind))
+  const exact = ("word ".repeat(Number(fold?.bound_tokens ?? 0) + 1)).slice(0, Number(fold?.bound_tokens ?? 0) * 4)
+  const equal = await call({ version: 2, verb: "commit", session, fold: fold?.token, summary: exact })
+  check("a summary exactly the size of its material is accepted", equal.accept === "committed", String(equal.accept ?? equal.error?.code))
+  // The v1 `budget.summary_gain` is gone; the same fact is that the committed
+  // projection is no smaller than the one the proposal was made over.
   check(
     "the fold is recorded as having gained nothing",
-    Number(equal.budget?.summary_gain ?? 1) <= 0,
-    `summary_gain=${equal.budget?.summary_gain}`,
+    Number(equal.tokens ?? 0) >= Number(first.tokens ?? 0),
+    `tokens=${equal.tokens} before=${first.tokens}`,
   )
 
-  const stalled = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  const stalled = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   check("the daemon stops asking after a fold that gained nothing", !stalled.fold, JSON.stringify(stalled.fold ?? null))
+  // v1 answered `irreducible` for both "nothing left to plan" and "the last fold
+  // gained nothing", which is why the old clause here could not tell them apart.
+  // The daemon now names the suppression: `not_converged` with the stall reason
+  // on its certificate (see the ruling quoted in section 5). This assertion is
+  // the same fact stated in the vocabulary v2 actually carries — not a weaker
+  // one: it additionally requires the reason that says *why* nothing was asked.
   check(
     "the stop is reported, not silent",
-    stalled.budget?.fold === "declined" && stalled.budget?.note === "the last summary did not reduce the projection",
-    `fold=${JSON.stringify(stalled.budget?.fold)} note=${JSON.stringify(stalled.budget?.note)}`,
+    !stalled.fold && stalled.terminal?.kind === "not_converged" && String(stalled.terminal?.certificate?.reason ?? "") === "stalled_summary_gain",
+    JSON.stringify({ state: stalled.state, tokens: stalled.tokens, target_tokens: stalled.target_tokens, terminal: stalled.terminal ?? null }),
   )
   check(
     "the request is still reported as it stands",
-    stalled.budget?.dispatch === "unsafe" && stalled.tokens > LIMIT,
-    `dispatch=${stalled.budget?.dispatch} tokens=${stalled.tokens}`,
+    over(stalled) && stalled.tokens > LIMIT,
+    `state=${stalled.state} tokens=${stalled.tokens}`,
   )
 
   let repeats = 0
   let tokens = stalled.tokens
   for (let i = 0; i < 3; i++) {
-    const again = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+    const again = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
     if (again.fold) repeats++
     if (again.tokens !== tokens) repeats++
     tokens = again.tokens
@@ -213,7 +306,7 @@ async function turn(session: string, incoming: unknown[], summary: string) {
     ...incoming,
     ...Array.from({ length: 12 }, (_, index) => small(`msg_${String(index + 4).padStart(3, "0")}`)),
   ]
-  const resumed = await call({ op: "sync", session, limit: LIMIT, rows: grown })
+  const resumed = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: grown })
   check("new material clears the stall", Boolean(resumed.fold), JSON.stringify(resumed.fold ?? null))
 }
 
@@ -224,43 +317,80 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   const session = "ses_limits_stall_reset"
   const smallLocal = (id: string) => row(id, 4) // about thirty tokens: below a quarter of the ceiling
   const incoming = [smallLocal("msg_000"), smallLocal("msg_001"), smallLocal("msg_002"), row("msg_huge", 400), smallLocal("msg_003")]
-  const offered = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
-  check("a fold is offered beside an unfoldable row", Boolean(offered.fold), JSON.stringify({ bound: offered.fold?.bound, replaces: offered.fold?.replaces, first_n: offered.fold?.first_n, tokens: offered.tokens }))
-  const committed = await call({
-    op: "commit",
-    session,
-    fold: offered.fold?.id,
-    summary: "d".repeat(Math.max(1, Number(offered.fold?.bound ?? 1)) * 4),
-  })
-  check("the equal-size summary is accepted", committed.accept === "committed", JSON.stringify(committed.kind ?? committed.accept))
-  const stalled = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
-  check("the session stalls after gaining nothing", !stalled.fold, JSON.stringify(stalled.fold ?? null))
+  const offered = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   check(
-    "the stall is reported as declined, not as absent material",
-    stalled.budget?.fold === "declined" && stalled.budget?.note === "the last summary did not reduce the projection",
-    JSON.stringify({ fold: stalled.budget?.fold, note: stalled.budget?.note }),
+    "a fold is offered beside an unfoldable row",
+    Boolean(offered.fold),
+    JSON.stringify({ bound: offered.fold?.bound_tokens, replaces: standsFor(offered.fold), sources: offered.fold?.sources?.length, tokens: offered.tokens }),
   )
-  const wide = await call({ op: "sync", session, limit: 20_000, rows: incoming })
-  check("a widened window fits the projection", Boolean(wide.op === "ok") && !wide.fold, JSON.stringify(wide.fold ?? null))
-  const retightened = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
-  // Same rows, same window, same size as the turn that stalled: only the memory of
-  // the failed fold can make this answer "declined" again. What the daemon now
-  // reports is that it looked and found nothing to fold, which is a different
-  // verdict from the one it gave before the window widened.
+  const committed = await call({
+    version: 2,
+    verb: "commit",
+    session,
+    fold: offered.fold?.token,
+    summary: "d".repeat(Math.max(1, Number(offered.fold?.bound_tokens ?? 1)) * 4),
+  })
+  check("the equal-size summary is accepted", committed.accept === "committed", JSON.stringify(committed.error?.code ?? committed.accept))
+  const stalled = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
+  check("the session stalls after gaining nothing", !stalled.fold, JSON.stringify(stalled.fold ?? null))
+  // v1 could say *why* nothing was proposed: `budget.note` distinguished a fold
+  // declined because the last one gained nothing from a projection with nothing
+  // foldable left in it. PROTOCOL-V2.md:96-101 removes `budget` whole, and v2 as
+  // it stands answers "irreducible" for both, so a suppressed fold and an empty
+  // material set produced byte-identical replies and the sentence this check used
+  // to print could not be decided by anything on the wire. Ruling (parent,
+  // 2026-11-11): the terminal carries `not_converged` with a reason token
+  // (`stalled_summary_gain` or `nudge_declined`) for an over-target turn that
+  // proposed nothing because of a stall or a settings decline, and keeps
+  // `irreducible` only for material that cannot be planned at all. The two
+  // assertions below are written against that contract and are RED on the binary
+  // under test until the daemon emits it. They are left red rather than weakened:
+  // weakening this clause is exactly what made the v1 read look like a pass.
+  // The reason token is not on the terminal directly: `terminal` is
+  // `{kind, certificate}` and the certificate is the daemon's own account of the
+  // material it looked at, so its `reason` is where the stall is named.
+  const stalledReason = (reply: any): string =>
+    String(reply?.terminal?.reason ?? reply?.terminal?.certificate?.reason ?? "")
+  check(
+    "a declined fold is reported, not silent",
+    over(stalled) && !stalled.fold && stalled.terminal?.kind === "not_converged",
+    JSON.stringify({ state: stalled.state, tokens: stalled.tokens, target_tokens: stalled.target_tokens, terminal: stalled.terminal ?? null }),
+  )
+  const STALL_REASONS = ["stalled_summary_gain", "nudge_declined"]
+  check(
+    "and the reason names a stall rather than absent material",
+    STALL_REASONS.includes(stalledReason(stalled)),
+    `reason=${stalledReason(stalled) || "-"} of ${STALL_REASONS.join(",")} tokens=${stalled.tokens} target=${stalled.target_tokens}`,
+  )
+  const wide = await call({ version: 2, verb: "sync", session, target_tokens: 20_000, deficit: 0, rows: incoming })
+  check(
+    "once the projection fits the terminal says so by name",
+    wide.ok === true && !wide.fold && wide.terminal?.kind === "within",
+    JSON.stringify({ ok: wide.ok, state: wide.state, terminal: wide.terminal ?? null }),
+  )
+  const retightened = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
+  // Same rows, same window, same size as the turn that stalled. If the memory had
+  // survived the widened window this turn would be `not_converged` with the stall
+  // reason again. It is not, and the answer it does give is the other one: these
+  // rows contain nothing foldable any more, which is what `irreducible` is
+  // reserved for. The two terminal names decide the clause; nothing here leans on
+  // a projection size alone, which is how the old sentence could pass by accident.
   check(
     "the stall is cleared once the projection fit",
-    retightened.budget?.fold !== "declined" &&
-      retightened.budget?.note !== "the last summary did not reduce the projection" &&
-      Number(retightened.tokens) === Number(stalled.tokens),
-    JSON.stringify({ fold: retightened.budget?.fold, note: retightened.budget?.note, tokens: retightened.tokens, stalled: stalled.tokens }),
+    !retightened.fold &&
+      Number(retightened.tokens) === Number(stalled.tokens) &&
+      retightened.terminal?.kind === "irreducible",
+    JSON.stringify({ tokens: retightened.tokens, stalled: stalled.tokens, terminal: retightened.terminal ?? null }),
   )
   // Absence of the verdict is not by itself proof the memory went: a daemon that
   // never proposes again would also never say "declined". New material under the
   // same window has to draw an offer.
   const regrown = await call({
-    op: "sync",
+    version: 2,
+    verb: "sync",
     session,
-    limit: LIMIT,
+    target_tokens: LIMIT,
+    deficit: 0,
     rows: [
       ...incoming,
       ...Array.from({ length: 12 }, (_, index) => smallLocal(`msg_${String(index + 4).padStart(3, "0")}`)),
@@ -292,7 +422,7 @@ const shownIds = (reply: any) =>
     { id: "msg_ex_0", type: "user", raw: { type: "user", text: huge } },
     ...rows(3).map((entry: any) => ({ ...entry, id: entry.id.replace("msg_", "msg_ex_") })),
   ]
-  const synced = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   const summaries = (synced.projection ?? []).filter((entry: any) => entry.kind === "summary")
   const digest: any = summaries[0]
   const text = String(digest?.text ?? "")
@@ -309,7 +439,7 @@ const shownIds = (reply: any) =>
   )
   check("the digest is smaller than the row it replaces", text.length > 0 && text.length < huge.length, `${text.length} < ${huge.length}`)
   check("the payload is not in the projection", !shownIds(synced).includes("msg_ex_0"), JSON.stringify(shownIds(synced)))
-  const shape = await call({ op: "status", session })
+  const shape = await call({ verb: "status", session })
   const leaf: any = (shape.tiers ?? []).find((entry: any) => entry.active)
   check("the leaf sits at the summary rung", leaf?.tier === 1, String(leaf?.tier))
   check("the leaf consumes no block", Array.isArray(leaf?.children) && leaf.children.length === 0, JSON.stringify(leaf?.children ?? null))
@@ -323,7 +453,7 @@ const shownIds = (reply: any) =>
     { id: "msg_cp_0", type: "compaction", raw: { type: "compaction", status: "completed", summary: "z".repeat(45_000) } },
     ...rows(3).map((entry: any) => ({ ...entry, id: entry.id.replace("msg_", "msg_cp_") })),
   ]
-  const synced = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   check(
     "a row that cannot be digested is left verbatim",
     shownIds(synced).includes("msg_cp_0") && !(synced.projection ?? []).some((entry: any) => entry.kind === "summary"),
@@ -340,8 +470,8 @@ const shownIds = (reply: any) =>
   )
   check(
     "the daemon reports that the request is over instead of hiding it",
-    synced.budget?.dispatch !== "safe" && Number(synced.budget?.tokens ?? 0) > Number(synced.budget?.ceiling ?? 0),
-    `${synced.budget?.dispatch} ${synced.budget?.tokens}/${synced.budget?.ceiling}`,
+    over(synced) && Number(synced.tokens ?? 0) > ceilingOf(synced),
+    `${synced.state} ${synced.tokens}/${ceilingOf(synced)}`,
   )
 }
 
@@ -375,7 +505,7 @@ const shownIds = (reply: any) =>
     { id: "msg_off_0", type: "user", raw: { type: "user", text: huge } },
     ...rows(3).map((entry: any) => ({ ...entry, id: entry.id.replace("msg_", "msg_off_") })),
   ]
-  const off = await askOff({ op: "sync", session: "ses_limits_digest_off", limit: LIMIT, rows: incoming })
+  const off = await askOff({ version: 2, verb: "sync", session: "ses_limits_digest_off", target_tokens: LIMIT, deficit: 0, rows: incoming })
   check(
     "without the digest the row is still carried verbatim",
     Boolean(off) && shownIds(off).includes("msg_off_0") && !(off.projection ?? []).some((entry: any) => entry.kind === "summary"),
@@ -383,8 +513,8 @@ const shownIds = (reply: any) =>
   )
   check(
     "and the request is reported over budget rather than silently accepted",
-    Boolean(off) && Number(off.budget?.tokens ?? 0) > Number(off.budget?.ceiling ?? 0),
-    `${off?.budget?.tokens}/${off?.budget?.ceiling}`,
+    Boolean(off) && over(off) && Number(off.tokens ?? 0) > ceilingOf(off),
+    `${off?.state} ${off?.tokens}/${ceilingOf(off)}`,
   )
   other.kill()
 }

@@ -26,24 +26,93 @@ const LIMIT = 500_000
 function daemon() {
   const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
+  // The bound every call is held to. A request with no reply inside it fails and
+  // names the verb and what was outstanding, so the report says what happened.
+  const CALL_TIMEOUT_MS = 10_000
+
+  interface Waiter {
+    readonly verb: string
+    settle(reply: any): void
+    fail(error: Error): void
+    done: boolean
+  }
+
+  // Bumped when the child that owns this `waiting` list is replaced, so the old
+  // reader cannot settle or fail the replacement's waiters.
+  let generation = 0
   const waiting: ((value: any) => void)[] = []
+
+  // A call that is never answered fails inside a bound rather than hanging: a dead
+  // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
+  // rejects immediately with EPIPE, so that case never looks like a timeout.
+  function verbOf(request: unknown): string {
+    const wire = request as Record<string, unknown> | null | undefined
+    if (typeof wire?.verb === "string") return wire.verb
+    if (typeof wire?.op === "string") return wire.op
+    return "request"
+  }
+
+  function park(verb: string, resolve: (value: any) => void, reject: (error: Error) => void): void {
+    const waiter: Waiter = {
+      verb,
+      done: false,
+      settle(reply: any) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        resolve(reply)
+      },
+      fail(error: Error) {
+        if (waiter.done) return
+        waiter.done = true
+        clearTimeout(timer)
+        const at = waiting.indexOf(waiter)
+        if (at >= 0) waiting.splice(at, 1)
+        reject(error)
+      },
+    }
+    const timer = setTimeout(() => {
+      waiter.fail(new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${waiting.length} call(s) outstanding and no reply line arrived`))
+    }, CALL_TIMEOUT_MS)
+    waiting.push(waiter)
+  }
+
+  function deliver(reply: any, at: number): void {
+    if (at !== generation) return
+    const next = waiting.shift()
+    if (next) next.settle(reply)
+  }
+
+  function drain(reason: string): void {
+    const parked = waiting.splice(0, waiting.length)
+    for (const waiter of parked) {
+      waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
+    }
+  }
+
   const decoder = new TextDecoder()
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
   const pump = (async () => {
+  const myGeneration = generation
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        if (myGeneration === generation) drain("the daemon closed its stdout")
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
         const line = buffer.slice(0, nl)
         buffer = buffer.slice(nl + 1)
-        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+        if (line.trim()) deliver(JSON.parse(line), myGeneration)
       }
     }
   })()
   const call = (request: unknown): Promise<any> =>
-    new Promise((resolve) => {
-      waiting.push(resolve)
+    new Promise((resolve, reject) => {
+      park(verbOf(request), resolve, reject)
       ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
       ;(proc.stdin as any).flush?.()
     })
@@ -105,11 +174,11 @@ const THINKING = "consider the alternatives carefully. ".repeat(160)
 const rows = (tool: string, thinking: string, files: string[]) => [userRow, toolRow(tool), reasonRow(thinking), filesRow(files)]
 
 const one = daemon()
-const boot = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })
-check("the first sync bootstraps without a rewrite", boot.op === "ok" && !boot.rewrite, boot.detail ?? `op=${boot.op}`)
+const boot = await one.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })
+check("the first sync bootstraps without a rewrite", boot.ok === true && boot.verb === "sync" && !boot.rewrite, boot.error?.detail ?? `ok=${boot.ok}`)
 
-const same = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })
-check("an unchanged resend is not drift", same.op === "ok" && !same.rewrite, `rewrite=${JSON.stringify(same.rewrite ?? null)}`)
+const same = await one.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })
+check("an unchanged resend is not drift", same.ok === true && same.verb === "sync" && !same.rewrite, `rewrite=${JSON.stringify(same.rewrite ?? null)}`)
 
 // One character past the old 4 000-character clip.
 const changedPayload = `${LONG.slice(0, PAYLOAD_CHANGED_AT)}B${LONG.slice(PAYLOAD_CHANGED_AT + 1)}`
@@ -128,20 +197,20 @@ check(
   clippedBefore === clippedAfter,
   `rendered ${clippedBefore.length} chars, change at ${PAYLOAD_CHANGED_AT}`,
 )
-const beyond = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(changedPayload, THINKING, ["a.ts"]) })
+const beyond = await one.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: rows(changedPayload, THINKING, ["a.ts"]) })
 check(
   "a tool result changed past the old 4 000-character cap is drift",
-  beyond.op === "ok" && beyond.rewrite?.changed === 1,
+  beyond.ok === true && beyond.verb === "sync" && beyond.rewrite?.changed === 1,
   `changed=${beyond.rewrite?.changed} epoch=${beyond.rewrite?.epoch} (was 0 with the clipped rendering)`,
 )
 
 // A reasoning part is content the model reads, so a change inside it is drift too —
 // and it costs budget, which the clipped transport never counted.
 const grownThinking = `${THINKING.slice(0, 4000)}REVISED THINKING${THINKING.slice(4000)}`
-const reasoned = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(changedPayload, grownThinking, ["a.ts"]) })
+const reasoned = await one.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: rows(changedPayload, grownThinking, ["a.ts"]) })
 check(
   "a change inside a reasoning part is drift",
-  reasoned.op === "ok" && reasoned.rewrite?.changed === 1,
+  reasoned.ok === true && reasoned.verb === "sync" && reasoned.rewrite?.changed === 1,
   `changed=${reasoned.rewrite?.changed}`,
 )
 check(
@@ -152,15 +221,15 @@ check(
 
 // Same number of attachments, different attachment: the old `[files: 1]` note could
 // not tell these apart.
-const swapped = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(changedPayload, grownThinking, ["b.ts"]) })
+const swapped = await one.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: rows(changedPayload, grownThinking, ["b.ts"]) })
 check(
   "swapping one attachment for another at equal count is drift",
-  swapped.op === "ok" && swapped.rewrite?.changed === 1,
+  swapped.ok === true && swapped.verb === "sync" && swapped.rewrite?.changed === 1,
   `changed=${swapped.rewrite?.changed}`,
 )
 
-const settled = await one.call({ op: "sync", session, limit: LIMIT, rows: rows(changedPayload, grownThinking, ["b.ts"]) })
-check("the settled rows are not drift again", settled.op === "ok" && !settled.rewrite, `rewrite=${JSON.stringify(settled.rewrite ?? null)}`)
+const settled = await one.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: rows(changedPayload, grownThinking, ["b.ts"]) })
+check("the settled rows are not drift again", settled.ok === true && settled.verb === "sync" && !settled.rewrite, `rewrite=${JSON.stringify(settled.rewrite ?? null)}`)
 
 await one.stop()
 
@@ -171,10 +240,10 @@ await one.stop()
 const BUDGET = "ses_lossless_budget"
 const BIG = "B".repeat(80_000)
 const big = daemon()
-const bigTokens = (await big.call({ op: "sync", session: BUDGET, limit: LIMIT, rows: rows(BIG, THINKING, ["a.ts"]) })).tokens
+const bigTokens = (await big.call({ version: 2, verb: "sync", session: BUDGET, limit: LIMIT, rows: rows(BIG, THINKING, ["a.ts"]) })).tokens
 await big.stop()
 const small = daemon()
-const smallTokens = (await small.call({ op: "sync", session: BUDGET, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })).tokens
+const smallTokens = (await small.call({ version: 2, verb: "sync", session: BUDGET, limit: LIMIT, rows: rows(LONG, THINKING, ["a.ts"]) })).tokens
 await small.stop()
 // The threshold sits below the chars/4 expectation (~18 500 for 74 000 extra
 // characters) so the check tolerates a rounding change in the estimator and still
@@ -194,10 +263,10 @@ const oddRow = {
   raw: { type: "assistant", content: [{ type: "image", source: { data: ODD } }] },
 }
 const odd = daemon()
-const oddTokens = (await odd.call({ op: "sync", session: "ses_lossless_odd", limit: LIMIT, rows: [userRow, oddRow] })).tokens
+const oddTokens = (await odd.call({ version: 2, verb: "sync", session: "ses_lossless_odd", limit: LIMIT, rows: [userRow, oddRow] })).tokens
 await odd.stop()
 const plain = daemon()
-const plainTokens = (await plain.call({ op: "sync", session: "ses_lossless_odd", limit: LIMIT, rows: [userRow, { id: "msg_odd", type: "assistant", raw: { type: "assistant", content: [] } }] })).tokens
+const plainTokens = (await plain.call({ version: 2, verb: "sync", session: "ses_lossless_odd", limit: LIMIT, rows: [userRow, { id: "msg_odd", type: "assistant", raw: { type: "assistant", content: [] } }] })).tokens
 await plain.stop()
 check(
   "a part the renderer does not know is still billed",

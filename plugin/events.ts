@@ -17,7 +17,7 @@
 import { appendFileSync, mkdirSync, openSync, closeSync, readSync, statSync, truncateSync } from "node:fs"
 import { join, resolve } from "node:path"
 
-export type EventKind = "admission" | "refusal" | "calibration" | "size_gate"
+export type EventKind = "admission" | "refusal" | "calibration" | "size_gate" | "resync"
 
 export interface EventStatus {
   /** Absolute path of the file this writer appends to. */

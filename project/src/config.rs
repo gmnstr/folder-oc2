@@ -184,7 +184,7 @@ pub enum ModelKind {
 pub struct ModelPolicy {
     pub kind: ModelKind,
     /// Non-payload bytes a request carries: counted by the byte bound, not the window.
-    pub framing_chars: u64,
+    pub framing_bytes: u64,
     /// Why this model is in this tier. Required, and never empty.
     pub derivation: String,
 }
@@ -212,7 +212,7 @@ impl Config {
                 };
                 let entry = serde_json::json!({
                     "kind": kind,
-                    "framing_chars": policy.framing_chars,
+                    "framing_bytes": policy.framing_bytes,
                     "derivation": policy.derivation,
                 });
                 (name.clone(), entry)
@@ -563,7 +563,7 @@ fn models(root: &Object) -> Result<BTreeMap<String, ModelPolicy>, String> {
             }
         }
         let record = object(entry, &entry_at)?;
-        only(record, &["derivation", "framing_chars", "kind"], &entry_at)?;
+        only(record, &["derivation", "framing_bytes", "kind"], &entry_at)?;
         let kind = match field(record, "kind", &entry_at)?.as_str() {
             Some("bounded") => ModelKind::Bounded,
             Some("validated") => ModelKind::Validated,
@@ -574,12 +574,12 @@ fn models(root: &Object) -> Result<BTreeMap<String, ModelPolicy>, String> {
                 ))
             }
         };
-        let framing_chars = count(record, "framing_chars", &entry_at, 0)?;
+        let framing_bytes = count(record, "framing_bytes", &entry_at, 0)?;
         let derivation = match field(record, "derivation", &entry_at)? {
             Value::String(text) if !text.trim().is_empty() => text.clone(),
             _ => return Err(format!("`{entry_at}.derivation` must be a non-empty string")),
         };
-        policies.insert(name.clone(), ModelPolicy { kind, framing_chars, derivation });
+        policies.insert(name.clone(), ModelPolicy { kind, framing_bytes, derivation });
     }
     Ok(policies)
 }
@@ -836,11 +836,11 @@ mod config_tests {
         assert_eq!(config.models.len(), 2, "the file names both models it declares");
         let openai = &config.models["openai/gpt-5.1"];
         assert_eq!(openai.kind, ModelKind::Unbounded);
-        assert_eq!(openai.framing_chars, 0);
+        assert_eq!(openai.framing_bytes, 0);
         assert!(!openai.derivation.is_empty(), "an unbounded model states why");
         let anthropic = &config.models["anthropic/claude-opus-4-6"];
         assert_eq!(anthropic.kind, ModelKind::Validated);
-        assert_eq!(anthropic.framing_chars, 16);
+        assert_eq!(anthropic.framing_bytes, 16);
     }
 
     #[test]
@@ -1091,7 +1091,7 @@ mod config_tests {
 
         value = shipped();
         value["models"]["gpt-5.1"] = serde_json::json!({
-            "kind": "unbounded", "framing_chars": 0, "derivation": "no provider in the key"
+            "kind": "unbounded", "framing_bytes": 0, "derivation": "no provider in the key"
         });
         let error = read_value(&value).expect_err("a key without a provider is refused");
         assert!(error.contains("<provider>/<model>"), "{error}");
@@ -1102,14 +1102,14 @@ mod config_tests {
         assert_eq!(error, "`settings.models` must name at least one model");
 
         value = shipped();
-        value["models"]["openai/gpt-5.1"]["framing_chars"] = serde_json::json!(-1);
+        value["models"]["openai/gpt-5.1"]["framing_bytes"] = serde_json::json!(-1);
         let error = read_value(&value).expect_err("a negative framing cost is refused");
         assert!(error.contains("must not be negative"), "{error}");
 
         // Only the first slash separates: a provider id may itself be a path.
         value = shipped();
         value["models"]["openrouter/vendor/model"] = serde_json::json!({
-            "kind": "validated", "framing_chars": 8, "derivation": "captured, not counted"
+            "kind": "validated", "framing_bytes": 8, "derivation": "captured, not counted"
         });
         read_value(&value).expect("a nested provider id is a legal key");
     }

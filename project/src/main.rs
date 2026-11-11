@@ -1142,9 +1142,15 @@ const COMPACT_FLOOR: u64 = 256 * 1024;
 /// of kilobytes — and a session that commits rarely (few folds, many quiet
 /// turns) may never reach the count at all. The file's own length is what the
 /// bound is about, so it is also a trigger: past this, the next commit
-/// checkpoints whatever the count says. Two states' worth of a long session,
-/// which is what makes the single-digit-megabyte promise hold for a six
-/// hundred-turn store.
+/// checkpoints whatever the count says.
+///
+/// What the bound promises is a shape, not a number: a store is two states plus
+/// this much plus the records of the turn in flight, so it does not grow with the
+/// turn count. The magnitude follows the window, because a state is a projection
+/// of the window it was built for -- at a two-hundred-thousand-token window one
+/// state measures about thirteen megabytes and two of those are already past any
+/// single-digit-megabyte figure, while an eight-thousand-token window keeps the
+/// same bound inside a couple of megabytes.
 const COMPACT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A covered-set memory bound to one history.
@@ -3001,7 +3007,22 @@ impl Session {
                     why = Some(format!("block {number} has been retired"))
                 }
                 Some(block) if full => {
-                    for item in &block.sources {
+                    // The rows a block stands for are the ones the projection says
+                    // it covers, not the rows named in its `sources`: a part of a
+                    // decomposed block is built with no sources at all (the kernel's
+                    // `Decompose` states coverage through dispositions, so its blocks
+                    // carry `sources: Vec::new()`), and a host told to split a block
+                    // must be able to read the halves back. Accounting is the same
+                    // record the projection is built from, so this is the covered set
+                    // for a fold block and for a part alike.
+                    for item in host.history.items() {
+                        let covered = state
+                            .accounting
+                            .get(&item.id)
+                            .is_some_and(|seen| seen.cover == Some(block.id));
+                        if !covered {
+                            continue;
+                        }
                         entries.push(serde_json::json!({
                             "handle": format!("row:{}", item.seq.0),
                             "kind": "row",
@@ -4440,10 +4461,11 @@ fn row_wall(host: &DurableHost, msg: MsgId) -> bool {
         .and_then(|message| parse_raw(stored_text(&message.content)))
         .map(|raw| {
             let class = rows::classify(&raw);
-            // A model may summarise what this daemon cannot digest (an opaque
-            // checkpoint still carries text); what it may not be handed is a
-            // row whose tool call is still running, or half of a split exchange.
-            !class.settled && !class.is_legacy_half()
+            // One row rule for both paths (R29): an opaque row is a barrier just
+            // as an unsettled one is — the daemon cannot read it, so it is never
+            // covered by a model summary and never digested. A legacy half is
+            // left to the pairing check rather than called a wall.
+            !class.foldable() && !class.is_legacy_half()
         })
         // Bytes that do not parse are a row this model cannot read.
         .unwrap_or(true)
@@ -4464,7 +4486,7 @@ fn span_foldable_rows(host: &DurableHost, ids: &[MsgId]) -> bool {
     }
     let classified: Vec<rows::Classified> = parsed.iter().map(rows::classify).collect();
     let borrowed: Vec<&rows::Classified> = classified.iter().collect();
-    rows::span_summarisable(&borrowed)
+    rows::span_foldable(&borrowed)
 }
 
 /// The oldest run of plain messages that lies wholly outside the kept tail.
@@ -7453,7 +7475,7 @@ mod configured_tests {
             "models": {
                 "openai/gpt-5.1": {
                     "kind": "unbounded",
-                    "framing_chars": 0,
+                    "framing_bytes": 0,
                     "derivation": "synthetic fixture; no count endpoint"
                 }
             }
@@ -7678,12 +7700,16 @@ mod configured_tests {
             "the baseline is the post-fold projection the reply reports"
         );
 
+        // The store takes an exclusive writer for as long as a session holds it,
+        // so a reopen has to come after the first handle is dropped.
+        drop(session);
         let mut reopened = Session::new(dir.clone(), "ses_baseline", 1000);
         reopened.sync(&rows, None, None).expect("reopen over the same rows");
         assert_eq!(reopened.growth, Some(baseline), "the baseline is the file's, not a fresh zero");
 
         reopened.reset(&rows).expect("reset");
         assert_eq!(reopened.growth, None);
+        drop(reopened);
         let mut cold = Session::new(dir.clone(), "ses_baseline", 1000);
         cold.sync(&rows, None, None).expect("open after reset");
         assert_eq!(cold.growth, None, "the reset lineage carries no baseline");
@@ -8418,6 +8444,145 @@ expand(\"{handle}\").\n\n\
 /// still sending it must be told it was never understood rather than being
 /// answered with an old shape.
 #[cfg(test)]
+mod decompose_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("acp-oc2-decompose-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("scratch directory");
+        path
+    }
+
+    fn material(n: usize, width: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(width / 27 + 1)),
+                }),
+            })
+            .collect()
+    }
+
+    /// The gates a two-block history can reach: a merge releases a few dozen
+    /// tokens, which no production threshold would call worth a model call.
+    fn merging() -> crate::config::Config {
+        let mut file = config::parse(include_str!("../settings-v2.json")).expect("the shipped policy");
+        file.frontier_cap = 1;
+        file.settings.tier_nudge_tokens = acp_txn::settings::TierThresholds { t1: 1, t2: 1, t3: 1 };
+        file.settings.nudge_growth_tokens = 1;
+        file.settings.min_growth_floor = 0;
+        file.settings.min_growth_ratio = acp_txn::settings::Ratio::new(1, 10_000);
+        file.settings.min_pressure_benefit_tokens = 0;
+        file.settings.min_pressure_benefit_ratio = acp_txn::settings::Ratio::ZERO;
+        file
+    }
+
+    /// A part of a split rollup must expand to exactly the rows the projection
+    /// says it covers. A part is built with no `sources` at all (its coverage is
+    /// a disposition), so an expansion that reads `sources` answers nothing —
+    /// which is what a host told to split a block would be handed.
+    #[test]
+    fn each_part_of_a_split_rollup_expands_to_its_own_rows() {
+        let dir = scratch("parts");
+        let mut wide = Session::new(dir.clone(), "ses_split", 400).with_settings(Some(merging()));
+        // Two leaves, then a rollup over them: only a block with children is
+        // split, because a leaf has nothing to split into.
+        let mut rolled = None;
+        for n in 14..=40 {
+            let rows = material(n, 1_000);
+            let reply = wide.sync(&rows, None, None).expect("a sync");
+            let Some(token) = reply["fold"]["token"].as_str().map(str::to_string) else { continue };
+            let sources: Vec<String> = reply["fold"]["sources"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect();
+            let bound = reply["fold"]["bound_tokens"].as_u64().expect("a bound");
+            let merge = sources.first().is_some_and(|first| first.starts_with('b'));
+            // The leaves are summarised in one line and the rollup at the room
+            // its proposal allows, because a split is only worth a commit when
+            // the children cost no more than the block they stand under: a
+            // rollup that restates two fat children is left whole on purpose.
+            // A rollup is proposed at the size of the children it restates, so
+            // this fill is exactly the bound: the block then costs what its two
+            // parts cost together, which is the one case the daemon splits
+            // rather than leaves whole, and it outgrows the smaller window this
+            // test reopens at.
+            let summary = if merge {
+                let mut fill = String::new();
+                while fill.chars().count() < bound as usize * 4 {
+                    fill.push_str("the rows in order ");
+                }
+                fill.chars().take(bound as usize * 4).collect()
+            } else {
+                "the rows in order ".repeat(4)
+            };
+            wide.commit(&summary, &token).expect("the fold commits");
+            if merge {
+                rolled = Some(n);
+                break;
+            }
+        }
+        let rows_held = material(rolled.expect("a rollup is offered"), 1_000);
+        drop(wide);
+
+        let mut tight = Session::new(dir, "ses_split", 40).with_settings(Some(merging()));
+        let reply = tight.sync(&rows_held, None, None).expect("the split turn");
+        assert_eq!(
+            reply["structural"]["kind"], "decompose",
+            "the rollup is split at the smaller window: {reply}"
+        );
+
+        let projection = reply["projection"].as_array().cloned().unwrap_or_default();
+        let parts: Vec<(u64, Vec<String>)> = projection
+            .iter()
+            .filter(|entry| entry["kind"] == "summary")
+            .map(|entry| {
+                (
+                    entry["block"].as_u64().expect("a block number"),
+                    entry["covers"].as_array().cloned().unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|id| id.as_str().map(str::to_string))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert!(parts.len() >= 2, "the split publishes at least two parts: {reply}");
+
+        let mut seen: Vec<String> = Vec::new();
+        for (number, covers) in &parts {
+            let answer = tight
+                .expand(&serde_json::json!({
+                    "handle": format!("b{number}"),
+                    "depth": "full",
+                    "max_tokens": 100_000,
+                }))
+                .expect("expand answers");
+            let rows_here: Vec<String> = answer["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|item| item["handle"].as_str().map(str::to_string))
+                .collect();
+            assert_eq!(
+                rows_here.len(),
+                covers.len(),
+                "block b{number} expands to exactly the rows it covers: {answer}"
+            );
+            seen.extend(rows_here);
+        }
+        let distinct: BTreeSet<&String> = seen.iter().collect();
+        assert_eq!(distinct.len(), seen.len(), "the parts share no row: {seen:?}");
+    }
+}
+
+#[cfg(test)]
 mod removed_verbs_tests {
     use super::*;
 
@@ -8702,6 +8867,7 @@ mod lineage_log_tests {
             "reading a snapshot does not rewrite it"
         );
 
+        drop(session);
         let mut reopened = Session::new(dir.clone(), "ses_log", 100_000);
         reopened.sync(&all[..5], None, None).expect("append after conversion");
         let text = fs::read_to_string(&path).expect("lineage");
@@ -9078,5 +9244,226 @@ mod terminal_kind_tests {
             "and each says which it is: {} vs {}",
             declined["terminal"]["certificate"], irreducible["terminal"]["certificate"]
         );
+    }
+}
+
+// R29: one row rule for both paths. A span offered to a model must satisfy
+// `rows::foldable()`, so an opaque row bounds a span exactly as an unsettled
+// row does — it is billed, kept verbatim, never covered by a model summary and
+// never digested.
+#[cfg(test)]
+mod span_rule_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "acp-oc2-spanrule-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("scratch directory");
+        path
+    }
+
+    fn material(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(60)),
+                }),
+            })
+            .collect()
+    }
+
+    fn checkpoint(id: &str, summary: &str) -> Row {
+        Row {
+            id: id.to_string(),
+            raw: serde_json::json!({
+                "type": "compaction",
+                "status": "completed",
+                "summary": summary,
+            }),
+        }
+    }
+
+    fn mystery(id: &str, text: &str) -> Row {
+        Row {
+            id: id.to_string(),
+            raw: serde_json::json!({ "type": "mystery", "text": text }),
+        }
+    }
+
+    #[test]
+    fn an_opaque_row_bars_a_span_and_the_same_span_without_it_folds() {
+        let plain_raw = serde_json::json!({ "type": "user", "text": "hello" });
+        let checkpoint_raw = serde_json::json!({
+            "type": "compaction",
+            "status": "completed",
+            "summary": "an earlier checkpoint",
+        });
+        let unknown_raw = serde_json::json!({ "type": "mystery" });
+        let plain = rows::classify(&plain_raw);
+        let checkpointed = rows::classify(&checkpoint_raw);
+        let unknown = rows::classify(&unknown_raw);
+
+        // The control: the ordinary span folds, so the refusal below is
+        // attributable to the row that was added rather than to the predicate.
+        assert!(
+            rows::span_foldable(&[&plain, &plain]),
+            "two readable rows are a foldable span"
+        );
+
+        assert!(
+            !rows::span_foldable(&[&plain, &unknown]),
+            "an opaque row bars the span it sits in"
+        );
+        assert!(
+            !rows::span_foldable(&[&unknown, &plain]),
+            "and it bars it from either side"
+        );
+        assert!(
+            !rows::span_foldable(&[&plain, &checkpointed]),
+            "a compaction row states a window this daemon cannot read, so it bars the span too"
+        );
+
+        // Drop the opaque row and the identical span is offered again.
+        assert!(
+            rows::span_foldable(&[&plain]),
+            "the same span without the opaque row still folds"
+        );
+    }
+
+    #[test]
+    fn a_candidate_span_that_reaches_an_opaque_row_is_refused_by_the_daemon() {
+        let dir = scratch("planner");
+        let mut session = Session::new(dir.clone(), "ses_span", 400);
+        // The checkpoint sits before the material, so a span over the readable
+        // rows would have to cross it to be the oldest run in the history.
+        let mut rows = vec![checkpoint("msg_cp", "CHECKPOINT: earlier work")];
+        rows.extend(material(12));
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let covered: Vec<String> = reply["fold"]["sources"]
+            .as_array()
+            .map(|sources| {
+                sources
+                    .iter()
+                    .filter_map(|source| source.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            !covered.iter().any(|id| id == "msg_cp"),
+            "no span covers the opaque row: {covered:?}"
+        );
+        drop(session);
+
+        // The control: the same history with the checkpoint replaced by an
+        // ordinary row does offer a fold, so the planner is not refusing
+        // everything.
+        let mut plain = material(13);
+        plain[0] = Row {
+            id: "msg_cp".to_string(),
+            raw: serde_json::json!({
+                "type": "user",
+                "text": format!("row 0 {}", "lorem ipsum dolor sit amet ".repeat(60)),
+            }),
+        };
+        let dir = scratch("planner-control");
+        let mut control = Session::new(dir, "ses_span", 400);
+        let reply = control.sync(&plain, None, None).expect("sync");
+        assert!(
+            reply["fold"]["sources"].as_array().is_some_and(|s| s.len() >= 2),
+            "the same history without the opaque row still offers a fold: {reply}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_opaque_row_is_not_digested_either() {
+        let dir = scratch("digest-skip");
+        let mut session = Session::new(dir, "ses_skip", 100_000);
+        // The only row past the digest threshold is opaque, so the digest path
+        // has nothing it may take and must leave the plan alone.
+        let big = "x".repeat(60_000);
+        let rows = vec![
+            checkpoint("msg_cp", &big),
+            mystery("msg_mystery", &big),
+            material(1).remove(0),
+        ];
+        let _ = session.sync(&rows, None, None).expect("sync");
+        let policy = session.policy();
+        assert!(
+            session.digest_oversized(&policy).expect("plan").is_none(),
+            "a digest of an opaque row would stand for text this model cannot read"
+        );
+    }
+}
+
+/// The floor write after a rewrite, and what a failure there answers.
+///
+/// `persist_floor` is called twice on a rewrite path — once in the reconcile
+/// handler and once in `reproject` — and the failure is held until the session is
+/// consistent again, because returning early would leave the kernel unaccounted
+/// and every later sync unable to render. These tests pin that shape without a
+/// fault switch: a floor handle for another store is refused by the crate itself
+/// (`FloorError::ForeignStore`), which is exactly the "the write did not happen"
+/// case the report describes, and the on-disk floor is untouched because the
+/// write is refused before it reaches it.
+#[cfg(test)]
+mod floor_lag_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-floor-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    fn material(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(60)),
+                }),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rewrite_whose_floor_cannot_be_written_says_the_floor_lags() {
+        let dir = scratch("rewrite");
+        let rows = material(6);
+        let mut session = Session::new(dir.clone(), "ses_floor", 100_000);
+        session.sync(&rows, None, None).expect("first sync");
+
+        // A handle for another store's namespace: the crate refuses every write
+        // through it (`ForeignStore`), and refuses it before the file is touched, so
+        // the record on disk stays exactly what a later boot will read.
+        let store = session.floor.as_ref().expect("a floor handle").store();
+        let foreign = FloorFile::new(&session.floor_path(), StoreId(store.0.wrapping_add(1)));
+        session.floor = Some(foreign);
+
+        // Withdrawing a row is a rewrite: reconcile invalidates the binding and the
+        // floor may only advance once the state it describes is durable.
+        let failure = session
+            .sync(&rows[..5], None, None)
+            .expect_err("a floor that could not be written is reported");
+        assert_eq!(failure.kind, "floor", "{failure:?}");
+        assert!(
+            failure.detail.contains("the rewrite is applied and the floor lags it"),
+            "the reply says the rewrite landed and the floor lags it: {}",
+            failure.detail
+        );
+
+        // The next boot converges: the floor file was never corrupted, so recovery
+        // reads it, the journal binds the rewritten history, and folding resumes.
+        drop(session);
+        let mut reopened = Session::new(dir, "ses_floor", 100_000);
+        let reply = reopened.sync(&rows[..5], None, None).expect("the next boot syncs");
+        assert_eq!(reply["state"], serde_json::json!("within"), "{reply}");
     }
 }
