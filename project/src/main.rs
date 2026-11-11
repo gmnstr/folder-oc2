@@ -37,6 +37,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::io::AsRawFd;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -56,7 +57,7 @@ use acp_txn::identity::RecoveryPoint;
 use acp_txn::history::{Authored, History};
 use acp_txn::kernel::{
     AcceptOutcome, Binding, BlockRef, Disposition, FoldRange, FrontierPart, Kernel, MsgRef,
-    OmitReason, Op, Prepared, ProposalDef, RangePoint, Reconciliation, Rendered, RenderSlot,
+    Op, Prepared, ProposalDef, RangePoint, Reconciliation, Rendered, RenderSlot,
     RenderView,
 };
 use acp_txn::selection::Rollup;
@@ -397,10 +398,6 @@ impl Daemon {
             Some("commit") => self.commit(&req),
             Some("abandon") => self.abandon(&req),
             Some("adopt") => self.adopt(&req),
-            // An agent naming the rows itself. The daemon never issues this on its
-            // own: a policy omission is a promise about one projection, an
-            // exclusion is a commitment the store keeps.
-            Some("exclude") => self.exclude(&req),
             // Retrieval is read-only: it answers from what the projection already
             // holds and neither proposes nor commits.
             Some("expand") => self.retrieve(&req, false),
@@ -780,27 +777,6 @@ impl Daemon {
         Ok(serde_json::json!({"abandoned":cleared,"fold":token}))
     }
 
-    /// The host naming rows to exclude for good.
-    ///
-    /// Kept separate from the automatic path on purpose. The daemon no longer
-    /// excludes on its own initiative — a turn that is merely too large is a
-    /// promise about one projection, and a promise that can be withdrawn is not
-    /// worth an irreversible commit. When the host does ask, it is making the
-    /// commitment itself and the kernel's exclusion is the right instrument.
-    fn exclude(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
-        let names: Vec<String> = req
-            .get("rows")
-            .and_then(|v| v.as_array())
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|row| row.as_str().map(|name| name.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Excluding is a deliberate, permanent change, so it may open a session the
-        // same way a sync does — unlike `status`, which only looks.
-        self.session_allowing_eviction(req, true)?.exclude_rows(&names)
-    }
 
     fn status(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
         let mut reply = {
@@ -846,6 +822,7 @@ impl Daemon {
 /// One OpenCode message as OC2 holds it: stable id, the row type, and the row
 /// itself. The plugin forwards the row unchanged — it does not choose the text,
 /// clip it or drop a part — so identity, drift and rendering are all decided here.
+#[derive(Clone)]
 struct Row {
     id: String,
     raw: serde_json::Value,
@@ -1092,6 +1069,10 @@ struct Session {
     /// lineage predates the field, and the whole projection counts as growth: a
     /// recovered session must not wait for a threshold it has already passed.
     growth: Option<u64>,
+    /// What the lineage file on disk already states. Read once when the session
+    /// opens, then advanced by each append, so the ordinary sync path never reads
+    /// the file it is about to extend. See [`LineageLog`].
+    lineage: RefCell<Option<LineageLog>>,
 }
 
 /// How many covered sets are remembered for one history before the daemon stops
@@ -1130,6 +1111,12 @@ const SUPPRESSED_CAP: usize = 64;
 /// 600-turn session is a few hundred kilobytes of covered rows, so the cadence
 /// multiplied by that is the journal's real ceiling.
 const COMPACT_EVERY: u32 = 8;
+
+/// The first line of a lineage record log. A file whose first line is not exactly
+/// this is a version 1 snapshot: one JSON object, as `Lineage::to_json` writes it.
+/// Reading never rewrites: the snapshot is converted on the first write that has to
+/// change it, and that conversion is the last whole-file write of that shape.
+const LINEAGE_HEADER: &str = r#"{"format":"acp-oc2-lineage","version":2}"#;
 
 /// The journal size below which a checkpoint is not worth its write.
 ///
@@ -1234,6 +1221,7 @@ impl Suppression {
 /// Optional in the file: a store written before this was recorded replays with no
 /// suppressions, which is correct for it — the rule it enforces starts from the
 /// first split a daemon with the field takes.
+#[derive(Clone)]
 struct SuppressDocument {
     epoch: u64,
     len: u64,
@@ -1383,6 +1371,7 @@ impl Obligations {
 /// Optional in the file, like the merge memory: a store written before this
 /// existed replays with nothing withheld, which is right for it — no reply ever
 /// promised the shim those rows were gone.
+#[derive(Clone)]
 struct ObligationDocument {
     epoch: u64,
     len: u64,
@@ -1434,6 +1423,7 @@ impl Session {
             views_issued: 0,
             settings: None,
             growth: None,
+            lineage: RefCell::new(None),
         }
     }
 
@@ -1940,6 +1930,11 @@ impl Session {
         // A measurement of the request the old store dispatched says nothing about
         // the one this reset bootstraps.
         fs::create_dir_all(&self.dir).map_err(|e| Failure::new("io", &e.to_string()))?;
+        // The retire below removes the lineage file, so the cached record of what it
+        // holds describes a file that no longer exists. Dropping it makes the
+        // bootstrap write a fresh log — header and one base record, the compacted
+        // shape — which is what a reset is.
+        self.lineage.replace(None);
         let aside = self.retire(&self.journal_path())?;
         let history = build_history(rows)?;
         self.bootstrap(&history, rows)?;
@@ -2017,17 +2012,132 @@ impl Session {
                 ),
             )
         })?;
-        Lineage::parse(&text).map_err(|detail| {
-            Failure::new("recovery", &format!("lineage {} is not usable: {detail}", path.display()))
-        })
+        let log = lineage_read(&text, &path)?;
+        let state = log.state.clone();
+        self.lineage.replace(Some(log));
+        Ok(state)
     }
 
     /// Record the history the kernel now holds. Called after every successful
     /// change to it — bootstrap, append, rewrite — and never in place of one: the
     /// file describes a state the journal already carries.
     ///
-    /// The document is O(history), and the hook fires once per step over the same
-    /// rows, so an unchanged document is left on disk instead of being rewritten:
+    /// Record what the kernel now holds, as a record appended to the log. Called
+    /// after every successful change to the history — bootstrap, append, rewrite —
+    /// and never in place of one: the file describes a state the journal already
+    /// carries.
+    ///
+    /// The log costs what changed, not what exists: a growing history appends one
+    /// line naming the new rows, a re-authoring appends only the rows it withdraws or
+    /// replaces, and an unchanged state appends nothing. A version 1 snapshot is
+    /// converted once, on the first write that has to change it.
+    fn write_lineage(&self) -> Result<(), Failure> {
+        let path = self.lineage_path();
+        if self.lineage.borrow().is_none() {
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(_) => String::new(),
+            };
+            let log = if text.is_empty() {
+                LineageLog { state: Lineage::empty(), records: 0, bytes: 0, log: true }
+            } else {
+                lineage_read(&text, &path)?
+            };
+            self.lineage.replace(Some(log));
+        }
+        let host = self
+            .host
+            .as_ref()
+            .ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        let target = Lineage::of(
+            &host.history,
+            self.next_id,
+            &self.suppressed,
+            &self.obligations,
+            self.growth,
+        );
+        let known = self.lineage.borrow();
+        let Some(log) = known.as_ref() else {
+            return Err(Failure::new("lineage", "the lineage cache is missing after a read"));
+        };
+        if !log.log || log.bytes == 0 {
+            // A version 1 snapshot, or no file yet: the header plus one record that
+            // captures everything. This is the last whole-file write of that shape.
+            let mut text = String::from(LINEAGE_HEADER);
+            text.push('\n');
+            text.push_str(&lineage_base_record(&target));
+            text.push('\n');
+            write_atomic(&path, text.as_bytes())?;
+            let bytes = text.len() as u64;
+            drop(known);
+            self.lineage
+                .replace(Some(LineageLog { state: target, records: 1, bytes, log: true }));
+            return Ok(());
+        }
+        let Some(record) = lineage_record(&log.state, &target) else {
+            return Ok(());
+        };
+        let bytes = log.bytes + record.len() as u64 + 1;
+        let records = log.records + 1;
+        drop(known);
+        let failure = |detail: String| Failure::new("lineage", &detail);
+        let mut file = fs::OpenOptions::new().append(true).open(&path).map_err(|error| {
+            failure(format!("lineage {} cannot be opened to append: {error}", path.display()))
+        })?;
+        let mut line = String::with_capacity(record.len() + 1);
+        line.push_str(&record);
+        line.push('\n');
+        file.write_all(line.as_bytes()).map_err(|error| {
+            failure(format!("lineage {} cannot be appended: {error}", path.display()))
+        })?;
+        // The newline is the commit marker, so the record is durable only after a
+        // synchronous write that returned. A reader discards a last line without one.
+        file.sync_data().map_err(|error| {
+            failure(format!("lineage {} cannot be flushed: {error}", path.display()))
+        })?;
+        drop(file);
+        self.lineage
+            .replace(Some(LineageLog { state: target, records, bytes, log: true }));
+        Ok(())
+    }
+
+    /// Rewrite the log as a header, the current state and one base record — the only
+    /// whole-file write the ordinary path does not make. Called at a journal
+    /// checkpoint, never per step, and immediately on a reset.
+    fn compact_lineage(&self) -> Result<(), Failure> {
+        let host = self
+            .host
+            .as_ref()
+            .ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        let current = Lineage::of(
+            &host.history,
+            self.next_id,
+            &self.suppressed,
+            &self.obligations,
+            self.growth,
+        );
+        let path = self.lineage_path();
+        let mut text = String::from(LINEAGE_HEADER);
+        text.push('\n');
+        let mut state = serde_json::Map::new();
+        state.insert("kind".into(), serde_json::json!("state"));
+        state.insert("rev".into(), serde_json::json!(current.rev));
+        state.insert("next_id".into(), serde_json::json!(current.next_id));
+        if let Some(fields) = lineage_meta(&current).as_object() {
+            for (key, value) in fields {
+                state.insert(key.clone(), value.clone());
+            }
+        }
+        text.push_str(&serde_json::Value::Object(state).to_string());
+        text.push('\n');
+        text.push_str(&lineage_base_record(&current));
+        text.push('\n');
+        write_atomic(&path, text.as_bytes())?;
+        let bytes = text.len() as u64;
+        self.lineage
+            .replace(Some(LineageLog { state: current, records: 2, bytes, log: true }));
+        Ok(())
+    }
     /// a repeated sync would otherwise pay a full atomic write for no new
     /// information. A changed history still rewrites the whole file, which is the
     /// price of being able to rebuild the identity map exactly; the README records
@@ -2272,30 +2382,6 @@ impl Session {
         let bytes = serde_json::Value::Array(body).to_string();
         write_atomic(&self.applied_path(), bytes.as_bytes())
             .map_err(|error| Failure::new("applied_record", &format!("the applied-fold record could not be written: {}", error.detail)))
-    }
-
-    fn write_lineage(&self) -> Result<(), Failure> {
-        let host = self
-            .host
-            .as_ref()
-            .ok_or_else(|| Failure::new("closed", "session is not open"))?;
-        let lineage = Lineage::of(
-            &host.history,
-            self.next_id,
-            &self.suppressed,
-            &self.obligations,
-            self.growth,
-        );
-        let bytes = lineage.to_json();
-        let path = self.lineage_path();
-        let unchanged = match fs::read_to_string(&path) {
-            Ok(existing) => existing == bytes,
-            Err(_) => false,
-        };
-        if !unchanged {
-            write_atomic(&path, bytes.as_bytes())?;
-        }
-        Ok(())
     }
 
     /// Remember that `covered` was split or refused, and record it before anything
@@ -3837,138 +3923,6 @@ impl Session {
         })))
     }
 
-    /// Exclude rows the host asked to exclude, permanently.
-    ///
-    /// This is the kernel's own exclusion, kept for an agent that names the rows
-    /// itself. The daemon never reaches for it on its own any more: a policy
-    /// omission is a promise to the shim about one projection, while this is a
-    /// commitment the store keeps, and a decision made on the host's behalf is
-    /// not worth an irreversible commit.
-    fn exclude_rows(&mut self, names: &[String]) -> Result<serde_json::Value, Failure> {
-        let (payload, cost) = {
-            let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-            let mut payload: Vec<MsgId> = Vec::with_capacity(names.len());
-            let mut cost = 0u64;
-            for name in names {
-                let Some(position) = self.ids.iter().position(|known| known == name) else {
-                    return Err(Failure::new("unknown_id", &format!("no row answers to {name}")));
-                };
-                let Some(row) = host.history.items().get(position) else {
-                    return Err(Failure::new("unknown_id", &format!("no row answers to {name}")));
-                };
-                payload.push(row.id);
-                cost += budget::estimate_tokens(stored_text(&row.content));
-            }
-            (payload, cost)
-        };
-        if payload.is_empty() {
-            return Err(Failure::new("empty_exclude", "an exclusion names no rows"));
-        }
-        // An exclusion is permanent in the store, so the shim needs the same
-        // durable promise an omission gets. The projection stops naming these rows,
-        // and that is exactly why the promise matters: a projection the shim cannot
-        // apply — refused, unreadable, or never delivered because the daemon went
-        // away — falls back to what the host built, and that carries them again.
-        // The record is written ahead of the exclusion: a crash between the two
-        // leaves rows withheld that nothing has excluded yet, which costs the
-        // projection a little and leaks nothing; the reverse order would put the
-        // rows back on the wire. A refused exclusion takes the record back.
-        let withheld: BTreeSet<MsgId> = payload.iter().copied().collect();
-        let before = self.obligations.clone();
-        {
-            let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-            self.obligations.record(&host.history, withheld, cost)?;
-        }
-        if let Err(error) = self.write_lineage() {
-            self.obligations = before.clone();
-            return Err(Failure::new(
-                "obligation",
-                &format!("the excluded rows could not be announced: {}; nothing was excluded", error.detail),
-            ));
-        }
-        match self.commit_exclusion(&payload) {
-            Ok(reply) => Ok(reply),
-            Err(error) => {
-                self.obligations = before;
-                let _ = self.write_lineage();
-                Err(error)
-            }
-        }
-    }
-
-    /// Make one exclusion permanent in the store.
-    ///
-    /// Split out of [`Session::exclude_rows`] so the durable promise around it can
-    /// be written while no mutable borrow of the host is alive: the promise goes
-    /// first, the exclusion second, and a failure here is rolled back by the
-    /// caller.
-    fn commit_exclusion(&mut self, payload: &[MsgId]) -> Result<serde_json::Value, Failure> {
-        let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-        // Same answer `oc2_id` gives, spelled out because the host borrow here is
-        // mutable and `oc2_id` takes `&self`: the two fields are disjoint, so the
-        // borrow checker is satisfied by reading `self.ids` beside `self.host`.
-        let position = host.history.position(payload[0]).ok_or_else(|| {
-            Failure::new("id_gap", "a projected message is not in the history; the projection cannot name it")
-        })?;
-        let label = self.ids.get(position).cloned().ok_or_else(|| {
-            Failure::new(
-                "id_gap",
-                &format!("the history row at {position} has no host id; the projection cannot name it"),
-            )
-        })?;
-        // The id is burned before anything can fail. A proposal id names one
-        // proposal for the life of the store: reusing it after a commit whose floor
-        // lagged is refused by the kernel as `TokenReused`, and the counter would
-        // never advance again. A gap costs nothing; a reuse costs the session.
-        let proposal = self.next_proposal;
-        self.next_proposal = proposal + 1;
-        let base = host
-            .kernel
-            .issue_view(&host.history)
-            .map_err(|e| Failure::new("view", &format!("{e:?}")))?;
-        let Some(issued) = host.kernel.view(base) else {
-            return Err(Failure::new("view", "the kernel issued a view it does not hold"));
-        };
-        let mut references = Vec::with_capacity(payload.len());
-        for id in payload {
-            let Some(reference) = issued.msg_ref(*id) else {
-                return Err(Failure::new("range_gone", "the view does not carry a row to exclude"));
-            };
-            references.push(reference);
-        }
-        let dispositions = host
-            .history
-            .items()
-            .iter()
-            .map(|message| {
-                if payload.contains(&message.id) {
-                    Disposition::omit(message.id, OmitReason::PolicyBudget)
-                } else {
-                    Disposition::carry(message.id)
-                }
-            })
-            .collect();
-        let def = ProposalDef {
-            id: ProposalId(proposal),
-            base_view: base,
-            ops: references.into_iter().map(|message| Op::Exclude { message }).collect(),
-            dispositions,
-        };
-        let prepared = prepare(host, def)?;
-        let (accept, commit_rev) = apply(host, prepared)?;
-        if let Some(rev) = commit_rev {
-            self.advance(rev, &accept)?;
-        }
-        self.pending = None;
-        self.fold_state = FoldState::Idle;
-        Ok(serde_json::json!({
-            "kind": "exclude",
-            "id": label,
-            "rows": payload.len(),
-            "accept": accept,
-        }))
-    }
-
     /// Split an oversized rollup back into copies of its children.
     ///
     /// A copy part stands in for a child without re-consuming it, so the split
@@ -4233,6 +4187,10 @@ impl Session {
                     "records_removed": done.records_removed,
                     "commit_rev": done.commit_rev.0,
                 }));
+                // The journal has just become one checkpoint; the lineage is compacted
+                // at the same moment and nowhere else, so the ordinary sync path never
+                // pays for a rewrite of records that have already been paid for.
+                let _ = self.compact_lineage();
                 // The checkpoint has replaced the journal and nothing else has
                 // happened yet: the process dies here with the store holding one
                 // committed pair and the reply never sent. `ACP_OC2_FAULT=compact`
@@ -5089,6 +5047,374 @@ fn parse_obligations(value: &serde_json::Value) -> Result<Option<ObligationDocum
     Ok(Some(ObligationDocument { epoch, len, sets: recorded }))
 }
 
+/// What the daemon already put on disk: the state the last record left, how many
+/// records the file holds, how many bytes are durable, and whether the file is a
+/// record log at all.
+///
+/// Held in memory so the ordinary sync path appends the difference instead of
+/// reading and comparing a document proportional to the whole history (C10b).
+struct LineageLog {
+    state: Lineage,
+    records: u64,
+    bytes: u64,
+    log: bool,
+}
+
+/// The metadata a record states: everything a lineage says besides its rows.
+fn lineage_meta(lineage: &Lineage) -> serde_json::Value {
+    let merge_memory = match &lineage.merge_memory {
+        Some(memory) => serde_json::json!({
+            "epoch": memory.epoch,
+            "len": memory.len,
+            "covers": memory.covers,
+        }),
+        None => serde_json::Value::Null,
+    };
+    let obligations = match &lineage.obligations {
+        Some(document) => {
+            let sets: Vec<serde_json::Value> = document
+                .sets
+                .iter()
+                .map(|(rows, tokens)| serde_json::json!({ "rows": rows, "tokens": tokens }))
+                .collect();
+            serde_json::json!({ "epoch": document.epoch, "len": document.len, "sets": sets })
+        }
+        None => serde_json::Value::Null,
+    };
+    serde_json::json!({
+        "epoch": lineage.epoch,
+        "merge_memory": merge_memory,
+        "growth": match lineage.growth {
+            Some(growth) => serde_json::json!(growth),
+            None => serde_json::Value::Null,
+        },
+        "obligations": obligations,
+    })
+}
+
+/// Rows as a record states them: `[id, content, group]`, group null when absent.
+fn lineage_items(items: &[LineageItem]) -> serde_json::Value {
+    serde_json::Value::Array(
+        items
+            .iter()
+            .map(|item| serde_json::json!([item.id, item.content, item.group]))
+            .collect(),
+    )
+}
+
+/// One row of a record, read back. Three parts, in that order, always.
+fn lineage_item(entry: &serde_json::Value, number: usize) -> Result<LineageItem, String> {
+    let parts = entry
+        .as_array()
+        .ok_or_else(|| format!("record {number} holds an item that is not an array"))?;
+    if parts.len() != 3 {
+        return Err(format!(
+            "record {number} holds an item with {} parts, not 3",
+            parts.len()
+        ));
+    }
+    let id = parts[0]
+        .as_u64()
+        .ok_or_else(|| format!("record {number} holds an item without an id"))?;
+    let content = parts[1]
+        .as_str()
+        .ok_or_else(|| format!("record {number} holds an item without content"))?;
+    Ok(LineageItem { id, content: content.to_string(), group: parts[2].as_u64() })
+}
+
+/// A record that captures the whole state: what a converted snapshot and a
+/// compaction both consist of. It names every row, so replay after it needs nothing
+/// that came before it.
+fn lineage_base_record(target: &Lineage) -> String {
+    let mut record = serde_json::Map::new();
+    record.insert("kind".into(), serde_json::json!("rewrite"));
+    record.insert("rev".into(), serde_json::json!(target.rev));
+    record.insert("next_id".into(), serde_json::json!(target.next_id));
+    record.insert("put".into(), lineage_items(&target.items));
+    if let Some(meta) = lineage_meta(target).as_object() {
+        for (key, value) in meta {
+            record.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::Value::Object(record).to_string()
+}
+
+/// The smallest record that turns `previous` into `target`, or None when they say
+/// the same thing. `append` is what a growing history costs: one line, no rewrite of
+/// anything already on disk. A withdrawal or a replacement is a `rewrite`, which
+/// names only the rows that changed. Metadata on its own is a `state` record.
+fn lineage_record(previous: &Lineage, target: &Lineage) -> Option<String> {
+    let meta = lineage_meta(target);
+    let mut record = serde_json::Map::new();
+    record.insert("rev".into(), serde_json::json!(target.rev));
+    record.insert("next_id".into(), serde_json::json!(target.next_id));
+    let same_rows = {
+        let mut previous = previous.items.iter();
+        let mut target = target.items.iter();
+        loop {
+            match (previous.next(), target.next()) {
+                (None, None) => break true,
+                (Some(left), Some(right))
+                    if left.id == right.id
+                        && left.content == right.content
+                        && left.group == right.group => {}
+                _ => break false,
+            }
+        }
+    };
+    if same_rows {
+        if lineage_meta(previous) == meta {
+            return None;
+        }
+        record.insert("kind".into(), serde_json::json!("state"));
+        if let Some(fields) = meta.as_object() {
+            for (key, value) in fields {
+                record.insert(key.clone(), value.clone());
+            }
+        }
+        return Some(serde_json::Value::Object(record).to_string());
+    }
+    if target.items.len() > previous.items.len()
+        && previous
+            .items
+            .iter()
+            .zip(target.items.iter())
+            .all(|(left, right)| left.id == right.id && left.content == right.content && left.group == right.group)
+    {
+        record.insert("kind".into(), serde_json::json!("append"));
+        record.insert(
+            "items".into(),
+            lineage_items(&target.items[previous.items.len()..]),
+        );
+        return Some(serde_json::Value::Object(record).to_string());
+    }
+    let mut drop: Vec<u64> = Vec::new();
+    let mut put: Vec<LineageItem> = Vec::new();
+    for item in &previous.items {
+        if !target.items.iter().any(|candidate| candidate.id == item.id) {
+            drop.push(item.id);
+        }
+    }
+    for item in &target.items {
+        match previous.items.iter().find(|candidate| candidate.id == item.id) {
+            Some(before)
+                if before.content == item.content && before.group == item.group => {}
+            _ => put.push(LineageItem {
+                id: item.id,
+                content: item.content.clone(),
+                group: item.group,
+            }),
+        }
+    }
+    record.insert("kind".into(), serde_json::json!("rewrite"));
+    record.insert("drop".into(), serde_json::json!(drop));
+    record.insert("put".into(), lineage_items(&put));
+    // A rewrite re-authors the history, which can also move a row: the journal's
+    // binding is ordered, so the order the record replays to is stated rather than
+    // inferred from where a `put` happens to land.
+    record.insert(
+        "order".into(),
+        serde_json::json!(target.items.iter().map(|item| item.id).collect::<Vec<u64>>()),
+    );
+    if let Some(fields) = meta.as_object() {
+        for (key, value) in fields {
+            record.insert(key.clone(), value.clone());
+        }
+    }
+    Some(serde_json::Value::Object(record).to_string())
+}
+
+/// Read a lineage file: either a version 1 snapshot (one JSON object) or a record
+/// log. A final line without its newline is an uncommitted record and is discarded
+/// with one line naming how much and where — never silently.
+fn lineage_read(text: &str, path: &Path) -> Result<LineageLog, Failure> {
+    let unusable = |detail: String| {
+        Failure::new(
+            "recovery",
+            &format!("lineage {} is not usable: {detail}", path.display()),
+        )
+    };
+    let header = text.split('\n').next().unwrap_or("");
+    if header != LINEAGE_HEADER {
+        let lineage = Lineage::parse(text.trim_end_matches('\n')).map_err(unusable)?;
+        return Ok(LineageLog {
+            state: lineage,
+            records: 1,
+            bytes: text.len() as u64,
+            log: false,
+        });
+    }
+    let mut state = Lineage::empty();
+    let mut items: Vec<LineageItem> = Vec::new();
+    let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut records: u64 = 0;
+    let mut consumed = (header.chars().count() + 1) as u64;
+    let mut last_rev = 0u64;
+    let mut last_next = 0u64;
+    for (index, line) in text.split_inclusive('\n').skip(1).enumerate() {
+        let number = index + 2;
+        if !line.ends_with('\n') {
+            eprintln!(
+                "[acp-oc2d] dropping {} uninterpreted bytes at {} in {}",
+                line.len(),
+                consumed,
+                path.display()
+            );
+            break;
+        }
+        consumed += line.len() as u64;
+        let value: serde_json::Value = serde_json::from_str(line.trim_end())
+            .map_err(|error| unusable(format!("record {number} is not JSON: {error}")))?;
+        let rev = value
+            .get("rev")
+            .and_then(|field| field.as_u64())
+            .ok_or_else(|| unusable(format!("record {number} has no rev")))?;
+        let next = value
+            .get("next_id")
+            .and_then(|field| field.as_u64())
+            .ok_or_else(|| unusable(format!("record {number} has no next_id")))?;
+        if rev < last_rev || next < last_next {
+            return Err(unusable(format!(
+                "record {number} goes backwards: rev {rev} after {last_rev}, next_id {next} after {last_next}"
+            )));
+        }
+        last_rev = rev;
+        last_next = next;
+        state.rev = rev;
+        state.next_id = next;
+        let kind = value.get("kind").and_then(|field| field.as_str()).unwrap_or("");
+        match kind {
+            "append" => {
+                let entries = value
+                    .get("items")
+                    .and_then(|field| field.as_array())
+                    .ok_or_else(|| unusable(format!("append record {number} names no items")))?;
+                for entry in entries {
+                    let item = lineage_item(entry, number).map_err(unusable)?;
+                    if at.contains_key(&item.id) {
+                        return Err(unusable(format!(
+                            "append record {number} names id {} a second time",
+                            item.id
+                        )));
+                    }
+                    at.insert(item.id, items.len());
+                    items.push(item);
+                }
+            }
+            "rewrite" => {
+                if let Some(drops) = value.get("drop").and_then(|field| field.as_array()) {
+                    let ids: Vec<u64> = drops.iter().filter_map(|id| id.as_u64()).collect();
+                    if !ids.is_empty() {
+                        items.retain(|item| !ids.contains(&item.id));
+                        at.clear();
+                        for (position, item) in items.iter().enumerate() {
+                            at.insert(item.id, position);
+                        }
+                    }
+                }
+                if let Some(puts) = value.get("put").and_then(|field| field.as_array()) {
+                    for entry in puts {
+                        let item = lineage_item(entry, number).map_err(unusable)?;
+                        match at.get(&item.id).copied() {
+                            Some(position) => items[position] = item,
+                            None => {
+                                at.insert(item.id, items.len());
+                                items.push(item);
+                            }
+                        }
+                    }
+                }
+                if let Some(order) = value.get("order").and_then(|field| field.as_array()) {
+                    let ids: Vec<u64> = order.iter().filter_map(|id| id.as_u64()).collect();
+                    let mut ranked: Vec<(usize, LineageItem)> = items
+                        .drain(..)
+                        .map(|item| {
+                            let rank = ids.iter().position(|id| *id == item.id).unwrap_or(usize::MAX);
+                            (rank, item)
+                        })
+                        .collect();
+                    ranked.sort_by_key(|(rank, _)| *rank);
+                    items = ranked.into_iter().map(|(_, item)| item).collect();
+                    at.clear();
+                    for (position, item) in items.iter().enumerate() {
+                        at.insert(item.id, position);
+                    }
+                }
+                lineage_absorb(&value, &mut state).map_err(unusable)?;
+            }
+            "state" => lineage_absorb(&value, &mut state).map_err(unusable)?,
+            "reset" => {
+                items.clear();
+                at.clear();
+                lineage_absorb(&value, &mut state).map_err(unusable)?;
+            }
+            _ => {
+                // A record kind this build does not know is read, ignored and left
+                // where it is: a newer writer's record is not this reader's to delete.
+            }
+        }
+        if next == 0 || items.iter().any(|item| item.id >= next) {
+            return Err(unusable(format!(
+                "record {number} carries a row id at or past its next_id {next}"
+            )));
+        }
+        records += 1;
+    }
+    state.items = items;
+    // A log is replay work, so the bound that guards a tampered snapshot guards a
+    // tampered log: a file that asks for unbounded replay is a file this daemon
+    // never wrote.
+    if u128::from(records) > REPLAY_WORK_LIMIT {
+        return Err(unusable(format!(
+            "a replay of {records} records is past the {REPLAY_WORK_LIMIT}-step bound"
+        )));
+    }
+    state.check().map_err(unusable)?;
+    Ok(LineageLog { state, records, bytes: consumed, log: true })
+}
+
+/// Apply the metadata a record states, leaving what it does not mention alone.
+fn lineage_absorb(record: &serde_json::Value, state: &mut Lineage) -> Result<(), String> {
+    if let Some(epoch) = record.get("epoch").and_then(|field| field.as_u64()) {
+        state.epoch = epoch;
+    }
+    if let Some(field) = record.get("merge_memory") {
+        state.merge_memory = if field.is_null() {
+            None
+        } else {
+            parse_suppression(&serde_json::json!({ "merge_memory": field }))?
+        };
+    }
+    if let Some(field) = record.get("obligations") {
+        state.obligations = if field.is_null() {
+            None
+        } else {
+            parse_obligations(&serde_json::json!({ "obligations": field }))?
+        };
+    }
+    if let Some(field) = record.get("growth") {
+        state.growth = field.as_u64();
+    }
+    Ok(())
+}
+
+impl Lineage {
+    /// The starting point of a replay: no rows, and the smallest legal state.
+    fn empty() -> Lineage {
+        Lineage {
+            next_id: 1,
+            epoch: 1,
+            rev: 0,
+            items: Vec::new(),
+            merge_memory: None,
+            obligations: None,
+            growth: None,
+        }
+    }
+
+}
+
+#[derive(Clone)]
 struct Lineage {
     next_id: u64,
     epoch: u64,
@@ -5106,6 +5432,7 @@ struct Lineage {
     growth: Option<u64>,
 }
 
+#[derive(Clone)]
 struct LineageItem {
     id: u64,
     content: String,
@@ -8021,5 +8348,339 @@ expand(\"{handle}\").\n\n\
             envelope.div_ceil(budget::CHARS_PER_TOKEN),
             "the difference from the bare text is exactly the envelope, not a second guess"
         );
+    }
+}
+
+/// The wire surface the plan removed stays removed.
+///
+/// PLAN.md:182 removes the `exclude` verb from protocol v2: an exclusion is a
+/// commitment the store keeps, and a shim cannot make one on a session's behalf.
+/// The verb arm, its handler and `Session::exclude_rows` are gone, so a caller
+/// still sending it must be told it was never understood rather than being
+/// answered with an old shape.
+#[cfg(test)]
+mod removed_verbs_tests {
+    use super::*;
+
+    #[test]
+    fn the_exclude_verb_is_gone_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-exclude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let mut daemon = Daemon::new(dir.clone(), None);
+        let (reply, close) = daemon.handle(
+            r#"{"version":2,"verb":"exclude","session":"ses_gone","rows":["msg_000"]}"#,
+        );
+        let reply: serde_json::Value = serde_json::from_str(&reply).expect("a JSON reply");
+        assert!(!close, "an unknown verb does not end the connection");
+        assert_eq!(reply["ok"], serde_json::Value::from(false), "the request is refused: {reply}");
+        assert_eq!(
+            reply["error"]["code"], serde_json::Value::from("unknown_verb"),
+            "the refusal names the verb it does not know: {reply}"
+        );
+        // Nothing was opened for it: an unknown verb must not create a session.
+        assert!(!daemon.sessions.contains_key("ses_gone"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A row the caller stops sending is still reported as dropped.
+    ///
+    /// Protocol v2 has no `exclude` verb, so the way a host withdraws a row is to
+    /// stop sending it: the next sync rewrites the history and the reply says how
+    /// many rows went (`rewrite.dropped`) and how many blocks the rewrite
+    /// invalidated (`rewrite.blocks_dropped`). Deleting the verb must not delete
+    /// that report.
+    #[test]
+    fn a_row_the_caller_stops_sending_is_reported_as_dropped() {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-withdraw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let mut daemon = Daemon::new(dir.clone(), None);
+        let rows: Vec<serde_json::Value> = (0..6)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("msg_{i:03}"),
+                    "raw": { "type": "user", "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(20)) },
+                })
+            })
+            .collect();
+        let first: serde_json::Value = serde_json::from_str(
+            &daemon
+                .handle(&serde_json::json!({"version":2,"verb":"sync","session":"ses_withdraw","target_tokens":100_000,"deficit":0,"rows":rows}).to_string())
+                .0,
+        )
+        .expect("a JSON reply");
+        assert_eq!(first["ok"], serde_json::Value::from(true), "the first sync is accepted: {first}");
+        // The caller withdraws the third row by not sending it any more.
+        let kept: Vec<serde_json::Value> = rows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != 2)
+            .map(|(_, row)| row.clone())
+            .collect();
+        let second: serde_json::Value = serde_json::from_str(
+            &daemon
+                .handle(&serde_json::json!({"version":2,"verb":"sync","session":"ses_withdraw","target_tokens":100_000,"deficit":0,"rows":kept}).to_string())
+                .0,
+        )
+        .expect("a JSON reply");
+        assert_eq!(second["ok"], serde_json::Value::from(true), "the withdrawal is accepted: {second}");
+        assert_eq!(
+            second["rewrite"]["dropped"], serde_json::Value::from(1),
+            "the reply says one row was dropped: {second}"
+        );
+        assert!(
+            second["rewrite"]["blocks_dropped"].is_u64(),
+            "and says how many blocks the rewrite invalidated: {second}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+
+/// The lineage record log (C10b).
+///
+/// Every test here is written so that the old whole-document writer would fail it:
+/// the file is read as bytes, so a rewrite of an earlier record is visible as a
+/// changed prefix rather than as an equal parse.
+#[cfg(test)]
+mod lineage_log_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-log-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    fn user(id: &str, text: &str) -> Row {
+        Row {
+            id: id.to_string(),
+            raw: serde_json::json!({ "type": "user", "text": text }),
+        }
+    }
+
+    fn rows(count: usize) -> Vec<Row> {
+        (0..count)
+            .map(|i| user(&format!("msg_{i:03}"), &format!("row {i} lorem ipsum dolor sit amet")))
+            .collect()
+    }
+
+    /// What the session holds, as the (id, stored content) pairs a replay must equal.
+    fn live(session: &Session) -> Vec<(String, String)> {
+        let host = session.host.as_ref().expect("the session is open");
+        host.history
+            .items()
+            .iter()
+            .map(|item| (id_of(&item.content), item.content.clone()))
+            .collect()
+    }
+
+    fn replayed(session: &Session) -> LineageLog {
+        let path = session.lineage_path();
+        let text = fs::read_to_string(&path).expect("the lineage file exists");
+        lineage_read(&text, &path).expect("the log replays")
+    }
+
+    fn items(log: &LineageLog) -> Vec<(String, String)> {
+        log.state
+            .items
+            .iter()
+            .map(|item| (id_of(&item.content), item.content.clone()))
+            .collect()
+    }
+
+    fn rendered(pairs: &[(String, String)]) -> String {
+        pairs
+            .iter()
+            .map(|(_, content)| rows::render_text(&decode(content)))
+            .collect::<Vec<String>>()
+            .join("\n")
+    }
+
+    /// Every step that changes the history or its metadata must leave a file whose
+    /// replay is the session, field for field, and whose rendering is byte-equal.
+    #[test]
+    fn the_log_replays_to_the_history_it_records() {
+        let dir = scratch("replay");
+        let all = rows(12);
+        let mut session = Session::new(dir.clone(), "ses_log", 100_000);
+        let check = |session: &Session, tag: &str| {
+            let log = replayed(session);
+            let held = live(session);
+            assert_eq!(items(&log), held, "{tag}: rows");
+            assert_eq!(rendered(&items(&log)), rendered(&held), "{tag}: rendering");
+            assert_eq!(log.state.next_id, session.next_id, "{tag}: next_id");
+            assert_eq!(log.state.epoch, session.host.as_ref().unwrap().history.epoch().0, "{tag}: epoch");
+        };
+
+        session.sync(&all[..4], None, None).expect("first sync");
+        check(&session, "bootstrap");
+
+        session.sync(&all[..7], None, None).expect("append");
+        check(&session, "append");
+
+        let mut replaced = all[..7].to_vec();
+        replaced[2] = user("msg_002", "the third row, rewritten");
+        session.sync(&replaced, None, None).expect("replace");
+        check(&session, "replace");
+
+        let mut withdrawn = replaced.clone();
+        withdrawn.remove(5);
+        session.sync(&withdrawn, None, None).expect("withdraw");
+        check(&session, "withdraw");
+
+        let covered: BTreeSet<MsgId> = {
+            let host = session.host.as_ref().expect("open");
+            host.history.items()[1..3].iter().map(|item| item.id).collect()
+        };
+        session.remember(covered).expect("merge memory");
+        check(&session, "state");
+
+        session.reset(&all[..4]).expect("reset");
+        check(&session, "reset");
+    }
+
+    /// The ordinary path appends. A byte before the previous end that changes is the
+    /// C10b defect: the daemon paid to rewrite history it had already written.
+    #[test]
+    fn a_later_sync_leaves_every_earlier_byte_alone() {
+        let dir = scratch("append-only");
+        let all = rows(12);
+        let mut session = Session::new(dir.clone(), "ses_log", 100_000);
+        session.sync(&all[..4], None, None).expect("first");
+        let path = session.lineage_path();
+
+        let before = fs::read(&path).expect("lineage");
+        session.sync(&all[..8], None, None).expect("append");
+        let after = fs::read(&path).expect("lineage");
+
+        assert!(after.len() > before.len(), "the file grew");
+        assert_eq!(
+            &after[..before.len()],
+            &before[..],
+            "every byte before the append is unchanged"
+        );
+        let changed = after
+            .iter()
+            .zip(before.iter())
+            .position(|(left, right)| left != right);
+        assert_eq!(changed, None, "the first changed byte is past the old end");
+    }
+
+    /// A record is committed by its newline. Everything before the last complete
+    /// record must still replay, and a torn tail must not be mistaken for one.
+    #[test]
+    fn a_torn_tail_replays_to_the_last_complete_record() {
+        let dir = scratch("torn");
+        let all = rows(12);
+        let mut session = Session::new(dir.clone(), "ses_log", 100_000);
+        session.sync(&all[..3], None, None).expect("first");
+        session.sync(&all[..5], None, None).expect("second");
+        session.sync(&all[..8], None, None).expect("third");
+        let path = session.lineage_path();
+        let text = fs::read_to_string(&path).expect("lineage");
+
+        let mut boundaries: Vec<usize> = vec![0];
+        for (offset, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                boundaries.push(offset + 1);
+            }
+        }
+        let mut previous = 0usize;
+        for boundary in boundaries.iter().copied().filter(|at| *at > 0) {
+            let whole = &text[..boundary];
+            let log = lineage_read(whole, &path).expect("a complete prefix replays");
+            assert!(
+                log.state.items.len() >= previous,
+                "a longer prefix never holds fewer rows"
+            );
+            previous = log.state.items.len();
+        }
+        assert_eq!(previous, live(&session).len(), "the whole file replays");
+
+        // Every cut inside the last record replays to the state before it.
+        let last = *boundaries.last().expect("at least one record");
+        let before_last = boundaries[boundaries.len() - 2];
+        let expected = items(&lineage_read(&text[..before_last], &path).expect("prefix"));
+        for cut in (before_last + 1)..last {
+            let log = lineage_read(&text[..cut], &path).expect("a torn tail replays");
+            assert_eq!(items(&log), expected, "cut at {cut} replays the last whole record");
+            assert_eq!(log.bytes, before_last as u64, "the torn bytes are not counted");
+        }
+    }
+
+    /// A version 1 snapshot opens unchanged and is converted, once, by the first
+    /// write that has something to add.
+    #[test]
+    fn a_version_1_snapshot_is_read_unchanged_and_converted_on_the_first_write() {
+        let dir = scratch("legacy");
+        let all = rows(6);
+        let mut session = Session::new(dir.clone(), "ses_log", 100_000);
+        session.sync(&all[..3], None, None).expect("first");
+        let path = session.lineage_path();
+
+        // Put a version 1 document where the log now stands, then read it back the
+        // way recovery would.
+        let snapshot = Lineage::of(
+            &session.host.as_ref().expect("open").history,
+            session.next_id,
+            &session.suppressed,
+            &session.obligations,
+            session.growth,
+        )
+        .to_json();
+        fs::write(&path, &snapshot).expect("legacy snapshot");
+        let bytes_before = fs::read(&path).expect("legacy snapshot");
+
+        let read = lineage_read(&snapshot, &path).expect("a legacy snapshot parses");
+        assert!(!read.log, "a version 1 document is not a log");
+        assert_eq!(items(&read), live(&session), "the snapshot says what was written");
+        assert_eq!(
+            fs::read(&path).expect("legacy snapshot"),
+            bytes_before,
+            "reading a snapshot does not rewrite it"
+        );
+
+        let mut reopened = Session::new(dir.clone(), "ses_log", 100_000);
+        reopened.sync(&all[..5], None, None).expect("append after conversion");
+        let text = fs::read_to_string(&path).expect("lineage");
+        assert_eq!(
+            text.split('\n').next().unwrap_or(""),
+            LINEAGE_HEADER,
+            "the converted file begins with the discriminator"
+        );
+        let log = replayed(&reopened);
+        assert!(log.log, "the converted file is a log");
+        assert_eq!(items(&log), live(&reopened), "and it replays to the session");
+    }
+
+    /// The record log is not a place to relax validation: a row at or past its own
+    /// next_id, a double id, a backwards revision and a record that is not JSON are
+    /// all refused by name.
+    #[test]
+    fn a_tampered_log_is_refused() {
+        let dir = scratch("tamper");
+        let path = dir.join("ses_log.lineage");
+        let tampered = |body: &str| match lineage_read(&format!("{LINEAGE_HEADER}\n{body}\n"), &path) {
+            Ok(_) => panic!("the log is refused"),
+            Err(failure) => failure.detail,
+        };
+
+        let past = tampered(r#"{"kind":"append","rev":1,"next_id":1,"items":[[1,"x",null]]}"#);
+        assert!(past.contains("at or past its next_id"), "{past}");
+        let double = tampered(
+            r#"{"kind":"rewrite","rev":1,"next_id":9,"put":[[1,"x",null]]}
+{"kind":"append","rev":2,"next_id":9,"items":[[1,"y",null]]}"#,
+        );
+        assert!(double.contains("a second time"), "{double}");
+        let backwards = tampered(
+            r#"{"kind":"rewrite","rev":4,"next_id":9,"put":[[1,"x",null]]}
+{"kind":"append","rev":2,"next_id":9,"items":[]}"#,
+        );
+        assert!(backwards.contains("goes backwards"), "{backwards}");
+        let broken = tampered("{not json");
+        assert!(broken.contains("is not JSON"), "{broken}");
     }
 }
