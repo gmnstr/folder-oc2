@@ -39,8 +39,19 @@ function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
   if (!ok) failures++
 }
+/** The only checks allowed to report PEND, by name.
+ *
+ * Empty on purpose: everything this file can measure, it measures. A name not on
+ * this list that pends is a FAIL, because a line that never runs must not be able
+ * to look green — that is how a deleted fixture set once passed (F14). */
+const PENDING_ALLOWED = new Set<string>([])
 function pending(name: string, why: string) {
-  console.log(`PEND ${name} ${why}`)
+  if (PENDING_ALLOWED.has(name)) {
+    console.log(`PEND ${name} ${why}`)
+    return
+  }
+  console.log(`FAIL ${name} (pended but is not an allowed pending check: ${why})`)
+  failures++
 }
 
 const text = (value: string) => ({ type: "text", text: value })
@@ -272,6 +283,42 @@ for (const test of structureCases) {
   check(`structure: catches ${test.name}`, !verdict.ok && rules.includes(test.expect!), JSON.stringify(rules))
 }
 
+// F5 / F6: two more shapes the provider rejects, both named in DECISIONS.md.
+// Each is proven both ways — the shape that must be refused, and the near-miss
+// that must not be — because a rule that only ever sees its own positive case is
+// a rule that can widen without anyone noticing.
+{
+  const empty = validateStructure([])
+  const rule = empty.ok ? undefined : empty.violations[0]
+  check("structure: an empty message array is refused", !empty.ok && rule?.rule === "empty_messages", JSON.stringify(empty))
+  check(
+    "structure: the empty array carries the reserved sentence",
+    !empty.ok && rule?.detail === "empty message array",
+    JSON.stringify(rule?.detail),
+  )
+  const one = validateStructure([user("m1", "hello")])
+  check("structure: one message is not empty", one.ok, JSON.stringify(one))
+}
+{
+  const doubled = validateStructure([assistantText("m1", "first"), assistantText("m2", "second")])
+  const rules = doubled.ok ? [] : doubled.violations.map((violation) => violation.rule)
+  check("structure: two assistant turns in a row are refused", !doubled.ok && rules.includes("duplicate_assistant"), JSON.stringify(rules))
+  const detail = doubled.ok ? "" : doubled.violations[0]?.detail
+  check("structure: the duplicate carries the reserved sentence", detail === "duplicate assistant message", String(detail))
+
+  // The legitimate sequence: a tool call answered before the next assistant turn.
+  const answered = validateStructure([
+    { id: "m1", role: "assistant", content: [call("call_1")] },
+    { role: "tool", content: [result("call_1")] },
+    assistantText("m2", "second"),
+  ])
+  check("structure: assistant → tool → assistant is not a duplicate", answered.ok, JSON.stringify(answered))
+
+  // And a user turn between two assistant turns is a normal conversation.
+  const replied = validateStructure([assistantText("m1", "first"), user("m2", "again"), assistantText("m3", "second")])
+  check("structure: assistant → user → assistant is not a duplicate", replied.ok, JSON.stringify(replied))
+}
+
 // P8: an unpaired settled call is not a provider-facing violation — WP1a's live lab
 // shows the host repairs it (the provider receives role:"tool" with content
 // "Tool result missing"). It is recorded as evidence so the hook can tell a host
@@ -310,6 +357,22 @@ for (const test of repairCases) {
   const dropped = validateStructure([{ role: "tool", content: [result("call_1")] }])
   const origin = attribution(broken, dropped)
   check("repair: a projection that drops the result is still caught", origin.origin === "projection", origin.origin)
+}
+{
+  // The host's array is paired; the projection keeps the call and loses the result.
+  // No rule is broken in the final array, so only the repair record can carry the
+  // origin — this is the case that tells the two apart.
+  const paired = validateStructure([
+    { id: "m1", role: "assistant", content: [call("call_1", { state: { status: "completed" } })] },
+    { role: "tool", content: [result("call_1")] },
+  ])
+  const truncated = validateStructure([{ id: "m1", role: "assistant", content: [call("call_1", { state: { status: "completed" } })] }])
+  const origin = attribution(paired, truncated)
+  check(
+    "repair: a projection that keeps the call and drops the result is caught by the repair record",
+    origin.origin === "projection" && origin.introducedRepairs.length === 1 && origin.introduced.length === 0,
+    JSON.stringify({ origin: origin.origin, repairs: origin.introducedRepairs.length, violations: origin.introduced.length }),
+  )
 }
 
 const controlCases: ReadonlyArray<{ name: string; messages: unknown }> = [
@@ -633,7 +696,7 @@ for (const test of controlCases) {
     ? readdirSync(dir).filter((name) => name.endsWith(".json") && name !== "MANIFEST.json").sort()
     : []
   if (names.length === 0) {
-    pending("admission:wp1a-zero-false-positives", "no checks/fixtures/wp1a/*.json captured yet")
+    check(`admission:wp1a-zero-false-positives`, false, `no captured requests under ${dir}; an empty fixture set is not a pass`)
   } else {
     const wrong: string[] = []
     let repairs = 0

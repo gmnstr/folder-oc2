@@ -94,6 +94,9 @@ interface World {
   syncFn?: (request: any, index: number) => any
   /** The lost-commit store, shared across the attempts of one story. */
   store?: Map<string, any>
+  /** What `ctx.session.context` returns, when it differs from `messages` — the
+   * empty-history scenario needs rows that are absent while the request is not. */
+  rows?: any[]
 }
 
 interface Outcome {
@@ -133,7 +136,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
       },
     },
     ctx: {
-      session: { context: async () => rowsOf(world.messages) },
+      session: { context: async () => rowsOf(world.rows ?? world.messages) },
       generate: {
         text: async (args: any) => {
           generateCalls++
@@ -551,6 +554,161 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
   check("S6: a failed reconciliation refuses instead of admitting", !unavailable.ok && unavailable.refusal?.code === "daemon_unavailable_over_budget", String(unavailable.refusal?.code ?? "admitted"))
   check("S6: the refusal says the record is still outstanding", unavailable.refusal?.evidence?.outstanding === true && unavailable.refusal?.evidence?.fold_token === "f9", JSON.stringify(unavailable.refusal?.evidence?.fold_token ?? null))
   check("S6: the record survives the failed attempt", store.has("ses_dark"), JSON.stringify([...store.keys()]))
+}
+
+// ---------------------------------------------------------------------------
+// S7 — the same span proposed twice in one attempt is refused, not re-summarised.
+//
+// Negative control: the second reply proposes span `u1` again with a fresh token
+// (`f2`), so a loop that only de-duplicates by fold token calls the summariser a
+// second time (`generateCalls === 2`) and commits a second run over the same rows.
+// ---------------------------------------------------------------------------
+{
+  const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  const over = (token: string) => ({
+    version: 2,
+    ok: true,
+    verb: "sync",
+    state: "over",
+    moves: [{ kind: "fold", span: ["u1"] }],
+    fold: { token, span: ["u1"], prompt: "Condense row one." },
+  })
+  const world: World = {
+    settings: policy({ ...SMALL_OVERRIDES }),
+    model: SMALL_MODEL,
+    messages,
+    syncFn: (_request, index) => over(index === 0 ? "f1" : "f2"),
+  }
+  const run = await attempt(world, "ses_span")
+  check("S7: the span is summarised once, not once per proposal", run.generateCalls === 1, `${run.generateCalls} summariser call(s)`)
+  check("S7: the repeat is refused over_budget", run.refusal?.code === "over_budget", String(run.refusal?.code ?? "admitted"))
+  check(
+    "S7: the refusal names the span that was already moved",
+    JSON.stringify(run.refusal?.evidence?.span) === JSON.stringify(["u1"]),
+    JSON.stringify(run.refusal?.evidence?.span ?? null),
+  )
+  check("S7: the second proposal was not committed", run.commitRequests.length === 1, `${run.commitRequests.length} commit(s)`)
+  check("S7: nothing was admitted on the unconfirmed projection", JSON.stringify(run.event.messages) === JSON.stringify(messages))
+}
+
+// ---------------------------------------------------------------------------
+// S8 — a daemon that repeats the same answer without a move ends the turn.
+//
+// Negative control: every reply is the identical over/tokens/moves triple, so a
+// loop without the repeat guard keeps syncing until the move backstop — this
+// fixture would then report `syncRequests.length > 2` instead of refusing here.
+// ---------------------------------------------------------------------------
+{
+  const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  const same = { version: 2, ok: true, verb: "sync", state: "over", tokens: 20_000, moves: [], projection: [] }
+  const world: World = {
+    settings: policy({ ...SMALL_OVERRIDES }),
+    model: SMALL_MODEL,
+    messages,
+    syncFn: () => clone(same),
+  }
+  const run = await attempt(world, "ses_repeat")
+  check("S8: the repeated answer is refused over_budget", run.refusal?.code === "over_budget", String(run.refusal?.code ?? "admitted"))
+  check("S8: exactly one repeat was tolerated before the refusal", run.syncRequests.length === 2, `${run.syncRequests.length} sync(s)`)
+  check(
+    "S8: the refusal says the daemon repeated itself",
+    /repeated the same answer/.test(String(run.refusal?.message ?? "")),
+    String(run.refusal?.message ?? "").slice(0, 80),
+  )
+  check("S8: the refusal reports the progress it made", run.refusal?.evidence?.progress?.commits === 0, JSON.stringify(run.refusal?.evidence?.progress))
+}
+
+// ---------------------------------------------------------------------------
+// S9 — the fail-open path is narrowed to what it can actually prove.
+//
+// One control per condition, plus one negative just outside the third:
+//   (a) the daemon is gone and the host's array fits with room for the answer
+//       floor: the turn proceeds untouched;
+//   (b) the daemon is gone and the array does not fit: `daemon_unavailable_over_budget`;
+//   (c) the daemon is gone, the array fits, but the answer would be left under its
+//       floor: `daemon_unavailable_over_budget`;
+//   (d) the same array and floor just wide enough: admitted (the control for (c)).
+//
+// Negative control: a loop that failed open on the daemon's absence alone admits
+// (b) and (c) — both assertions then read "admitted" instead of the refusal code.
+// ---------------------------------------------------------------------------
+{
+  const gone = () => {
+    throw new Error("the backend exited with code 9")
+  }
+  const small = [user("u1", "hello"), assistant("a1", "hi")]
+  const oversized = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  // 6,800 characters is ~2,240 estimated tokens: inside the 2,464-token message
+  // budget, but leaving only ~1,250 tokens of room for the answer.
+  const tight = [user("u1", "x".repeat(6_800)), assistant("a1", "noted")]
+
+  const fitting = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: small, syncs: [], syncFn: gone }, "ses_open_fits")
+  check("S9a: a daemon failure with a fitting array leaves the request untouched", fitting.ok, fitting.error ?? "")
+  check("S9a: the host's own array is what is dispatched", JSON.stringify(fitting.event.messages) === JSON.stringify(small))
+
+  const over = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: oversized, syncs: [], syncFn: gone }, "ses_open_over")
+  check("S9b: an array over budget is not dispatched on the daemon's absence", over.refusal?.code === "daemon_unavailable_over_budget", String(over.refusal?.code ?? "admitted"))
+  check("S9b: the refusal reports the estimate it could not place", typeof over.refusal?.evidence?.est === "number", JSON.stringify(over.refusal?.evidence ?? null))
+  check("S9b: nothing was admitted", JSON.stringify(over.event.messages) === JSON.stringify(oversized))
+
+  const floorPolicy = policy({ ...SMALL_OVERRIDES, output_floor_tokens: 1_500 })
+  const floor = await attempt({ settings: floorPolicy, model: SMALL_MODEL, messages: tight, syncs: [], syncFn: gone }, "ses_open_floor")
+  check("S9c: an answer that cannot leave its floor is not dispatched either", floor.refusal?.code === "daemon_unavailable_over_budget", String(floor.refusal?.code ?? "admitted"))
+  check("S9c: the refusal says the floor is what stopped it", /floor/.test(String(floor.refusal?.message ?? "")), String(floor.refusal?.message ?? "").slice(0, 90))
+
+  const wide = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: tight, syncs: [], syncFn: gone }, "ses_open_wide")
+  check("S9d: the same array with room for the floor is admitted (control for S9c)", wide.ok, wide.error ?? "")
+}
+
+// ---------------------------------------------------------------------------
+// S10 — the move backstop refuses `over_budget`, never `not_converged`.
+//
+// Negative control: the replies differ on every sync (a shrinking token count), so
+// the repeat guard cannot stop the loop and the backstop is what does. A loop that
+// let the backstop surface as `not_converged` fails the code assertion; one that
+// never reaches it runs out of scripted replies and throws.
+// ---------------------------------------------------------------------------
+{
+  const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  const world: World = {
+    settings: policy({ ...SMALL_OVERRIDES, max_folds_per_turn: 1 }),
+    model: SMALL_MODEL,
+    messages,
+    syncFn: (_request, index) => ({ version: 2, ok: true, verb: "sync", state: "over", tokens: 20_000 - index, moves: [], projection: [] }),
+  }
+  // `maxMoves = max_folds_per_turn + rows.length + 8` with one fold and two rows.
+  const expected = 1 + messages.length + 8
+  const run = await attempt(world, "ses_backstop")
+  check("S10: the backstop ends the turn", !run.ok, run.ok ? "admitted" : "refused")
+  check("S10: the backstop refuses over_budget, not not_converged", run.refusal?.code === "over_budget", String(run.refusal?.code ?? "admitted"))
+  check("S10: the loop stopped exactly at the backstop", run.syncRequests.length === expected, `${run.syncRequests.length} of ${expected} sync(s)`)
+  check("S10: nothing was admitted", JSON.stringify(run.event.messages) === JSON.stringify(messages))
+}
+
+// ---------------------------------------------------------------------------
+// S11 — an empty history is still gated on the size of the host's own request.
+//
+// The daemon has nothing to fold when `ctx.session.context` returns no rows, so no
+// sync is sent — but the array the hook returns is the one that reaches the
+// provider, and nothing else in the hook stops an oversized one.
+//
+// Negative control: a loop that returns early on `rows.length === 0` admits the
+// 12,000-character request whose rows are empty; the oversized assertion then reads
+// "admitted" instead of `over_budget`, while the small case stays green either way.
+// ---------------------------------------------------------------------------
+{
+  const oversized = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  const over = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: oversized, rows: [], syncs: [] }, "ses_empty_over")
+  check("S11: an oversized request with no rows is refused", over.refusal?.code === "over_budget", String(over.refusal?.code ?? "admitted"))
+  check("S11: the refusal says there is no history to fold", /no rows to fold|no history here/.test(String(over.refusal?.message ?? "")), String(over.refusal?.message ?? "").slice(0, 90))
+  check("S11: the daemon was never asked", over.syncRequests.length === 0, `${over.syncRequests.length} sync(s)`)
+  check("S11: the refusal records that the history was empty", over.refusal?.evidence?.rows === 0, JSON.stringify(over.refusal?.evidence?.rows))
+
+  const small = [user("u1", "hello"), assistant("a1", "hi")]
+  const fits = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: small, rows: [], syncs: [] }, "ses_empty_small")
+  check("S11: a small request with no rows proceeds untouched", fits.ok, fits.error ?? "")
+  check("S11: no daemon call is made for an empty history", fits.syncRequests.length === 0, `${fits.syncRequests.length} sync(s)`)
+  check("S11: the answer floor is still written", Number(fits.event.options?.maxTokens) > 0, String(fits.event.options?.maxTokens))
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

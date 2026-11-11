@@ -183,10 +183,51 @@ export function analyseRun(dir: string): Analysis {
       const bucket = byPair.get(row.pair) ?? new Map<Arm, ArmRows>()
       const armRows = bucket.get(row.arm) ?? { turns: new Map<number, TurnRow>(), requests: [], stopped_at: null }
       if (isRequestRow(row)) armRows.requests.push(row)
-      else if (isTurnRow(row)) armRows.turns.set(row.turn, row)
+      else if (isTurnRow(row)) {
+        // A second turn row for the same turn silently overwrites the first in
+        // the map; that would hide whichever row carried the failure.
+        if (armRows.turns.has(row.turn)) {
+          findings.push({
+            kind: "failure",
+            code: "incomplete.duplicate_turn",
+            pair: row.pair,
+            arm: row.arm,
+            turn: row.turn,
+            detail: `turn ${row.turn} recorded more than once for ${row.arm}`,
+          })
+        }
+        armRows.turns.set(row.turn, row)
+      }
       bucket.set(row.arm, armRows)
       byPair.set(row.pair, bucket)
     }
+  }
+
+  // A manifest that declares no evidence, and a run with no turn rows, are not
+  // clean runs: nothing was verified, so a pass would be vacuous.
+  if (manifest.files.length === 0 || manifest.pairs.length === 0) {
+    findings.push({
+      kind: "failure",
+      code: "incomplete.empty_manifest",
+      pair: null,
+      arm: null,
+      turn: null,
+      detail: `run manifest declares ${manifest.files.length} file(s) and ${manifest.pairs.length} pair(s); nothing can be verified`,
+    })
+  }
+  let turnRowCount = 0
+  for (const bucket of byPair.values()) {
+    for (const armRows of bucket.values()) turnRowCount += armRows.turns.size
+  }
+  if (turnRowCount === 0) {
+    findings.push({
+      kind: "failure",
+      code: "incomplete.empty_run",
+      pair: null,
+      arm: null,
+      turn: null,
+      detail: `no turn rows across ${manifest.files.length} evidence file(s)`,
+    })
   }
 
   for (const pair of manifest.pairs) {
@@ -281,19 +322,44 @@ export function analyseRun(dir: string): Analysis {
         const fatal = arm === "candidate"
         const push = (code: string, detail: string) =>
           findings.push({ kind: fatal ? "failure" : "note", code, pair: pairName, arm, turn: turnRow.turn, detail })
-        if (STRUCTURAL_STATES.includes(turnRow.terminal_state)) {
-          const request = armRows.requests.find((row) => row.turn === turnRow.turn)
+        // The live emitter is a different writer from the turn loop, so the two
+        // rows are independent records. Prefer the request row named by
+        // request_index; fall back to the turn number for older rows.
+        const request =
+          turnRow.request_index !== null
+            ? armRows.requests.find((row) => row.index === turnRow.request_index)
+            : armRows.requests.find((row) => row.turn === turnRow.turn)
+        if (request && request.terminal_state !== turnRow.terminal_state) {
+          findings.push({
+            kind: "failure",
+            code: "divergence.terminal_state",
+            pair: pairName,
+            arm,
+            turn: turnRow.turn,
+            detail: `request #${request.index} says ${request.terminal_state}, turn row says ${turnRow.terminal_state}`,
+          })
+        }
+        // Take the structural state from either record: a request the provider
+        // rejected is a failure even if the turn row was written as completed.
+        const structuralState = STRUCTURAL_STATES.includes(turnRow.terminal_state)
+          ? turnRow.terminal_state
+          : request && STRUCTURAL_STATES.includes(request.terminal_state)
+            ? request.terminal_state
+            : null
+        if (structuralState) {
           push(
-            fatal ? `structural.${turnRow.terminal_state}` : `baseline.${turnRow.terminal_state}`,
-            `${turnRow.terminal_state} class=${request?.failure?.class ?? "?"} detail=${request?.failure?.detail ?? ""}`,
+            fatal ? `structural.${structuralState}` : `baseline.${structuralState}`,
+            `${structuralState} class=${request?.failure?.class ?? "?"} detail=${request?.failure?.detail ?? ""}`,
           )
         }
         if (turnRow.commit_unresolved) push("commit_unresolved", "fold commit left unresolved")
         if (turnRow.authoritative_loss.detected) {
           push("authoritative_loss", turnRow.authoritative_loss.evidence || "authoritative material lost")
         }
-        // A candidate refusal or overflow on a turn the baseline completed is
-        // adapter-introduced loss by construction: both arms replay identical rows.
+        // A candidate refusal, overflow, or rate limit on a turn the baseline
+        // completed is adapter-introduced loss by construction: both arms
+        // replay identical rows. It fails even on the final turn, where
+        // candidate_stopped cannot fire because the turn numbers match.
         const baselineTurn = baseline?.turns.get(turnRow.turn)
         const baselineCompleted = baselineTurn?.terminal_state === "completed"
         if (baselineCompleted && arm === "candidate") {
@@ -302,6 +368,9 @@ export function analyseRun(dir: string): Analysis {
           }
           if (turnRow.terminal_state === "provider_overflow") {
             push("overflow.where_baseline_completed", "provider rejected a request the baseline had accepted")
+          }
+          if (turnRow.terminal_state === "rate_limited") {
+            push("rate_limited.where_baseline_completed", "provider rate-limited a turn the baseline completed")
           }
         }
       }

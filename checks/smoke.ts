@@ -2,6 +2,12 @@
  * Smoke test for acp-oc2d. Drives the daemon exactly the way the plugin does:
  * one JSON request per stdin line, one JSON reply per stdout line.
  *
+ * Wire v2 only: every request carries `version: 2` and a `verb`, and every reply
+ * is checked for `version: 2` before anything else is read. The daemon still
+ * accepts the v1 `op` spelling as a fallback, so a check that sent `op` would pass
+ * against a daemon that had stopped accepting `verb` altogether — which is exactly
+ * the regression this file must not be able to miss (F14).
+ *
  * Run: bun checks/smoke.ts
  */
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
@@ -14,6 +20,11 @@ function check(name: string, condition: boolean, detail?: unknown) {
   }
   failures += 1
   console.log(`FAIL ${name}`, detail === undefined ? "" : JSON.stringify(detail).slice(0, 400))
+}
+
+/** Every reply this file reads must announce the protocol version it speaks. */
+function v2(name: string, reply: any) {
+  check(`${name} answers on the v2 wire`, reply?.version === 2 && typeof reply?.verb === "string", reply)
 }
 
 class Daemon {
@@ -57,8 +68,16 @@ class Daemon {
   }
 
   async send(request: unknown): Promise<any> {
-    this.process.stdin.write(`${JSON.stringify(request)}\n`)
-    await this.process.stdin.flush()
+    try {
+      this.process.stdin.write(`${JSON.stringify(request)}\n`)
+      await this.process.stdin.flush()
+    } catch (error) {
+      // A daemon that refuses the request's shape may close the pipe instead of
+      // answering. That is a finding, not a crash in this file: it is reported as
+      // the reply it never was, so the assertion that reads it fails with the
+      // reason instead of the run dying on an unhandled EPIPE.
+      return { version: null, ok: false, error: { code: "pipe_closed", detail: String(error) } }
+    }
     const line = await Promise.race([
       this.nextLine(),
       new Promise<string>((_, reject) => setTimeout(() => reject(new Error("daemon timeout")), 10_000)),
@@ -89,6 +108,13 @@ const dir = `/tmp/work/acp-oc2-smoke-${process.pid}`
 const session = "ses_smoke"
 const all = rows(12)
 
+/** A v2 sync. `target_tokens` is the message budget the daemon plans against. */
+const sync = (daemon: Daemon, target: number, body: unknown[] = all) =>
+  daemon.send({ version: 2, verb: "sync", session, target_tokens: target, deficit: 0, rows: body })
+const status = (daemon: Daemon) => daemon.send({ version: 2, verb: "status", session })
+const commit = (daemon: Daemon, token: unknown, summary: string) =>
+  daemon.send({ version: 2, verb: "commit", session, fold: token, summary })
+
 /** The projection's message ids, in the order the shim would send them. */
 const ids = (reply: any): string[] =>
   (reply.projection ?? []).filter((entry: any) => entry.kind === "message").map((entry: any) => String(entry.id))
@@ -96,48 +122,47 @@ const ids = (reply: any): string[] =>
 const texts = (reply: any): string[] =>
   (reply.projection ?? []).filter((entry: any) => entry.kind === "summary").map((entry: any) => String(entry.text))
 
-// 1. Cold start, generous window: nothing is due.
+// 1. Cold start, generous window: nothing is due and everything is in the plan.
 {
   const daemon = new Daemon(dir)
-  const reply = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: all })
-  check("cold sync ok", reply.op === "ok", reply)
-  check("cold sync keeps everything", reply.drop.length === 0 && reply.keep.length === 12, reply)
+  const reply = await sync(daemon, 1_000_000)
+  v2("cold sync", reply)
+  check("cold sync ok", reply.ok === true, reply)
   check(
     "cold projection is every row in order",
     ids(reply).join(",") === all.map((row: any) => row.id).join(",") && texts(reply).length === 0,
     { ids: ids(reply), texts: texts(reply) },
   )
+  check("cold sync proposes no fold", reply.fold === null || reply.fold === undefined, reply.fold)
   daemon.stop()
 }
 
 // 2. Restart, tight window: a fold is due and the prompt comes from the daemon.
-let foldID = 0
+let foldToken: unknown = null
 {
   const daemon = new Daemon(dir)
-  const reply = await daemon.send({ op: "sync", session, limit: 40, rows: all })
-  check("tight sync ok", reply.op === "ok", reply)
-  check("restart recovered the journal", reply.keep.length === 12 && reply.drop.length === 0, reply)
+  const reply = await sync(daemon, 40)
+  v2("tight sync", reply)
+  check("tight sync ok", reply.ok === true, reply)
+  check("restart recovered the history", ids(reply).length === 12, ids(reply))
   check("tight sync proposes a fold", reply.fold && typeof reply.fold.prompt === "string", reply.fold)
   check("prompt quotes the transcript", (reply.fold?.prompt ?? "").includes("turn 0"), (reply.fold?.prompt ?? "").slice(0, 200))
-  foldID = reply.fold?.id ?? 0
+  // The commit is addressed by the token, which is the v2 name; `id` is the v1
+  // spelling and must not be what this file sends, or a proposal that carried only
+  // a token would look addressable.
+  foldToken = reply.fold?.token ?? null
+  check("the proposal carries a token", typeof foldToken === "string" || typeof foldToken === "number", reply.fold)
 
-  const committed = await daemon.send({ op: "commit", session, fold: foldID, summary: "SUMMARY-OF-TURNS" })
-  check("commit ok", committed.op === "ok", committed)
-  check("commit drops the folded prefix", committed.drop.length > 0 && committed.keep.length > 0, {
-    keep: committed.keep.length,
-    drop: committed.drop.length,
+  const committed = await commit(daemon, foldToken, "SUMMARY-OF-TURNS")
+  v2("commit", committed)
+  check("commit ok", committed.ok === true, committed)
+  check("commit accepted", committed.accept === "committed", committed)
+  check("commit folds a prefix", texts(committed).length === 1 && ids(committed).length < 12, {
+    keep: ids(committed).length,
+    texts: texts(committed),
   })
-  check("folded prefix is the oldest rows", committed.drop[0] === "msg_00000", committed.drop)
-  check(
-    "the summary stands where its rows stood",
-    committed.projection?.[0]?.kind === "summary" && texts(committed)[0] === "SUMMARY-OF-TURNS",
-    committed.projection?.slice(0, 2),
-  )
-  check(
-    "the rows after the summary are the ones it did not cover",
-    ids(committed)[0] === `msg_${String(12 - ids(committed).length).padStart(5, "0")}`,
-    ids(committed),
-  )
+  check("folded prefix is the oldest rows", ids(committed)[0] === `msg_${String(12 - ids(committed).length).padStart(5, "0")}`, ids(committed))
+  check("the summary stands where its rows stood", committed.projection?.[0]?.kind === "summary" && texts(committed)[0] === "SUMMARY-OF-TURNS", committed.projection?.slice(0, 2))
   check("no second fold is proposed at once", committed.fold === null || committed.fold === undefined, committed.fold)
   daemon.stop()
 }
@@ -146,31 +171,40 @@ let foldID = 0
 //    summary is not a new fold.
 {
   const daemon = new Daemon(dir)
-  const reply = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: all })
-  check(
-    "durable projection after restart",
-    texts(reply).includes("SUMMARY-OF-TURNS") && reply.drop.length > 0,
-    { texts: texts(reply), drop: reply.drop.length },
-  )
-  const status = await daemon.send({ op: "status", session, limit: 1_000_000 })
-  check("status reports a block", status.blocks >= 1, status)
-  check("status reports one commit", status.commit_rev >= 1, status)
+  const reply = await sync(daemon, 1_000_000)
+  v2("durable sync", reply)
+  check("durable projection after restart", texts(reply).includes("SUMMARY-OF-TURNS") && ids(reply).length < 12, {
+    texts: texts(reply),
+    keep: ids(reply).length,
+  })
+  const state = await status(daemon)
+  v2("status", state)
+  check("status reports a block", state.blocks >= 1, state)
+  check("status reports one commit", state.commit_rev >= 1, state)
 
   // 4. Divergence: the host lost rows (revert, manual compaction). The daemon
   //    must start a fresh epoch instead of failing every request.
-  const shrunk = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: all.slice(0, 5) })
-  check("shrink is absorbed", shrunk.op === "ok", shrunk)
-  check("shrink resets the projection", shrunk.drop.length === 0 && shrunk.keep.length === 5, shrunk)
-  check("shrink drops the old summary", texts(shrunk).length === 0, texts(shrunk))
+  const shrunk = await sync(daemon, 1_000_000, all.slice(0, 5))
+  v2("shrink sync", shrunk)
+  check("shrink is absorbed", shrunk.ok === true, shrunk)
+  check("shrink resets the projection", ids(shrunk).length === 5 && texts(shrunk).length === 0, {
+    ids: ids(shrunk),
+    texts: texts(shrunk),
+  })
 
-  const grown = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: all })
-  check("regrowth after reset appends", grown.keep.length === 12 && grown.drop.length === 0, grown)
+  const grown = await sync(daemon, 1_000_000)
+  v2("regrowth sync", grown)
+  check("regrowth after reset appends", ids(grown).length === 12 && texts(grown).length === 0, {
+    ids: ids(grown).length,
+    texts: texts(grown),
+  })
 
-  // 5. Bad input must be a reply, not a crash.
-  const bad = await daemon.send({ op: "sync", session, limit: 1_000_000, rows: [{ text: "no id" }] })
-  check("row without id is refused", bad.op === "error", bad)
-  const after = await daemon.send({ op: "status", session, limit: 1_000_000 })
-  check("daemon survives bad input", after.op === "ok", after)
+  // 5. Bad input must be a typed reply, not a crash.
+  const bad = await sync(daemon, 1_000_000, [{ text: "no id" }])
+  v2("bad row", bad)
+  check("row without id is refused", bad.ok === false && typeof bad.error?.code === "string", bad)
+  const after = await status(daemon)
+  check("daemon survives bad input", after.ok === true, after)
   daemon.stop()
 }
 

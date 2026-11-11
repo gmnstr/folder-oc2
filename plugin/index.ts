@@ -38,6 +38,8 @@ import { join } from "node:path"
 import { applyProjection, checkpointEnvelope, checkpointHandle, hasCheckpointEnvelope } from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
 import { readSettings } from "./settings"
+import { DEFAULT_MAX_RESULTS, registerRetrieval } from "./retrieval"
+import { EventLog } from "./events"
 import type { ModelPolicy, Settings } from "./settings"
 import {
   attribution,
@@ -60,6 +62,8 @@ export { applyProjection, checkpointEnvelope } from "./projection"
 export type { Message, ProjectionEntry } from "./projection"
 export { parseSettings, readSettings } from "./settings"
 export type { ModelPolicy, ModelKind, Settings } from "./settings"
+export { EventLog } from "./events"
+export type { EventKind, EventStatus } from "./events"
 
 const DEFAULT_BACKEND = "acp-oc2d"
 const DEFAULT_STATE_DIR = ".acp-oc2"
@@ -188,6 +192,11 @@ export interface Measurement {
   readonly chars: number
   readonly tokens: number
   readonly messages: number
+  /** The overhead the triple does not cover, kept beside it so a stored
+   * measurement can be recognised as stale instead of being served again. */
+  readonly overhead?: number
+  /** The id-less content the daemon carries without the triple covering it. */
+  readonly idless?: number
 }
 
 export function measure(messages: ReadonlyArray<unknown>): Measurement {
@@ -251,6 +260,12 @@ export interface ContextDeps {
   enabled?: boolean
   /** Override for the daemon request timeout, for checks. */
   daemonTimeoutMs?: number
+  /** WP12: this shim's own event log. Absent means nothing is recorded. */
+  events?: EventLog
+  /** The size of the array each session last dispatched, so the daemon can place
+   * the wire against the request rather than the rows it kept. Optional: a caller
+   * without a map behaves as before, and only dispatched turns are recorded. */
+  measured?: Map<string, Measurement>
 }
 
 function log(message: string) {
@@ -543,7 +558,8 @@ function modelKey(model: any): string {
 
 /** Characters carried by messages the projection cannot name — a checkpoint, a
  * system notice, anything the host appended after the rows were read. The daemon
- * cannot see them, so they are subtracted from the target it is given. */function carriedChars(messages: ReadonlyArray<Message>): number {
+ * cannot see them, so they are subtracted from the target it is given. */
+function carriedChars(messages: ReadonlyArray<Message>): number {
   try {
     const unbound = messages.filter((message) => typeof message?.id !== "string" || message.id.length === 0)
     // Measured the way the counters measure: a base64 image inside a carried
@@ -572,8 +588,11 @@ function preparedKey(sessionID: string, messages: ReadonlyArray<Message>): strin
 
 /** Wrap any summary that arrives without the envelope. The daemon adds it in
  * `report()`; this is the shim's fallback, using the same constant bytes, so a
- * condensed record is never placed as bare model-written text. */
-function enveloped(projection: ReadonlyArray<ProjectionEntry>): ProjectionEntry[] {
+ * condensed record is never placed as bare model-written text.
+ *
+ * Exported because the check has to drive this exact predicate: a copy in the
+ * check would pass with this function deleted. */
+export function enveloped(projection: ReadonlyArray<ProjectionEntry>): ProjectionEntry[] {
   return projection.map((entry) => {
     if (entry.kind !== "summary") return entry
     const text = typeof entry.text === "string" ? entry.text : ""
@@ -585,7 +604,15 @@ function enveloped(projection: ReadonlyArray<ProjectionEntry>): ProjectionEntry[
 function violationsDetail(violations: ReadonlyArray<Violation>): string {
   return violations
     .slice(0, 4)
-    .map((violation) => `${violation.rule} at message ${violation.message}${violation.callId ? ` (${violation.callId})` : ""}`)
+    // The rule and the sentence: DECISIONS.md reserves the wording the user sees
+    // for a host-invalid refusal ("duplicate assistant message", "empty message
+    // array"), and it lives on the violation's detail, so it is carried here
+    // rather than restated. The prefix stays intact for anything matching on
+    // `<rule> at message <n>`.
+    .map(
+      (violation) =>
+        `${violation.rule} at message ${violation.message}${violation.callId ? ` (${violation.callId})` : ""}: ${violation.detail}`,
+    )
     .join("; ")
 }
 
@@ -734,21 +761,102 @@ function terminalRefusal(
  * budget is a cooperative stopping point read *between* moves: the first move is
  * always allowed, an in-flight move is never interrupted, and only the budget (or
  * a daemon that repeats itself) ends the loop without a terminal reason. */
+/** The session an event belongs to, read without trusting anything else. */
+function sessionOf(event: any): string {
+  const id = event?.sessionID ?? event?.session?.id ?? event?.session
+  return typeof id === "string" && id.length > 0 ? id : "unknown"
+}
+
+/** Rule ids carried by a refusal's evidence, deduplicated. Structural names only. */
+function rulesOf(evidence: Record<string, unknown>): string[] {
+  const names = new Set<string>()
+  for (const key of ["violations", "introduced"]) {
+    const list = evidence[key]
+    if (!Array.isArray(list)) continue
+    for (const entry of list) {
+      const rule = (entry as { rule?: unknown } | null)?.rule
+      if (typeof rule === "string") names.add(rule)
+    }
+  }
+  const direct = evidence.rules
+  if (Array.isArray(direct)) for (const rule of direct) if (typeof rule === "string") names.add(rule)
+  return [...names].sort()
+}
+
+/**
+ * Every refusal this hook makes is recorded once, here, rather than at each of the
+ * twenty-odd throw sites: one shape, no site to forget. A refusal is a decision the
+ * caller must see, so the record happens on the way out and never swallows.
+ */
 export async function handleContext(deps: ContextDeps, event: any): Promise<void> {
+  try {
+    await runContext(deps, event)
+  } catch (error) {
+    if (error instanceof Refusal) {
+      const evidence = (error.evidence ?? {}) as Record<string, unknown>
+      deps.events?.append("refusal", sessionOf(event), {
+        code: error.code,
+        deficit: typeof evidence.deficit === "number" ? evidence.deficit : null,
+        rules: rulesOf(evidence),
+        budget: typeof evidence.budget === "number" ? evidence.budget : null,
+        messages: typeof evidence.messages === "number" ? evidence.messages : null,
+      })
+    }
+    throw error
+  }
+}
+
+async function runContext(deps: ContextDeps, event: any): Promise<void> {
   const { backend, ctx, options, windows, settings } = deps
   if (deps.enabled === false) return
   const sessionID = String(event?.sessionID ?? "")
   if (!sessionID) return
   const model = event?.model ?? {}
   const key = modelKey(model)
+  const messages = (Array.isArray(event?.messages) ? event.messages : []) as ReadonlyArray<Message>
+  if (messages.length === 0) {
+    // F5: an empty array is not a turn the host meant to send, and it is not "a
+    // session with no rows" either — that is about the daemon's history. A request
+    // with no messages is one the provider rejects, so the validator is asked here
+    // and its verdict is the refusal: dispatching `[]` untouched would put the
+    // failure somewhere no evidence of ours points at.
+    const empty = validateStructure(messages)
+    if (!empty.ok) {
+      const refusal = hostInvalid(empty.violations, messages)
+      log(refusal.message)
+      throw refusal
+    }
+    return
+  }
   const limit = Number(options.contextLimit ?? 0) || windows.get(key) || 0
   if (!(limit > 0)) {
+    // R10: an unknown window is a size question and never a structural one. The
+    // size gate cannot run without a window, so the request goes out as the host
+    // built it (PLAN.md:29) — but the structure is still checked, because an array
+    // failing the validator is refused whatever is known about the window. This is
+    // the discriminating case: a later edit that returns early before the
+    // validator passes every known-window assertion and fails this one.
+    const unknownWindowStructure = validateStructure(messages)
+    if (!unknownWindowStructure.ok) {
+      const refusal = hostInvalid(unknownWindowStructure.violations, messages)
+      log(refusal.message)
+      throw refusal
+    }
+    // ... and the skipped gate is recorded, so the residual is countable rather
+    // than invisible: this is the only path that writes this kind.
+    deps.events?.append("size_gate", sessionID, {
+      outcome: "skipped",
+      reason: "no context window known",
+      model: key,
+    })
+    deps.measured?.set(sessionID, {
+      ...measure(messages),
+      overhead: overheadOf(event).chars,
+      idless: carriedChars(messages),
+    })
     log(`no context window known for ${key}; the request is left untouched`)
     return
   }
-
-  const messages = (Array.isArray(event?.messages) ? event.messages : []) as ReadonlyArray<Message>
-  if (messages.length === 0) return
 
   const policy: ModelPolicy | undefined = settings.models[key]
   const kind = policy?.kind ?? "unbounded"
@@ -813,10 +921,16 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
   // hook is about to overwrite. The reserve is taken from the catalog instead.
   const hostMaxTokens = Number((event?.options as { maxTokens?: unknown } | undefined)?.maxTokens ?? 0) || 0
   const catalogOutputLimit = Number(model?.limit?.output ?? 0) || 0
+  // F11: one reserve, computed once and used by both sides of the admission. The
+  // catalogue's output limit when it states one, the configured floor otherwise;
+  // `inputBudget` subtracts exactly this number and `setOutputLimit` refuses a room
+  // that would leave the answer less than it, so the size gate and the reserve the
+  // request actually carries cannot drift apart without one of them failing.
+  const reserve = Math.max(catalogOutputLimit, settings.output_reserve_floor)
   const budget = inputBudget({
     contextLimit: limit,
-    outputLimit: catalogOutputLimit,
-    outputReserveFloor: settings.output_reserve_floor,
+    outputLimit: reserve,
+    outputReserveFloor: reserve,
     admissionMargin: settings.admission_margin,
     overheadTokens,
   })
@@ -836,7 +950,7 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
    * Without this the host's pre-hook value (1,024 once history outgrows the window)
    * is what the provider gets, and every reply is cut at the floor. `need` is how
    * much input must still go before the answer can leave the floor. */
-  const setOutputLimit = (admittedInput: number): { ok: true } | { ok: false; need: number } => {
+  const setOutputLimit = (admittedInput: number): { ok: true } | { ok: false; need: number; ceiling: number; room: number } => {
     const room = outputLimit({
       contextLimit: limit,
       catalogOutputLimit: catalogOutputLimit > 0 ? catalogOutputLimit : limit,
@@ -844,7 +958,24 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       margin: settings.admission_margin,
       floor: settings.output_floor_tokens,
     })
-    if (!room.ok) return { ok: false, need: Math.max(1, Math.ceil(settings.output_floor_tokens - room.room)) }
+    if (!room.ok) {
+      return {
+        ok: false,
+        // F10: a floor the window can never reach is not something a fold can fix.
+        // `need` stays the distance the ladder would ask for, and `ceiling` is the
+        // best the window could give with an empty input, so the caller can refuse
+        // instead of buying moves that cannot converge.
+        need: Math.max(1, Math.ceil(settings.output_floor_tokens - room.room)),
+        ceiling: room.ceiling,
+        room: room.room,
+      }
+    }
+    if (room.room < reserve) {
+      // F11 guard: the room the answer is about to get is smaller than the reserve
+      // the size gate already subtracted. Admitting here would dispatch a request
+      // sized against one number and answered under another.
+      return { ok: false, need: Math.max(1, Math.ceil(reserve - room.room)), ceiling: room.maxTokens, room: room.room }
+    }
     const holder = (event as { options?: Record<string, unknown> } | undefined)?.options
     if (holder !== undefined && holder !== null && typeof holder === "object") {
       holder.maxTokens = room.maxTokens
@@ -865,6 +996,27 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
     }
   })()
   const target = Math.max(1, budget - estimateChars(carried, calibration.ratio))
+
+  // What the daemon is told about the wire. Only the shim sees the array it
+  // actually dispatches, so the sizes cross the boundary as numbers: the message
+  // triple counted by `measure` (the same code path the gate counts with, so the
+  // two can never describe different requests) and the overhead outside it. An
+  // entry is offered only while the parts the triple does not cover are unchanged
+  // — a changed tool set or a grown id-less row is re-measured, never served from
+  // a number that described a different request.
+  const served = deps.measured?.get(sessionID)
+  const serveFresh = served !== undefined && served.overhead === overhead.chars && served.idless === carried
+  if (served !== undefined && !serveFresh) deps.measured?.delete(sessionID)
+  const record = (sent: ReadonlyArray<Message>): void => {
+    if (deps.measured === undefined) return
+    try {
+      deps.measured.set(sessionID, { ...measure(sent), overhead: overhead.chars, idless: carried })
+    } catch {
+      // An array the measurement cannot walk is not a measurement; leaving the
+      // previous entry would be worse than having none.
+      deps.measured.delete(sessionID)
+    }
+  }
 
   // C5 (c): a fold whose commit was never answered. This attempt's first action is
   // the reconciling sync, and until it is answered nothing is admitted and no new
@@ -900,7 +1052,38 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
   }
 
   const rows = rowsOf(await ctx.session.context({ sessionID }))
-  if (rows.length === 0) return
+  if (rows.length === 0) {
+    // C5: an empty history gives the daemon nothing to fold, so no sync is sent —
+    // but the host's own array can still be larger than the window, and no other
+    // party in this hook would stop it. The gate that guards the fail-open path
+    // guards this one too: the array must fit and the answer must keep its floor,
+    // or the turn is refused here with the reason stated.
+    const verdict = decideSize(budget, hostCount, settings.size_gate)
+    if (!verdict.ok) {
+      const refusal = new Refusal(
+        "over_budget",
+        `the session has no rows to fold and the host's own request is ${verdict.evidence.deciding} tokens ` +
+          `against a ${budget}-token message budget; there is no history here for the daemon to move, so the ` +
+          `turn is refused rather than dispatched`,
+        { ...verdict.evidence, rows: 0, messages: messages.length },
+      )
+      log(refusal.message)
+      throw refusal
+    }
+    const answer = setOutputLimit(verdict.est + overheadTokens)
+    if (!answer.ok) {
+      const refusal = new Refusal(
+        "over_budget",
+        `the session has no rows to fold and the request fits the message budget at ${verdict.est} tokens, but ` +
+          `the answer would be left under its ${settings.output_floor_tokens}-token floor by ${answer.need} ` +
+          `tokens; there is no history here to move, so the turn is refused rather than dispatched`,
+        { budget, est: verdict.est, need: answer.need, rows: 0, messages: messages.length },
+      )
+      log(refusal.message)
+      throw refusal
+    }
+    return
+  }
 
   let deficit = 0
   let previousSignature = ""
@@ -918,8 +1101,10 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
    * retry licence, so the same span is not proposed to it twice in one turn. */
   const tried = new Set<string>()
   /** C5: a failed model move does not end the turn by itself — one model-free move
-   * may still be taken. This flag exempts exactly that one move from the budget
-   * check, and is consumed by the iteration that uses it. */
+   * may still be taken. This flag exempts the move that follows each failed model
+   * move from the budget check, and is consumed by the iteration that uses it.
+   * Every abandonment re-arms it, which is bounded in practice by
+   * `max_folds_per_turn`: a model move that is not taken cannot fail. */
   let grace = false
   const deadline = Date.now() + settings.turn_work_budget_ms
   // A backstop, not a state: every daemon-side move must strictly reduce the
@@ -956,6 +1141,12 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
 
     const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
     if (pending !== undefined) request.fold_token = pending.fold_token
+    if (serveFresh && served !== undefined) {
+      request.measured = { chars: served.chars, tokens: served.tokens, messages: served.messages }
+    }
+    // Sizes, not contents: the prompt and the tool schemas are counted here and
+    // never cross to the daemon. A turn with neither sends no overhead at all.
+    if (overhead.chars > 0) request.overhead = { chars: overhead.chars, system: overhead.system, tools: overhead.tools }
 
     let reply: SyncReply
     try {
@@ -997,16 +1188,34 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
           log(refusal.message)
           throw refusal
         }
+        deps.events?.append("admission", sessionID, {
+          tier: verdict.tier,
+          est: verdict.est,
+          upper: hostCount.upper,
+          budget,
+          model: key,
+          messages: messages.length,
+          dispatch: "host",
+          cause: error instanceof DaemonError ? error.code : "unavailable",
+        })
+        record(messages)
         log(`left the request untouched: ${detailOf(error)}`)
         return
       }
       const code = error instanceof DaemonError ? error.code : "unavailable"
+      // The refusal states the same three numbers the gate used — the message
+      // tokens, the prompt and tool-schema tokens, and the window they are
+      // measured against — because an operator reading the log has nothing else
+      // to go on once the daemon is silent. The window is the host's, not this
+      // hook's: it is the limit the budget was derived from.
+      const demanded = verdict.ok ? 0 : verdict.evidence.est
       const refusal = new Refusal(
         "daemon_unavailable_over_budget",
-        `the daemon could not be asked (${detailOf(error)}) and the host's own request is ` +
-          `${verdict.ok ? 0 : verdict.evidence.deciding} tokens against a ${budget}-token message budget; ` +
-          `dispatching it would spend a failed turn, so this turn is refused here`,
-        { code, budget, est: verdict.ok ? null : verdict.evidence.est, upper: verdict.ok ? null : verdict.evidence.upper },
+        `the request is ${demanded + overheadTokens} tokens (${demanded} in messages and ${overheadTokens} in ` +
+          `the prompt and tool schemas) against a ${limit}-token window; the daemon could not be asked ` +
+          `(${detailOf(error)}) and offered no further move, so dispatching it would spend a failed turn ` +
+          `this hook cannot repair`,
+        { code, budget, window: limit, est: verdict.ok ? null : verdict.evidence.est, upper: verdict.ok ? null : verdict.evidence.upper },
       )
       if (error instanceof DaemonError && error.code === "state_dir_locked") {
         log(`managing nothing: another daemon holds ${options.stateDir ?? DEFAULT_STATE_DIR}`)
@@ -1073,6 +1282,16 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
         const verdict = decideSize(budget, hostCount, settings.size_gate)
         if (verdict.ok) {
           if (setOutputLimit(verdict.est + overheadTokens).ok) {
+            deps.events?.append("admission", sessionID, {
+              tier: verdict.tier,
+              est: verdict.est,
+              upper: hostCount.upper,
+              budget,
+              model: key,
+              messages: messages.length,
+              dispatch: "host",
+            })
+            record(messages)
             info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
             return
           }
@@ -1099,6 +1318,16 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       const verdict = decideSize(budget, hostCount, settings.size_gate)
       if (verdict.ok) {
         if (setOutputLimit(verdict.est + overheadTokens).ok) {
+          deps.events?.append("admission", sessionID, {
+            tier: verdict.tier,
+            est: verdict.est,
+            upper: hostCount.upper,
+            budget,
+            model: key,
+            messages: messages.length,
+            dispatch: "host",
+          })
+          record(messages)
           info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
           return
         }
@@ -1113,12 +1342,77 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       throw refusal
     }
 
-    const verdict = decideSize(budget, count(final), settings.size_gate)
+    const finalCount = count(final)
+    const verdict = decideSize(budget, finalCount, settings.size_gate)
     if (verdict.ok) {
       const answer = setOutputLimit(verdict.est + overheadTokens)
       if (answer.ok) {
+        // A reply that carries a fold and also fits is still a reply that asked for
+        // a move: the daemon will not offer that span again, so buying it now keeps
+        // the commit and the measurement describing the same history step. The
+        // dispatch itself uses the projection this reply carried, unchanged.
+        if (reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn) {
+          const span = (reply.fold.span ?? []).map(String)
+          const spanKey = span.join(",")
+          if (spanKey.length === 0 || !tried.has(spanKey)) {
+            folds++
+            if (spanKey.length > 0) tried.add(spanKey)
+            const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms)
+            if (outcome.result === "unresolved") {
+              lost.set(sessionID, { fold_token: reply.fold.token, span: span.length > 0 ? span : undefined })
+              const refusal = new Refusal(
+                "commit_unresolved",
+                `a commit of fold ${reply.fold.token} was sent and no reply arrived within ` +
+                  `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; nothing is admitted on ` +
+                  `this projection, and the next attempt reconciles it with a sync first`,
+                { fold_token: reply.fold.token, span: span.length > 0 ? span : null, detail: outcome.detail ?? null },
+              )
+              log(refusal.message)
+              throw refusal
+            }
+            if (outcome.result === "committed") {
+              commits++
+              // The projection in this reply was prepared before the commit, so it
+              // describes a history step the daemon has already moved past — unless
+              // the commit reply itself carries one, which is the daemon describing
+              // the history the commit wrote. Admit that; otherwise re-sync and let
+              // the daemon answer against the new history.
+              const carried = Array.isArray(reply.projection) ? reply.projection : []
+              if (carried.length === 0) {
+                deficit = verdict.deficit
+                previousSignature = undefined
+                continue
+              }
+            }
+            if (outcome.result === "abandoned" && outcome.failure !== undefined) lastFailure = outcome.failure
+          }
+        }
         event.messages = final
+        record(final)
         deps.calibration?.set(key, calibration)
+        deps.events?.append("admission", sessionID, {
+          tier: verdict.tier,
+          est: verdict.est,
+          upper: finalCount.upper,
+          budget,
+          model: key,
+          messages: final.length,
+          removed: messages.length - final.length,
+          dispatch: "projection",
+        })
+        // The bound the next request will be measured against: the same characters
+        // charged at the ratio this admission used, plus any media cost.
+        deps.events?.append("calibration", sessionID, {
+          model: key,
+          kind: calibration.kind,
+          ratio: calibration.ratio,
+          prior: settings.estimator_prior_tokens_per_char,
+          safety_factor: calibration.safetyFactor,
+          overflows: calibration.overflows,
+          max_overflows: calibration.maxOverflows,
+          bound_tokens: finalCount.est,
+          untrusted: calibration.kind !== "bounded" && calibration.overflows >= calibration.maxOverflows,
+        })
         if (deps.requests !== undefined) {
           // Bounded so a long session does not hold every admitted array; eight
           // is more than a retry needs and less than a turn's worth of requests.
@@ -1131,9 +1425,34 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
         }
         info(
           `${verdict.tier} tier: ${verdict.est} estimated tokens` +
-            `${verdict.tier === "certain" ? `, ${count(final).upper} upper bound` : ""} against a ${budget}-token budget`,
+            `${verdict.tier === "certain" ? `, ${finalCount.upper} upper bound` : ""} against a ${budget}-token budget`,
         )
         return
+      }
+      // F10: a floor the window can never reach is not a fold's work. The room
+      // `outputLimit` computed is already the best this request could get; the
+      // ceiling asks the same question with an empty input, and when that is still
+      // under the floor no move the daemon offers can converge — asking anyway
+      // burns every move and turns a certain refusal into `not_converged`.
+      if (answer.ceiling < settings.output_floor_tokens) {
+        const refusal = new Refusal(
+          "over_budget",
+          `the answer cannot leave its ${settings.output_floor_tokens}-token floor in this window: the catalogue ` +
+            `caps the answer at ${answer.ceiling} tokens and ${limit} − ${settings.admission_margin} leaves ` +
+            `${answer.room} tokens of room; no fold can raise a ceiling, so this turn is refused instead of asking ` +
+            `for moves that cannot converge`,
+          {
+            cap: answer.ceiling,
+            room: answer.room,
+            floor: settings.output_floor_tokens,
+            context_limit: limit,
+            margin: settings.admission_margin,
+            est: verdict.est,
+            messages: messages.length,
+          },
+        )
+        log(refusal.message)
+        throw refusal
       }
       // The input fits the message budget but leaves the answer under its floor, so
       // the turn would be truncated: treat it as over budget and let the next move
@@ -1152,8 +1471,8 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
         // failed on. Retrying it would produce the same failure and spend the turn.
         const refusal = new Refusal(
           "over_budget",
-          `the daemon re-proposed a span the summariser already failed on (${spanKey}); a failure is not a ` +
-            `retry licence, so no further run is bought while the request is ${verdict.deficit} tokens over target`,
+          `the daemon re-proposed the span (${spanKey}) this attempt already spent a move on; a repeated span ` +
+            `is not a new move, so no further run is bought while the request is ${verdict.deficit} tokens over target`,
           { span, folds, commits, deficit: verdict.deficit, last_failure: lastFailure?.class ?? null, digests },
         )
         log(refusal.message)
@@ -1249,6 +1568,26 @@ async function compactionOff(ctx: any): Promise<{ ok: boolean; detail: string }>
   }
 }
 
+/**
+ * What this shim can report about itself (WP12, plan C13's `status`): the
+ * daemon's block table lives in the daemon's own `status` reply, and next to
+ * that the shim states whether it is managing requests, which windows it knows,
+ * the calibration it holds, and the shape of its event log.
+ */
+export function statusOf(deps: ContextDeps): Record<string, unknown> {
+  return {
+    enabled: deps.enabled !== false,
+    settings: deps.settings.version,
+    windows: [...deps.windows.entries()].map(([key, limit]) => ({ model: key, context: limit })),
+    calibration: [...(deps.calibration ?? new Map()).entries()].map(([model, state]) => ({
+      model,
+      ratio: state.ratio,
+      overflows: state.overflows,
+    })),
+    events: deps.events?.status() ?? null,
+  }
+}
+
 export const ACPOpenCode = Plugin.define({
   id: "acp-oc2",
   async setup(ctx: any) {
@@ -1272,6 +1611,10 @@ export const ACPOpenCode = Plugin.define({
       options.settingsFile,
     )
     const windows = await windowsOf(ctx)
+    // WP12: this shim's own log, written beside the daemon's state so the two
+    // halves of one turn can be read together. Opening it never fails the setup —
+    // an unwritable directory shows up as a failure count, not as a dead plugin.
+    const events = EventLog.open(options.stateDir ?? DEFAULT_STATE_DIR)
     const deps: ContextDeps = {
       backend,
       ctx,
@@ -1280,10 +1623,31 @@ export const ACPOpenCode = Plugin.define({
       settings,
       calibration: new Map(),
       requests: new Map(),
+      measured: new Map(),
       enabled: true,
+      events,
     }
+    log(`events are written to ${events.status().path}`)
+    info(`status ${JSON.stringify(statusOf(deps))}`)
 
     await ctx.session.hook("context", (event: any) => handleContext(deps, event))
+
+    // WP8: the two read-only retrieval tools, registered after the hook and
+    // whether or not this session is folded. Retrieval is about material already
+    // replaced, so its availability must not depend on the state of a turn; the
+    // daemon answers `unavailable` on its own when there is nothing to read.
+    try {
+      await registerRetrieval(ctx, {
+        backend,
+        timeoutMs: settings.daemon_request_timeout_ms,
+        maxTokens: settings.expand_max_tokens,
+        maxResults: DEFAULT_MAX_RESULTS,
+      })
+    } catch (error) {
+      // A registry that refuses the tools leaves the hook working; the model
+      // simply cannot ask for material this turn.
+      log(`the retrieval tools were not registered: ${detailOf(error)}`)
+    }
 
     return () => backend.stop()
   },

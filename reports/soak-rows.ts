@@ -59,6 +59,33 @@ export const STRUCTURAL_STATES: ReadonlyArray<TerminalState> = [
   "transport_error",
 ]
 
+/**
+ * The analyser's failure codes, fixed here so the emitter, the analysis and the
+ * protocol table name the same thing. `pass = failures.length === 0`; none of
+ * these is ever averaged away.
+ *
+ * - `structural.<state>` — candidate terminal state from STRUCTURAL_STATES,
+ *   read from the turn row or its linked request row.
+ * - `baseline.<state>` — the same condition on the baseline arm; a note, not a
+ *   candidate failure (it names the control arm's own instability).
+ * - `rate_limited.where_baseline_completed` — candidate was rate-limited on a
+ *   turn the baseline completed. Fatal even on the final turn, where
+ *   `incomplete.candidate_stopped` cannot fire.
+ * - `refused.where_baseline_completed` / `overflow.where_baseline_completed` —
+ *   same shape for admission refusal and provider overflow.
+ * - `commit_unresolved`, `authoritative_loss` — §3D material-loss conditions.
+ * - `divergence.terminal_state` — the request row and the turn row disagree;
+ *   the evidence is corrupt, so the run fails rather than trusting either.
+ * - `incomplete.duplicate_turn` — two turn rows for one turn/arm.
+ * - `incomplete.empty_manifest` — no files or no declared pairs.
+ * - `incomplete.empty_run` — no turn rows at all.
+ * - `incomplete.no_rows`, `incomplete.missing_arm`, `incomplete.gap`,
+ *   `incomplete.missing_request`, `incomplete.orphan_request`,
+ *   `incomplete.candidate_stopped` — pair completeness and linkage.
+ * - `evidence.file_missing`, `evidence.sha_mismatch` — the manifest does not
+ *   match the bytes on disk.
+ */
+
 export interface WireInfo {
   /** sha256 of the exact bytes written to the socket. */
   readonly sha256: string

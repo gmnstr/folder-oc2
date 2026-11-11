@@ -173,13 +173,17 @@ No prompt or completion text beyond what the corpus's own export already contain
 ## 8. Failure capture (row-level, never averaged)
 
 The analyser fails a candidate row for: a structural terminal state (`structural_error`,
-`stream_truncated`, `provider_error`, `transport_error`); `commit_unresolved`; a detected
-`authoritative_loss`; a refusal on a turn the baseline completed; a `provider_overflow` on a
-turn the baseline completed. It fails the pair for an incomplete record: `no_rows`,
-`missing_arm`, `gap`, `missing_request`, `orphan_request`, `candidate_stopped`, and for
+`stream_truncated`, `provider_error`, `transport_error`), read from the turn row or its
+linked request row; `commit_unresolved`; a detected `authoritative_loss`; a refusal,
+`provider_overflow`, or `rate_limited` on a turn the baseline completed — the last one
+failing even on the final turn, where `candidate_stopped` cannot fire; and
+`divergence.terminal_state` when the request row and the turn row disagree. It fails the
+pair for an incomplete record: `no_rows`, `missing_arm`, `gap`, `missing_request`,
+`orphan_request`, `candidate_stopped`, `duplicate_turn`; for a vacuous record:
+`empty_manifest` (no files or no declared pairs) and `empty_run` (no turn rows); and for
 evidence tampering (`file_missing`, `sha_mismatch`). The same structural condition on the
 baseline arm is a non-fatal note (`baseline.<state>`) because it does not evidence an
-adapter defect in the candidate.
+adapter defect in the candidate. The code list is fixed in `reports/soak-rows.ts`.
 
 ## 9. Analysis
 
@@ -199,7 +203,7 @@ non-fatal notes table. Machine form: the `Analysis` object (`--json`).
 bun checks/soak.ts
 ```
 
-Runs the harness end to end nine times against the stub. Defects are planted **on the
+Runs the harness end to end fourteen times against the stub. Defects are planted **on the
 wire**, candidate arm only, so the reported failure is a real provider-bound outcome; the
 stub ledger is checked to prove the planted mode was actually served.
 
@@ -214,6 +218,12 @@ stub ledger is checked to prove the planted mode was actually served.
 | missing-request | one request row deleted, manifest sha re-pinned | `incomplete.missing_request` |
 | over-budget | candidate budget 6000, baseline untouched | `refused.where_baseline_completed` |
 | rate429 | 429 on candidate turn 2 | `incomplete.candidate_stopped` (state `rate_limited`) |
+| rate429-last | 429 on the candidate's **final** turn | `rate_limited.where_baseline_completed` |
+| empty-pairs | `pairs: []`, no evidence files | `incomplete.empty_manifest`, `incomplete.empty_run` |
+| empty-files | `manifest.files: []` with pairs still declared | `incomplete.empty_manifest` |
+| pair-no-rows | one ghost pair declared, no files | `incomplete.empty_run` |
+| duplicate-turn | the same turn row appended twice, sha re-pinned | `incomplete.duplicate_turn` |
+| divergence | request row says `structural_error`, turn row says `completed` | `divergence.terminal_state` |
 
 A harness that passes a run containing a planted structural error is broken; the clean run
 is the positive control and every other row is a negative control.

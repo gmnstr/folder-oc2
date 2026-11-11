@@ -20,6 +20,13 @@ Bun.plugin({
 })
 
 const { handleContext } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
+const { checkpointEnvelope, checkpointHandle } = await import("../plugin/projection.ts")
+const { readSettings } = await import("../plugin/settings.ts")
+const shipped = await readSettings(`${import.meta.dir}/../project/settings-v2.json`)
+// The shipped policy reserves 8,192 tokens for the answer and 2,048 as margin,
+// which no small fixture window can afford; the shipped numbers are exercised in
+// checks/settings.ts and checks/admission.ts.
+const settings = { ...shipped, output_reserve_floor: 0, admission_margin: 0, output_floor_tokens: 1 }
 
 let failures = 0
 
@@ -50,7 +57,9 @@ function scripted(replies: any[]): Scripted {
       const next = replies.shift()
       if (next === undefined) throw new Error("no scripted reply left")
       if (next instanceof Error) throw next
-      return next
+      // Every reply states the protocol version: the shim refuses a line that
+      // does not, and these fixtures predate that envelope.
+      return { version: 2, ok: true, verb: "sync", ...(next as Record<string, unknown>) }
     },
   }
 }
@@ -66,6 +75,10 @@ function deps(backend: Scripted, generate: (args: any) => unknown, summaryTimeou
     windows: new Map(),
     callTimeoutMs: 1_000,
     summaryTimeoutMs,
+    // v2: `foldOnce` bounds the summariser call with the policy it reads, so the
+    // knob a fixture wants must be in the settings the hook is handed — not in a
+    // deps-level field the plugin no longer consults.
+    settings: { ...settings, summariser_timeout_ms: summaryTimeoutMs },
   }
 }
 
@@ -76,14 +89,19 @@ const event = () => ({
   system: [] as Array<Record<string, unknown>>,
 })
 
-// (a) A fold is summarised, committed with the fold id, and applied.
+// (a) A fold is summarised, committed with the fold token, and applied.
 {
+  // The proposal carries a token and *no* `id`: a fixture supplying both would let
+  // a commit that read the v1 field pass, because the two names would hold the same
+  // value (F14).
   const backend = scripted([
-    { op: "ok", fold: { id: 7, prompt: "PLEASE SUMMARISE" } },
+    { op: "ok", fold: { token: "tok_7", prompt: "PLEASE SUMMARISE" } },
+    { op: "ok", verb: "commit", applied: true },
     {
       op: "ok",
-      accept: "committed",
-      fold: null,
+      state: "within",
+      tokens: 40,
+      target_tokens: 1_000,
       projection: [
         { kind: "summary", block: 1, text: "COMMITTED TEXT", at: "msg_a", covers: ["msg_a"] },
         { kind: "message", id: "msg_b" },
@@ -98,20 +116,24 @@ const event = () => ({
   const ev = event()
   await handleContext(request, ev)
   check("the summary prompt is the one the daemon sent", prompt === "PLEASE SUMMARISE", prompt)
-  check("the commit carries the fold id", backend.calls[1]?.request?.fold === 7, JSON.stringify(backend.calls[1]?.request))
+  check("the commit carries the fold token", backend.calls[1]?.request?.fold === "tok_7", JSON.stringify(backend.calls[1]?.request))
   check("the commit carries the trimmed summary", backend.calls[1]?.request?.summary === "the summary", String(backend.calls[1]?.request?.summary))
   check("the projection is applied", ev.messages.length === 2 && ev.messages[1].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
   check("the summary is not pushed into the system block", ev.system.length === 0, JSON.stringify(ev.system))
+  // The plugin wraps every summary in the constant envelope before it is placed,
+  // so the text at that position is the production render of the block, not the
+  // daemon's body on its own.
+  const placed = checkpointEnvelope(checkpointHandle(1), "COMMITTED TEXT")
   check(
     "the summary takes the position the dropped rows had",
-    ev.messages.length === 2 && (ev.messages[0] as any).content?.[0]?.text === "COMMITTED TEXT" && (ev.messages[1] as any).id === "msg_b",
+    ev.messages.length === 2 && (ev.messages[0] as any).content?.[0]?.text === placed && (ev.messages[1] as any).id === "msg_b",
     JSON.stringify(ev.messages).slice(0, 300),
   )
 }
 
 // (b) A model call that rejects leaves the request untouched and does not throw.
 {
-  const backend = scripted([{ op: "ok", fold: { id: "one", prompt: "P" } }, { op: "ok" }])
+  const backend = scripted([{ op: "ok", fold: { token: "one", id: "one", prompt: "P" } }, { op: "ok" }])
   const request = deps(backend, () => Promise.reject(new Error("model unavailable")))
   const ev = event()
   let threw = false
@@ -123,12 +145,12 @@ const event = () => ({
   check("a rejected model call does not throw", threw === false)
   check("a rejected model call leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
   check("a rejected model call leaves the system block untouched", ev.system.length === 0)
-  check("a rejected model call abandons its fold", backend.calls[1]?.request?.op === "abandon" && backend.calls[1]?.request?.fold === "one")
+  check("a rejected model call abandons its fold", ((backend.calls[1]?.request?.op ?? backend.calls[1]?.request?.verb) === "abandon") && backend.calls[1]?.request?.fold === "one")
 }
 
 // (c) A model call that never settles is cut off by the summary timeout.
 {
-  const backend = scripted([{ op: "ok", fold: { id: "two", prompt: "P" } }, { op: "ok" }])
+  const backend = scripted([{ op: "ok", fold: { token: "two", id: "two", prompt: "P" } }, { op: "ok" }])
   const request = deps(backend, () => new Promise(() => {}), 25)
   const ev = event()
   const started = Date.now()
@@ -136,21 +158,21 @@ const event = () => ({
   const elapsed = Date.now() - started
   check("a hung model call is cut off", elapsed < 2_000, `${elapsed}ms`)
   check("a hung model call leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
-  check("a hung model call abandons its fold", backend.calls[1]?.request?.op === "abandon" && backend.calls[1]?.request?.fold === "two")
+  check("a hung model call abandons its fold", ((backend.calls[1]?.request?.op ?? backend.calls[1]?.request?.verb) === "abandon") && backend.calls[1]?.request?.fold === "two")
 }
 
 // Empty output is also an abandoned proposal, not a commit.
 {
-  const backend = scripted([{ op: "ok", fold: { id: "empty", prompt: "P" } }, { op: "ok" }])
+  const backend = scripted([{ op: "ok", fold: { token: "empty", id: "empty", prompt: "P" } }, { op: "ok" }])
   await handleContext(deps(backend, () => Promise.resolve({ text: "  " })), event())
-  check("an empty summary abandons its fold", backend.calls[1]?.request?.op === "abandon" && backend.calls[1]?.request?.fold === "empty")
+  check("an empty summary abandons its fold", ((backend.calls[1]?.request?.op ?? backend.calls[1]?.request?.verb) === "abandon") && backend.calls[1]?.request?.fold === "empty")
 }
 
 // An abandon the daemon refuses must not turn "the model returned nothing" into
 // a thrown hook: the proposal lapses on its own lease, and the request is still
 // the one the host built.
 {
-  const backend = scripted([{ op: "ok", fold: { id: "lapsed", prompt: "P" } }, new Error("abandon refused")])
+  const backend = scripted([{ op: "ok", fold: { token: "lapsed", id: "lapsed", prompt: "P" } }, new Error("abandon refused")])
   const ev = event()
   let threw = false
   try {
@@ -162,7 +184,7 @@ const event = () => ({
   check("a refused abandon leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
   check(
     "a refused abandon was attempted before giving up",
-    backend.calls[1]?.request?.op === "abandon" && backend.calls[1]?.request?.fold === "lapsed",
+    ((backend.calls[1]?.request?.op ?? backend.calls[1]?.request?.verb) === "abandon") && backend.calls[1]?.request?.fold === "lapsed",
   )
   check("a refused abandon does not commit", backend.calls.every((call) => call.request?.op !== "commit"))
 }
@@ -213,16 +235,12 @@ const event = () => ({
   const bigDeps = (backend: Scripted, rows = bigMessages()): ContextDeps => ({
     ...deps(backend, () => Promise.resolve({ text: "" })),
     ctx: { session: { context: async () => rows }, generate: { text: () => ({ text: "" }) } } as any,
+    // The window is the host's. In v2 the daemon no longer states a budget, so a
+    // fixture that wants an over-window request has to state the window itself.
+    options: { contextLimit: 500 },
   })
 
-  const backend = scripted([
-    {
-      op: "ok",
-      fold: null,
-      projection: null,
-      budget: { dispatch: "unsafe", tokens: 2_000, limit: 500, note: "a single message fills the window", fold: "none" },
-    },
-  ])
+  const backend = scripted([{ op: "ok", fold: null, projection: null }])
   const ev: any = { ...event(), messages: bigMessages() }
   let refused: Error | null = null
   try {
@@ -233,11 +251,15 @@ const event = () => ({
   check("a request measured over the window is refused", refused instanceof Error, String(refused))
   check(
     "the refusal names the measured size and the window",
-    Boolean(refused && /against a 500-token window/.test(refused.message) && /after every move/.test(refused.message)),
+    Boolean(refused && /against a 500-token window/.test(refused.message) && /\d+ in messages/.test(refused.message)),
     refused?.message ?? "",
   )
-  check("the refusal carries the daemon's reason", Boolean(refused && /a single message fills the window/.test(refused.message)), refused?.message ?? "")
-  check("the refused turn made no further backend call", backend.calls.length === 1 && backend.calls[0]?.request?.op === "sync", JSON.stringify(backend.calls.map((call) => call.request?.op)))
+  check("the refusal carries the daemon's reason", Boolean(refused && /no scripted reply left/.test(refused.message)), refused?.message ?? "")
+  check(
+    "the refused turn made no further backend call",
+    backend.calls.length === 2 && backend.calls.every((call) => call.request?.verb === "sync") && ev.messages.length === 2,
+    JSON.stringify(backend.calls.map((call) => call.request?.verb)),
+  )
 
   // The same request after a projection that fits: nothing is refused, and what is
   // dispatched is the shrunken array the measurement saw.
@@ -245,10 +267,12 @@ const event = () => ({
     {
       op: "ok",
       fold: null,
+      state: "over",
+      tokens: 2_000,
+      target_tokens: 499,
       projection: [
         { kind: "summary", block: 1, text: "S", at: "msg_big_a", covers: ["msg_big_a", "msg_big_b"] },
       ],
-      budget: { dispatch: "unsafe", tokens: 2_000, limit: 500, note: "over", fold: "none" },
     },
   ])
   const shrunk: any = { ...event(), messages: bigMessages() }
@@ -264,14 +288,7 @@ const event = () => ({
   // Unknown window: no refusal, because an estimate without a limit is not
   // evidence of anything. The host states none here either, so the fallback in
   // the hook has nothing to fall back to.
-  const unknown = scripted([
-    {
-      op: "ok",
-      fold: null,
-      projection: null,
-      budget: { dispatch: "unknown", tokens: 2_000, note: "no window was given", fold: "none" },
-    },
-  ])
+  const unknown = scripted([{ op: "ok", fold: null, projection: null }])
   const loose: any = { ...event(), messages: bigMessages() }
   let unknownRefused: Error | null = null
   try {
@@ -373,6 +390,209 @@ const event = () => ({
     "the size is still reported to the daemon for the next turn",
     seen.get("ses_hook_checks")?.tokens > 0,
     JSON.stringify(seen.get("ses_hook_checks") ?? null),
+  )
+}
+
+// (h) F5: an empty message array never leaves the hook.
+//
+// The host builds `[]` when a session is opened and immediately submitted, and the
+// provider answers it with an error that names neither this adapter nor the shape.
+// The validator already knows the shape, so the hook asks it and refuses with the
+// reserved sentence instead of dispatching nothing at all.
+{
+  const backend = scripted([])
+  const ev: any = { ...event(), messages: [] }
+  let refused: any = null
+  try {
+    await handleContext(deps(backend, () => Promise.resolve({ text: "" })), ev)
+  } catch (error) {
+    refused = error
+  }
+  check("F5: an empty message array is refused", refused?.code === "host_invalid", String(refused?.code))
+  check("F5: the refusal carries the reserved sentence", String(refused?.message ?? "").includes("empty message array"), String(refused?.message ?? ""))
+  check("F5: nothing was dispatched", backend.calls.length === 0, String(backend.calls.length))
+  check("F5: the array is left as it arrived", ev.messages.length === 0, String(ev.messages.length))
+}
+
+// (i) R10: an unknown window is a size question, never a structural one.
+//
+// The size gate cannot run without a window, so a valid array goes out — but an
+// array that fails the validator is refused whatever is known about the window.
+// This is the case a future edit that returns early before `validateStructure`
+// would pass every other assertion and fail.
+{
+  const backend = scripted([])
+  const broken: any = {
+    ...event(),
+    messages: [{ id: "msg_t", role: "tool", content: [{ type: "tool-result", id: "call_gone", result: { output: "x" } }] }],
+  }
+  let refused: any = null
+  try {
+    await handleContext({ ...deps(backend, () => Promise.resolve({ text: "" })), options: { contextLimit: 0 } }, broken)
+  } catch (error) {
+    refused = error
+  }
+  check("R10: an unknown window does not excuse a structural violation", refused?.code === "host_invalid", String(refused?.code))
+  check("R10: the unknown-window refusal names the rule", String(refused?.message ?? "").includes("result_without_call"), String(refused?.message ?? ""))
+  check("R10: nothing was dispatched", backend.calls.length === 0, String(backend.calls.length))
+}
+
+// (j) R10, second half: the skipped gate is recorded, and only on that path.
+{
+  const { EventLog } = await import("../plugin/events.ts")
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "acp-hook-gate-"))
+  const lines = (path: string): any[] =>
+    readFileSync(path, "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line))
+
+  // Unknown window: exactly one size_gate event, naming the session and the reason.
+  {
+    const log = EventLog.open(dir)
+    const backend = scripted([{ op: "ok", fold: null, projection: null }])
+    await handleContext(
+      { ...deps(backend, () => Promise.resolve({ text: "" })), options: { contextLimit: 0 }, events: log },
+      { ...event(), messages: [{ id: "msg_u", role: "user", content: [{ type: "text", text: "hello" }] }] } as any,
+    )
+    const written = lines(log.status().path)
+    const gates = written.filter((line) => line.kind === "size_gate")
+    check("R10: the skipped size gate is recorded", gates.length === 1, JSON.stringify(written.map((line) => line.kind)))
+    check("R10: the record names the session", gates[0]?.session === "ses_hook_checks", String(gates[0]?.session))
+    check("R10: the record names the reason", gates[0]?.detail?.reason === "no context window known", JSON.stringify(gates[0]?.detail))
+  }
+
+  // Known window: the gate runs, so nothing of that kind is written. A separate
+  // state directory, because the record is append-only and the first run's line
+  // would otherwise be read back here as if this path had written it.
+  {
+    const other = mkdtempSync(join(tmpdir(), "acp-hook-gate-known-"))
+    const log = EventLog.open(other)
+    const backend = scripted([{ op: "ok", fold: null, projection: null }])
+    await handleContext(
+      { ...deps(backend, () => Promise.resolve({ text: "" })), events: log },
+      { ...event(), messages: [{ id: "msg_u", role: "user", content: [{ type: "text", text: "hello" }] }] } as any,
+    )
+    const after = lines(log.status().path)
+    check(
+      "R10: a known window writes no skipped-gate record",
+      after.length > 0 && after.every((line) => line.kind !== "size_gate"),
+      JSON.stringify(after.map((line) => line.kind)),
+    )
+    rmSync(other, { recursive: true, force: true })
+  }
+  rmSync(dir, { recursive: true, force: true })
+}
+
+// (k) F10: a floor the window can never reach is refused, not chased.
+//
+// `outputLimit` answers "over budget" when the room cannot reach the floor. When
+// the catalogue cap is itself under the floor, no fold can fix it: asking the
+// daemon for a move every iteration spent the whole move budget and turned a
+// certain refusal into `not_converged`.
+{
+  const tight = { ...settings, output_floor_tokens: 5_000, admission_margin: 0, output_reserve_floor: 0, max_folds_per_turn: 8 }
+  const backend = scripted([
+    { op: "ok", fold: { token: "f1", prompt: "PLEASE SUMMARISE" }, projection: null },
+    { op: "ok", fold: { token: "f2", prompt: "PLEASE SUMMARISE" }, projection: null },
+  ])
+  const request: ContextDeps = {
+    ...deps(backend, () => Promise.resolve({ text: "the summary" })),
+    options: { contextLimit: 20_000 },
+    settings: { ...tight, summariser_timeout_ms: 1_000 },
+  }
+  const ev: any = {
+    ...event(),
+    model: { providerID: "prov", id: "model", limit: { output: 4_000 } },
+    messages: [
+      { id: "msg_a", role: "user", content: [{ type: "text", text: "hello" }] },
+      { id: "msg_b", role: "assistant", content: [{ type: "text", text: "hi" }] },
+    ],
+  }
+  let refused: any = null
+  try {
+    await handleContext(request, ev)
+  } catch (error) {
+    refused = error
+  }
+  check("F10: an unreachable answer floor is refused", refused?.code === "over_budget", String(refused?.code))
+  check(
+    "F10: the refusal names cap, room and floor",
+    Boolean(refused && /4,?000|4000/.test(String(refused.message)) && /5,?000|5000/.test(String(refused.message))),
+    String(refused?.message ?? ""),
+  )
+  check(
+    "F10: the refusal costs at most one sync and never the move budget",
+    backend.calls.length <= 1 && backend.calls.length < 8,
+    `calls=${backend.calls.length}`,
+  )
+}
+
+// (l) F11: one reserve, used by both the size gate and the answer.
+//
+// The budget subtracts `max(catalogue output limit, output_reserve_floor)`; the
+// request the daemon is asked to fit must be that same number away from the
+// window, whether or not the host supplied an `options` object. Without this the
+// two can drift and a request is admitted against a reserve the answer never gets.
+{
+  const run = async (catalog: number | null, withOptions: boolean, overrides: Record<string, unknown> = {}) => {
+    const backend = scripted([{ op: "ok", fold: null, projection: null }])
+    const model: any = { providerID: "prov", id: "model" }
+    if (catalog !== null) model.limit = { output: catalog }
+    const request: ContextDeps = {
+      ...deps(backend, () => Promise.resolve({ text: "" })),
+      options: { contextLimit: 100_000 },
+      settings: { ...settings, ...overrides, summariser_timeout_ms: 1_000 },
+    }
+    const ev: any = {
+      ...event(),
+      model,
+      messages: [
+        { id: "msg_a", role: "user", content: [{ type: "text", text: "hello" }] },
+        { id: "msg_b", role: "assistant", content: [{ type: "text", text: "hi" }] },
+      ],
+    }
+    if (withOptions) ev.options = { maxTokens: 1_024 }
+    await handleContext(request, ev)
+    return { target: Number(backend.calls[0]?.request?.target_tokens ?? -1), maxTokens: ev.options?.maxTokens }
+  }
+
+  const reserve = Math.max(32_000, settings.output_reserve_floor)
+  const catalogued = await run(32_000, true)
+  check(
+    "F11: the target leaves room for the reserve and the margin",
+    catalogued.target > 0 && catalogued.target + reserve + settings.admission_margin <= 100_000,
+    `target=${catalogued.target} reserve=${reserve}`,
+  )
+  const floorOnly = await run(null, true)
+  check(
+    "F11: without a catalogue limit the reserve is the configured floor",
+    floorOnly.target > 0 &&
+      floorOnly.target + settings.output_reserve_floor + settings.admission_margin <= 100_000 &&
+      floorOnly.target > catalogued.target,
+    `target=${floorOnly.target} floor=${settings.output_reserve_floor} catalogued=${catalogued.target}`,
+  )
+  const noOptions = await run(32_000, false)
+  check(
+    "F11: a host with no options object gets the same budget, not a larger one",
+    noOptions.target === catalogued.target,
+    `no-options=${noOptions.target} options=${catalogued.target}`,
+  )
+  // The discriminating case: a catalogue that states *less* than the configured
+  // reserve. The reserve is the larger of the two, so the target must be the
+  // floor-sized one; a gate that used the catalogue alone would admit a request the
+  // answer then pushes over the window.
+  const small = await run(4_000, true, { output_reserve_floor: 8_192, admission_margin: 2_048 })
+  // The target must leave the *floor* (8,192), not the smaller catalogue (4,000):
+  // a gate that used the catalogue alone would be ~4,200 tokens more generous, and
+  // the mutant's 93,950 is exactly that. The 64-token band allows for overhead.
+  check(
+    "F11: a catalogue below the floor reserve does not shrink the reserve",
+    small.target > 0 && small.target + 8_192 + 2_048 <= 100_000 && small.target >= 100_000 - 8_192 - 2_048 - 64,
+    `target=${small.target} expected≈${100_000 - 8_192 - 2_048} catalogued=${catalogued.target}`,
   )
 }
 

@@ -1,0 +1,321 @@
+// Read-only retrieval tools (WP8, plan C8).
+//
+// Two surfaces over the kernel's retained material: `acp_expand` returns the
+// original rows a condensed record replaced, `acp_search` finds where earlier
+// material was condensed. Both are ordinary model-callable tools, both speak the
+// versioned wire envelope through the plugin's existing daemon connection, and
+// neither may throw: a tool that throws costs the model a turn, while a tool that
+// answers "the daemon could not be asked: …" costs it one sentence.
+//
+// The tool names and descriptions are operator-reserved wording (DECISIONS.md D6,
+// draft, awaiting sign-off). They are constants here and in no other place, so a
+// wording drift is a one-line diff and `checks/retrieval-shim.ts` can hold the
+// registration to the byte.
+
+export const EXPAND_TOOL = "acp_expand"
+export const SEARCH_TOOL = "acp_search"
+
+/** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved. */
+export const EXPAND_DESCRIPTION =
+  "Return the original material that a condensed conversation record replaced. `handle` is the identifier shown in the condensed record. `depth` defaults to the next level of detail; `full` returns the original text byte-for-byte. Output is paged by a token budget; pass `page` to continue. Read-only: it does not change conversation state."
+
+/** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved. */
+export const SEARCH_DESCRIPTION =
+  "Find where earlier material was condensed. Returns handles and a short location line; use `expand` to read them. Read-only."
+
+/** A preview is a location line, never the payload. */
+export const PREVIEW_CHARS = 200
+
+/** The default number of search hits, from PROTOCOL-V2.md. */
+export const DEFAULT_MAX_RESULTS = 10
+
+export interface RetrievalBackend {
+  call(request: unknown, timeoutMs: number): Promise<unknown>
+}
+
+/** What both tools need: one connection, one session, one policy. */
+export interface RetrievalTarget {
+  readonly backend: RetrievalBackend
+  readonly session: string
+  readonly timeoutMs: number
+  /** `expand_max_tokens` from the settings file. */
+  readonly maxTokens?: number
+  readonly maxResults?: number
+}
+
+export interface ExpandItem {
+  readonly handle: string
+  readonly kind?: string
+  readonly tier?: number | string
+  readonly text: string
+  readonly page?: number
+  readonly pages?: number
+}
+
+/** Three outcomes, because a retired handle and a dead daemon are different
+ * facts: the first is an answer, the second is an absence of one. */
+export type ExpandOutcome =
+  | {
+      readonly ok: true
+      readonly text: string
+      readonly items: ReadonlyArray<ExpandItem>
+      readonly page: number
+      readonly pages: number
+    }
+  | { readonly ok: false; readonly unavailable: true; readonly reason: string }
+  | { readonly ok: false; readonly unavailable: false; readonly error: string }
+
+export interface SearchHit {
+  readonly handle: string
+  readonly kind?: string
+  readonly preview: string
+  readonly score?: number
+}
+
+export type SearchOutcome =
+  | { readonly ok: true; readonly matches: ReadonlyArray<SearchHit> }
+  | { readonly ok: false; readonly error: string }
+
+function detailOf(error: unknown): string {
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code
+    return typeof code === "string" ? `${code}: ${error.message}` : error.message
+  }
+  return String(error)
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {}
+}
+
+function textOf(value: unknown): string {
+  return typeof value === "string" ? value : ""
+}
+
+/** `no longer available: <reason>` is the sentence the protocol reserves for a
+ * handle that cannot be resolved, and the tools say it verbatim. */
+function unavailableReason(reason: unknown): string {
+  const detail = typeof reason === "string" && reason.trim().length > 0 ? reason.trim() : "unknown"
+  return detail.startsWith("no longer available") ? detail : `no longer available: ${detail}`
+}
+
+function itemsOf(reply: Record<string, unknown>): ExpandItem[] {
+  const raw = Array.isArray(reply.items) ? reply.items : []
+  const items: ExpandItem[] = []
+  for (const entry of raw) {
+    const item = asRecord(entry)
+    items.push({
+      handle: textOf(item.handle),
+      kind: typeof item.kind === "string" ? item.kind : undefined,
+      tier: typeof item.tier === "number" || typeof item.tier === "string" ? item.tier : undefined,
+      text: textOf(item.text),
+      page: typeof item.page === "number" ? item.page : undefined,
+      pages: typeof item.pages === "number" ? item.pages : undefined,
+    })
+  }
+  return items
+}
+
+/** `expand(session, handle, depth?, page?)` — the original material behind a
+ * handle, one tier up by default and byte-for-byte under `depth:"full"`.
+ *
+ * The text is returned untouched: the body is what `depth:"full"` promises to
+ * reproduce, so no footer, no page marker, nothing appended. Paging is reported
+ * beside it in `page`/`pages`, and a caller that wants the next page asks for it. */
+export async function expand(
+  target: RetrievalTarget,
+  handle: string,
+  depth?: "up" | "full",
+  page?: number,
+): Promise<ExpandOutcome> {
+  const request: Record<string, unknown> = { verb: "expand", session: target.session, handle }
+  if (depth === "full" || depth === "up") request.depth = depth
+  if (typeof page === "number" && Number.isFinite(page) && page > 0) request.page = Math.floor(page)
+  if (typeof target.maxTokens === "number" && target.maxTokens > 0) {
+    request.max_tokens = target.maxTokens
+  }
+  let reply: Record<string, unknown>
+  try {
+    reply = asRecord(await target.backend.call(request, target.timeoutMs))
+  } catch (error) {
+    return { ok: false, unavailable: false, error: `the daemon could not be asked: ${detailOf(error)}` }
+  }
+  const items = itemsOf(reply)
+  if (items.length === 0) {
+    // An unresolvable handle is an answer with no items and a reason, not an
+    // error: the protocol reserves `ok:false` for requests that were wrong.
+    return { ok: false, unavailable: true, reason: unavailableReason(reply.reason) }
+  }
+  const first = items[0]
+  const pageNumber = typeof first.page === "number" ? first.page : typeof page === "number" ? page : 1
+  const pageCount = typeof first.pages === "number" ? first.pages : 1
+  return {
+    ok: true,
+    text: items
+      .map((item) => item.text)
+      .filter((text) => text.length > 0)
+      .join("\n\n"),
+    items,
+    page: pageNumber,
+    pages: pageCount,
+  }
+}
+
+function hitsOf(reply: Record<string, unknown>): SearchHit[] {
+  const raw = Array.isArray(reply.matches) ? reply.matches : []
+  const hits: SearchHit[] = []
+  for (const entry of raw) {
+    const match = asRecord(entry)
+    const excerpt = textOf(match.excerpt).replace(/\s+/g, " ").trim()
+    const preview = excerpt.length > PREVIEW_CHARS ? `${excerpt.slice(0, PREVIEW_CHARS - 1)}…` : excerpt
+    hits.push({
+      handle: textOf(match.handle),
+      kind:
+        typeof match.tier === "number" || typeof match.tier === "string"
+          ? String(match.tier)
+          : typeof match.kind === "string"
+            ? match.kind
+            : undefined,
+      preview,
+      score: typeof match.score === "number" ? match.score : undefined,
+    })
+  }
+  return hits
+}
+
+/** `search(session, query, maxResults?)` — where earlier material lives.
+ *
+ * An empty query never reaches the daemon: there is nothing to match, and the
+ * protocol's own answer for it is `empty query`. */
+export async function search(
+  target: RetrievalTarget,
+  query: string,
+  maxResults?: number,
+): Promise<SearchOutcome> {
+  const text = typeof query === "string" ? query : ""
+  if (text.trim().length === 0) return { ok: false, error: "empty query" }
+  const request: Record<string, unknown> = { verb: "search", session: target.session, query: text }
+  const limit = typeof maxResults === "number" ? maxResults : target.maxResults
+  if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
+    request.max_results = Math.floor(limit)
+  }
+  try {
+    const reply = asRecord(await target.backend.call(request, target.timeoutMs))
+    return { ok: true, matches: hitsOf(reply) }
+  } catch (error) {
+    return { ok: false, error: `the daemon could not be asked: ${detailOf(error)}` }
+  }
+}
+
+/** One hit per line: the handle the model must pass to `acp_expand`, and where
+ * it sits. The line never carries the payload — `search` locates, `expand` reads. */
+export function formatHits(hits: ReadonlyArray<SearchHit>): string {
+  return hits.map((hit) => `${hit.handle}  ${hit.preview}`.trimEnd()).join("\n")
+}
+
+function sessionOf(context: unknown): string {
+  const record = asRecord(context)
+  const direct = record.sessionID
+  if (typeof direct === "string" && direct.length > 0) return direct
+  const nested = asRecord(record.session)
+  return typeof nested.id === "string" ? nested.id : ""
+}
+
+function targetFor(
+  base: { backend: RetrievalBackend; timeoutMs: number; maxTokens?: number; maxResults?: number },
+  session: string,
+): RetrievalTarget {
+  return {
+    backend: base.backend,
+    session,
+    timeoutMs: base.timeoutMs,
+    maxTokens: base.maxTokens,
+    maxResults: base.maxResults,
+  }
+}
+
+/** Identity of the setup call, so a second setup on the same context registers
+ * nothing twice — the editor has no "already added" answer to ask for. */
+const REGISTERED = new WeakSet<object>()
+
+/** Register both tools once, after the hook.
+ *
+ * A tool is registered whether or not the session is currently folded:
+ * retrieval is about material already replaced, not about the state of this
+ * turn, and a tool that appears only after a fold cannot be relied on by the
+ * instructions already in the request. */
+export async function registerRetrieval(
+  ctx: unknown,
+  base: { backend: RetrievalBackend; timeoutMs: number; maxTokens?: number; maxResults?: number },
+): Promise<void> {
+  const record = asRecord(ctx)
+  const tool = asRecord(record.tool)
+  if (typeof tool.transform !== "function") return
+  if (REGISTERED.has(record)) return
+  const specs = [
+    {
+      name: EXPAND_TOOL,
+      description: EXPAND_DESCRIPTION,
+      input: {
+        type: "object",
+        properties: {
+          handle: { type: "string" },
+          depth: { type: "string", enum: ["up", "full"] },
+          page: { type: "integer" },
+        },
+        required: ["handle"],
+        additionalProperties: false,
+      },
+      options: { codemode: false, permission: "allow" },
+      execute: async (input: unknown, context: unknown) => {
+        const value = asRecord(input)
+        const handle = textOf(value.handle)
+        const depth = value.depth === "full" ? "full" : value.depth === "up" ? "up" : undefined
+        const page = typeof value.page === "number" ? value.page : undefined
+        const outcome = await expand(targetFor(base, sessionOf(context)), handle, depth, page)
+        if (outcome.ok) {
+          return {
+            structured: { handle, page: outcome.page, pages: outcome.pages, items: outcome.items.length },
+            content: [{ type: "text", text: outcome.text }],
+          }
+        }
+        const text = outcome.unavailable ? outcome.reason : outcome.error
+        return { structured: { handle, unavailable: outcome.unavailable, error: text }, content: [{ type: "text", text }] }
+      },
+    },
+    {
+      name: SEARCH_TOOL,
+      description: SEARCH_DESCRIPTION,
+      input: {
+        type: "object",
+        properties: { query: { type: "string" } },
+        required: ["query"],
+        additionalProperties: false,
+      },
+      options: { codemode: false, permission: "allow" },
+      execute: async (input: unknown, context: unknown) => {
+        const value = asRecord(input)
+        const outcome = await search(targetFor(base, sessionOf(context)), textOf(value.query))
+        if (outcome.ok) {
+          const text = formatHits(outcome.matches)
+          return { structured: { matches: outcome.matches.length }, content: [{ type: "text", text }] }
+        }
+        return { structured: { error: outcome.error }, content: [{ type: "text", text: outcome.error }] }
+      },
+    },
+  ]
+  await (tool.transform as (fn: (editor: unknown) => void) => Promise<unknown>)((editor: unknown) => {
+    const sink = asRecord(editor)
+    if (typeof sink.add !== "function") return
+    const existing = typeof sink.list === "function" ? (sink.list as () => unknown[])() : []
+    const present = new Set(
+      (Array.isArray(existing) ? existing : []).map((entry) => textOf(asRecord(entry).name)),
+    )
+    for (const spec of specs) {
+      if (present.has(spec.name)) continue
+      ;(sink.add as (value: unknown) => void)(spec)
+      present.add(spec.name)
+    }
+  })
+  REGISTERED.add(record)
+}

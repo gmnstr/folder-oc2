@@ -75,7 +75,13 @@ export interface CountOptions {
 }
 
 export interface Violation {
-  readonly rule: "result_without_call" | "duplicate_call" | "unpaired_call" | "empty_assistant"
+  readonly rule:
+    | "result_without_call"
+    | "duplicate_call"
+    | "unpaired_call"
+    | "empty_assistant"
+    | "empty_messages"
+    | "duplicate_assistant"
   /** Index of the message the violation was found in. */
   readonly message: number
   readonly messageId: string | null
@@ -370,7 +376,7 @@ function idOf(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null
 }
 
-/** The three rules every supported provider enforces, plus the one shape the host
+/** The rules every supported provider enforces, plus the one shape the host
  * repairs. Nothing else is checked: the validator may only reject what the provider
  * would also reject, and an unpaired settled call is repaired downstream (P8), so
  * it is reported as a repair rather than a violation. */
@@ -380,11 +386,30 @@ export function validateStructure(messages: unknown): Structure {
   if (!Array.isArray(messages)) {
     // Not an array at all is not one of the rules, and the caller's types say
     // it cannot happen; treating it as a structural violation would be inventing
-    // an extra rule. An empty array is likewise left alone: the hook refuses to
-    // manage a session with no rows before this is ever reached.
+    // an extra rule.
     return { ok: true, repairs }
   }
+  if (messages.length === 0) {
+    // F5: an empty array is not "a session with no rows" — that is a different
+    // condition, about the history the daemon has seen, and it says nothing about
+    // the request in hand. A request with no messages is one every provider
+    // rejects, so it is a violation here rather than something the hook may
+    // dispatch untouched and let the provider refuse far from this adapter.
+    violations.push({
+      rule: "empty_messages",
+      message: 0,
+      messageId: null,
+      part: null,
+      partId: null,
+      callId: null,
+      detail: "empty message array",
+    })
+    return { ok: false, violations, repairs }
+  }
   const calls = new Map<string, { message: number; messageId: string | null; part: Record<string, unknown>; answered: boolean }>()
+  // The role of the message before this one, ignoring nothing: a `tool` message
+  // between two assistant turns is what makes the second one legitimate.
+  let previousRole: string | null = null
 
   for (let index = 0; index < messages.length; index++) {
     const raw = messages[index]
@@ -392,6 +417,24 @@ export function validateStructure(messages: unknown): Structure {
     const message = raw as Record<string, unknown>
     const messageId = idOf(message.id)
     const parts = partsOf(message)
+
+    // F6: two assistant turns in a row, with no tool result between them, is the
+    // second shape DECISIONS.md names as a host_invalid reason. A `tool` message in
+    // between resets the role, so the legitimate `assistant → tool → assistant`
+    // sequence — a tool call answered and the turn continued — is untouched.
+    const role = typeof message.role === "string" ? message.role : null
+    if (role === "assistant" && previousRole === "assistant") {
+      violations.push({
+        rule: "duplicate_assistant",
+        message: index,
+        messageId,
+        part: null,
+        partId: null,
+        callId: null,
+        detail: "duplicate assistant message",
+      })
+    }
+    if (role !== null) previousRole = role
 
     if (message.role === "assistant" && parts !== null && parts.length === 0) {
       violations.push({
@@ -557,7 +600,15 @@ export interface OutputLimitInputs {
 
 export type OutputLimit =
   | { readonly ok: true; readonly maxTokens: number }
-  | { readonly ok: false; readonly reason: "over_budget"; readonly floor: number; readonly room: number }
+  | {
+      readonly ok: false
+      readonly reason: "over_budget"
+      readonly floor: number
+      readonly room: number
+      /** The best the window could give with an empty input: `min(cap, context − margin)`.
+       *  A floor above this is unreachable by any amount of folding (F10). */
+      readonly ceiling: number
+    }
 
 export function outputLimit(inputs: OutputLimitInputs): OutputLimit {
   const room = inputs.contextLimit - inputs.admittedInput - inputs.margin
@@ -565,7 +616,11 @@ export function outputLimit(inputs: OutputLimitInputs): OutputLimit {
   // only bound. Any positive value is a real ceiling on the answer.
   const cap = inputs.catalogOutputLimit > 0 ? inputs.catalogOutputLimit : room
   const limit = Math.min(cap, room)
-  if (limit < inputs.floor) return { ok: false, reason: "over_budget", floor: inputs.floor, room }
+  if (limit < inputs.floor) {
+    const zeroRoom = inputs.contextLimit - inputs.margin
+    const zeroCap = inputs.catalogOutputLimit > 0 ? inputs.catalogOutputLimit : zeroRoom
+    return { ok: false, reason: "over_budget", floor: inputs.floor, room, ceiling: Math.min(zeroCap, zeroRoom) }
+  }
   return { ok: true, maxTokens: limit }
 }
 

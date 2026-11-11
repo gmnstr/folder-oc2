@@ -19,11 +19,22 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { analyseRun, type Analysis } from "../reports/soak-analyse"
 import { runSoak, type SoakConfig } from "../reports/soak-drive"
-import { readJsonl, writeJsonl, type RunManifest, type SoakRow } from "../reports/soak-rows"
+import { readJsonl, writeJsonl, isRequestRow, isTurnRow, type RequestRow, type RunManifest, type SoakRow, type TurnRow } from "../reports/soak-rows"
 import type { StubPlanEntry, StubLedgerEntry } from "../reports/soak-stub-provider"
 
 const ROOT = "/tmp/work/soak-checks"
 const FIXTURES = join(import.meta.dir, "fixtures/soak")
+const CONTROLS = join(ROOT, "controls")
+mkdirSync(CONTROLS, { recursive: true })
+const emptyPairsPath = join(CONTROLS, "pairs-empty.json")
+writeFileSync(
+  emptyPairsPath,
+  JSON.stringify(
+    { schema: "acp-oc2-soak-pairs/v1", seed: 20261111, model: { name: "soak-stub", kind: "bounded" }, gate: "estimate", budget: 120000, pairs: [] },
+    null,
+    2,
+  ) + "\n",
+)
 
 let failures = 0
 function check(name: string, condition: boolean, detail?: unknown): void {
@@ -191,6 +202,118 @@ const onlyCandidate = (plan: ReadonlyArray<StubPlanEntry>) => (arm: string) => (
   check("rate429: run fails", !analysis.verdict.pass, analysis.verdict)
   const stopped = analysis.failures.find((entry) => entry.code === "incomplete.candidate_stopped")
   check("rate429: stop named with its terminal state", Boolean(stopped?.detail.includes("rate_limited")), stopped)
+}
+
+// 10. Rate limit on the candidate's FINAL turn — candidateLast === baselineLast,
+// so incomplete.candidate_stopped cannot fire; the row itself must fail.
+{
+  console.log("# scenario rate429-last (candidate final turn 8; expect FAIL rate_limited.where_baseline_completed)")
+  const { analysis } = await scenario("rate429-last", {
+    sessions: ["ses_soak_overflow"],
+    planFor: onlyCandidate([{ turn: 8, mode: "rate429" }]),
+  })
+  console.log(analysis.verdict.summary)
+  check("rate429-last: run fails", !analysis.verdict.pass, analysis.verdict)
+  check("rate429-last: failure named", hasCode(analysis, "rate_limited.where_baseline_completed"), analysis.failures)
+  check(
+    "rate429-last: candidate reached the final turn the baseline completed",
+    (analysis.arms.candidate?.turns ?? 0) === (analysis.arms.baseline?.turns ?? -1),
+    analysis.arms,
+  )
+}
+
+// 11. No declared pairs and no evidence files — a pass here would be vacuous.
+{
+  console.log("# scenario empty-pairs (pairs: []; expect FAIL incomplete.empty_manifest)")
+  const { analysis } = await scenario("empty-pairs", { pairsPath: emptyPairsPath })
+  console.log(analysis.verdict.summary)
+  check("empty-pairs: run fails", !analysis.verdict.pass, analysis.verdict)
+  check("empty-pairs: manifest named as empty", hasCode(analysis, "incomplete.empty_manifest", null), analysis.failures)
+  check("empty-pairs: empty run named", hasCode(analysis, "incomplete.empty_run", null), analysis.failures)
+}
+
+// 12. Pairs declared, but the manifest carries no evidence files.
+{
+  console.log("# scenario empty-files (manifest.files: []; expect FAIL incomplete.empty_manifest)")
+  const { dir, analysis } = await scenario("empty-files")
+  check("empty-files: harness run is clean before tampering", analysis.verdict.pass, analysis.failures)
+  const manifest = JSON.parse(readFileSync(join(dir, "run.json"), "utf8")) as RunManifest
+  manifest.files = []
+  writeFileSync(join(dir, "run.json"), JSON.stringify(manifest, null, 2) + "\n")
+  const tampered = analyseRun(dir)
+  console.log(tampered.verdict.summary)
+  check("empty-files: tampered run fails", !tampered.verdict.pass, tampered.verdict)
+  check("empty-files: manifest named as empty", hasCode(tampered, "incomplete.empty_manifest", null), tampered.failures)
+}
+
+// 13. A declared pair with no rows at all.
+{
+  console.log("# scenario pair-no-rows (one ghost pair, no files; expect FAIL incomplete.empty_run)")
+  const { dir, analysis } = await scenario("pair-no-rows")
+  check("pair-no-rows: harness run is clean before tampering", analysis.verdict.pass, analysis.failures)
+  const manifest = JSON.parse(readFileSync(join(dir, "run.json"), "utf8")) as RunManifest
+  manifest.files = []
+  manifest.pairs = [{ pair: "ghost@20261111", session: "ghost", seed: 20261111, order: ["baseline", "candidate"], runs: {} }]
+  writeFileSync(join(dir, "run.json"), JSON.stringify(manifest, null, 2) + "\n")
+  const tampered = analyseRun(dir)
+  console.log(tampered.verdict.summary)
+  check("pair-no-rows: tampered run fails", !tampered.verdict.pass, tampered.verdict)
+  check("pair-no-rows: empty run named", hasCode(tampered, "incomplete.empty_run", null), tampered.failures)
+}
+
+// 14. Duplicate turn row — the second copy must not silently overwrite the first.
+{
+  console.log("# scenario duplicate-turn (candidate turn 5 recorded twice; expect FAIL incomplete.duplicate_turn)")
+  const { dir, analysis } = await scenario("duplicate-turn")
+  check("duplicate-turn: harness run is clean before tampering", analysis.verdict.pass, analysis.failures)
+  const manifestPath = join(dir, "run.json")
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as RunManifest
+  const target = manifest.files.find((entry) => entry.file.endsWith("--candidate.jsonl"))
+  check("duplicate-turn: candidate file located", Boolean(target), manifest.files.map((entry) => entry.file))
+  if (target) {
+    const path = join(dir, target.file)
+    const rows = readJsonl<SoakRow>(path)
+    const duplicate = rows.find((row): row is TurnRow => isTurnRow(row) && row.turn === 5)
+    check("duplicate-turn: a turn row was found to duplicate", Boolean(duplicate))
+    if (duplicate) {
+      rows.push({ ...duplicate })
+      target.sha256 = writeJsonl(path, rows)
+      target.rows = rows.length
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n")
+      const tampered = analyseRun(dir)
+      console.log(tampered.verdict.summary)
+      check("duplicate-turn: tampered run fails", !tampered.verdict.pass, tampered.verdict)
+      check("duplicate-turn: failure named", hasCode(tampered, "incomplete.duplicate_turn"), tampered.failures)
+    }
+  }
+}
+
+// 15. Request row and turn row disagree — corrupt evidence must fail, not pass.
+{
+  console.log("# scenario divergence (candidate state says structural_error, turn row says completed; expect FAIL divergence.terminal_state)")
+  const { dir, analysis } = await scenario("divergence")
+  check("divergence: harness run is clean before tampering", analysis.verdict.pass, analysis.failures)
+  const manifestPath = join(dir, "run.json")
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as RunManifest
+  const target = manifest.files.find((entry) => entry.file.endsWith("--candidate.jsonl"))
+  check("divergence: candidate file located", Boolean(target), manifest.files.map((entry) => entry.file))
+  if (target) {
+    const path = join(dir, target.file)
+    const rows = readJsonl<SoakRow>(path)
+    const request = rows.find((row): row is RequestRow => isRequestRow(row) && row.turn === 2)
+    check("divergence: a completed request row was found", request?.terminal_state === "completed", request)
+    if (request) {
+      request.terminal_state = "structural_error"
+      request.failure = { class: "provider.invalid-request", provider_overflow: false, detail: "control divergence" }
+      target.sha256 = writeJsonl(path, rows)
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n")
+      const tampered = analyseRun(dir)
+      console.log(tampered.verdict.summary)
+      check("divergence: tampered run fails", !tampered.verdict.pass, tampered.verdict)
+      check("divergence: disagreement named", hasCode(tampered, "divergence.terminal_state"), tampered.failures)
+      check("divergence: structural state read from the request row", hasCode(tampered, "structural.structural_error"), tampered.failures)
+    }
+  }
 }
 
 console.log("")

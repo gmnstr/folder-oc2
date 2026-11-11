@@ -35,6 +35,23 @@ import {
   hasCheckpointEnvelope,
 } from "../plugin/projection"
 
+// The render seam is the production one: `enveloped()` in plugin/index.ts turns a
+// projection entry into the text the host sends. Driving it directly is the only
+// way a control can fail when that step is deleted or replaced by a passthrough —
+// a copy of it in this file would keep passing with the production path gone.
+Bun.plugin({
+  name: "stub-opencode-plugin",
+  setup(build) {
+    build.module("@opencode/plugin", () => ({
+      loader: "object",
+      exports: { Plugin: { define: (spec: unknown) => spec } },
+    }))
+  },
+})
+const { enveloped } = (await import("../plugin/index.ts")) as {
+  enveloped: (projection: Entry[]) => Entry[]
+}
+
 type Message = Parameters<typeof applyProjection>[0][number]
 type Entry = Parameters<typeof applyProjection>[1][number]
 type Summary = Extract<Entry, { kind: "summary" }>
@@ -496,18 +513,35 @@ const wrapped = checkpointEnvelope("blk:7f3a2c", ROLLUP_BODY)
 check("idempotent: an enveloped body is not re-wrapped", shimRender(summaryEntry(1, wrapped, ["m1"], "m1")) === wrapped)
 check("idempotent: the envelope is recognised after trimming", hasCheckpointEnvelope(`\n\n  ${wrapped}`))
 
-// The mirror above is a copy of `plugin/index.ts`'s private `enveloped()`, kept
-// only because that file belongs to another implementer. If the shim stops
-// calling `checkpointEnvelope`/`checkpointHandle`, this check's subject is gone
-// and the goldens no longer describe the production path — say so loudly.
-if (existsSync(`${REPO}plugin/index.ts`)) {
-  const shimSource = readFileSync(`${REPO}plugin/index.ts`, "utf8")
-  check(
-    "shim: plugin/index.ts still renders through checkpointEnvelope/checkpointHandle",
-    shimSource.includes("checkpointEnvelope(checkpointHandle(entry.block), text)"),
-  )
-  check("shim: plugin/index.ts still guards against double wrapping", shimSource.includes("hasCheckpointEnvelope(text)"))
-}
+// The production predicate, driven directly. These assertions fail if the shim
+// stops rendering through `checkpointEnvelope`/`checkpointHandle`, or if it starts
+// passing the daemon's text through unwrapped.
+const productionEntry = (block: number, text: string, covers: string[] = ["m42"], at = "m42") =>
+  enveloped([{ kind: "summary", block, text, covers, at }])[0]
+
+const rendered = productionEntry(ROLLUP_BLOCK, ROLLUP_BODY)
+const renderedText = typeof rendered.text === "string" ? rendered.text : ""
+check(
+  "shim: `enveloped()` renders the constant for the entry's own block",
+  renderedText === checkpointEnvelope(ROLLUP_HANDLE, ROLLUP_BODY),
+  renderedText.slice(0, 40),
+)
+check(
+  "shim: the handle comes from the entry's block, so another block renders another handle",
+  productionEntry(ROLLUP_BLOCK + 1, ROLLUP_BODY).text !== renderedText &&
+    productionEntry(ROLLUP_BLOCK + 1, ROLLUP_BODY).text.startsWith(`${OPEN_FOR("blk:8")}\n`),
+  String(productionEntry(ROLLUP_BLOCK + 1, ROLLUP_BODY).text).split("\n")[0],
+)
+check(
+  "shim: a passthrough replacement would not render the envelope",
+  renderedText !== ROLLUP_BODY && renderedText.includes(OPEN_FOR(ROLLUP_HANDLE)) && renderedText.endsWith(CLOSE),
+  renderedText === ROLLUP_BODY ? "the body was passed through unwrapped" : "",
+)
+check(
+  "shim: an already-enveloped body is returned byte for byte, not re-wrapped",
+  productionEntry(ROLLUP_BLOCK, wrapped).text === wrapped,
+  productionEntry(ROLLUP_BLOCK, wrapped).text === wrapped ? "" : "the guard did not recognise the envelope",
+)
 
 // The shim path and the constant agree for a block handle.
 check(
@@ -559,39 +593,43 @@ check(
   )
 }
 
-// 2. Removing the handle must break the handle assertions.
+// 2. The handle is load-bearing: the same predicate that validates the render
+//    must reject a render whose handle was removed, and must reject the body if
+//    the shim ever passed it through unwrapped.
+const handleIntact = (text: string, handle: string) =>
+  text.startsWith(`${OPEN_FOR(handle)}\n`) && text.endsWith(`\n${CLOSE}`) && text.includes(`expand("${handle}")`)
 {
-  const mutated = cases[0].render().split(LEAF_HANDLE).join("")
-  check(
-    "control: a removed handle is caught by the framing test",
-    !/<conversation-checkpoint source="acp-oc2" handle="[^"]+">/.test(mutated),
-  )
-  check(
-    "control: a removed handle breaks the notice's expansion pointer",
-    !mutated.includes(`expand("${LEAF_HANDLE}")`),
-  )
+  const good = productionEntry(ROLLUP_BLOCK, ROLLUP_BODY).text as string
+  const stripped = good.split(LEAF_HANDLE).join("").split(ROLLUP_HANDLE).join("")
+  check("control: the framing predicate accepts the production render", handleIntact(good, ROLLUP_HANDLE))
+  check("control: a render with the handle removed is rejected", !handleIntact(stripped, ROLLUP_HANDLE))
+  check("control: an unwrapped body is rejected", !handleIntact(ROLLUP_BODY, ROLLUP_HANDLE))
 }
 
-// 3. Changing the role to `assistant` must break the role assertion.
+// 3. The carrier role: the placed record must be `user`, and the predicate that
+//    says so must reject a placement carrying any other role.
+const carrierOf = (placed: Message[]) =>
+  placed.filter((m) => Array.isArray(m.content) && m.content.some((part) => typeof part.text === "string" && part.text.includes("Condensed record of earlier")))
+const carrierIsUser = (placed: Message[]) => {
+  const carriers = carrierOf(placed)
+  return carriers.length === 1 && carriers[0].role === "user" && carriers[0].content.length === 1
+}
 {
-  const placed = applyProjection(conversation(), [summaryEntry(1, LEAF_BODY, ["m41"], "m41")])
-  const carrier = placed.find((m) => m.role === "user")!
-  const mutated = { ...carrier, role: "assistant" as const }
-  check("control: a record placed as `assistant` is caught", mutated.role !== "user", mutated.role)
+  const placed = applyProjection(conversation(), [productionEntry(1, LEAF_BODY) as Summary]) as Message[]
+  check("control: the role predicate accepts the production placement", carrierIsUser(placed))
+  const carriers = carrierOf(placed)
+  const tampered = placed.map((m, index) => (index === placed.indexOf(carriers[0]) ? { ...m, role: "assistant" as const } : m))
+  check("control: a record placed as `assistant` is rejected", !carrierIsUser(tampered))
 }
 
-// 4. Dropping the marker line must break the marker assertion.
+// 4. The saved-output marker: the production render must carry it, and the
+//    predicate must reject a render with the line dropped.
+const markerIntact = (text: string) => /\[showing lines 1-\d+ of \d+; full output saved to \S+\]/.test(text)
 {
-  const mutated = cases[3]
-    .render()
-    .split("\n")
-    .filter((line) => line !== SAVED_OUTPUT_MARKER)
-    .join("\n")
-  check("control: a dropped marker line is caught", !mutated.includes(SAVED_OUTPUT_MARKER))
-  check(
-    "control: a dropped marker loses the retrieval file",
-    !/\[showing lines 1-\d+ of \d+; full output saved to \S+\]/.test(mutated),
-  )
+  const renderedMarker = cases[3].render()
+  const dropped = renderedMarker.split("\n").filter((line) => line !== SAVED_OUTPUT_MARKER).join("\n")
+  check("control: the marker predicate accepts the production render", markerIntact(renderedMarker))
+  check("control: a render with the marker line dropped is rejected", !markerIntact(dropped))
 }
 
 // 5. A compaction row must be refused as a digest, not rendered.
@@ -632,13 +670,14 @@ function digestRefusal(row: { kind: string; settled: boolean }): string | null {
   check("control: an unsettled row is refused too", digestRefusal(running) === UNSETTLED_REFUSAL)
   check("control: a settled assistant row is digestible", digestRefusal({ kind: "assistant", settled: true }) === null)
 
-  const source = "/mnt/vault/workspaces/acp-oc2/project/src/digest.rs"
-  if (existsSync(source)) {
-    const text = readFileSync(source, "utf8")
-    check("control: the refusal strings still match project/src/digest.rs", text.includes(OPAQUE_REFUSAL) && text.includes(UNSETTLED_REFUSAL))
-  } else {
-    console.log("note  control: project/src/digest.rs absent; refusal strings not re-verified")
-  }
+  const source = `${REPO}project/src/digest.rs`
+  const present = existsSync(source)
+  const text = present ? readFileSync(source, "utf8") : ""
+  check(
+    "control: the refusal strings still match project/src/digest.rs",
+    present && text.includes(OPAQUE_REFUSAL) && text.includes(UNSETTLED_REFUSAL),
+    present ? "" : `missing ${source}`,
+  )
 }
 
 // ------------------------------------------------------------- the manifest

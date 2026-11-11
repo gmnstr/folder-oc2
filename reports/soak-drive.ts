@@ -533,11 +533,16 @@ if (import.meta.main) {
   const outArg = process.argv[2] ?? "/tmp/work/soak/run"
   const here = import.meta.dir
   const fixtures = join(here, "../checks/fixtures/soak")
+  const pairsPath = join(fixtures, "pairs.json")
+  // Deterministic id: the same seed and pair set always name the same run, so a
+  // report can be matched to its inputs without trusting a wall clock.
+  const pairs = JSON.parse(readFileSync(pairsPath, "utf8")) as PairPlanFile
+  const pairKey = sha256(pairs.pairs.map((pair) => pair.pair).join(",")).slice(0, 8)
   const result = await runSoak({
-    runId: `soak-${Date.now()}`,
+    runId: `soak-${pairs.seed}-${pairKey}`,
     corpusDir: join(fixtures, "corpus"),
     manifestPath: join(fixtures, "corpus-manifest.json"),
-    pairsPath: join(fixtures, "pairs.json"),
+    pairsPath,
     outDir: outArg,
     stubRoot: join(outArg, "stub"),
   })
