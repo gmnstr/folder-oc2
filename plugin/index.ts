@@ -50,6 +50,11 @@ interface Options {
   stateDir?: string
   /** Model context window, if it cannot be read from the model list. */
   contextLimit?: number
+  /** Versioned settings file the daemon reads once at startup. Absent means the
+   * daemon's shipped policy, and the file is validated by the daemon — this side
+   * only carries the path, so a bad file stops the backend rather than being
+   * second-guessed here. */
+  settingsFile?: string
 }
 
 interface Reply {
@@ -286,6 +291,7 @@ export class Backend {
   constructor(
     private readonly bin: string,
     private readonly stateDir: string,
+    private readonly settingsFile?: string,
   ) {}
 
   /** Serialized: the backend is a single writer per session, and a fold proposal
@@ -382,7 +388,15 @@ export class Backend {
 
   private async ensure(): Promise<void> {
     if (this.process) return
-    const process = Bun.spawn([this.bin, this.stateDir], {
+    const argv = [this.bin, this.stateDir]
+    // The daemon validates the file before it answers anything, so a bad one ends
+    // the process with a message on stderr instead of running a policy nobody
+    // chose. The shipped argv stays exactly what it was when the option is absent.
+    // An empty string is still passed on: it is a path the operator stated, and the
+    // daemon refuses it by name — dropping it here would run the shipped policy
+    // against an option that says otherwise.
+    if (this.settingsFile !== undefined) argv.push("--settings", this.settingsFile)
+    const process = Bun.spawn(argv, {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "inherit",
@@ -775,7 +789,11 @@ export const ACPOpenCode = Plugin.define({
   id: "acp-oc2",
   async setup(ctx: any) {
     const options = (ctx.options ?? {}) as Options
-    const backend = new Backend(options.backend ?? DEFAULT_BACKEND, options.stateDir ?? DEFAULT_STATE_DIR)
+    const backend = new Backend(
+      options.backend ?? DEFAULT_BACKEND,
+      options.stateDir ?? DEFAULT_STATE_DIR,
+      options.settingsFile,
+    )
     const windows = await windowsOf(ctx)
     const deps: ContextDeps = { backend, ctx, options, windows }
 

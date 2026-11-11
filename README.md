@@ -422,6 +422,9 @@ otherwise both fold the same transcript and disagree about the result. The shim 
 be added to a shared config while other sessions are running — it takes over the
 context of every session it loads into.
 
+Add `"settingsFile": "/path/to/settings.json"` to the options to state the policy in a file
+instead of taking the shipped constants; see [Policy settings](#policy-settings).
+
 The shim speaks one request at a time and calls are serialised, so replies can never be
 matched to the wrong request. A call that times out is fatal to the transport: every
 pending waiter is rejected, the child is killed, and the next call spawns a fresh daemon.
@@ -431,6 +434,66 @@ surface as a thrown error rather than a hung turn; the next call respawns.
 The model call that writes a summary is bounded separately (`SUMMARY_TIMEOUT_MS`): if it
 rejects or runs long, the request is forwarded untouched, which is the same fail-open
 behaviour as a daemon that is not installed.
+
+## Policy settings
+
+The daemon's policy ships as constants. A versioned JSON file can state it instead: pass
+`settingsFile` in the plugin options and the daemon receives `--settings <path>`, reads the
+file once, and only then accepts a request. With no file nothing changes — the shipped
+constants are the policy, and a projection exactly at the ceiling still fits, as it always
+did.
+
+The file states every field. There are no partial defaults and no named profile: a policy
+that leaves a number out is refused rather than completed from another policy's values, and
+`version` must be `1`. A file that cannot be read, a missing or unknown field, a ratio
+without a non-zero denominator, a share larger than the whole, a zero divisor or cap, and a
+`keep_recent` or `min_covered` below 2 all stop the daemon at startup with the reason on
+stderr. The plugin fails open on that, so the turn is forwarded without a projection
+instead of running a policy nobody chose.
+
+The sample below is valid JSON as written: copy it and change the numbers. It states the
+adapter-only fields too — the summary bounds keep the shipped shape, a share of the window
+(or of the material a leaf stands for), and the merge bound is the same number as the
+splitter's trigger, so a merge cannot create the block the splitter would take apart.
+
+```json
+{
+  "version": 1,
+  "leaf_bound_divisor": 5,
+  "rollup_bound_divisor": 4,
+  "frontier_cap": 3,
+  "settings": {
+    "nudge_growth_tokens": 2000,
+    "min_growth_floor": 500,
+    "min_growth_ratio": { "numerator": 1, "denominator": 2 },
+    "tier_nudge_tokens": { "t1": 2000, "t2": 4000, "t3": 8000 },
+    "tier_mass_share": { "t2": { "numerator": 1, "denominator": 4 }, "t3": null },
+    "max_context_pressure": { "numerator": 2, "denominator": 5 },
+    "min_pressure_benefit_tokens": 1500,
+    "min_pressure_benefit_ratio": { "numerator": 1, "denominator": 10 },
+    "selection": { "keep_recent": 3, "min_covered": 2, "min_release": 400 }
+  }
+}
+```
+
+| field | decides |
+|---|---|
+| `max_context_pressure` | the share of the window at which a projection is over budget. The band fires *at* the share, where the shipped ceiling fires strictly over three quarters |
+| `nudge_growth_tokens`, `min_growth_floor`, `min_growth_ratio` | how much the projection must have grown since the last accepted fold before another is worth proposing: the floor is `max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))` |
+| `tier_nudge_tokens`, `tier_mass_share` | the pending mass at a rung that justifies distilling it, and the share of the window it must also be. `null` leaves the share unset |
+| `min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` | the mass a plan must release inside the band before the model call is spent |
+| `selection` | `keep_recent` tail slots never proposed, `min_covered` rows a span must replace, `min_release` gross tokens a span must release |
+
+Tiers keep the numbers they are stored with: a leaf is tier `0`, and the policy's rungs
+start above it — a stored tier `n` is judged at rung `n + 1`, so leaves are judged by `t1`
+and a merge of leaves by `t2`. Rungs deeper than the policy names are judged by `t3`; the
+stored ids never move.
+
+The growth baseline lives in the `.lineage` sidecar as `growth`: the projection size the
+last accepted fold left, written in the same step that records the fold. A restart measures
+growth from that number rather than from zero, a sidecar written before the field existed
+opens with no baseline and records one at the next fold, and `reset` retires it with the
+rest of the session.
 
 ## What the checks pin
 
@@ -457,6 +520,7 @@ behaviour as a daemon that is not installed.
 | `transport` | a timed-out call fails loudly and the next call gets its own reply; an exit and a non-JSON line fail the call and the following call respawns |
 | `preserve` | an id-less checkpoint, notice or unknown tool result keeps its position in the projection; a projection that would orphan a tool result is refused whole rather than guessed at |
 | `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; an abandon the daemon refuses is logged rather than thrown; `unsafe` still materialises the projection; a request the shim measures over the window is refused with both sizes and the daemon's reason (and makes no further backend call), while a projection that brings it under the window is dispatched; a reply that names no window still faces the one the hook told the daemon, the measured prompt and tool schemas are added to the messages before the comparison, and with no window from either side the request goes out while its size is still reported |
+| `settings` | an empty `--settings` path stops the daemon with a message naming the empty `settingsFile` path, a missing value is still refused as `--settings needs a file path`, the shim passes an empty `settingsFile` through instead of dropping it, and with no option the spawned argv stays exactly the shipped one |
 | `pin` | the sibling `acp-rust` checkout is at `project/acp-rust.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `ACP_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
 | `floor` | a floor that cannot be written fails the call with `kind:"floor"`, says the commit or rewrite was applied, and leaves a session the next `sync` can still repair |
 | `durability` | a write whose directory cannot be synced fails with `kind:"durability"` while a clean run still opens the directory; a marker left by a completed transition is cleared instead of replaying the rewrite, and a marker whose lineage never caught up is still replayed |

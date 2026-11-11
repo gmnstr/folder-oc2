@@ -46,9 +46,11 @@ use acp_txn::kernel::{
 use acp_txn::selection::Rollup;
 use acp_txn::store::{DurableHost, FloorFile};
 use acp_txn::{
-    budget, policy, tiers, BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId, StoreId,
-    ViewId,
+    budget, policy, settings, tiers, BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId,
+    StoreId, ViewId,
 };
+
+mod config;
 
 /// Messages kept verbatim at the tail of every projection. The policy also
 /// refuses to cut a group, so this is the minimum, not the exact result.
@@ -138,22 +140,90 @@ see this summary in place of the original messages. Keep: decisions and their re
 identifiers, exact values and error text, what was tried and failed, and what remains open. Drop \
 pleasantries, repeated status, and output that was already consumed. Write dense bullets under short \
 headings. Do not address the reader, do not add commentary about summarising, and do not invent facts \
-that are not in the text.";
+that are not in the text. Preserve distinctions between observed facts, interpretations, unresolved \
+uncertainties, and authorizations. Do not strengthen conclusions beyond their supporting evidence.";
 
 const ROLLUP_INSTRUCTIONS: &str = "Merge the conversation summaries below into one document for a later \
 reader who will see it in place of all of them. Everything load-bearing in any input must survive: \
 decisions and their reasons, file paths and identifiers, exact values and error text, what was tried and \
 failed, and what remains open. Where two inputs disagree, keep both readings and say which is older. Drop \
 narrative and repetition, keep the chronology. Write dense bullets under short headings. Do not address \
-the reader, do not add commentary about summarising, and do not invent facts that are not in the text.";
+the reader, do not add commentary about summarising, and do not invent facts that are not in the text. \
+Preserve distinctions between observed facts, interpretations, unresolved uncertainties, and \
+authorizations. Do not strengthen conclusions beyond their supporting evidence.";
+
+/// The path a `--settings` argument names.
+///
+/// An empty (or blank) argument is refused rather than read as "no file": the
+/// option was stated, and quietly falling back to the shipped policy would leave
+/// the daemon running numbers nobody chose without ever saying so.
+fn settings_path(argument: &str) -> Result<PathBuf, String> {
+    if argument.trim().is_empty() {
+        return Err("the settingsFile path is empty".to_string());
+    }
+    Ok(PathBuf::from(argument))
+}
+
+/// The state directory and, when it is given, the settings file.
+///
+/// The first bare argument is the state directory, as it always was; `--settings`
+/// may stand before or after it. Anything else is refused rather than read as a
+/// directory, because a mistyped flag would otherwise become a second state
+/// directory and the daemon would start empty while looking healthy.
+fn arguments() -> (PathBuf, Option<PathBuf>) {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut settings_file: Option<PathBuf> = None;
+    let mut argv = std::env::args().skip(1);
+    while let Some(argument) = argv.next() {
+        if argument == "--settings" {
+            let Some(path) = argv.next() else {
+                eprintln!("[acp-oc2d] refusing to start: --settings needs a file path");
+                std::process::exit(2);
+            };
+            match settings_path(&path) {
+                Ok(path) => settings_file = Some(path),
+                Err(detail) => {
+                    eprintln!("[acp-oc2d] refusing to start: {detail}");
+                    std::process::exit(2);
+                }
+            }
+            continue;
+        }
+        if argument.starts_with("--") {
+            eprintln!("[acp-oc2d] refusing to start: unknown option {argument}");
+            std::process::exit(2);
+        }
+        if state_dir.is_some() {
+            eprintln!(
+                "[acp-oc2d] refusing to start: unexpected argument {argument}; the state directory is already set"
+            );
+            std::process::exit(2);
+        }
+        state_dir = Some(PathBuf::from(argument));
+    }
+    (
+        state_dir.unwrap_or_else(|| PathBuf::from(".acp-oc2")),
+        settings_file,
+    )
+}
 
 fn main() {
-    let state_dir = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(".acp-oc2"));
+    let (state_dir, settings_file) = arguments();
+    // Read before the loop, and before any session exists: a file this build
+    // cannot read is not a policy to run with, and a daemon that started anyway
+    // would be answering requests under numbers nobody chose.
+    let policy_file = match settings_file {
+        None => None,
+        Some(path) => match config::load(&path) {
+            Ok(config) => Some(config),
+            Err(detail) => {
+                eprintln!("[acp-oc2d] refusing to start: {detail}");
+                std::process::exit(2);
+            }
+        },
+    };
     let trace = std::env::var_os("ACP_OC2_TRACE").map(|_| state_dir.join("trace.log"));
-    let mut daemon = Daemon::new(state_dir);
+    let mut daemon = Daemon::new(state_dir, policy_file);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -187,11 +257,16 @@ struct Daemon {
     /// Monotonic access counter. Sessions are kept least-recently-used first, so a
     /// long-lived daemon does not accumulate a history for every id it has seen.
     tick: u64,
+    /// The settings file, already validated, or `None` for the shipped policy.
+    /// Held here rather than read per session: the file is the daemon's policy for
+    /// its whole life, and a session that started under one file must not silently
+    /// continue under another.
+    settings: Option<config::Config>,
 }
 
 impl Daemon {
-    fn new(dir: PathBuf) -> Daemon {
-        Daemon { dir, sessions: HashMap::new(), tick: 0 }
+    fn new(dir: PathBuf, settings: Option<config::Config>) -> Daemon {
+        Daemon { dir, sessions: HashMap::new(), tick: 0, settings }
     }
 
     fn handle(&mut self, line: &str) -> String {
@@ -264,13 +339,14 @@ impl Daemon {
         }
         let dir = self.dir.clone();
         let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(0);
+        let settings = self.settings.clone();
         self.tick += 1;
         let tick = self.tick;
         {
             let entry = self
                 .sessions
                 .entry(id.to_string())
-                .or_insert_with(|| Session::new(dir, id, limit));
+                .or_insert_with(|| Session::new(dir, id, limit).with_settings(settings));
             entry.last_used = tick;
         }
         self.sessions
@@ -526,6 +602,32 @@ fn overhead_of(reported: &serde_json::Value) -> Option<Overhead> {
     Some(Overhead { chars, system, tools })
 }
 
+/// The numbers one proposal is decided by, whichever way they were chosen.
+///
+/// Both modes resolve to this: the shipped constants, or the fields of a validated
+/// settings file. Every decision that used to read a constant now reads a value
+/// from here, so "configured" and "shipped" differ in where a number came from and
+/// not in the code path that uses it.
+#[derive(Clone, Copy, Debug)]
+struct Policy {
+    /// Tokens the projection is held to — three quarters of the window, or the
+    /// configured share of it.
+    ceiling: u64,
+    /// Projection slots at the tail that are never proposed.
+    keep_recent: usize,
+    /// Rows a span must replace to be worth a summary.
+    min_covered: usize,
+    /// Gross tokens a span must release before it is worth a model call.
+    min_release: u64,
+    /// Divisor turning `max(limit, replaced)` into a fold's summary bound.
+    leaf_divisor: u64,
+    /// Divisor turning `limit` into a merge's summary bound, and into the size at
+    /// which a standing block is called oversized.
+    rollup_divisor: u64,
+    /// Standing blocks at which merging comes before folding.
+    frontier_cap: usize,
+}
+
 struct Session {
     dir: PathBuf,
     name: String,
@@ -590,6 +692,15 @@ struct Session {
     /// What the last checkpoint attempt did, for `status`. A failed attempt is
     /// recorded rather than thrown: it costs disk, not correctness.
     compaction: Option<serde_json::Value>,
+    /// The validated settings file this session runs under, or `None` for the
+    /// shipped policy. Copied from the daemon when the session is opened, so the
+    /// policy cannot change under a store that was recovered against it.
+    settings: Option<config::Config>,
+    /// Projection size at the last committed fold — the baseline a configured
+    /// growth gate counts from. `None` means no fold has been accepted yet, or the
+    /// lineage predates the field, and the whole projection counts as growth: a
+    /// recovered session must not wait for a threshold it has already passed.
+    growth: Option<u64>,
 }
 
 /// How many covered sets are remembered for one history before the daemon stops
@@ -909,7 +1020,89 @@ impl Session {
             commits_since_compact: 0,
             compaction: None,
             views_issued: 0,
+            settings: None,
+            growth: None,
         }
+    }
+
+    /// Run this session under an already validated settings file. Kept apart from
+    /// [`Session::new`] so the shipped policy needs no argument: a caller that
+    /// states nothing gets exactly the numbers this adapter has always used.
+    fn with_settings(mut self, settings: Option<config::Config>) -> Session {
+        self.settings = settings;
+        self
+    }
+
+    /// The numbers one proposal is decided by, resolved once per decision.
+    ///
+    /// Shipped mode returns the constants above, so no expression that reads a
+    /// `Policy` can behave differently because a settings *file* was absent: the
+    /// only difference is where the numbers came from.
+    fn policy(&self) -> Policy {
+        let ceiling = self.ceiling_tokens();
+        match &self.settings {
+            None => Policy {
+                ceiling,
+                keep_recent: KEEP_RECENT,
+                min_covered: 2,
+                min_release: 0,
+                leaf_divisor: LEAF_DIVISOR,
+                rollup_divisor: ROLLUP_DIVISOR,
+                frontier_cap: FRONTIER_CAP,
+            },
+            Some(settings) => Policy {
+                ceiling,
+                keep_recent: settings.settings.selection.keep_recent,
+                min_covered: settings.settings.selection.min_covered,
+                min_release: settings.settings.selection.min_release,
+                leaf_divisor: settings.leaf_bound_divisor,
+                rollup_divisor: settings.rollup_bound_divisor,
+                frontier_cap: settings.frontier_cap,
+            },
+        }
+    }
+
+    /// The token budget the projection is held to.
+    ///
+    /// A configured band is the whole point of stating one, so it replaces the
+    /// shipped three quarters rather than capping it: a file that asks for half the
+    /// window is not asking for the smaller of half and three quarters.
+    fn ceiling_tokens(&self) -> u64 {
+        match &self.settings {
+            None => ceiling(self.limit),
+            Some(settings) => {
+                if self.limit == 0 {
+                    0
+                } else {
+                    settings.settings.max_context_pressure.scale_ceil(self.limit)
+                }
+            }
+        }
+    }
+
+    /// Whether the projection has reached the budget it is held to.
+    ///
+    /// The shipped policy compares with `>` because the band is a ceiling to stay
+    /// under; a configured band is a share with an at-least boundary, and the
+    /// predicate that states it is the one used, so the two do not drift apart by a
+    /// token.
+    fn pressure_reached(&self, tokens: u64) -> bool {
+        match &self.settings {
+            None => tokens > ceiling(self.limit),
+            Some(settings) => settings.settings.pressure_reached(tokens, self.limit),
+        }
+    }
+
+    /// The tier a plan distils, as the kernel policy names it.
+    ///
+    /// Stored tiers are what the file writes and what the kernel keeps: a leaf is
+    /// tier 0. The policy speaks one level up — its first distillation rung is
+    /// `tiers::SUMMARY` — so the mapping happens here, at the boundary, and no
+    /// stored number is renumbered. A frontier deeper than the policy names is
+    /// judged by the deepest number it does name, so a deep branch stays mergeable
+    /// instead of being stranded by a rung the file never mentions.
+    fn policy_rung(tier: u8) -> u8 {
+        tier.saturating_add(1).min(tiers::ARCHIVE)
     }
 
     /// The commit revision of the history a request would be built from. A commit
@@ -1051,6 +1244,12 @@ impl Session {
             // shim was told about and then never received, nor one it was not told
             // about at all.
             self.obligations = lineage.obligations();
+            // The growth baseline a configured gate counts from. A lineage written
+            // before the field existed has none, and `None` is the honest reading:
+            // the whole projection counts as growth, so a recovered session proposes
+            // on its first over-budget turn instead of waiting for a threshold it may
+            // already have passed.
+            self.growth = lineage.growth();
             let host = self.try_recover(store, &history)?;
             self.attach(host, store)?;
             // The lineage is the record; the marker is a copy of it that the hook
@@ -1093,7 +1292,7 @@ impl Session {
         // store id says which namespace it belongs to. `Journal::create` leaves a
         // preamble-only file behind if the process dies before the first pair is
         // appended, and neither half of that file can be read back afterwards.
-        write_atomic(&self.lineage_path(), Lineage::of(history, self.next_id, &self.suppressed, &self.obligations).to_json().as_bytes())?;
+        write_atomic(&self.lineage_path(), Lineage::of(history, self.next_id, &self.suppressed, &self.obligations, self.growth).to_json().as_bytes())?;
         write_store(&self.meta_path(), store)?;
         let host = DurableHost::bootstrap(&path, store, history.clone(), incarnation)
             .map_err(|e| Failure::new("bootstrap", &format!("{e:?}")))?;
@@ -1262,6 +1461,10 @@ impl Session {
         self.ids.clear();
         self.pending = None;
         self.summary_gain = None;
+        // A reset is a new history: growth measured against the projection of the
+        // retired store would be growth against a conversation that no longer
+        // exists, so the baseline starts over with everything else.
+        self.growth = None;
         self.next_id = 1;
         Ok(aside)
     }
@@ -1305,7 +1508,13 @@ impl Session {
             .host
             .as_ref()
             .ok_or_else(|| Failure::new("closed", "session is not open"))?;
-        let lineage = Lineage::of(&host.history, self.next_id, &self.suppressed, &self.obligations);
+        let lineage = Lineage::of(
+            &host.history,
+            self.next_id,
+            &self.suppressed,
+            &self.obligations,
+            self.growth,
+        );
         let bytes = lineage.to_json();
         let path = self.lineage_path();
         let unchanged = match fs::read_to_string(&path) {
@@ -1924,7 +2133,7 @@ impl Session {
                 "tokens": withheld_tokens,
                 "ids": withheld_names,
             },
-            "headroom": ceiling(self.limit).saturating_sub(tokens),
+            "headroom": self.ceiling_tokens().saturating_sub(tokens),
             // How many render views this session has asked the kernel for, ever.
             // A view is a reference a decision holds, and the report itself holds
             // none, so a turn that only asks "does this fit?" leaves this number
@@ -1970,7 +2179,7 @@ impl Session {
     /// already past the window or ceiling, `under` when it is not, and `unknown`
     /// when the host reported no overhead at all or no limit is known.
     fn budget_json(&self, tokens: u64) -> serde_json::Value {
-        let ceiling = ceiling(self.limit);
+        let ceiling = self.ceiling_tokens();
         // An observation only says anything about the history it was taken from.
         let observed = self
             .observed
@@ -2048,7 +2257,7 @@ impl Session {
             "commit_rev": state.commit_rev.0,
             "history_rev": host.history.rev().0,
             "tokens": tokens,
-            "headroom": ceiling(self.limit).saturating_sub(tokens),
+            "headroom": self.ceiling_tokens().saturating_sub(tokens),
             "pending_fold": self.pending.as_ref().map(|p| &p.token),
             // The last checkpoint, or the reason there was none: a checkpoint is an
             // optimisation of the file, so its failure is reported rather than
@@ -2106,7 +2315,8 @@ impl Session {
     /// cannot check.
     fn maybe_propose(&mut self) -> Result<Option<serde_json::Value>, Failure> {
         self.fold_state = FoldState::Idle;
-        let limit = ceiling(self.limit);
+        let policy = self.policy();
+        let limit = policy.ceiling;
         if limit == 0 {
             return Ok(None);
         }
@@ -2117,7 +2327,7 @@ impl Session {
         // paid for it. The view below is only reached once there is something over
         // budget to act on.
         let (tokens, _) = self.rendered_sent()?;
-        if tokens <= limit {
+        if !self.pressure_reached(tokens) {
             self.pending = None;
             // A stall is about this episode, not forever: the size it recorded
             // described a projection that no longer exists, and keeping it would
@@ -2129,6 +2339,22 @@ impl Session {
             // Only a change to the host's rows ends either.
             self.stalled_at = None;
             return Ok(None);
+        }
+        // A settings file states when a fold is worth proposing, not only when it
+        // is safe: how much the projection must have grown since the last accepted
+        // fold, and how much mass must be pending. Both are read through the
+        // predicates that own those boundaries. Without a file this gate does not
+        // exist, which is what keeps the shipped behaviour unchanged — the ceiling
+        // alone has always been the trigger.
+        if let Some(configured) = &self.settings {
+            let growth = settings::growth(tokens, self.growth.unwrap_or(0));
+            let declined = (!configured.settings.nudge_due(tokens, growth)).then_some(
+                "the projection has not grown past the configured gate since the last fold",
+            );
+            if let Some(reason) = declined {
+                self.fold_state = FoldState::Declined(reason);
+                return Ok(None);
+            }
         }
         // A fold whose summary was exactly as large as the rows it swallowed
         // leaves the projection the same size. Folding more rows cannot help:
@@ -2153,14 +2379,37 @@ impl Session {
         // and never so much that the tail alone is over half the ceiling: with a
         // small window the tail is itself the reason the projection cannot come
         // back under budget.
-        let keep = fit_keep(&view, limit);
+        let keep = fit_keep(&view, limit, policy.keep_recent);
         let withheld = self.obligations.rows(&host.history);
-        let Some(plan) = plan_for(host, &view, keep, &self.suppressed, &self.ids, &withheld) else {
+        let Some(plan) = plan_for(host, &view, keep, &self.suppressed, &self.ids, &withheld, &policy)
+        else {
             self.fold_state = FoldState::NoSpan(no_span_reason(&view));
             return Ok(None);
         };
         let replaced = plan.replaces(&view, host);
-        let bound = plan.bound(limit, replaced);
+        // Three gates about *this* plan rather than the turn: what it would
+        // release, and whether the tier it distils has reached the mass the file
+        // asks for. Each declines in its own terms so the status reply names the
+        // number that stood in the way instead of reporting a silent nothing.
+        if let Some(configured) = &self.settings {
+            let declined = if replaced < policy.min_release {
+                Some("this plan releases fewer tokens than the configured minimum")
+            } else if !configured.settings.pressure_benefit_sufficient(replaced, self.limit) {
+                Some("this plan does not release the configured share of the window")
+            } else if !configured
+                .settings
+                .tier_nudge_due(Session::policy_rung(plan.tier(host)), replaced, self.limit)
+            {
+                Some("this tier has not reached the configured mass threshold")
+            } else {
+                None
+            };
+            if let Some(reason) = declined {
+                self.fold_state = FoldState::Declined(reason);
+                return Ok(None);
+            }
+        }
+        let bound = plan.bound(limit, replaced, &policy);
         let parent = plan.parent();
         let Some((shown, body)) = self.excerpt(host, &plan)? else {
             // The material is larger than a prompt can carry in full. Proposing it
@@ -2382,6 +2631,15 @@ impl Session {
             let gain = pending.tokens as i64 - after as i64;
             self.summary_gain = Some(gain);
             self.stalled_at = if gain <= 0 { Some(after) } else { None };
+            // The growth gate counts from here. A fold is the only event that
+            // makes the projection smaller without the conversation changing, so
+            // it is the baseline the next configured nudge is measured from. It is
+            // written with the lineage in this same call, after the commit and the
+            // floor: a reopened session must resume from the size the fold left,
+            // not from the one it started at, and a write that failed has to be
+            // reported rather than leave a baseline the store does not agree with.
+            self.growth = Some(after);
+            self.write_lineage()?;
             if let Some(object) = reply.as_object_mut() {
                 object.insert("budget".into(), self.budget_json(after));
             }
@@ -2427,7 +2685,8 @@ impl Session {
     }
 
     fn structure(&mut self) -> Result<Option<serde_json::Value>, Failure> {
-        let limit = ceiling(self.limit);
+        let policy = self.policy();
+        let limit = policy.ceiling;
         if limit == 0 {
             return Ok(None);
         }
@@ -2464,9 +2723,9 @@ impl Session {
             if before <= limit {
                 break;
             }
-            let moved = match self.omit_payload(limit)? {
+            let moved = match self.omit_payload(limit, &policy)? {
                 Some(reply) => Some(reply),
-                None => self.split_rollup(limit)?,
+                None => self.split_rollup(limit, &policy)?,
             };
             let Some(reply) = moved else { break };
             moves += 1;
@@ -2512,7 +2771,7 @@ impl Session {
     /// its rows and the shim sees a projection it was told nothing about, which is
     /// the safe direction — it may refuse the turn for size, but it is never told
     /// that rows it will receive were left out.
-    fn omit_payload(&mut self, limit: u64) -> Result<Option<serde_json::Value>, Failure> {
+    fn omit_payload(&mut self, limit: u64, policy: &Policy) -> Result<Option<serde_json::Value>, Failure> {
         // The view is issued here rather than by the caller: an omission is the
         // only structural move that has to name slots, so a turn that merely asks
         // whether it fits — or that only needs a split — never pays for one.
@@ -2534,7 +2793,7 @@ impl Session {
                 .map(|(msg, _)| *msg)
                 .collect();
             let withheld = self.obligations.rows(&host.history);
-            payload_exchange(&view, &host.history, limit, fit_keep(&view, limit), &self.ids, &covered, &withheld)
+            payload_exchange(&view, &host.history, limit, fit_keep(&view, limit, policy.keep_recent), &self.ids, &covered, &withheld)
         };
         let Some(payload) = payload else { return Ok(None) };
         let label = {
@@ -2773,7 +3032,7 @@ impl Session {
     /// merge records the set it stood for — both keyed by the history they were
     /// made under, so neither returns until the host's rows change. A merge that
     /// lands inside the bound is a legal state no split will touch.
-    fn split_rollup(&mut self, limit: u64) -> Result<Option<serde_json::Value>, Failure> {
+    fn split_rollup(&mut self, limit: u64, policy: &Policy) -> Result<Option<serde_json::Value>, Failure> {
         let target = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
             let withheld = self.obligations.rows(&host.history);
@@ -2790,7 +3049,7 @@ impl Session {
                 // gives it room. It is the same number the commit path allows a
                 // merge to reach (`rollup_bound`), so a merge that lands inside
                 // the bound is never taken apart here and offered again.
-                let bound = rollup_bound(limit);
+                let bound = rollup_bound(limit, policy.rollup_divisor);
                 if size <= bound {
                     continue;
                 }
@@ -2835,7 +3094,7 @@ impl Session {
                         .map(|inner| {
                             let owned = provenance_tokens(host, inner);
                             let size = budget::estimate_tokens(&inner.summary);
-                            size <= leaf_bound(limit, owned) || size <= owned
+                            size <= leaf_bound(limit, owned, policy.leaf_divisor) || size <= owned
                         })
                         .unwrap_or(false)
                 });
@@ -3057,13 +3316,13 @@ fn apply(host: &mut DurableHost, prepared: Prepared) -> Result<(String, Option<C
     Ok((accept.to_string(), commit_rev))
 }
 
-/// How much of the tail stays verbatim. `KEEP_RECENT` is the floor for a normal
-/// window; a window small enough that the floor alone is half the ceiling gets a
-/// shorter tail, because otherwise every request would fold and still dispatch
-/// over budget.
-fn fit_keep(view: &RenderView, ceiling: u64) -> usize {
+/// How much of the tail stays verbatim. `keep_recent` is the floor for a normal
+/// window — the shipped eight, or whatever a settings file states; a window small
+/// enough that the floor alone is half the ceiling gets a shorter tail, because
+/// otherwise every request would fold and still dispatch over budget.
+fn fit_keep(view: &RenderView, ceiling: u64, keep_recent: usize) -> usize {
     let len = view.slots.len();
-    let mut keep = KEEP_RECENT.min(len.saturating_sub(2));
+    let mut keep = keep_recent.min(len.saturating_sub(2));
     let target = (ceiling / 2).max(1);
     while keep > 2 {
         let tail: u64 = view.slots[len - keep..].iter().map(slot_tokens).sum();
@@ -3117,6 +3376,7 @@ fn next_span(
     keep: usize,
     names: &[String],
     withheld: &BTreeSet<MsgId>,
+    min_covered: usize,
 ) -> Option<Span> {
     if let Some(candidate) = policy::next_fold(&host.history, view, keep) {
         // A row the host gave no id cannot be named in the projection, so the
@@ -3146,7 +3406,12 @@ fn next_span(
             && candidate.covered.iter().all(|id| !withheld.contains(id));
         if foldable {
             if let RangePoint::Msg(_) = candidate.end {
-                return Some(Span { covered: candidate.covered });
+                // The policy's own minimum is two rows; a settings file may ask for
+                // more, and a span below the floor is left for a later turn rather
+                // than summarised for nothing.
+                if candidate.covered.len() >= min_covered {
+                    return Some(Span { covered: candidate.covered });
+                }
             }
         }
     }
@@ -3154,7 +3419,7 @@ fn next_span(
     // accumulate as bounded leaves instead of every fold swallowing the one
     // before it. Merging them is the rollup's job, and it costs one summary of
     // summaries rather than a second read of the rows.
-    run_span(host, view, keep, names, withheld)
+    run_span(host, view, keep, names, withheld, min_covered)
 }
 
 /// Whether the projection can name this row.
@@ -3186,6 +3451,7 @@ fn run_span(
     keep: usize,
     names: &[String],
     withheld: &BTreeSet<MsgId>,
+    min_covered: usize,
 ) -> Option<Span> {
     let end_index = view.slots.len().checked_sub(keep)?;
     let mut index = 0usize;
@@ -3213,7 +3479,7 @@ fn run_span(
         }
         let run = &view.slots[start..index];
         let take = whole_run(&host.history, run);
-        if take < 2 {
+        if take < min_covered {
             continue;
         }
         let mut covered = Vec::with_capacity(take);
@@ -3872,6 +4138,10 @@ struct Lineage {
     /// The payload rows withheld from the projection under this history. Optional
     /// for the same reason: a file written before it existed promised nothing.
     obligations: Option<ObligationDocument>,
+    /// Projection size at the last committed fold. Optional, so a lineage written
+    /// before the field existed still loads — and absent means "no baseline", which
+    /// counts the whole projection as growth rather than inventing a floor.
+    growth: Option<u64>,
 }
 
 struct LineageItem {
@@ -3884,7 +4154,13 @@ struct LineageItem {
 }
 
 impl Lineage {
-    fn of(history: &History, next_id: u64, suppressed: &Suppression, obligations: &Obligations) -> Lineage {
+    fn of(
+        history: &History,
+        next_id: u64,
+        suppressed: &Suppression,
+        obligations: &Obligations,
+        growth: Option<u64>,
+    ) -> Lineage {
         Lineage {
             next_id,
             epoch: history.epoch().0,
@@ -3900,6 +4176,7 @@ impl Lineage {
                 .collect(),
             merge_memory: suppressed.document(history),
             obligations: obligations.document(history),
+            growth,
         }
     }
 
@@ -3933,6 +4210,9 @@ impl Lineage {
                 "len": obligations.len,
                 "sets": sets,
             });
+        }
+        if let Some(growth) = self.growth {
+            document["growth"] = serde_json::json!(growth);
         }
         document.to_string()
     }
@@ -3975,6 +4255,19 @@ impl Lineage {
             items: recorded,
             merge_memory: parse_suppression(&value)?,
             obligations: parse_obligations(&value)?,
+            // Absent in a lineage written before the field was recorded, and that
+            // absence is meaningful: it says the file has no baseline, not that the
+            // baseline is zero. A malformed value is refused with the rest of the
+            // file rather than read as absent, because a height that cannot be read
+            // is a file someone edited.
+            growth: match value.get("growth") {
+                None => None,
+                Some(field) => Some(
+                    field
+                        .as_u64()
+                        .ok_or_else(|| "growth is not a whole number of tokens".to_string())?,
+                ),
+            },
         };
         lineage.check()?;
         Ok(lineage)
@@ -4113,6 +4406,11 @@ impl Lineage {
     /// The withheld payload sets this file carries, if any.
     fn obligations(&self) -> Obligations {
         self.obligations.as_ref().map(ObligationDocument::obligations).unwrap_or_default()
+    }
+
+    /// The projection size the last committed fold left, if this file records one.
+    fn growth(&self) -> Option<u64> {
+        self.growth
     }
 
     /// Rebuild the history the kernel was bound to.
@@ -4319,7 +4617,7 @@ mod lease_tests {
 
     #[test]
     fn expired_proposal_releases_capacity_without_touching_live_proposals() {
-        let mut daemon = Daemon::new(PathBuf::from("unused"));
+        let mut daemon = Daemon::new(PathBuf::from("unused"), None);
         for i in 0..SESSION_CAP {
             let id = format!("ses_{i}");
             let mut session = Session::new(PathBuf::from("unused"), &id, 1000);
@@ -4338,7 +4636,7 @@ mod lease_tests {
 
     #[test]
     fn a_status_request_never_evicts_a_resident_session() {
-        let mut daemon = Daemon::new(PathBuf::from("unused"));
+        let mut daemon = Daemon::new(PathBuf::from("unused"), None);
         for i in 0..SESSION_CAP {
             let id = format!("ses_look_{i}");
             daemon.sessions.insert(
@@ -4558,22 +4856,44 @@ impl Plan {
     ///   projection larger rather than smaller.
     ///
     /// Together they give the property the design asks for: the summary is never
-    /// larger than the window's ceiling; a leaf is never larger than a quarter
-    /// of whichever is larger, the material or the window; and a rollup is never
-    /// larger than a third of the window, which is also the size at which
-    /// `split_rollup` calls a block oversized, so a merge cannot create the block
-    /// the splitter would take apart on the next sync.
+    /// larger than the window's ceiling; a leaf is never larger than the share of
+    /// whichever is larger, the material or the window, that the policy states; and
+    /// a rollup is never larger than the merge share of the window, which is also
+    /// the size at which `split_rollup` calls a block oversized, so a merge cannot
+    /// create the block the splitter would take apart on the next sync. Both shares
+    /// come from the same [`Policy`] the splitter reads, so the file that loosens
+    /// one loosens the other with it.
     ///
     /// The leaf share is taken against whichever is larger, the window or the
     /// replaced material: sizing it on the window alone made every leaf bound
     /// seven tokens at a forty-token window, which no honest summary meets, and
     /// the fold could never be built at all.
-    fn bound(&self, limit: u64, replaced: u64) -> u64 {
+    fn bound(&self, limit: u64, replaced: u64, policy: &Policy) -> u64 {
         let share = match self {
-            Plan::Fold { .. } => leaf_bound(limit, replaced),
-            Plan::Rollup { .. } => rollup_bound(limit),
+            Plan::Fold { .. } => leaf_bound(limit, replaced, policy.leaf_divisor),
+            Plan::Rollup { .. } => rollup_bound(limit, policy.rollup_divisor),
         };
         share.min(replaced).min(limit)
+    }
+
+    /// The tier of the material this plan distils, as this store writes it: rows
+    /// stand at [`LEAF_TIER`], and a merge rests on children that all stand at one
+    /// tier. The kernel's own naming is one level up; [`Session::policy_rung`] does
+    /// that translation, so nothing stored is renumbered here.
+    fn tier(&self, host: &DurableHost) -> u8 {
+        match self {
+            Plan::Fold { .. } => LEAF_TIER,
+            Plan::Rollup { rollup } => {
+                let state = host.kernel.state();
+                rollup
+                    .children
+                    .iter()
+                    .filter_map(|child| state.blocks.get(child))
+                    .map(|block| block.tier)
+                    .max()
+                    .unwrap_or(LEAF_TIER)
+            }
+        }
     }
 
     /// Tokens this plan would take out of the projection: the rows a fold covers,
@@ -4623,15 +4943,16 @@ impl Plan {
 
 /// The next thing the policy wants done, in the order it prefers.
 ///
-/// Merging comes first once the frontier has grown to `FRONTIER_CAP`, even when a
-/// run of rows is still foldable: covering rows forever leaves the blocks that
-/// already stand for the older conversation in the projection side by side, and
-/// nothing else retires them. Below the cap, covering rows is preferred because it
-/// releases the most — one block replaces the rows it stands for with one text.
-/// Either way a merge that was just refused for producing an oversized summary, or
-/// that would put back together a block the splitter took apart, is not offered
-/// again: both are the same question asked a second time, with the same answer,
-/// until the host's rows change.
+/// Merging comes first once the frontier has grown to the configured cap — two
+/// standing blocks by default — even when a run of rows is still foldable:
+/// covering rows forever leaves the blocks that already stand for the older
+/// conversation in the projection side by side, and nothing else retires them.
+/// Below the cap, covering rows is preferred because it releases the most — one
+/// block replaces the rows it stands for with one text. Either way a merge that
+/// was just refused for producing an oversized summary, or that would put back
+/// together a block the splitter took apart, is not offered again: both are the
+/// same question asked a second time, with the same answer, until the host's rows
+/// change.
 fn plan_for(
     host: &DurableHost,
     view: &RenderView,
@@ -4639,6 +4960,7 @@ fn plan_for(
     suppressed: &Suppression,
     names: &[String],
     withheld: &BTreeSet<MsgId>,
+    policy: &Policy,
 ) -> Option<Plan> {
     // A full record offers no merge at all. The alternative — offering one whose
     // refusal could not be remembered — would repeat forever, and evicting an
@@ -4667,12 +4989,12 @@ fn plan_for(
         .values()
         .filter(|block| block.is_active())
         .count();
-    if standing >= FRONTIER_CAP {
+    if standing >= policy.frontier_cap {
         if let Some(rollup) = merged {
             return Some(Plan::Rollup { rollup });
         }
     }
-    if let Some(span) = next_span(host, view, keep, names, withheld) {
+    if let Some(span) = next_span(host, view, keep, names, withheld, policy.min_covered) {
         return Some(Plan::Fold { span });
     }
     merged.map(|rollup| Plan::Rollup { rollup })
@@ -4988,29 +5310,30 @@ fn provenance_tokens(host: &DurableHost, block: &acp_txn::kernel::Block) -> u64 
 ///
 /// A summary that can grow to the whole ceiling stops being an excerpt and
 /// becomes a second copy of the conversation with none of its order, so the
-/// bound is a quarter of what the fold replaces — never more than the window,
-/// and never less than the material deserves. At a forty-token window that is
-/// still room for a two-hundred-token summary of nine hundred tokens of turns.
-fn leaf_bound(limit: u64, replaced: u64) -> u64 {
-    (limit.max(replaced) / LEAF_DIVISOR).max(1)
+/// bound is a share of what the fold replaces — never more than the window, and
+/// never less than the material deserves. At a forty-token window and the shipped
+/// divisor that is still room for a two-hundred-token summary of nine hundred
+/// tokens of turns.
+fn leaf_bound(limit: u64, replaced: u64, divisor: u64) -> u64 {
+    (limit.max(replaced) / divisor).max(1)
 }
 
-/// Ceiling on a block that stands for other blocks: a third of the window.
+/// Ceiling on a block that stands for other blocks: a share of the window.
 ///
-/// It is a third of the window and not a third of whichever of the window and
-/// the replaced material is larger, because the larger of the two is always at
-/// least the window: sizing on it let a merge of a large body of rows come back
-/// with a summary up to the whole window, while `split_rollup` calls a block
-/// oversized as soon as its summary passes a third of the window. A merge
-/// accepted inside that band was split on the next sync and then offered again —
-/// one model call per turn, with the projection never settling. Bounding the
-/// merge by the share the splitter enforces closes the loop: an accepted rollup
-/// is never immediately oversized, and a block only reaches the splitter because
-/// the window shrank under it. Material smaller than a third of the window is
-/// still capped by `replaced` in `Plan::bound`, so a small body of rows is never
-/// given more room than it stands for.
-fn rollup_bound(limit: u64) -> u64 {
-    (limit / ROLLUP_DIVISOR).max(1)
+/// It is a share of the window and not of whichever of the window and the
+/// replaced material is larger, because the larger of the two is always at least
+/// the window: sizing on it let a merge of a large body of rows come back with a
+/// summary up to the whole window, while `split_rollup` calls a block oversized
+/// as soon as its summary passes this same share of the window. A merge accepted
+/// inside that band was split on the next sync and then offered again — one model
+/// call per turn, with the projection never settling. Bounding the merge by the
+/// share the splitter enforces closes the loop: an accepted rollup is never
+/// immediately oversized, and a block only reaches the splitter because the window
+/// shrank under it. Material smaller than that share of the window is still capped
+/// by `replaced` in `Plan::bound`, so a small body of rows is never given more
+/// room than it stands for.
+fn rollup_bound(limit: u64, divisor: u64) -> u64 {
+    (limit / divisor).max(1)
 }
 // A merge's bound and the splitter's trigger are the same number.
 //
@@ -5034,16 +5357,21 @@ mod bound_tests {
         }
     }
 
-    /// The size `split_rollup` treats as oversized.
+    /// The size `split_rollup` treats as oversized under the shipped policy.
     fn splitter(limit: u64) -> u64 {
-        (limit / ROLLUP_DIVISOR).max(1)
+        rollup_bound(limit, shipped().rollup_divisor)
+    }
+
+    /// The policy a session runs under with no settings file: the constants.
+    fn shipped() -> Policy {
+        Session::new(PathBuf::from("unused"), "ses_bound", 750).policy()
     }
 
     #[test]
     fn a_merge_is_never_accepted_above_the_share_the_splitter_enforces() {
         for limit in [40u64, 100, 750, 4_000] {
             for replaced in [1u64, 5, limit / 3, limit, limit * 2, 100_000] {
-                let bound = merge().bound(limit, replaced);
+                let bound = merge().bound(limit, replaced, &shipped());
                 assert!(
                     bound <= splitter(limit),
                     "limit {limit} replaced {replaced}: a merge could be committed at {bound}, \
@@ -5058,9 +5386,60 @@ mod bound_tests {
     /// room than it stands for: `replaced` still caps it.
     #[test]
     fn a_merge_of_small_material_is_still_capped_by_what_it_replaces() {
-        assert_eq!(merge().bound(750, 20), 20);
-        assert_eq!(merge().bound(750, 250), 250);
-        assert_eq!(merge().bound(750, 9_000), 250);
+        assert_eq!(merge().bound(750, 20, &shipped()), 20);
+        assert_eq!(merge().bound(750, 250, &shipped()), 250);
+        assert_eq!(merge().bound(750, 9_000, &shipped()), 250);
+    }
+}
+
+// Both summary paths carry the epistemic rule. The Git-permission replay showed
+// a fold summary that turned an unresolved permission mapping into a "hard deny"
+// and dropped who had authorized what; the rule names those distinctions without
+// changing the rest of the instructions.
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    const EPISTEMIC: &str = "Preserve distinctions between observed facts, interpretations, unresolved \
+uncertainties, and authorizations. Do not strengthen conclusions beyond their supporting evidence.";
+
+    fn fold() -> Plan {
+        Plan::Fold {
+            span: Span {
+                covered: Vec::new(),
+            },
+        }
+    }
+
+    fn rollup() -> Plan {
+        Plan::Rollup {
+            rollup: Rollup {
+                children: Vec::new(),
+                covered: Vec::new(),
+                versions: Vec::new(),
+                tier: tiers::ROLLUP,
+            },
+        }
+    }
+
+    #[test]
+    fn both_summary_prompts_carry_the_epistemic_instruction() {
+        assert!(
+            fold().instructions().contains(EPISTEMIC),
+            "the fold prompt lost the epistemic instruction"
+        );
+        assert!(
+            rollup().instructions().contains(EPISTEMIC),
+            "the rollup prompt lost the epistemic instruction"
+        );
+    }
+
+    /// The existing checks find a rollup by this prefix; the rule must not hide it.
+    #[test]
+    fn the_rollup_prompt_keeps_its_prefix() {
+        assert!(rollup()
+            .instructions()
+            .starts_with("Merge the conversation summaries below"));
     }
 }
 
@@ -5602,7 +5981,7 @@ mod suppression_tests {
         let mut suppression = Suppression::default();
         suppression.record(&history, set(&[1, 2])).expect("a split");
         suppression.record(&history, set(&[2, 3])).expect("an overlapping refusal");
-        let text = Lineage::of(&history, 7, &suppression, &Obligations::default()).to_json();
+        let text = Lineage::of(&history, 7, &suppression, &Obligations::default(), None).to_json();
         let parsed = Lineage::parse(&text).expect("the document reads back");
         let restored = parsed.suppression();
         assert_eq!(restored.epoch, suppression.epoch, "the same history");
@@ -5615,7 +5994,7 @@ mod suppression_tests {
     fn a_lineage_without_the_memory_still_loads() {
         let history = history_of(6);
         let suppression = Suppression::default();
-        let text = Lineage::of(&history, 7, &suppression, &Obligations::default()).to_json();
+        let text = Lineage::of(&history, 7, &suppression, &Obligations::default(), None).to_json();
         let mut value: serde_json::Value = serde_json::from_str(&text).expect("a document");
         assert!(value.get("merge_memory").is_none(), "an empty record is not written at all");
         // A file written before this field existed looks the same: it must load, and
@@ -5630,10 +6009,291 @@ mod suppression_tests {
         let history = history_of(6);
         let mut suppression = Suppression::default();
         suppression.record(&history, set(&[1, 4])).expect("a split");
-        let text = Lineage::of(&history, 7, &suppression, &Obligations::default()).to_json();
+        let text = Lineage::of(&history, 7, &suppression, &Obligations::default(), None).to_json();
         let parsed = Lineage::parse(&text).expect("the document reads back");
         let replayed = parsed.replay().expect("the history rebuilds");
         assert!(parsed.suppression().holds(&replayed, &set(&[1, 4])), "the rule survives a restart");
         assert!(!parsed.suppression().holds(&replayed, &set(&[1, 5])), "and only for its own rows");
+    }
+}
+
+// A settings file is the only way any of the numbers below leave the shipped constants.
+// These tests pin both halves of that: nothing moves without a file, and every field a
+// file states is read at the point that decides, rather than copied into a second formula.
+#[cfg(test)]
+mod configured_tests {
+    use super::*;
+
+    /// A complete policy at a scale a 1000-token window can reach. Every number is
+    /// synthetic: the file states a policy, it does not name a deployment.
+    fn explicit() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "leaf_bound_divisor": 5,
+            "rollup_bound_divisor": 4,
+            "frontier_cap": 3,
+            "settings": {
+                "nudge_growth_tokens": 2000,
+                "min_growth_floor": 500,
+                "min_growth_ratio": { "numerator": 1, "denominator": 2 },
+                "tier_nudge_tokens": { "t1": 2000, "t2": 4000, "t3": 8000 },
+                "tier_mass_share": { "t2": { "numerator": 1, "denominator": 4 }, "t3": null },
+                "max_context_pressure": { "numerator": 2, "denominator": 5 },
+                "min_pressure_benefit_tokens": 1500,
+                "min_pressure_benefit_ratio": { "numerator": 1, "denominator": 10 },
+                "selection": { "keep_recent": 3, "min_covered": 2, "min_release": 400 }
+            }
+        })
+    }
+
+    fn parse(value: &serde_json::Value) -> config::Config {
+        config::parse(&value.to_string()).expect("the fixture is a complete policy")
+    }
+
+    fn configured(value: &serde_json::Value) -> Session {
+        Session::new(PathBuf::from("unused"), "ses_configured", 1000)
+            .with_settings(Some(parse(value)))
+    }
+
+    fn merge() -> Plan {
+        Plan::Rollup {
+            rollup: Rollup {
+                children: Vec::new(),
+                covered: Vec::new(),
+                versions: Vec::new(),
+                tier: tiers::ROLLUP,
+            },
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("acp-oc2-configured-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    /// Rows big enough that ten of them are well over a 1000-token window.
+    fn material(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(60)),
+                }),
+            })
+            .collect()
+    }
+
+    fn history(n: usize) -> History {
+        match build_history(&material(n)) {
+            Ok(history) => history,
+            Err(error) => panic!("a fresh history accepts its first batch: {} {}", error.kind, error.detail),
+        }
+    }
+
+    #[test]
+    fn without_a_settings_file_every_number_is_the_shipped_one() {
+        let session = Session::new(PathBuf::from("unused"), "ses_shipped", 1000);
+        let policy = session.policy();
+        assert_eq!(policy.ceiling, ceiling(1000));
+        assert_eq!(policy.keep_recent, KEEP_RECENT);
+        assert_eq!(policy.min_covered, 2);
+        assert_eq!(policy.min_release, 0);
+        assert_eq!(policy.leaf_divisor, LEAF_DIVISOR);
+        assert_eq!(policy.rollup_divisor, ROLLUP_DIVISOR);
+        assert_eq!(policy.frontier_cap, FRONTIER_CAP);
+        // The shipped trigger is "over the ceiling", not "at it": the ceiling is
+        // three quarters of the window and a projection exactly there still fits.
+        assert!(!session.pressure_reached(policy.ceiling));
+        assert!(session.pressure_reached(policy.ceiling + 1));
+        assert_eq!(session.growth, None, "no file, no baseline to keep");
+    }
+
+    #[test]
+    fn a_settings_file_moves_every_decision_point() {
+        let session = configured(&explicit());
+        let policy = session.policy();
+        assert_eq!(policy.ceiling, 400, "two fifths of the window");
+        assert_eq!(policy.keep_recent, 3);
+        assert_eq!(policy.min_covered, 2);
+        assert_eq!(policy.min_release, 400);
+        assert_eq!(policy.leaf_divisor, 5);
+        assert_eq!(policy.rollup_divisor, 4);
+        assert_eq!(policy.frontier_cap, 3);
+        // The configured band is a share of the window and it fires at its value.
+        assert!(session.pressure_reached(400));
+        assert!(!session.pressure_reached(399));
+    }
+
+    /// The bounds keep the shipped shape — a share of the window, or of the material
+    /// a leaf stands for — so a wider window or heavier material moves them.
+    #[test]
+    fn a_configured_divisor_scales_the_bound_with_the_window_and_the_material() {
+        let policy = configured(&explicit()).policy();
+        assert_eq!(leaf_bound(400, 0, policy.leaf_divisor), 80, "a fifth of the ceiling");
+        assert_eq!(leaf_bound(400, 2_000, policy.leaf_divisor), 400, "a fifth of the material");
+        assert_eq!(rollup_bound(400, policy.rollup_divisor), 100, "a quarter of the ceiling");
+        assert_eq!(rollup_bound(4_000, policy.rollup_divisor), 1_000);
+    }
+
+    #[test]
+    fn the_merge_bound_and_the_splitter_trigger_are_the_same_share() {
+        let policy = configured(&explicit()).policy();
+        for window in [40u64, 100, 750, 4_000] {
+            let trigger = rollup_bound(window, policy.rollup_divisor);
+            for replaced in [1u64, 5, window / 3, window, window * 2, 100_000] {
+                let bound = merge().bound(window, replaced, &policy);
+                assert!(
+                    bound <= trigger,
+                    "window {window} replaced {replaced}: a merge could be committed at {bound}, \
+                     and the splitter calls anything above {trigger} oversized"
+                );
+                // Above the trigger the share is what binds: the same number the
+                // splitter takes apart is the most a merge may ask for.
+                if trigger <= window && trigger <= replaced {
+                    assert_eq!(bound, trigger);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_settings_file_decides_whether_a_fold_is_proposed() {
+        let dir = scratch("proposals");
+        let rows = material(10);
+
+        let mut plain = Session::new(dir.join("shipped"), "ses_shipped", 1000);
+        let reply = plain.sync(&rows, None, None).expect("sync");
+        assert!(reply.get("fold").is_some(), "the constants propose a fold here: {reply}");
+
+        // The same rows under the file: the whole ladder is reachable at this scale.
+        let mut exact = Session::new(dir.join("exact"), "ses_configured", 1000)
+            .with_settings(Some(parse(&explicit())));
+        let reply = exact.sync(&rows, None, None).expect("sync");
+        let fold = &reply["fold"];
+        assert!(!fold.is_null(), "the file states a policy this window reaches: {reply}");
+        assert!(
+            fold["replaces"].as_u64().unwrap_or(0) >= 400,
+            "the plan clears the configured floors: {fold}"
+        );
+        assert!(fold["bound"].as_u64().unwrap_or(u64::MAX) <= 400, "and stays inside them: {fold}");
+
+        // One tier threshold nobody reaches is enough to decline the same fold.
+        let mut tierless = explicit();
+        tierless["settings"]["tier_nudge_tokens"]["t1"] = serde_json::json!(1_000_000);
+        let mut session = Session::new(dir.join("tier"), "ses_configured", 1000)
+            .with_settings(Some(parse(&tierless)));
+        let reply = session.sync(&rows, None, None).expect("sync");
+        assert!(reply["fold"].is_null(), "no fold is proposed: {reply}");
+        assert_eq!(reply["budget"]["fold"], "declined");
+        assert!(
+            reply["budget"]["note"].as_str().unwrap_or("").contains("tier"),
+            "the note names the tier gate: {reply}"
+        );
+
+        // And so is a growth gate the projection has not reached.
+        let mut unreached = explicit();
+        unreached["settings"]["nudge_growth_tokens"] = serde_json::json!(1_000_000);
+        let mut session = Session::new(dir.join("growth"), "ses_configured", 1000)
+            .with_settings(Some(parse(&unreached)));
+        let reply = session.sync(&rows, None, None).expect("sync");
+        assert!(reply["fold"].is_null(), "no fold is proposed: {reply}");
+        assert_eq!(reply["budget"]["fold"], "declined");
+        assert!(
+            reply["budget"]["note"].as_str().unwrap_or("").contains("configured gate"),
+            "the note names the growth gate: {reply}"
+        );
+    }
+
+    #[test]
+    fn a_lineage_written_without_a_baseline_opens_with_none() {
+        let history = history(3);
+        let text = Lineage::of(&history, 4, &Suppression::default(), &Obligations::default(), None)
+            .to_json();
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert!(value.get("growth").is_none(), "no baseline is written when there is none");
+        let lineage = Lineage::parse(&text).expect("an older lineage opens");
+        assert_eq!(lineage.growth(), None, "absent is not zero");
+
+        let mut recorded = value.clone();
+        recorded["growth"] = serde_json::json!(900);
+        let lineage = Lineage::parse(&recorded.to_string()).expect("a newer lineage opens");
+        assert_eq!(lineage.growth(), Some(900));
+
+        recorded["growth"] = serde_json::json!("soon");
+        let refused = Lineage::parse(&recorded.to_string())
+            .err()
+            .expect("a height that is not a whole number is a file someone edited");
+        assert!(refused.contains("growth"), "{refused}");
+    }
+
+    #[test]
+    fn a_committed_fold_records_the_baseline_which_reopens_and_clears_on_reset() {
+        let dir = scratch("baseline");
+        let rows = material(10);
+        let mut session = Session::new(dir.clone(), "ses_baseline", 1000);
+        let first = session.sync(&rows, None, None).expect("first sync");
+        let fold = first
+            .get("fold")
+            .and_then(|fold| fold.get("id"))
+            .and_then(|id| id.as_str())
+            .unwrap_or_else(|| panic!("a fold is due over the ceiling: {first}"))
+            .to_string();
+        let committed = session.commit("the rows in order", &fold).expect("the fold commits");
+        let baseline = session.growth.expect("an accepted fold records the size it left");
+        assert_eq!(
+            committed.get("tokens").and_then(|tokens| tokens.as_u64()),
+            Some(baseline),
+            "the baseline is the post-fold projection the reply reports"
+        );
+
+        let mut reopened = Session::new(dir.clone(), "ses_baseline", 1000);
+        reopened.sync(&rows, None, None).expect("reopen over the same rows");
+        assert_eq!(reopened.growth, Some(baseline), "the baseline is the file's, not a fresh zero");
+
+        reopened.reset(&rows).expect("reset");
+        assert_eq!(reopened.growth, None);
+        let mut cold = Session::new(dir.clone(), "ses_baseline", 1000);
+        cold.sync(&rows, None, None).expect("open after reset");
+        assert_eq!(cold.growth, None, "the reset lineage carries no baseline");
+    }
+
+    #[test]
+    fn a_stored_tier_keeps_its_number_and_maps_one_rung_above() {
+        assert_eq!(LEAF_TIER, 0, "persisted leaves keep the number they were written with");
+        assert_eq!(Session::policy_rung(LEAF_TIER), tiers::SUMMARY);
+        assert_eq!(Session::policy_rung(1), tiers::ROLLUP);
+        assert_eq!(Session::policy_rung(2), tiers::ARCHIVE);
+        assert_eq!(
+            Session::policy_rung(200),
+            tiers::ARCHIVE,
+            "a rung the policy does not name is judged by the deepest numbers it does name"
+        );
+    }
+}
+
+mod arguments_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_settings_path_is_refused_rather_than_read_as_unset() {
+        assert_eq!(
+            settings_path("").err().as_deref(),
+            Some("the settingsFile path is empty"),
+            "an explicitly empty path is a mistake, not a request for the shipped policy"
+        );
+        assert_eq!(settings_path("   ").err().as_deref(), Some("the settingsFile path is empty"));
+        assert_eq!(
+            settings_path("/etc/acp-oc2/settings.json"),
+            Ok(PathBuf::from("/etc/acp-oc2/settings.json"))
+        );
+        assert_eq!(
+            settings_path(" with space.json"),
+            Ok(PathBuf::from(" with space.json")),
+            "a path that merely starts with a space is still a path"
+        );
     }
 }
