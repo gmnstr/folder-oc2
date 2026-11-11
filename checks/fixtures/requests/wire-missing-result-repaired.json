@@ -1,0 +1,37 @@
+{
+  "name": "wire-missing-result-repaired",
+  "expect": [],
+  "expectRepairs": 1,
+  "expectWire": "matched",
+  "note": "Declared host transform T2: the daemon repairs a call with no result into a synthetic `Tool result missing` and the wire body carries an extra id-less tool message for it (CORRECTIONS-OC2-2.2.5.md §2.3). The hook array lacks that message, so the comparison must allow exactly this insertion and nothing else.",
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "reading the synthetic tree" },
+        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "synthetic/**/*.png" } }
+      ]
+    },
+    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "continuing without the result" }] }
+  ],
+  "wire": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "reading the synthetic tree" },
+        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "synthetic/**/*.png" } }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [{ "type": "tool-result", "id": "call_1", "name": "glob", "result": "Tool result missing" }]
+    },
+    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "continuing without the result" }] }
+  ]
+}

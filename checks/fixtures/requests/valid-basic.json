@@ -1,0 +1,18 @@
+{
+  "name": "valid-basic: one exchange, result as a separate id-less tool message",
+  "expect": [],
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "checking" },
+        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "*" } }
+      ]
+    },
+    { "role": "tool", "content": [{ "type": "tool-result", "id": "call_1", "name": "glob", "result": { "ok": true } }] },
+    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "synthetic result" }] }
+  ]
+}

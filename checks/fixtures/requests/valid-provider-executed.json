@@ -1,0 +1,18 @@
+{
+  "name": "valid-provider-executed: call and result inside one assistant message, no separate result",
+  "expect": [],
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "search the synthetic tree" }] },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "checking" },
+        { "type": "tool-call", "id": "call_1", "name": "web_search", "input": { "q": "synthetic" }, "providerExecuted": true },
+        { "type": "tool-result", "id": "call_1", "name": "web_search", "result": { "ok": true }, "providerExecuted": true }
+      ]
+    },
+    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "synthetic result" }] }
+  ]
+}

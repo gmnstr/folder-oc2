@@ -1,0 +1,18 @@
+{
+  "name": "wire-unexplained-drop",
+  "expect": [],
+  "expectRepairs": 0,
+  "expectWire": "mismatch",
+  "note": "The wire body is missing a whole assistant message. Neither T1 (media substitution) nor T2 (missing-result repair) can delete a message, so this difference must be flagged as a wire mismatch rather than absorbed.",
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    { "id": "msg_a1", "role": "assistant", "content": [{ "type": "text", "text": "reading the synthetic tree" }] },
+    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "one image, as expected" }] }
+  ],
+  "wire": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "one image, as expected" }] }
+  ]
+}
