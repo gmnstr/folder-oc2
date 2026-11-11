@@ -42,6 +42,7 @@ import type { ModelPolicy, Settings } from "./settings"
 import {
   attribution,
   calibrationOf,
+  classifyFailure,
   countRequest,
   decideSize,
   estimateChars,
@@ -52,7 +53,7 @@ import {
   outputLimit,
   validateStructure,
 } from "./admission"
-import type { Calibration, Counter, Structure, Violation } from "./admission"
+import type { Calibration, Counter, Failure, Structure, Violation } from "./admission"
 
 export { applyProjection, checkpointEnvelope } from "./projection"
 export type { Message, ProjectionEntry } from "./projection"
@@ -67,6 +68,24 @@ const DEFAULT_STATE_DIR = ".acp-oc2"
  * the daemon does. */
 function defaultSettingsFile(): string {
   return join(import.meta.dir, "..", "project", "settings-v2.json")
+}
+
+/** A fold whose `commit` was sent and never answered.
+ *
+ * The token and the span are all the next attempt needs: it must reconcile before
+ * it prepares anything, because the journal may already hold that fold. The record
+ * lives for the life of the plugin rather than the life of the turn — that is what
+ * lets attempt *n+1* inherit what attempt *n* could not confirm. */
+export interface Unresolved {
+  readonly fold_token: string
+  readonly span?: ReadonlyArray<string>
+}
+
+/** By session: one plugin process talks to one daemon about many sessions. */
+const UNRESOLVED = new Map<string, Unresolved>()
+
+function lostCommits(deps: ContextDeps): Map<string, Unresolved> {
+  return deps.unresolved ?? UNRESOLVED
 }
 
 interface Options {
@@ -223,6 +242,9 @@ export interface ContextDeps {
   /** Admitted arrays, keyed by prepared request, so a retry of the same body is
    * answered from memory instead of taking a second move (P6). */
   requests?: Map<string, Message[]>
+  /** C5 (c): folds whose commit reply was lost. A real run uses the module-level
+   * store; a check injects its own so scenarios do not share one. */
+  unresolved?: Map<string, Unresolved>
   /** `false` when setup could not verify the environment; the hook then manages
    * nothing and leaves every request as the host built it. */
   enabled?: boolean
@@ -478,6 +500,23 @@ function rowsOf(messages: ReadonlyArray<any>) {
   }))
 }
 
+/** C5 emergency ladder: why a digest was taken.
+ *
+ * Steps 2 and 5 of the ladder both digest, and only the daemon can say whether the
+ * span was the last thing left (`necessity`) or merely the cheapest next move there
+ * was (`expedience`). The shim does not choose a reason, so it does not invent one:
+ * a move that carries none contributes nothing, and an absent reason stays absent. */
+function digestReasons(moves: ReadonlyArray<Record<string, unknown>> | undefined): string[] {
+  const reasons: string[] = []
+  for (const move of moves ?? []) {
+    if (move === null || typeof move !== "object") continue
+    if ((move as { kind?: unknown }).kind !== "digest") continue
+    const why = (move as { why?: unknown }).why
+    if (typeof why === "string" && why.length > 0 && !reasons.includes(why)) reasons.push(why)
+  }
+  return reasons
+}
+
 /** Context windows, read once at load. A missing window is not an error: without
  * one there is no budget, and the hook manages nothing for that model. */
 async function windowsOf(ctx: any): Promise<Map<string, number>> {
@@ -652,13 +691,18 @@ async function abandonFold(deps: ContextDeps, sessionID: string, token: string):
 function terminalRefusal(
   terminal: NonNullable<SyncReply["terminal"]>,
   lastFailure?: Failure,
+  extra?: Record<string, unknown>,
 ): Refusal {
+  // The daemon's terminal block is reported as it arrived; this hook only adds
+  // what it counted itself (C5: moves committed, deficit, the reason a digest was
+  // taken). Nothing here is a diagnosis the daemon did not make.
+  const evidence = { ...terminal, ...(extra ?? {}) }
   if (terminal.kind === "irreducible") {
     return new Refusal(
       "irreducible",
       `the daemon has no move of any class left: every row outside the protected minimum is condensed or ` +
         `cannot be merged, split or rolled up. ${JSON.stringify(terminal.certificate ?? {})}`,
-      terminal,
+      evidence,
     )
   }
   if (terminal.kind === "not_converged") {
@@ -666,7 +710,7 @@ function terminalRefusal(
       "not_converged",
       `the work budget was spent between moves while work remained; this attempt is resumable from its ` +
         `committed state (${JSON.stringify(terminal.progress ?? {})}, remaining ${JSON.stringify(terminal.remaining ?? {})})`,
-      terminal,
+      evidence,
     )
   }
   if (terminal.kind === "summariser_unavailable") {
@@ -675,10 +719,10 @@ function terminalRefusal(
       `model-free moves are exhausted, model moves remain, and the summariser failed ` +
         `(${String(terminal.error ?? "no detail")}${lastFailure ? `; last model failure: ${lastFailure.class}` : ""}); ` +
         `the span is still pending`,
-      terminal,
+      evidence,
     )
   }
-  return new Refusal("over_budget", "the daemon reports a terminal state this hook cannot act on", terminal)
+  return new Refusal("over_budget", "the daemon reports a terminal state this hook cannot act on", evidence)
 }
 
 /** The context hook, extracted so a check can drive it without a live session.
@@ -781,13 +825,23 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
   }
   const target = Math.max(1, budget - estimateChars(carriedChars(messages), calibration.ratio))
 
+  // C5 (c): a fold whose commit was never answered. This attempt's first action is
+  // the reconciling sync, and until it is answered nothing is admitted and no new
+  // move is prepared — the journal may already hold that fold.
+  const lost = lostCommits(deps)
+  let pending = lost.get(sessionID)
+
   // P6: the host runs this hook again for a transport retry with a byte-identical
   // body (WP1a p6). Admission here is per-request, so the second invocation must
   // not reach the daemon: a second sync would be a second move against state the
   // first invocation already committed. The memo holds the array that was
   // dispatched, and replaying it re-checks it against the same budget.
+  //
+  // An unconfirmed commit disables the memo: the remembered array was admitted on a
+  // projection whose daemon state is now unknown, so replaying it would rest on the
+  // one thing this attempt may not trust.
   const requestKey = preparedKey(sessionID, messages)
-  const remembered = deps.requests?.get(requestKey)
+  const remembered = pending === undefined ? deps.requests?.get(requestKey) : undefined
   if (remembered !== undefined) {
     const replay = decideSize(budget, count(remembered), settings.size_gate)
     if (replay.ok) {
@@ -809,47 +863,84 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
 
   let deficit = 0
   let previousSignature = ""
-  let foldToken: string | undefined
   let folds = 0
   let moves = 0
+  /** Folds whose commit the daemon acknowledged in this attempt, reconciliation
+   * included. C5: this is what a `not_converged` refusal reports as progress. */
+  let commits = 0
   let lastFailure: Failure | undefined
+  /** What the daemon said it was willing to do next, and why its digests were
+   * taken — both reported as they arrived, neither interpreted here. */
+  let offer: ReadonlyArray<Record<string, unknown>> = []
+  let digests: string[] = []
+  /** Spans the summariser already failed on this attempt: a failure is not a
+   * retry licence, so the same span is not proposed to it twice in one turn. */
+  const tried = new Set<string>()
+  /** C5: a failed model move does not end the turn by itself — one model-free move
+   * may still be taken. This flag exempts exactly that one move from the budget
+   * check, and is consumed by the iteration that uses it. */
+  let grace = false
   const deadline = Date.now() + settings.turn_work_budget_ms
-  const maxMoves = settings.max_folds_per_turn + 4
+  // A backstop, not a state: every daemon-side move must strictly reduce the
+  // request or the loop's own repeat-detection stops it, so this bound is only
+  // reached by a daemon that keeps offering re-proposable work without progress.
+  const maxMoves = settings.max_folds_per_turn + rows.length + 8
 
   for (;;) {
-    if (moves > 0 && Date.now() >= deadline) {
+    if (moves > 0 && !grace && Date.now() >= deadline) {
       const refusal = new Refusal(
         "not_converged",
         `the turn's ${settings.turn_work_budget_ms}ms work budget was spent between moves while the request ` +
-          `is still ${deficit} tokens over target; the committed state is durable and the next attempt resumes from it`,
+          `is still ${deficit} tokens over target; ${commits} move(s) were committed this attempt, the committed ` +
+          `state is durable and the next attempt resumes from it`,
+        { progress: { commits, folds, moves }, remaining: { deficit }, offered: offer, digests },
       )
       log(refusal.message)
       throw refusal
     }
+    grace = false
     if (moves >= maxMoves) {
+      // Only the work budget may produce `not_converged` (C5), so a daemon that
+      // keeps consuming moves without progress is an honest `over_budget`: the
+      // request is still over and no move this hook can take will change that.
       const refusal = new Refusal(
-        "not_converged",
+        "over_budget",
         `${moves} moves produced no admission and the daemon offers no terminal state; the request is still ` +
           `${deficit} tokens over target, so the turn is refused here`,
+        { progress: { commits, folds, moves }, deficit, offered: offer, digests },
       )
       log(refusal.message)
       throw refusal
     }
 
-    const request: Record<string, unknown> = {
-      verb: "sync",
-      session: sessionID,
-      target_tokens: target,
-      deficit,
-      rows,
-    }
-    if (foldToken !== undefined) request.fold_token = foldToken
+    const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
+    if (pending !== undefined) request.fold_token = pending.fold_token
 
     let reply: SyncReply
     try {
       reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
       moves++
     } catch (error) {
+      // C5 (c): with a commit outstanding the daemon's state is unknown, so no
+      // verdict about this array can be admission. Even a request that would pass
+      // the gate on its own is not admitted here — something is decided about state
+      // this attempt cannot see.
+      if (pending !== undefined) {
+        const refusal = new Refusal(
+          "daemon_unavailable_over_budget",
+          `fold ${pending.fold_token} was committed and its reply never arrived, and the reconciling sync failed ` +
+            `too (${detailOf(error)}); whether that fold landed is still unknown, so nothing is admitted here and ` +
+            `the record stays outstanding for the next attempt`,
+          {
+            code: error instanceof DaemonError ? error.code : "unavailable",
+            fold_token: pending.fold_token,
+            span: pending.span ?? null,
+            outstanding: true,
+          },
+        )
+        log(refusal.message)
+        throw refusal
+      }
       // Fail-open is narrowed: the host's own array may still be dispatchable, but
       // only if it passes the gate on its own. Silence is not permission to send an
       // over-budget request.
@@ -883,11 +974,50 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       throw refusal
     }
 
-    if (foldToken !== undefined) {
-      const reconciled = reply.reconciliation
-      if (reconciled?.applied === true) info(`fold ${foldToken} was committed before the reply was lost`)
-      else info(`fold ${foldToken} was not committed; the span is re-proposed`)
-      foldToken = undefined
+    offer = Array.isArray(reply.moves) ? (reply.moves as ReadonlyArray<Record<string, unknown>>) : []
+    const reasons = digestReasons(offer)
+    if (reasons.length > 0) {
+      // C5 emergency ladder: the reason is the daemon's and is recorded, not
+      // chosen. An absent reason stays absent rather than becoming "necessity".
+      digests = [...new Set([...digests, ...reasons])]
+      info(`the daemon's next digest move is ${reasons.join(" and ")}`)
+    }
+
+    if (pending !== undefined) {
+      // Protocol v2: a sync that carried `fold_token` answers `reconciliation` and
+      // prepares no new move in that reply. A reply without one is not an answer,
+      // and an unanswered commit is exactly what nothing may be admitted on.
+      const reconciliation = reply.reconciliation
+      if (reconciliation === undefined) {
+        const refusal = new Refusal(
+          "commit_unresolved",
+          `fold ${pending.fold_token} may or may not have landed, and the reconciling sync carried no ` +
+            `reconciliation; nothing is admitted on that, and the record stays outstanding`,
+          { fold_token: pending.fold_token, span: pending.span ?? null },
+        )
+        log(refusal.message)
+        throw refusal
+      }
+      const confirmed = pending
+      lost.delete(sessionID)
+      pending = undefined
+      if (reconciliation.applied === true) {
+        commits++
+        info(`fold ${confirmed.fold_token} landed before its reply was lost; the previous attempt's progress is confirmed`)
+      } else {
+        info(`fold ${confirmed.fold_token} did not land; the span is re-proposed`)
+      }
+    }
+
+    if (reply.terminal !== undefined && reply.terminal.kind !== "within") {
+      // C5 (b): a terminal reason is reported as it arrived, with this hook's own
+      // counts beside it. `within` is not a stop — the array still has to measure.
+      const refusal = terminalRefusal(reply.terminal, lastFailure, {
+        progress: { commits, folds, moves },
+        digests,
+      })
+      log(refusal.message)
+      throw refusal
     }
 
     const entries = enveloped(Array.isArray(reply.projection) ? reply.projection : [])
@@ -973,42 +1103,83 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       continue
     }
 
-    if (reply.fold && folds < settings.max_folds_per_turn) {
-      folds++
-      const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms)
-      if (outcome.result === "unresolved") {
+    if (reply.fold) {
+      const span = (reply.fold.span ?? []).map(String)
+      const spanKey = span.join(",")
+      if (spanKey.length > 0 && tried.has(spanKey)) {
+        // C5 (a): the turn must not quietly retry a span the summariser already
+        // failed on. Retrying it would produce the same failure and spend the turn.
         const refusal = new Refusal(
-          "commit_unresolved",
-          `a commit of fold ${reply.fold.token} was sent and no reply arrived within ` +
-            `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; no further move is taken ` +
-            `and the next attempt reconciles it with a sync before anything else`,
-          { fold_token: reply.fold.token, span: reply.fold.span ?? null, detail: outcome.detail ?? null },
+          "over_budget",
+          `the daemon re-proposed a span the summariser already failed on (${spanKey}); a failure is not a ` +
+            `retry licence, so no further run is bought while the request is ${verdict.deficit} tokens over target`,
+          { span, folds, commits, deficit: verdict.deficit, last_failure: lastFailure?.class ?? null, digests },
         )
         log(refusal.message)
         throw refusal
       }
-      deficit = verdict.deficit
-      previousSignature = ""
-      if (outcome.failure) lastFailure = outcome.failure
-      continue
+      if (folds >= settings.max_folds_per_turn) {
+        // C5: the fold limit is not a terminal state — it switches the loop to
+        // model-free moves. v2's `sync` has no field to ask for those, so the only
+        // honest reading of what is left is the daemon's own `moves` list; when it
+        // offers nothing model-free, there is no move this hook may take.
+        const modelFree = offer.some((move) => typeof move?.kind === "string" && move.kind !== "fold")
+        if (!modelFree) {
+          const refusal = new Refusal(
+            "over_budget",
+            `${folds} model fold(s) this attempt reached max_folds_per_turn (${settings.max_folds_per_turn}) and the ` +
+              `daemon offers no model-free move for the remaining ${verdict.deficit} tokens; the turn is refused ` +
+              `here and the next attempt resumes from the ${commits} confirmed move(s)`,
+            { folds, commits, deficit: verdict.deficit, span: span.length > 0 ? span : null, digests },
+          )
+          log(refusal.message)
+          throw refusal
+        }
+        // Otherwise the rest of the ladder is model-free: fall through to the sync
+        // below, which is where a daemon-side digest is taken.
+      } else {
+        folds++
+        if (spanKey.length > 0) tried.add(spanKey)
+        const token = reply.fold.token
+        const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms)
+        if (outcome.result === "unresolved") {
+          // C5 (c): the commit may be durable and may not be. The record is what
+          // makes the next attempt safe, so it is written before the refusal.
+          lost.set(sessionID, { fold_token: token, span: span.length > 0 ? span : undefined })
+          const refusal = new Refusal(
+            "commit_unresolved",
+            `a commit of fold ${token} was sent and no reply arrived within ` +
+              `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; no further move is taken, ` +
+              `nothing is admitted on this projection, and the next attempt reconciles it with a sync first`,
+            { fold_token: token, span: span.length > 0 ? span : null, detail: outcome.detail ?? null },
+          )
+          log(refusal.message)
+          throw refusal
+        }
+        if (outcome.result === "committed") commits++
+        if (outcome.result === "abandoned") {
+          // The summariser failed, timed out or wrote nothing. That is not the end of
+          // the turn: one model-free move may still be taken before the budget stops
+          // it, so that single iteration is exempt from the budget check.
+          grace = true
+          if (outcome.failure !== undefined) lastFailure = outcome.failure
+        }
+        deficit = verdict.deficit
+        previousSignature = ""
+        continue
+      }
     }
 
-    if (reply.terminal) {
-      const refusal = terminalRefusal(reply.terminal, lastFailure)
-      log(refusal.message)
-      throw refusal
-    }
-
-    // No fold, no terminal, still over: one more sync carrying the measured
-    // deficit. A daemon that answers the same thing twice has nothing left to say,
-    // and looping on it would burn the turn.
+    // No fold this hook may take, no terminal, still over: one more sync carrying
+    // the measured deficit. A daemon that answers the same thing twice has nothing
+    // left to say, and looping on it would burn the turn.
     const signature = `${reply.state ?? "?"}/${reply.tokens ?? "?"}/${verdict.deficit}`
     if (signature === previousSignature) {
       const refusal = new Refusal(
         "over_budget",
         `the request is ${verdict.evidence.deciding} tokens against a ${budget}-token message budget and the daemon ` +
-          `repeated the same answer without a fold or a terminal state; the turn is refused here`,
-        verdict.evidence,
+          `repeated the same answer without a move this hook can take; the turn is refused here`,
+        { ...verdict.evidence, progress: { commits, folds, moves }, offered: offer, digests },
       )
       log(refusal.message)
       throw refusal

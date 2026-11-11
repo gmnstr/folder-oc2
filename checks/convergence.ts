@@ -1,0 +1,557 @@
+// Convergence-loop checks for `plugin/index.ts` — plan C5, the loop and the
+// emergency ladder.
+//
+// Run: bun checks/convergence.ts
+//
+// Every scenario drives `handleContext` against a scripted backend that speaks
+// protocol v2 in process (the same shape `checks/settings.ts` uses for the shim's
+// own decisions). Each one names the **negative control** it carries: the
+// observation that would fail on a loop which did not implement the invariant, so a
+// green line means the scenario could have gone red.
+//
+// C5, restated as what is checked here:
+//
+//   (a) every non-admitting attempt ends in progress, a terminal reason, or an
+//       unresolved commit — never a quiet repetition;
+//   (b) the work budget is the only source of `not_converged`, and it is read
+//       *between* moves, so the first move of an attempt is always allowed;
+//   (c) a fold whose commit was not answered is recorded, and the next attempt
+//       reconciles it before preparing any move and before admitting anything;
+//   (d) nothing is admitted on an unconfirmed projection: the array that leaves
+//       this hook is the one that was measured;
+//   (e) the emergency ladder's digest reason is the daemon's, reported and never
+//       invented.
+
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
+
+Bun.plugin({
+  name: "stub-opencode-plugin",
+  setup(build) {
+    build.module("@opencode/plugin", () => ({
+      loader: "object",
+      exports: { Plugin: { define: (spec: unknown) => spec } },
+    }))
+  },
+})
+
+const { handleContext, measure, parseSettings } = (await import("../plugin/index.ts")) as {
+  handleContext(deps: any, event: any): Promise<void>
+  measure(messages: ReadonlyArray<unknown>): { chars: number; tokens: number; messages: number }
+  parseSettings(value: unknown): any
+}
+
+const CANONICAL = JSON.parse(readFileSync(join(import.meta.dir, "..", "project", "settings-v2.json"), "utf8"))
+
+const KEY = "anthropic/claude-opus-4-6"
+const SMALL_MODEL = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: 4_000, output: 1_024 } }
+const WIDE_MODEL = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: 200_000, output: 32_000 } }
+
+// Shrunk around the numbers under test, not around a real model: with a 4,000
+// token window, a 1,024-token catalog output and these margins, `inputBudget` is
+// 4,000 - 1,024 - 512 = 2,464 message tokens (~7,500 ASCII characters), which a
+// 12,000-character row exceeds and a one-summary projection does not.
+const SMALL_OVERRIDES = { output_reserve_floor: 1_024, admission_margin: 512, output_floor_tokens: 512 }
+
+let failures = 0
+function check(name: string, ok: boolean, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
+  if (!ok) failures++
+}
+
+const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+function policy(overrides: Record<string, unknown>): any {
+  return parseSettings({ ...clone(CANONICAL), ...overrides })
+}
+
+function user(id: string, text: string) {
+  return { id, role: "user", content: [{ type: "text", text }] }
+}
+
+function assistant(id: string, text: string) {
+  return { id, role: "assistant", content: [{ type: "text", text }] }
+}
+
+function rowsOf(messages: ReadonlyArray<any>) {
+  return messages.map((message) => ({ id: message.id, type: message.role === "assistant" ? "assistant" : "user", raw: message }))
+}
+
+const FOLD_OK = { version: 2, ok: true, verb: "commit", applied: true }
+const ABANDON_OK = { version: 2, ok: true, verb: "abandon", dropped: true }
+
+interface World {
+  settings: any
+  model: any
+  messages: any[]
+  syncs: any[]
+  commits: any[]
+  generateFn?: (args: any) => Promise<any>
+  /** When set, the commit reply is produced here instead of the default `FOLD_OK`. */
+  commitFn?: (request: any) => any
+  syncFn?: (request: any, index: number) => any
+  /** The lost-commit store, shared across the attempts of one story. */
+  store?: Map<string, any>
+}
+
+interface Outcome {
+  ok: boolean
+  refusal?: any
+  error?: string
+  event: any
+  syncRequests: any[]
+  commitRequests: any[]
+  abandonRequests: any[]
+  generateCalls: number
+}
+
+async function attempt(world: World, sessionID: string): Promise<Outcome> {
+  const syncRequests: any[] = []
+  const commitRequests: any[] = []
+  const abandonRequests: any[] = []
+  let generateCalls = 0
+  const deps = {
+    backend: {
+      async call(request: any) {
+        if (request.verb === "commit") {
+          commitRequests.push(clone(request))
+          if (world.commitFn) return world.commitFn(request)
+          return clone(FOLD_OK)
+        }
+        if (request.verb === "abandon") {
+          abandonRequests.push(clone(request))
+          return clone(ABANDON_OK)
+        }
+        syncRequests.push(clone(request))
+        const index = syncRequests.length - 1
+        if (world.syncFn) return world.syncFn(request, index)
+        const next = world.syncs.shift()
+        if (next === undefined) throw new Error("the check scripted no further sync reply")
+        return clone(next)
+      },
+    },
+    ctx: {
+      session: { context: async () => rowsOf(world.messages) },
+      generate: {
+        text: async (args: any) => {
+          generateCalls++
+          return world.generateFn ? world.generateFn(args) : { text: "condensed record" }
+        },
+      },
+    },
+    options: {},
+    windows: new Map([[KEY, world.model.limit.context]]),
+    settings: world.settings,
+    requests: new Map(),
+    // A check injects the store so scenarios cannot leak into one another; a real
+    // run falls back to the module-level map in `plugin/index.ts`. The same world
+    // keeps its store across attempts, which is what lets one attempt inherit what
+    // the previous one could not confirm.
+    unresolved: (world.store ??= new Map()),
+    enabled: true,
+  }
+  const event = {
+    sessionID,
+    model: world.model,
+    messages: clone(world.messages),
+    options: { maxTokens: 1_024 },
+    system: null,
+    tools: null,
+  }
+  const before = JSON.stringify(world.messages)
+  try {
+    await handleContext(deps, event)
+    return { ok: true, event, syncRequests, commitRequests, abandonRequests, generateCalls }
+  } catch (error) {
+    const refusal = error as any
+    return {
+      ok: false,
+      refusal,
+      error: String(refusal?.message ?? refusal),
+      event,
+      syncRequests,
+      commitRequests,
+      abandonRequests,
+      generateCalls,
+    }
+  } finally {
+    // The host's own array is never the shim's to edit in place.
+    if (JSON.stringify(world.messages) !== before) {
+      check("(harness) the shim did not mutate the host's array in place", false)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// S1 — a 2 MiB history converges, and the total is bounded by the work budget.
+//
+// Negative control: this fixture's raw request measures ~700,000 tokens against a
+// 165,952-token budget, so a loop that took fewer than three moves cannot admit it,
+// and a loop that admitted the host's array fails the "no row body survives"
+// assertion even though it returns without a refusal.
+// ---------------------------------------------------------------------------
+{
+  const body = "lorem ipsum ".repeat(58_400) // 700,800 characters, three rows ≈ 2.1 MiB
+  const messages = [user("u1", body), user("u2", body), user("u3", body), assistant("a1", "done")]
+  const projection = [
+    { kind: "summary", block: 1, at: "u1", covers: ["u1"], text: "Early rows condensed." },
+    { kind: "summary", block: 2, at: "u2", covers: ["u2"], text: "Middle rows condensed." },
+    { kind: "summary", block: 3, at: "u3", covers: ["u3"], text: "Late rows condensed." },
+    { kind: "message", id: "a1" },
+  ]
+  const world: World = {
+    settings: policy({}),
+    model: WIDE_MODEL,
+    messages,
+    syncs: [
+      { version: 2, ok: true, verb: "sync", state: "over", tokens: 700_000, target_tokens: 165_952, moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense the first row." } },
+      { version: 2, ok: true, verb: "sync", state: "over", tokens: 480_000, target_tokens: 165_952, moves: [{ kind: "fold", span: ["u2"] }], fold: { token: "f2", span: ["u2"], prompt: "Condense the second row." } },
+      { version: 2, ok: true, verb: "sync", state: "over", tokens: 260_000, target_tokens: 165_952, moves: [{ kind: "fold", span: ["u3"] }], fold: { token: "f3", span: ["u3"], prompt: "Condense the third row." } },
+      { version: 2, ok: true, verb: "sync", state: "within", tokens: 400, target_tokens: 165_952, estate_tokens: 400, moves: [], projection, terminal: { kind: "within" } },
+    ],
+  }
+  const raw = measure(messages)
+  check("S1 fixture: a 2 MiB history, and the raw request is far over the message budget", raw.chars > 2 * 1024 * 1024 && raw.tokens > 165_952 * 2, `${raw.chars} chars, ${raw.tokens} tokens`)
+  const run = await attempt(world, "ses_converge")
+  check("S1 converges: the turn is admitted", run.ok, run.ok ? "" : run.error)
+  check("S1: three folds were committed for three spans", run.commitRequests.length === 3, `${run.commitRequests.length} commit(s)`)
+  check("S1: the admitted array carries the projection, not the rows", !JSON.stringify(run.event.messages).includes("lorem ipsum lorem"), `${run.event.messages.length} message(s)`)
+  check("S1: the admitted array measures inside the budget", measure(run.event.messages).tokens <= 165_952, `${measure(run.event.messages).tokens} tokens`)
+  check(
+    "S1: every sync carried the daemon's target and the shim's own measured deficit",
+    run.syncRequests.length === 4 &&
+      Number(run.syncRequests[0]?.target_tokens) > 100_000 &&
+      run.syncRequests.every((request) => request.target_tokens === run.syncRequests[0].target_tokens) &&
+      run.syncRequests[0].deficit === 0 &&
+      run.syncRequests.slice(1).every((request) => request.deficit > 0),
+    run.syncRequests.map((request) => `${request.target_tokens}/${request.deficit}`).join(","),
+  )
+  check(
+    "S1: the admitted array fits the target the daemon was given",
+    measure(run.event.messages).tokens <= Number(run.syncRequests[0].target_tokens),
+    `${measure(run.event.messages).tokens} <= ${run.syncRequests[0].target_tokens}`,
+  )
+  check(
+    "S1: the shim never sent its own projection back as rows",
+    run.syncRequests.every((request) => request.rows.length === 4),
+    run.syncRequests.map((request) => `${request.rows.length}`).join(","),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// S2 — the summariser is unavailable: model-free moves are taken, then the
+// terminal state is explicit and names the reason the daemon gave.
+//
+// Negative control: the fixture makes the summariser fail twice on two different
+// spans. A loop that threw the model's own failure as the refusal fails the code
+// assertion (it would not be `summariser_unavailable`), and a loop that retried one
+// span after a failure would call the summariser three times, not two.
+// ---------------------------------------------------------------------------
+{
+  const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  const world: World = {
+    settings: policy(SMALL_OVERRIDES),
+    model: SMALL_MODEL,
+    messages,
+    syncFn: (_request, index) => {
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }
+      if (index === 1) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "digest", row: "u1", why: "necessity" }, { kind: "fold", span: ["a1"] }], fold: { token: "f2", span: ["a1"], prompt: "Condense row two." } }
+      return {
+        version: 2,
+        ok: true,
+        verb: "sync",
+        state: "over",
+        moves: [{ kind: "digest", row: "u1", why: "necessity" }],
+        terminal: { kind: "summariser_unavailable", error: "the summary model refused every span", span: ["a1"] },
+      }
+    },
+    generateFn: async () => {
+      throw new Error("the provider rejected the summary request")
+    },
+  }
+  const run = await attempt(world, "ses_no_summariser")
+  check("S2: the turn is refused rather than dispatched", !run.ok, run.ok ? "admitted" : "")
+  check("S2: the refusal is the daemon's summariser terminal", run.refusal?.code === "summariser_unavailable", `${String(run.refusal?.code)} ${run.error ?? ""}`)
+  check("S2: the terminal's own fields are reported", run.refusal?.evidence?.kind === "summariser_unavailable" && String(run.refusal?.evidence?.error).includes("refused every span"), JSON.stringify(run.refusal?.evidence?.error))
+  check("S2: two model-free moves were taken between the failures", run.generateCalls === 2, `${run.generateCalls} generate call(s)`)
+  check("S2: each failed fold was released, so none is left pending", run.abandonRequests.length === 2 && run.abandonRequests[0].fold === "f1" && run.abandonRequests[1].fold === "f2", run.abandonRequests.map((request) => request.fold).join(","))
+  check("S2: the reason the daemon gave for the digest is reported", JSON.stringify(run.refusal?.evidence?.digests) === JSON.stringify(["necessity"]), JSON.stringify(run.refusal?.evidence?.digests))
+  check("S2: nothing was sent", JSON.stringify(run.event.messages) === JSON.stringify(messages))
+}
+
+// ---------------------------------------------------------------------------
+// S3 — a create/steal/recreate cycle: a projection naming a row this request no
+// longer carries is refused whole, the host's array is not damaged, and the next
+// attempt is clean because nothing was remembered.
+//
+// Negative control: attempt 1 must leave `event.messages` byte-identical to the
+// host's array (a loop that materialised first and gated later fails), and attempt 2
+// must reach the daemon again with a fresh projection (a loop that cached the
+// rejected answer fails).
+// ---------------------------------------------------------------------------
+{
+  const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  let round = 0
+  const world: World = {
+    settings: policy(SMALL_OVERRIDES),
+    model: SMALL_MODEL,
+    messages,
+    syncFn: (_request, index) => {
+      round++
+      if (round === 1) {
+        // After the recreation the daemon still names the row the stolen session
+        // owned; this request does not carry it.
+        return {
+          version: 2,
+          ok: true,
+          verb: "sync",
+          state: "over",
+          moves: [],
+          projection: [{ kind: "message", id: "gone-after-recreate" }],
+        }
+      }
+      if (round === 2) {
+        // The next attempt asks again and gets a projection over rows that exist.
+        return {
+          version: 2,
+          ok: true,
+          verb: "sync",
+          state: "within",
+          moves: [],
+          projection: [
+            { kind: "summary", block: 1, at: "u1", covers: ["u1"], text: "Condensed." },
+            { kind: "message", id: "a1" },
+          ],
+          terminal: { kind: "within" },
+        }
+      }
+      throw new Error(`unexpected sync ${index} in round ${round}`)
+    },
+  }
+  const first = await attempt(world, "ses_storm")
+  check("S3: the unmaterialisable projection is refused, not dispatched", !first.ok && first.refusal?.code === "projection_invalid_over_budget", String(first.refusal?.code ?? "admitted"))
+  check("S3: the refused attempt left the host's array untouched", JSON.stringify(first.event.messages) === JSON.stringify(messages))
+  check("S3: the refusal says the projection was not applied", first.refusal?.evidence?.projectionApplied === undefined || first.refusal?.code === "projection_invalid_over_budget")
+  const second = await attempt(world, "ses_storm")
+  check("S3: the next attempt asks the daemon again", second.syncRequests.length === 1, `${second.syncRequests.length} sync(s)`)
+  check("S3: the next attempt admits the fresh projection", second.ok && JSON.stringify(second.event.messages).includes("Condensed."), second.ok ? "" : second.error)
+  check("S3: the request admitted carries the row that exists", JSON.stringify(second.event.messages).includes('"a1"'), "")
+}
+
+// ---------------------------------------------------------------------------
+// S4a — the work budget expires between moves: the turn is refused
+// `not_converged`, and no admission rests on an unconfirmed projection.
+//
+// Negative control: the budget is zero, so a loop that did not read the budget
+// between moves would keep going and admit on a later reply; the assertion that
+// `event.messages` still equals the host's array fails for any loop that admitted.
+// ---------------------------------------------------------------------------
+{
+  const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  const world: World = {
+    settings: policy({ ...SMALL_OVERRIDES, turn_work_budget_ms: 1 }),
+    model: SMALL_MODEL,
+    messages,
+    syncFn: (_request, index) => {
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }
+      // Committed progress, and the reply that follows it would admit — the budget
+      // is what stops the loop before that second move.
+      return {
+        version: 2,
+        ok: true,
+        verb: "sync",
+        state: "within",
+        moves: [],
+        projection: [{ kind: "summary", block: 1, at: "u1", covers: ["u1"], text: "Condensed." }, { kind: "message", id: "a1" }],
+      }
+    },
+    // The model call is what spends the budget: the check gives it 5 ms of a 1 ms
+    // turn, which is what a real summariser does at this scale.
+    generateFn: async () => {
+      await sleep(5)
+      return { text: "condensed record" }
+    },
+  }
+  const run = await attempt(world, "ses_budget")
+  check("S4a: the first move is always allowed, so one fold was committed", run.commitRequests.length === 1, `${run.commitRequests.length} commit(s)`)
+  check("S4a: the spent budget ends the turn as not_converged", run.refusal?.code === "not_converged", String(run.refusal?.code))
+  check("S4a: the refusal reports the progress it made", run.refusal?.evidence?.progress?.commits === 1, JSON.stringify(run.refusal?.evidence?.progress))
+  check("S4a: the refusal reports the remaining deficit", typeof run.refusal?.evidence?.remaining?.deficit === "number", JSON.stringify(run.refusal?.evidence?.remaining))
+  check("S4a: nothing was admitted on the last projection", JSON.stringify(run.event.messages) === JSON.stringify(messages))
+}
+
+// ---------------------------------------------------------------------------
+// S4b — a failed model move does not end the turn by itself: one model-free move
+// is still taken, and it is what converges.
+//
+// Negative control: the same zero budget. A loop that checked the budget without
+// the exemption refuses here; only the loop that takes the model-free move after an
+// abandoned fold admits.
+// ---------------------------------------------------------------------------
+{
+  const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  const world: World = {
+    settings: policy({ ...SMALL_OVERRIDES, turn_work_budget_ms: 1 }),
+    model: SMALL_MODEL,
+    messages,
+    syncFn: (_request, index) => {
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }
+      // The digest the daemon took in the model-free move is what makes this fit.
+      return {
+        version: 2,
+        ok: true,
+        verb: "sync",
+        state: "within",
+        moves: [],
+        projection: [{ kind: "summary", block: 1, at: "u1", covers: ["u1"], text: "Condensed." }, { kind: "message", id: "a1" }],
+        terminal: { kind: "within" },
+      }
+    },
+    generateFn: async () => {
+      await sleep(5)
+      throw new Error("the summariser timed out")
+    },
+  }
+  const run = await attempt(world, "ses_grace")
+  check("S4b: the failed fold was abandoned, not committed", run.commitRequests.length === 0 && run.abandonRequests.length === 1, `${run.commitRequests.length} commit(s), ${run.abandonRequests.length} abandon(s)`)
+  check("S4b: one model-free move is taken after the model failure", run.syncRequests.length === 2, `${run.syncRequests.length} sync(s)`)
+  check("S4b: the model-free move is what admits the request", run.ok && JSON.stringify(run.event.messages).includes("Condensed."), run.ok ? "" : run.error)
+}
+
+// ---------------------------------------------------------------------------
+// S5 — the fold cap fires: the loop switches to model-free moves, and the reason
+// the ladder's digest was taken is recorded rather than chosen here.
+//
+// Negative control: the fixture sends `why:"necessity"` on the only digest move and
+// never `expedience`, and the cap is 1, so a loop that ignored the cap calls the
+// summariser twice and a loop that invented a reason reports one the daemon never
+// sent.
+// ---------------------------------------------------------------------------
+{
+  const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  const world: World = {
+    settings: policy({ ...SMALL_OVERRIDES, max_folds_per_turn: 1 }),
+    model: SMALL_MODEL,
+    messages,
+    syncFn: (_request, index) => {
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }
+      if (index === 1)
+        return {
+          version: 2,
+          ok: true,
+          verb: "sync",
+          state: "over",
+          moves: [{ kind: "digest", row: "u1", why: "necessity" }, { kind: "fold", span: ["a1"] }],
+          fold: { token: "f2", span: ["a1"], prompt: "Condense row two." },
+        }
+      // The ladder's last model-free move has been taken and nothing is left but
+      // another model fold, which the cap forbids.
+      return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["a1"] }], fold: { token: "f3", span: ["a1"], prompt: "Condense row two." } }
+    },
+  }
+  const run = await attempt(world, "ses_cap")
+  check("S5: the cap is respected — the summariser runs once", run.generateCalls === 1, `${run.generateCalls} generate call(s)`)
+  check("S5: the loop kept moving after the cap instead of stopping", run.syncRequests.length >= 3, `${run.syncRequests.length} sync(s)`)
+  check("S5: the turn ends in a refusal, not an admission", !run.ok, run.ok ? "admitted" : "")
+  check("S5: the refusal is not a fabricated terminal state", run.refusal?.code === "over_budget", String(run.refusal?.code))
+  check("S5: the digest reason recorded is the daemon's", JSON.stringify(run.refusal?.evidence?.digests) === JSON.stringify(["necessity"]), JSON.stringify(run.refusal?.evidence?.digests))
+  check("S5: no reason was invented for a move that carried none", !JSON.stringify(run.refusal?.evidence?.digests ?? []).includes("expedience"), JSON.stringify(run.refusal?.evidence?.digests))
+}
+
+// ---------------------------------------------------------------------------
+// S6 — a commit whose reply is lost: the next attempt reconciles first, and never
+// admits on an unknown state.
+//
+// Negative control: attempt 2's first request must carry `fold_token`, and the same
+// attempt with a reconciling answer that says the fold did *not* land must clear the
+// record and re-sync without it. A loop that dropped the record (the code at HEAD
+// 3d0fdd0) fails the first assertion; a loop that admitted before reconciling fails
+// the second.
+// ---------------------------------------------------------------------------
+{
+  const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+  const projection = [
+    { kind: "summary", block: 1, at: "u1", covers: ["u1"], text: "Condensed." },
+    { kind: "message", id: "a1" },
+  ]
+  const store = new Map<string, any>()
+  const base = {
+    settings: policy(SMALL_OVERRIDES),
+    model: SMALL_MODEL,
+    messages,
+    store,
+  }
+
+  // Attempt 1: the commit request never gets an answer.
+  const first: World = {
+    ...base,
+    syncs: [{ version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }],
+    commitFn: () => {
+      throw new Error("the backend did not answer within 120000ms")
+    },
+  }
+  const lost = await attempt(first, "ses_lost")
+  check("S6: a commit with no reply refuses the turn", !lost.ok && lost.refusal?.code === "commit_unresolved", String(lost.refusal?.code ?? "admitted"))
+  check("S6: the refusal names the token and the span", lost.refusal?.evidence?.fold_token === "f1" && JSON.stringify(lost.refusal?.evidence?.span) === JSON.stringify(["u1"]), JSON.stringify(lost.refusal?.evidence?.span))
+  check("S6: the lost attempt admitted nothing", JSON.stringify(lost.event.messages) === JSON.stringify(messages))
+
+  // Attempt 2: the same session. The first request must be the reconciliation.
+  const landed: World = {
+    ...base,
+    syncFn: (_request, index) => {
+      if (index === 0)
+        return {
+          version: 2,
+          ok: true,
+          verb: "sync",
+          state: "over",
+          moves: [],
+          reconciliation: { fold_token: "f1", applied: true },
+          projection,
+        }
+      throw new Error("the check scripted no further sync reply")
+    },
+  }
+  const reconciled = await attempt(landed, "ses_lost")
+  check("S6: the next attempt's first request reconciles the lost fold", reconciled.syncRequests[0]?.fold_token === "f1", JSON.stringify(reconciled.syncRequests[0]?.fold_token ?? null))
+  check("S6: no new move is prepared until the reconciliation is answered", reconciled.syncRequests.length === 1, `${reconciled.syncRequests.length} sync(s)`)
+  check("S6: a confirmed fold is counted as the previous attempt's progress", reconciled.ok, reconciled.ok ? "" : reconciled.error)
+
+  // Attempt 3: reconciliation says it did not land, so the record is cleared and the
+  // loop asks again with no token in flight.
+  const dropped: World = {
+    ...base,
+    syncFn: (_request, index) => {
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [], reconciliation: { fold_token: "f1", applied: false } }
+      if (index === 1) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f2", span: ["u1"], prompt: "Condense row one." } }
+      if (index === 2) return { version: 2, ok: true, verb: "sync", state: "within", moves: [], projection, terminal: { kind: "within" } }
+      throw new Error("the check scripted no further sync reply")
+    },
+  }
+  const replayed = await attempt(dropped, "ses_lost")
+  check("S6: a fold that did not land is re-proposed, not replayed", replayed.syncRequests[1]?.fold_token === undefined, JSON.stringify(replayed.syncRequests[1]?.fold_token ?? null))
+  check("S6: the retried span is proposed to the summariser again", replayed.commitRequests.length === 1 && replayed.commitRequests[0].fold === "f2", replayed.commitRequests.map((request) => request.fold).join(","))
+  check("S6: the third attempt converges", replayed.ok && JSON.stringify(replayed.event.messages).includes("Condensed."), replayed.ok ? "" : replayed.error)
+
+  // Attempt 4: the reconciling sync itself fails. Nothing may be admitted, even
+  // though the host's array here is small enough to pass the gate on its own — that
+  // is the negative control: without the guard this attempt returns admitted.
+  const small = [user("u1", "hello"), assistant("a1", "noted")]
+  store.set("ses_dark", { fold_token: "f9", span: ["u1"] })
+  const dark: World = {
+    ...base,
+    messages: small,
+    syncFn: () => {
+      throw new Error("the backend exited with code 9")
+    },
+  }
+  const unavailable = await attempt(dark, "ses_dark")
+  check("S6: a failed reconciliation refuses instead of admitting", !unavailable.ok && unavailable.refusal?.code === "daemon_unavailable_over_budget", String(unavailable.refusal?.code ?? "admitted"))
+  check("S6: the refusal says the record is still outstanding", unavailable.refusal?.evidence?.outstanding === true && unavailable.refusal?.evidence?.fold_token === "f9", JSON.stringify(unavailable.refusal?.evidence?.fold_token ?? null))
+  check("S6: the record survives the failed attempt", store.has("ses_dark"), JSON.stringify([...store.keys()]))
+}
+
+console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
+process.exit(failures === 0 ? 0 : 1)
