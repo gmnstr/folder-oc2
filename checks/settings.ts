@@ -355,6 +355,11 @@ const broken: ReadonlyArray<{ name: string; mutate: (file: Record<string, any>) 
   },
   { name: "a share that is not a number", mutate: (f) => (f.tier_mass_share.t3 = "0.2") },
   { name: "a step that does not escalate", mutate: (f) => (f.overflow_step = 1) },
+  // 1e20 is finite and integral in JavaScript, so the whole-number test alone
+  // accepts it; the daemon carries counts as u64 and refuses it as not fitting the
+  // machine (project/src/config.rs:431-446). Without the ceiling the two loaders
+  // disagree on the same document: the plugin admits, the daemon will not start.
+  { name: "a whole number past the machine", mutate: (f) => (f.summary_prompt_chars = 1e20) },
 ]
 
 for (const item of broken) {
@@ -367,6 +372,40 @@ for (const item of broken) {
     message = error instanceof Error ? error.message : String(error)
   }
   check(`the loader refuses ${item.name}`, message !== "", JSON.stringify(message))
+}
+
+// 7b. A version 1 document is refused for being version 1. The version is decided
+// before the key list, as the daemon decides it on purpose, so the operator is told
+// the one thing that is wrong with the file rather than a list of keys it was never
+// written to carry.
+const v1: Record<string, unknown> = {
+  version: 1,
+  leaf_bound_divisor: 4,
+  rollup_bound_divisor: 3,
+  frontier_cap: 2,
+  settings: {
+    nudge_growth_tokens: 8000,
+    min_growth_floor: 8000,
+    min_growth_ratio: { numerator: 9, denominator: 20 },
+    tier_mass_share: { t2: { numerator: 7, denominator: 20 }, t3: null },
+    max_context_pressure: { numerator: 3, denominator: 4 },
+    selection: { keep_recent: 3, min_covered: 2, min_release: 0 },
+  },
+}
+{
+  let message = ""
+  try {
+    parseSettings(v1)
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error)
+  }
+  const namesVersion = /version 1 is not supported/.test(message)
+  const namesKey = /unknown field/.test(message)
+  check(
+    "a version 1 document is refused as version 1, not as an unknown key",
+    namesVersion && !namesKey,
+    JSON.stringify(message),
+  )
 }
 
 // 8. The daemon reads the same policy. Parity is only meaningful against a daemon
@@ -459,6 +498,15 @@ if (!daemonCurrent) {
       const code = await probe([join(dir, "state"), "--settings", path])
       check(`the daemon refuses ${item.name} too`, code !== null && code !== 0, `code ${code === null ? "still running" : code}`)
     }
+    // The version 1 file is refused by both loaders, and for the same stated reason.
+    const v1Path = join(dir, "version-1.json")
+    writeFileSync(v1Path, JSON.stringify(v1, null, 2))
+    const v1Verdict = await refusal([join(dir, "state"), "--settings", v1Path])
+    check(
+      "the daemon refuses a version 1 document as version 1 too",
+      v1Verdict.code > 0 && /version 1 is not supported/.test(v1Verdict.stderr),
+      `code ${v1Verdict.code === -1 ? "still running" : v1Verdict.code}: ${v1Verdict.stderr.trim().slice(0, 160)}`,
+    )
   }
 }
 
@@ -551,6 +599,47 @@ if (!daemonCurrent) {
   check("a retried request is answered without a second daemon call", calls === 1, `${calls} call(s)`)
   check("the replayed request keeps the admitted output limit", second.options.maxTokens === 32_000, JSON.stringify(second.options))
   check("the replayed request carries the same messages", JSON.stringify(second.messages) === JSON.stringify(first.messages))
+}
+
+// 9b. A message list the counters cannot walk has no size, and an empty size is the
+// smallest request there is. The hook must refuse it before the daemon is asked, and
+// the refusal must say why, so the turn is not admitted on a zero measurement.
+{
+  const settings = parseSettings(clone(CANONICAL))
+  const model = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: 200_000, output: 32_000 } }
+  const circular: any = [{ id: "m1", role: "user", content: [{ type: "text", text: "hello" }] }]
+  circular[0].content[0].self = circular[0]
+  let calls = 0
+  const deps = {
+    backend: {
+      call: async () => {
+        calls++
+        return { version: 2, ok: true, verb: "sync", state: "within", tokens: 0, target_tokens: 1, est_tokens: 0, moves: [], projection: [], terminal: { kind: "within" } }
+      },
+    },
+    ctx: {
+      session: { context: async () => [{ id: "m1", type: "user", raw: { id: "m1" } }] },
+      generate: { text: async () => ({ text: "" }) },
+    },
+    options: {},
+    windows: new Map([["anthropic/claude-opus-4-6", 200_000]]),
+    settings,
+    requests: new Map(),
+    enabled: true,
+  }
+  const event = { sessionID: "ses_circular", model, messages: circular, options: { maxTokens: 1_024 }, system: null, tools: null }
+  let refusal = ""
+  let code = ""
+  try {
+    await handleContext(deps as any, event as any)
+  } catch (error) {
+    const value = error as { message?: string; code?: string }
+    refusal = value.message ?? String(error)
+    code = value.code ?? ""
+  }
+  check("the hook refuses a message list it cannot measure", code === "over_budget", JSON.stringify({ code, refusal: refusal.slice(0, 160) }))
+  check("the refusal names the cycle rather than a size", /cannot be measured/.test(refusal) && /cycle/.test(refusal), JSON.stringify(refusal.slice(0, 200)))
+  check("an unmeasurable request never reaches the daemon", calls === 0, `${calls} call(s)`)
 }
 
 rmSync(dir, { recursive: true, force: true })

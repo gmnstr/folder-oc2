@@ -51,6 +51,7 @@ import {
   observeOverflow,
   observeUsage,
   outputLimit,
+  Unmeasurable,
   validateStructure,
 } from "./admission"
 import type { Calibration, Counter, Failure, Structure, Violation } from "./admission"
@@ -766,7 +767,29 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       maxOverflows: settings.max_consecutive_overflows,
     })
   deps.calibration?.set(key, calibration)
-  const count = (array: unknown): Counter => countRequest(array, { kind, ratio: calibration.ratio, framingChars })
+  // A message list this module cannot measure has no size at all: a value that
+  // will not serialise and one that contains itself both throw in the counter. The
+  // empty measurement an error would otherwise become is the smallest request there
+  // is, so admitting on it would be the exact failure this gate exists to prevent.
+  // Nothing can be shown to fit, and the turn is refused here.
+  const unmeasurable = (error: Unmeasurable): never => {
+    const refusal = new Refusal(
+      "over_budget",
+      `the request's message list cannot be measured (${error.detail}), so nothing here can be shown to fit a ` +
+        `${limit}-token window; this turn is refused rather than admitted on a zero measurement`,
+      { unmeasurable: error.detail, contextLimit: limit, messages: messages.length },
+    )
+    log(refusal.message)
+    throw refusal
+  }
+  const count = (array: unknown): Counter => {
+    try {
+      return countRequest(array, { kind, ratio: calibration.ratio, framingChars })
+    } catch (error) {
+      if (!(error instanceof Unmeasurable)) throw error
+      return unmeasurable(error)
+    }
+  }
 
   const hostStructure: Structure = validateStructure(messages)
   if (!hostStructure.ok) {
@@ -774,6 +797,13 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
     log(refusal.message)
     throw refusal
   }
+
+  // The host array is measured before anything else happens to it: an array the
+  // counters cannot walk has no size at all, and the empty measurement an error
+  // would otherwise become is the smallest request there is. Measuring here also
+  // means the daemon is never asked about a request that could not be admitted on
+  // its own if the daemon turns out to be unavailable.
+  const hostCount: Counter = count(messages)
 
   const overhead = overheadOf(event)
   const overheadTokens = estimateChars(overhead.chars, calibration.ratio)
@@ -823,7 +853,18 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
     }
     return { ok: true }
   }
-  const target = Math.max(1, budget - estimateChars(carriedChars(messages), calibration.ratio))
+  // The carried remainder is measured the same way. A list that cannot be measured
+  // is refused for the same reason: its size cannot be argued about, so a target
+  // derived from it would be a guess dressed as an admission.
+  const carried = (() => {
+    try {
+      return carriedChars(messages)
+    } catch (error) {
+      if (!(error instanceof Unmeasurable)) throw error
+      return unmeasurable(error)
+    }
+  })()
+  const target = Math.max(1, budget - estimateChars(carried, calibration.ratio))
 
   // C5 (c): a fold whose commit was never answered. This attempt's first action is
   // the reconciling sync, and until it is answered nothing is admitted and no new
@@ -944,7 +985,7 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       // Fail-open is narrowed: the host's own array may still be dispatchable, but
       // only if it passes the gate on its own. Silence is not permission to send an
       // over-budget request.
-      const verdict = decideSize(budget, count(messages), settings.size_gate)
+      const verdict = decideSize(budget, hostCount, settings.size_gate)
       if (verdict.ok) {
         if (!setOutputLimit(verdict.est + overheadTokens).ok) {
           const refusal = new Refusal(
@@ -1029,7 +1070,7 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
         // request is then the host's own, which is larger than the daemon advised;
         // it is gated on its own size rather than dispatched hopefully.
         log("the daemon's projection could not be materialised; the host's own request is gated instead")
-        const verdict = decideSize(budget, count(messages), settings.size_gate)
+        const verdict = decideSize(budget, hostCount, settings.size_gate)
         if (verdict.ok) {
           if (setOutputLimit(verdict.est + overheadTokens).ok) {
             info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
@@ -1055,7 +1096,7 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       // unchanged; otherwise the turn is refused rather than sent at a size the
       // daemon never measured.
       log(`the projection introduced a structural violation (${violationsDetail(origin.introduced)}); discarding it`)
-      const verdict = decideSize(budget, count(messages), settings.size_gate)
+      const verdict = decideSize(budget, hostCount, settings.size_gate)
       if (verdict.ok) {
         if (setOutputLimit(verdict.est + overheadTokens).ok) {
           info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)

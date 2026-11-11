@@ -146,6 +146,13 @@ function count(value: Record<string, unknown>, name: string, at: string, minimum
     fail(`${at}.${name}`, "must be a whole number")
   }
   if ((raw as number) < minimum) fail(`${at}.${name}`, minimum === 0 ? "must not be negative" : `must be at least ${minimum}`)
+  // The daemon carries these as u64 (project/src/config.rs:431-446) and refuses
+  // anything that does not fit with "does not fit this machine". JavaScript has no
+  // u64, so the safe-integer ceiling is the same refusal at the largest value this
+  // side can still compare and multiply exactly (1e20 is integral but not safe).
+  if ((raw as number) > Number.MAX_SAFE_INTEGER) {
+    fail(`${at}.${name}`, `does not fit this machine: ${raw}`)
+  }
   return raw as number
 }
 
@@ -202,13 +209,16 @@ function models(value: unknown, at: string): Readonly<Record<string, ModelPolicy
  * refuse to start with; there is no partial or defaulted result. */
 export function parseSettings(value: unknown): Settings {
   const root = object(value, "settings")
-  only(root, TOP_KEYS, "settings")
+  // The version is decided first, exactly as the daemon does (project/src/config.rs:308-319).
+  // A version 1 document is a different shape, and its one useful refusal is that
+  // it is version 1 — not a list of keys it was never written to carry.
   const version = field(root, "version", "settings")
   if (version !== SETTINGS_VERSION) {
     throw new Error(
       `version ${JSON.stringify(version)} is not supported; this build reads version ${SETTINGS_VERSION}`,
     )
   }
+  only(root, TOP_KEYS, "settings")
 
   const divisors = (name: string) => count(root, name, "settings", 1)
   const tokens = (name: string, minimum = 0) => count(root, name, "settings", minimum)

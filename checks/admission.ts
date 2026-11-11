@@ -572,6 +572,54 @@ for (const test of controlCases) {
   check("the validator and the counter never mutate their input or throw", !threw)
 }
 
+// ------------------------------------------- unmeasurable is refused, not small
+{
+  // A value the serialiser cannot walk has no size at all. Measuring it as the
+  // empty string would make it the smallest request there could be, so the counter
+  // throws and the hook turns that into a refusal.
+  const circular: any = [{ id: "m1", role: "user", content: [{ type: "text", text: "hello" }] }]
+  circular[0].content[0].self = circular[0]
+  let refusal = ""
+  try {
+    countRequest(circular, { kind: "unbounded", ratio: 0.3125 })
+  } catch (error) {
+    refusal = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  }
+  check(
+    "counter: a circular message list is refused, not measured as empty",
+    /Unmeasurable/.test(refusal) && /cycle/.test(refusal),
+    JSON.stringify(refusal),
+  )
+
+  const unserialisable: any = [{ id: "m1", role: "user", content: [{ type: "text", text: "hello", at: 1n }] }]
+  let bigintRefusal = ""
+  try {
+    countRequest(unserialisable, { kind: "unbounded", ratio: 0.3125 })
+  } catch (error) {
+    bigintRefusal = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  }
+  check(
+    "counter: a value JSON cannot carry is refused, not measured as empty",
+    /Unmeasurable/.test(bigintRefusal) && /cannot be serialised/.test(bigintRefusal),
+    JSON.stringify(bigintRefusal),
+  )
+
+  // The sentinel must not leak into the ordinary path: a large list that does
+  // serialise measures normally and admits.
+  const many = Array.from({ length: 4_000 }, (_, index) => ({
+    id: `m${index}`,
+    role: "user",
+    content: [{ type: "text", text: "x".repeat(200) }],
+  }))
+  const large = countRequest(many, { kind: "unbounded", ratio: 0.3125 })
+  const admitted = decideSize(400_000, large, "estimate")
+  check(
+    "counter: a large serialisable list still measures normally",
+    Number.isFinite(large.est) && large.est > 250_000 && admitted.ok,
+    JSON.stringify({ est: large.est, upper: large.upper, admitted }),
+  )
+}
+
 // ------------------------------------------------------------ captured fixtures
 //
 // WP1a captured accepted requests are the only zero-false-positive evidence that

@@ -141,17 +141,34 @@ export type Verdict =
 
 const encoder = new TextEncoder()
 
+/** A request this module cannot measure.
+ *
+ * Every counter here is derived from the serialised array, so a value that cannot
+ * be serialised has no size at all — not an enormous size and not a small one. It
+ * is thrown rather than approximated, because an empty measurement is the smallest
+ * possible request and admitting on it is the one failure mode this gate exists to
+ * prevent. Callers convert it into a refusal. */
+export class Unmeasurable extends Error {
+  constructor(readonly detail: string) {
+    super(detail)
+    this.name = "Unmeasurable"
+  }
+}
+
 /** The text the counters measure. The serialized array rather than a hand-picked
  * subset: property names and punctuation are bytes the provider also reads, so
  * counting them over-counts the estimate and strengthens the bound, never weakens
- * either. A value that cannot be serialised measures as the empty string, which
- * the caller sees as an enormous request instead of a small one. */
+ * either. A value that cannot be serialised throws `Unmeasurable`: it is refused,
+ * never admitted on a zero measurement. */
 function serialise(messages: unknown): string {
+  let text: string | undefined
   try {
-    return JSON.stringify(messages) ?? ""
-  } catch {
-    return ""
+    text = JSON.stringify(messages)
+  } catch (error) {
+    throw new Unmeasurable(`the message list cannot be serialised: ${error instanceof Error ? error.message : String(error)}`)
   }
+  if (text === undefined) throw new Unmeasurable("the message list is not a JSON value")
+  return text
 }
 
 /** Characters the estimator measures, with media payloads removed.
@@ -218,21 +235,38 @@ function elided(part: Record<string, unknown>): Record<string, unknown> {
   return copy
 }
 
-/** The array as the counters should see it, with the media tally beside it. */
+/** The array as the counters should see it, with the media tally beside it.
+ *
+ * The walk keeps its own stack: a value that contains itself is refused as
+ * unmeasurable at the point it is met, before the serialiser could recurse into
+ * it. A JSON document off the wire can never be circular, so this guard only ever
+ * fires on a caller that built one by hand — and that request is not measurable. */
 function stripMedia(messages: unknown): { readonly text: string; readonly media: MediaCost } {
   const tally = { images: 0, documents: 0 }
+  const seen = new WeakSet<object>()
   const walk = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(walk)
+    if (Array.isArray(value)) {
+      if (seen.has(value)) throw new Unmeasurable("the message list contains a cycle")
+      seen.add(value)
+      const list = value.map(walk)
+      seen.delete(value)
+      return list
+    }
     if (value === null || typeof value !== "object") return value
+    if (seen.has(value as object)) throw new Unmeasurable("the message list contains a cycle")
+    seen.add(value as object)
     const record = value as Record<string, unknown>
     const kind = mediaKind(record)
     if (kind !== null) {
       if (kind === "document") tally.documents++
       else tally.images++
-      return elided(record)
+      const elision = elided(record)
+      seen.delete(value as object)
+      return elision
     }
     const copy: Record<string, unknown> = {}
     for (const [key, entry] of Object.entries(record)) copy[key] = walk(entry)
+    seen.delete(value as object)
     return copy
   }
   const text = serialise(walk(messages))
