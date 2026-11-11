@@ -1,0 +1,357 @@
+//! A digest is a model-free summary of exactly one stored row.
+//!
+//! The fold that carries a digest is a leaf: one source, no children. That is
+//! what makes it safe to emit without asking anyone — the text can only ever
+//! stand for the row it names, so a digest can never lose material the way a
+//! model summary of several rows can. The daemon mints these when a row is too
+//! large to hand over whole and too large to leave in the projection.
+//!
+//! Everything here is a function of the stored bytes: no clock, no settings, no
+//! map iteration, no floats. The same row produces the same text after a
+//! restart, in a test and in a report, which is what lets the digest be committed
+//! while the summariser is unavailable and compared byte for byte afterwards.
+//!
+//! Two rows are never digestible. A `compaction` row may carry `native.messages`
+//! the row does not spell out, and an opaque row states a kind this daemon cannot
+//! render; both are refused with the reason, and the planner leaves them verbatim.
+
+use serde_json::Value;
+
+use crate::rows;
+
+/// The shipped policy's `digest_max_tokens`.
+///
+/// The ceiling is a policy number, not a constant of this module: the caller reads
+/// `digest_max_tokens` from the settings file and converts it with [`ceiling`]. This
+/// value is only what a daemon started without a settings file uses, and it is the
+/// one `project/settings-v2.json` states.
+pub const DEFAULT_MAX_TOKENS: u64 = 2_000;
+
+/// The character ceiling a `digest_max_tokens` budget allows.
+///
+/// A token is budgeted at four characters — the same basis the host and the rest of
+/// the daemon use for an estimate — so 2,000 tokens is 8,000 characters. The digest
+/// text stays inside whatever ceiling the file states; two files that state different
+/// budgets therefore produce different lengths, and one file always produces the same
+/// bytes for the same row.
+pub const fn ceiling(tokens: u64) -> usize {
+    tokens.saturating_mul(4) as usize
+}
+
+/// A row that must be left verbatim, with the reason to report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    reason: &'static str,
+}
+
+impl Refusal {
+    fn new(reason: &'static str) -> Refusal {
+        Refusal { reason }
+    }
+
+    pub fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
+
+/// The digest text for one stored row, addressed by its sequence number.
+///
+/// `raw` is the stored JSON exactly as the host sent it, so the hash covers what
+/// is stored rather than a rendering of it. `max_chars` is the character ceiling the
+/// settings file's `digest_max_tokens` allows (see [`ceiling`]); a digest never
+/// exceeds it. The text is built from that row alone; nothing else is consulted.
+pub fn text(seq: u64, raw: &str, max_chars: usize) -> Result<String, Refusal> {
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|_| Refusal::new("the stored row is not JSON, so there is nothing to render"))?;
+    let classified = rows::classify(&value);
+    match classified.kind {
+        rows::Kind::Compaction => {
+            return Err(Refusal::new(
+                "a compaction row states a window in a form this daemon cannot read, so it is left verbatim",
+            ));
+        }
+        rows::Kind::Opaque => {
+            return Err(classified
+                .opaque
+                .map(Refusal::new)
+                .unwrap_or_else(|| Refusal::new("an opaque row states a kind this daemon cannot render")));
+        }
+        _ => {}
+    }
+    if classified.is_legacy_half() {
+        return Err(Refusal::new(
+            "half of a split legacy exchange cannot be digested without its other half",
+        ));
+    }
+    if !classified.settled {
+        return Err(Refusal::new(
+            "a row whose tool call has not finished cannot be digested: its output may still change",
+        ));
+    }
+    let rendered = rows::render(&value);
+    if rendered.trim().is_empty() {
+        return Err(Refusal::new("the row renders to nothing, so a digest would say less than the row does"));
+    }
+    let digest = build(seq, classified.kind.label(), &rendered, raw, max_chars);
+    if digest.chars().count() >= rendered.chars().count() {
+        return Err(Refusal::new("the digest would not be smaller than the row it replaces"));
+    }
+    Ok(digest)
+}
+
+/// Whether a line is the host's saved-output marker.
+///
+/// `toolOutput.truncate` cuts a large local tool result and appends
+/// `[showing lines 1-N of M; full output saved to <file>]`. That line is the only
+/// pointer to the material the host did not hand the model, so a digest keeps it
+/// verbatim even when it falls in the middle that is otherwise elided.
+/// Every saved-output marker the rendering carries, exactly as the host wrote it.
+///
+/// The host appends `[showing lines 1-2000 of 40000; full output saved to <file>]`
+/// as its own text part, but this daemon renders a tool part's output as JSON, so
+/// that newline arrives escaped and the marker rarely starts a line of its own.
+/// The digest keeps the marker text itself — the pointer that costs nothing and is
+/// the only route to the full output — and reads neither the line numbers nor the
+/// path, so a host that changes either still keeps its pointer through a fold.
+fn saved_output_markers(rendered: &str) -> Vec<&str> {
+    let mut found: Vec<&str> = Vec::new();
+    let mut rest = rendered;
+    while let Some(at) = rest.find("[showing ") {
+        let candidate = &rest[at..];
+        let Some(saved) = candidate.find("; full output saved to ") else {
+            break;
+        };
+        let Some(close) = candidate[saved..].find(']') else {
+            break;
+        };
+        let end = saved + close + 1;
+        found.push(&candidate[..end]);
+        rest = &candidate[end..];
+    }
+    found
+}
+
+fn build(seq: u64, kind: &str, rendered: &str, raw: &str, max_chars: usize) -> String {
+    let chars = rendered.chars().count();
+    let hash = sha256(raw.as_bytes());
+    let mut header = format!(
+        "digest — original retained\nrow: {seq}\nretrieve: expand({seq})\nkind: {kind}\nchars: {chars}\nsha256: {hash}\n",
+    );
+
+    let markers = saved_output_markers(rendered);
+    let marker_text = if markers.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", markers.join("\n"))
+    };
+
+    // The elision line is short but unbounded in principle; reserve room for it
+    // before splitting the remainder between the head and the tail.
+    let room = max_chars.saturating_sub(header.chars().count() + marker_text.chars().count() + 48);
+    header.push_str(&marker_text);
+    if chars <= room {
+        header.push_str(rendered);
+        return header;
+    }
+
+    // A head and a tail of characters, not of lines: one tool output can be a
+    // single line longer than the whole budget, and a line-based split would then
+    // keep nothing at all rather than the first and the last part of it.
+    let head_budget = room * 3 / 4;
+    let tail_budget = room - head_budget;
+    let head: String = rendered.chars().take(head_budget).collect();
+    let skip = chars.saturating_sub(tail_budget);
+    let tail: String = rendered.chars().skip(skip).collect();
+    let elided = chars.saturating_sub(head.chars().count() + tail.chars().count());
+
+    header.push_str(&head);
+    if elided > 0 {
+        header.push_str(&format!("\n[… {elided} characters elided …]\n"));
+    }
+    header.push_str(&tail);
+    header
+}
+
+/// SHA-256, written out because the daemon has no dependency that offers it and
+/// a digest has to name the bytes it stands for in a form a reader can verify.
+pub fn sha256(bytes: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bits = (bytes.len() as u64).wrapping_mul(8);
+    let mut data = bytes.to_vec();
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bits.to_be_bytes());
+    for block in data.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut a = h;
+        for i in 0..64 {
+            let s1 = a[4].rotate_right(6) ^ a[4].rotate_right(11) ^ a[4].rotate_right(25);
+            let ch = (a[4] & a[5]) ^ ((!a[4]) & a[6]);
+            let t1 = a[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a[0].rotate_right(2) ^ a[0].rotate_right(13) ^ a[0].rotate_right(22);
+            let maj = (a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]);
+            let t2 = s0.wrapping_add(maj);
+            a[7] = a[6];
+            a[6] = a[5];
+            a[5] = a[4];
+            a[4] = a[3].wrapping_add(t1);
+            a[3] = a[2];
+            a[2] = a[1];
+            a[1] = a[0];
+            a[0] = t1.wrapping_add(t2);
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(a[i]);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    /// The ceiling the shipped policy states: 2,000 tokens at four characters.
+    const CEILING: usize = ceiling(DEFAULT_MAX_TOKENS);
+
+    /// One assistant row carrying a single tool part, the shape a real large call
+    /// has: the output is the only thing that makes the row big.
+    fn tool_row(chars: usize, marker: Option<&str>) -> String {
+        let mut text = "x".repeat(chars);
+        if let Some(marker) = marker {
+            text.push('\n');
+            text.push_str(marker);
+        }
+        serde_json::json!({
+            "type": "assistant",
+            "content": [{
+                "type": "tool",
+                "name": "bash",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "cat big.log"},
+                    "content": [{"type": "text", "text": text}]
+                }
+            }]
+        })
+        .to_string()
+    }
+
+    const MARKER: &str = "[showing lines 1-2000 of 40000; full output saved to /home/op/.local/share/opencode/tool-output/tool_ab12cd34ef56]";
+
+    #[test]
+    fn sha256_matches_the_published_digest_of_abc() {
+        assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+
+    #[test]
+    fn a_digest_states_what_it_stands_for() {
+        let raw = tool_row(30_000, None);
+        let text = text(4, &raw, CEILING).expect("a 30,000-character row is digestible");
+        assert!(text.starts_with("digest — original retained\nrow: 4\nretrieve: expand(4)\n"), "{text}");
+        assert!(text.contains("\nkind: assistant\n"), "{text}");
+        assert!(text.contains("\nchars: "), "{text}");
+        let hash = sha256(raw.as_bytes());
+        assert!(text.contains(&format!("\nsha256: {hash}\n")), "the digest names the stored bytes");
+        assert!(text.chars().count() <= CEILING, "the digest stays inside its ceiling");
+        assert!(text.chars().count() < raw.chars().count(), "a digest is smaller than the row");
+    }
+
+    #[test]
+    fn the_same_row_digests_to_the_same_bytes_every_time() {
+        let raw = tool_row(200_000, None);
+        let first = text(9, &raw, CEILING).expect("digestible");
+        let second = text(9, &raw, CEILING).expect("digestible");
+        assert_eq!(first, second, "no clock, no map order, no settings may reach this text");
+    }
+
+    #[test]
+    fn a_two_hundred_thousand_character_row_digests_inside_the_ceiling() {
+        let raw = tool_row(200_000, None);
+        let text = text(0, &raw, CEILING).expect("digestible");
+        assert!(text.chars().count() <= CEILING, "{} characters", text.chars().count());
+        let elided: usize = text
+            .split("characters elided")
+            .next()
+            .and_then(|head| head.rsplit("[… ").next())
+            .and_then(|count| count.trim().parse().ok())
+            .unwrap_or(0);
+        assert!(elided > 150_000, "the elision states what it dropped, got {elided}");
+    }
+
+    #[test]
+    fn the_saved_output_marker_survives_verbatim() {
+        let raw = tool_row(200_000, Some(MARKER));
+        let text = text(3, &raw, CEILING).expect("digestible");
+        assert!(text.contains(MARKER), "the only pointer to the full output is kept:\n{text}");
+    }
+
+    #[test]
+    fn a_compaction_row_is_refused_with_its_reason() {
+        let raw = serde_json::json!({"type": "compaction", "status": "completed", "summary": "earlier work"}).to_string();
+        let refusal = text(0, &raw, CEILING).expect_err("a compaction row is never digested");
+        assert!(refusal.reason().contains("compaction"), "{}", refusal.reason());
+    }
+
+    #[test]
+    fn an_opaque_row_is_refused_with_its_reason() {
+        let raw = serde_json::json!({"type": "mystery-kind", "text": "x"}).to_string();
+        let refusal = text(0, &raw, CEILING).expect_err("an opaque row is never digested");
+        assert!(
+            refusal.reason().contains("row type") || refusal.reason().contains("cannot render"),
+            "the refusal says why the row cannot be digested:\n{}",
+            refusal.reason()
+        );
+    }
+
+    #[test]
+    fn a_row_whose_tool_call_is_still_streaming_is_refused() {
+        let raw = serde_json::json!({
+            "type": "assistant",
+            "content": [{"type": "tool", "name": "bash", "state": {"status": "streaming", "input": "{\"command\":"}}]
+        })
+        .to_string();
+        let refusal = text(0, &raw, CEILING).expect_err("an unsettled tool row is not digested");
+        assert!(refusal.reason().contains("not finished"), "{}", refusal.reason());
+    }
+
+    #[test]
+    fn a_row_a_digest_would_not_shrink_is_refused() {
+        let raw = serde_json::json!({"type": "user", "text": "hi"}).to_string();
+        let refusal = text(0, &raw, CEILING).expect_err("a digest that is larger than the row is no digest");
+        assert!(refusal.reason().contains("smaller"), "{}", refusal.reason());
+    }
+
+    #[test]
+    fn a_row_that_is_not_json_is_refused_rather_than_guessed() {
+        let refusal = text(0, "not json at all", CEILING).expect_err("no rendering exists");
+        assert!(refusal.reason().contains("not JSON"), "{}", refusal.reason());
+    }
+}

@@ -65,6 +65,10 @@ pub enum Kind {
     /// provider window of several messages (`native.messages`) that it does not
     /// spell out, so nothing here can say what folding or digesting it would
     /// remove. See `classify`.
+    /// Neither a digest nor an omit may claim this row (it states a window the
+    /// daemon cannot read back, so a lossy summary of it would lose the window
+    /// itself), but a model fold may cover it: the kind is known, the journal
+    /// keeps the row, and `expand` returns it byte-equal.
     Compaction,
     AgentSwitched,
     ModelSwitched,
@@ -271,6 +275,30 @@ impl<'a> Classified<'a> {
 ///
 /// This is the predicate the span planner reads; `Classified::foldable` is the
 /// per-row half of the same answer.
+/// Whether a *model* fold may cover this run.
+///
+/// A model reads what a row states, so a row this daemon cannot digest itself
+/// (an opaque checkpoint, a compaction window the row does not spell out) is
+/// still summarisable: the prompt renders the text the row carries. What a model
+/// may not be handed is a row whose tool call has not finished — its output will
+/// change under the summary — or one half of a split legacy exchange.
+pub fn span_summarisable(rows: &[&Classified<'_>]) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    let mut calls: Vec<&str> = Vec::new();
+    let mut results: Vec<&str> = Vec::new();
+    for row in rows {
+        match row.kind {
+            Kind::LegacyCall => calls.extend(row.call_ids.iter().copied()),
+            Kind::LegacyResult => results.extend(row.result_ids.iter().copied()),
+            _ if !row.settled => return false,
+            _ => {}
+        }
+    }
+    calls.iter().all(|id| results.contains(id)) && results.iter().all(|id| calls.contains(id))
+}
+
 pub fn span_foldable(rows: &[&Classified<'_>]) -> bool {
     if rows.is_empty() {
         return false;
@@ -445,9 +473,12 @@ fn assistant<'a>(raw: &'a Value, bytes: usize) -> Classified<'a> {
             }
         }
     }
-    // A split call row keeps its place in a tool exchange even when another part
-    // made it opaque: the call and its result must still be joined, and an opaque
-    // row cannot be folded out from under a result that stays.
+    // A split call row is marked LegacyCall so its half of the exchange is known,
+    // but an opaque part wins over that mark: the `opaque` reasons below set the
+    // kind to Opaque and `span_foldable` then refuses every span containing it.
+    // That is the safe direction — a call and its result cannot be folded apart
+    // because neither side can be folded at all — at the cost of a split exchange
+    // whose other half is opaque never being foldable itself.
     if split_call {
         out.kind = Kind::LegacyCall;
     } else if split_result {

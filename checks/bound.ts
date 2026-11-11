@@ -132,6 +132,99 @@ const fatRows = (n: number) =>
   check("a summary inside the window is accepted", accepted.accept === "committed", JSON.stringify(accepted.detail ?? accepted.accept))
 }
 
+// --- C2: the span bound is min(configured cap, share of the summariser input).
+//
+// The planner cuts a span so the prompt fits `prompt_chars`, which C2 states as
+// the smaller of `summary_prompt_chars` and `floor(summary_input_share x
+// summariser_input_tokens) x 4`. The pair below is discriminating: the first
+// config is the shipped one, where the cap dominates; the second raises the cap
+// so the share dominates; the third lowers the cap so it dominates again. A
+// formula that used only one factor fails at least one of the three.
+
+const chatty = (n: number, each: number) =>
+  Array.from({ length: n }, (_, i) => ({
+    id: `msg_${String(i).padStart(3, "0")}`,
+    type: "user",
+    raw: { type: "user", text: `message ${i} ${"lorem ipsum dolor sit amet ".repeat(Math.ceil(each / 27))}`.slice(0, each) },
+  }))
+
+async function withSettings(tag: string, shape: (file: any) => void) {
+  const policy = JSON.parse(await Bun.file(`${import.meta.dir}/../project/settings-v2.json`).text())
+  shape(policy)
+  const path = join(dir, `bound-${tag}.json`)
+  await Bun.write(path, JSON.stringify(policy, null, 2))
+  const scratch = join(dir, `state-${tag}`)
+  const child = Bun.spawn([BIN, scratch, "--settings", path], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  let text = ""
+  const pending: ((value: any) => void)[] = []
+  const dec = new TextDecoder()
+  const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
+  void (async () => {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      text += dec.decode(value, { stream: true })
+      for (let nl = text.indexOf("\n"); nl >= 0; nl = text.indexOf("\n")) {
+        const line = text.slice(0, nl)
+        text = text.slice(nl + 1)
+        if (line.trim()) pending.shift()?.(JSON.parse(line))
+      }
+    }
+  })()
+  const ask = (request: unknown) =>
+    new Promise<any>((resolve) => {
+      pending.push(resolve)
+      ;(child.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as object) })}\n`)
+      ;(child.stdin as any).flush?.()
+    })
+  return { ask, stop: () => child.kill() }
+}
+
+const longHistory = chatty(50, 4_000) // 200,000 characters, 50 rows
+{
+  const shipped = await withSettings("shipped", () => {})
+  const first = await shipped.ask({ verb: "sync", session: "ses_c2_shipped", target_tokens: 1000, rows: longHistory })
+  const prompt = String(first.fold?.prompt ?? "")
+  const covered = Array.isArray(first.fold?.span) ? first.fold.span.length : 0
+  check("C2: a fold is proposed over a history larger than the prompt bound", Boolean(first.fold), `covered=${covered}`)
+  check("C2: the shipped cap cuts the span, it does not take the whole history", covered > 0 && covered < longHistory.length, `covered=${covered} of ${longHistory.length}`)
+  check("C2: the shipped prompt fits summary_prompt_chars", prompt.length > 0 && prompt.length <= 120_000 + 4_000, `chars=${prompt.length} bound=120000`)
+  check("C2: the shipped bound is the cap, not the whole summariser window", prompt.length <= 124_000, `chars=${prompt.length} window=800000`)
+  shipped.stop()
+
+  const loose = await withSettings("share", (file) => {
+    file.summary_prompt_chars = 1_000_000
+    file.summary_input_share = 0.1
+  })
+  const second = await loose.ask({ verb: "sync", session: "ses_c2_share", target_tokens: 1000, rows: longHistory })
+  const sharePrompt = String(second.fold?.prompt ?? "")
+  const shareCovered = Array.isArray(second.fold?.span) ? second.fold.span.length : 0
+  check("C2: the share cuts the span when the cap is looser", shareCovered > 0 && shareCovered < covered, `covered=${shareCovered} cap=${covered}`)
+  check("C2: the share prompt fits 0.1 x 200000 x 4", sharePrompt.length > 0 && sharePrompt.length <= 80_000 + 4_000, `chars=${sharePrompt.length} bound=80000`)
+  loose.stop()
+
+  const tightCap = await withSettings("cap", (file) => {
+    file.summary_prompt_chars = 10_000
+    file.summary_input_share = 0.75
+    // The growth gate is not what this section measures: a two-row span is worth
+    // fewer tokens than the shipped tier threshold, so the fold would be declined
+    // as too small to be worth a model call. Stating a low threshold leaves the
+    // bound as the only thing that decides where the span ends.
+    file.tier_nudge_tokens = { t1: 100, t2: 100, t3: 100 }
+    file.nudge_growth_tokens = 100
+    file.min_growth_floor = 0
+    file.min_growth_ratio = 0.01
+    file.min_pressure_benefit_tokens = 100
+    file.min_pressure_benefit_ratio = 0.001
+  })
+  const third = await tightCap.ask({ verb: "sync", session: "ses_c2_cap", target_tokens: 1000, rows: longHistory })
+  const capPrompt = String(third.fold?.prompt ?? "")
+  const capCovered = Array.isArray(third.fold?.span) ? third.fold.span.length : 0
+  check("C2: the cap cuts the span when the share is looser", capCovered > 0 && capCovered < shareCovered, `covered=${capCovered} share=${shareCovered}`)
+  check("C2: the capped prompt fits summary_prompt_chars 10000", capPrompt.length > 0 && capPrompt.length <= 10_000 + 4_000, `chars=${capPrompt.length} bound=10000`)
+  tightCap.stop()
+}
+
 proc.kill()
 rmSync(dir, { recursive: true, force: true })
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

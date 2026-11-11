@@ -19,6 +19,8 @@ const os = await import("node:os")
 const path = await import("node:path")
 
 const ROOT = path.resolve(import.meta.dir, "..")
+const { readSettings } = await import("../plugin/settings.ts")
+const settings = await readSettings(`${import.meta.dir}/../project/settings-v2.json`)
 const BIN = `${ROOT}/project/target/debug/acp-oc2d`
 const LIMIT = 20
 
@@ -82,7 +84,7 @@ Bun.plugin({
   },
 })
 
-const { applyProjection, handleContext, measure, overheadOf } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
+const { applyProjection, enveloped, handleContext, measure, overheadOf } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 
 // --- (1) the daemon sizes its verdict by the shim's measurement -------------
 
@@ -337,7 +339,9 @@ function scripted(replies: any[]): Scripted {
       const next = replies.shift()
       if (next === undefined) throw new Error("no scripted reply left")
       if (next instanceof Error) throw next
-      return next
+      // Every reply states the protocol version: the shim refuses a line that
+      // does not, and these fixtures predate that envelope.
+      return { version: 2, ok: true, verb: "sync", ...(next as Record<string, unknown>) }
     },
   }
 }
@@ -359,6 +363,7 @@ function deps(backend: Scripted, measured?: Map<string, any>): any {
     callTimeoutMs: 1_000,
     summaryTimeoutMs: 1_000,
     measured,
+    settings,
   }
 }
 
@@ -384,7 +389,7 @@ const WHOLE = [
 {
   const measured = new Map<string, any>()
   const backend = scripted([
-    { op: "ok", projection: FOLDED, fold: { id: 1, prompt: "P" } },
+    { op: "ok", projection: FOLDED, fold: { token: 1, id: 1, prompt: "P" } },
     { op: "ok", accept: "committed", projection: FOLDED, fold: null },
     { op: "ok", projection: WHOLE, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 } },
   ])
@@ -409,6 +414,21 @@ const WHOLE = [
     JSON.stringify(measure(first.messages as any)) === JSON.stringify(expected),
     JSON.stringify(measure(first.messages as any)),
   )
+
+  // R5: a commit reply that carries a projection is authoritative. The shim admits
+  // that array as it stands — no second sync is spent asking the daemon for the
+  // history it has just described — and renders exactly it. The one transformation
+  // between the reply and the request is the C4 checkpoint envelope, which
+  // `enveloped()` applies to every summary before placement.
+  const verbs = backend.calls.map((call: any) => call?.request?.verb)
+  check(
+    "a committed fold costs one sync and one commit, not a second sync",
+    verbs.length === 2 && verbs[0] === "sync" && verbs[1] === "commit",
+    verbs.join(","),
+  )
+  const rendered = JSON.stringify(first.messages)
+  const target = JSON.stringify(applyProjection(sessionMessages() as any, enveloped(FOLDED as any) as any))
+  check("the hook renders the commit reply's projection, byte for byte", rendered === target, `${rendered.slice(0, 120)} vs ${target.slice(0, 120)}`)
 
   await handleContext(deps(backend, measured), event())
   check(
@@ -488,7 +508,7 @@ const WHOLE = [
   const kept = [{ kind: "summary", block: 1, text: "S", at: "msg_a", covers: ["msg_a"] }]
   const reply = (extra: Record<string, unknown> = {}) => ({ op: "ok", projection: kept, fold: null, budget: { dispatch: "safe", tokens: 40, limit: 100_000 }, ...extra })
   const backend = scripted([
-    reply({ fold: { id: 1, prompt: "P" } }),
+    reply({ fold: { token: 1, id: 1, prompt: "P" } }),
     reply({ accept: "committed" }),
     reply(),
     reply(),
@@ -510,6 +530,14 @@ const WHOLE = [
     "an id-less message that grows is measured again, not remembered",
     grown.chars > small.chars && grown.messages === small.messages,
     `before=${small.chars} after=${grown.chars}`,
+  )
+
+  // The stale entry is dropped rather than sent: a number that describes the
+  // previous turn's array must not be handed to the daemon as this turn's size.
+  check(
+    "the earlier measurement is not handed back once it is stale",
+    backend.calls[2]?.request?.measured === undefined,
+    JSON.stringify(backend.calls[2]?.request?.measured),
   )
 
   await handleContext(driven as any, { ...event(), messages: current })

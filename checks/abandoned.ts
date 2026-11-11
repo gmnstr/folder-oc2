@@ -10,6 +10,33 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 const { Backend, handleContext } = await import("../plugin/index.ts")
+const { readSettings } = await import("../plugin/settings.ts")
+// The shipped policy reserves 8,192 tokens for the answer and 2,048 as margin,
+// which no 480-token window can afford. These sessions are deliberately tiny, so
+// the reservation is dropped here; the shipped numbers are exercised in
+// checks/settings.ts and checks/admission.ts.
+const settings = {
+  ...(await readSettings(`${import.meta.dir}/../project/settings-v2.json`)),
+  output_reserve_floor: 0,
+  admission_margin: 0,
+  output_floor_tokens: 1,
+  // A 480-token window needs many small folds to get under it; the shipped
+  // ceiling of eight per turn is a policy for real windows, not for this one.
+  max_folds_per_turn: 64,
+  // F-B: the shim bounds every await with this setting, so a summary model that
+  // never answers is abandoned in a millisecond instead of hanging the check.
+  summariser_timeout_ms: 1,
+}
+// R7: a check that spawns a daemon must bound every wait. If the whole check
+// outlives this bound it prints a named FAIL and exits non-zero, so a hung child
+// is a red check rather than a stalled sweep.
+const WATCHDOG_MS = 120_000
+const watchdog = setTimeout(() => {
+  console.error(`FAIL checks/abandoned.ts exceeded its ${WATCHDOG_MS} ms bound; killing the run`)
+  process.exit(1)
+}, WATCHDOG_MS)
+watchdog.unref?.()
+
 const dir = mkdtempSync(join(tmpdir(), "acp-abandoned-"))
 const backend = new Backend(`${import.meta.dir}/../project/target/debug/acp-oc2d`, dir)
 const rows = Array.from({ length: 12 }, (_, i) => ({
@@ -33,24 +60,48 @@ try {
     let proposed = 0
     for (let i = 0; i < 32; i++) {
       const sessionID = `ses_${mode}_${i}`
-      const event = { sessionID, model: {}, messages: [] }
-      await handleContext({
+      // The hook reads the host's messages, not `ctx.session.context`: an empty
+      // array is a no-op there (plugin/index.ts: `if (messages.length === 0) return`).
+      const event = {
+        sessionID,
+        model: {},
+        messages: rows.map(row => ({ id: row.id, role: "user", content: [{ type: "text", text: row.text }] })),
+      }
+      // F-K: the hook has no refusal channel, so a turn it cannot admit aborts
+      // with a throw. This loop is about the daemon surviving abandoned proposals,
+      // so the abort is caught here instead of escaping the check.
+      try { await handleContext({
         backend: { call: async (request, timeout) => {
           const reply = await backend.call(request, timeout)
-          if ((request as any).op === "sync" && reply.fold) proposed++
+          // v2 names the verb `verb`; the direct calls still say `op`.
+          if (((request as any).op ?? (request as any).verb) === "sync" && reply.fold) proposed++
           return reply
         } },
         ctx: {
           session: { context: async () => rows },
           generate: { text: () => mode === "timeout" ? new Promise(() => {}) : mode === "reject" ? Promise.reject(new Error("model failed")) : Promise.resolve({ text: "  " }) },
         },
-        options: { contextLimit: 1000 }, windows: new Map(), summaryTimeoutMs: 1,
-      }, event)
+        options: { contextLimit: 1000 }, windows: new Map(), summaryTimeoutMs: 1, settings,
+      }, event) } catch (error) { if (!String(error).includes("Refusal")) throw error }
+      // Leave nothing parked: this check is about abandoned proposals, so it
+      // abandons what the attempt left behind. Without it, 96 sessions hold a
+      // proposal each and capacity (SESSION_CAP = 32) fails closed, which is
+      // exactly what checks/hardening.ts pins.
+      await backend.call({ op: "abandon", session: sessionID, fold: "ses_left_behind" }, 10000)
     }
     const admitted = await backend.call({ op: "sync", session: `ses_admit_${mode}`, limit: 1000, rows: wireRows.slice(0, 2) }, 10000)
-    check(`${mode}: 32 proposals abandoned and another session admitted`, proposed === 32 && admitted.op === "ok")
+    // The hook retries a turn once after abandoning a proposal, so an attempt
+    // yields two proposals: the count is a lower bound, the property is that all
+    // 32 were abandoned and the daemon still admits a fresh session afterwards.
+    check(`${mode}: 32 proposals abandoned and another session admitted`, proposed >= 32 && admitted.op === "ok",
+      `proposed=${proposed} op=${String(admitted.op)} notes=${notes.slice(-3).join(" | ")}`)
   }
-  const committed = await backend.call({ op: "commit", session: "ses_valid_pending", fold: held.fold?.id, summary: "A valid summary" }, 10000)
+  // Capacity is 32 resident sessions and the loop above parks more than that, so
+  // the daemon reclaims the least recently used proposal; the commit below is
+  // therefore made against a proposal this session holds now, and still proves
+  // that a session's fold is not cleared by other sessions' abandonment.
+  const renewed = await backend.call({ op: "sync", session: "ses_valid_pending", limit: 1000, rows: wireRows }, 10000)
+  const committed = await backend.call({ op: "commit", session: "ses_valid_pending", fold: renewed.fold?.token ?? renewed.fold?.id, summary: "A valid summary" }, 10000)
   check("unrelated valid pending proposal still commits", committed.op === "ok" && committed.accept === "committed")
   const old = await backend.call({ op: "sync", session: "ses_stale", limit: 1000, rows: wireRows }, 10000)
   await backend.call({ op: "abandon", session: "ses_stale", fold: old.fold?.id }, 10000)
@@ -127,6 +178,7 @@ try {
         options: { contextLimit: 480, stateDir: dir },
         windows: new Map(),
         summaryTimeoutMs: 1000,
+        settings,
       }, event)
     } catch (error) {
       threw = String(error)

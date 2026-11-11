@@ -602,6 +602,16 @@ fn exact(value: &Value) -> Option<Exact> {
 /// 9/20, and the boundary comparisons are exact by construction. The literal is
 /// therefore parsed digit by digit: sign, digits, optional fraction, optional
 /// exponent, scaled by a power of ten.
+///
+/// That is only sound because `serde_json` is built with `arbitrary_precision`
+/// (project/Cargo.toml): a `Number` then holds the digits the file wrote, and
+/// `Number::to_string()` hands back that text rather than the shortest round-trip
+/// of an `f64`. A decimal is therefore exact at any length the parser above
+/// accepts, not only at the seventeen significant digits an `f64` survives. If
+/// the feature were ever dropped, `to_string()` would become the shortest
+/// `f64` representation and a literal such as `0.10000000000000000555` would
+/// silently read as `0.1`; `a_decimal_longer_than_a_double_keeps_every_digit`
+/// below is the test that fails if that happens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Exact {
     /// Signed; the denominator is always positive.
@@ -853,6 +863,30 @@ mod config_tests {
         value["max_context_pressure"] = serde_json::from_str("7.5e-1").expect("a number");
         let config = read_value(&value).expect("7.5e-1 is 0.75");
         assert_eq!(config.settings.max_context_pressure, Ratio::new(3, 4));
+    }
+
+    #[test]
+    fn a_decimal_longer_than_a_double_keeps_every_digit() {
+        // Eighteen significant digits — one more than an f64 round-trip survives.
+        // The shortest double for this literal is `0.12345678901234568`, so a
+        // reader that went through `f64` would land on ...4568/1e17. The literal is
+        // 123456789012345678/10^18, which reduces to 61728394506172839/5e17. This
+        // test is what makes the doc claim on `Exact` true rather than aspirational:
+        // it fails if `serde_json` loses `arbitrary_precision` and
+        // `Number::to_string()` starts printing the shortest double instead of the
+        // bytes the file wrote.
+        let mut value = shipped();
+        value["estimator_prior_tokens_per_char"] =
+            serde_json::from_str("0.123456789012345678").expect("a number");
+        let config = read_value(&value).expect("a long decimal is still a rate");
+        let share = config.limits.estimator_prior_tokens_per_char;
+        assert_eq!(share.numerator(), 61_728_394_506_172_839);
+        assert_eq!(share.denominator(), 500_000_000_000_000_000);
+        assert_ne!(
+            share,
+            Ratio::new(12_345_678_901_234_568, 100_000_000_000_000_000),
+            "an f64 would have kept only the shortest representation"
+        );
     }
 
     #[test]

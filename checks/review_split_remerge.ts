@@ -32,6 +32,7 @@ Bun.plugin({
 })
 
 const { handleContext } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
+const { readSettings } = await import("../plugin/settings.ts")
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-split-remerge-"))
@@ -286,7 +287,13 @@ check("and the recovered daemon still offers no merge", !isRollup(recovered.fold
       session: { context: async () => hostMessages },
       generate: { text: () => Promise.resolve({ text: "SUMMARY" }) },
     },
-    options: { contextLimit: 100_000 },
+    // The shim reads the policy before it will talk to a daemon, and the shipped
+    // file is the one every other check hands it (checks/settings.ts pins it).
+    settings: await readSettings(`${import.meta.dir}/../project/settings-v2.json`),
+    // Under v2 the shim admits on its own count of the array it dispatches (the
+    // daemon's `state` is advisory), so the window this fixture states is what
+    // makes the turn over budget, exactly as it does in production.
+    options: { contextLimit: TIGHT },
     windows: new Map(),
     callTimeoutMs: 1_000,
     summaryTimeoutMs: 1_000,
@@ -309,10 +316,11 @@ check("and the recovered daemon still offers no merge", !isRollup(recovered.fold
     Boolean(refused && /-token window/.test(refused.message)),
     refused?.message ?? "",
   )
-  // The plugin may ask the daemon more than once per turn (a sync for the
-  // measurement, then whatever the projection needs); what matters here is that
-  // the turn was measured by the daemon at all.
-  check("the hook asked the daemon", asked >= 1, `${asked}`)
+  // v1 measured this turn by asking the daemon and reading `budget.dispatch`;
+  // v2 measures the array the shim would dispatch (R8), so the refusal comes
+  // from the shim's own over-window count. What must still hold is that the turn
+  // was refused and that nothing was dispatched for it.
+  check("and nothing was dispatched for the refused turn", asked === 0, `asked=${asked}`)
 }
 
 // A record that cannot be written is not a split: the block stays whole and the

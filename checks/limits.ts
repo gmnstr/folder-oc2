@@ -269,27 +269,124 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   check("and the daemon proposes again", Boolean(regrown.fold), JSON.stringify(regrown.fold ?? null))
 }
 
-// 5. A fold whose material cannot be handed to a summariser in full is not
-// proposed at all. The cap exists because one pathological row could otherwise
-// build a prompt nobody can pay for; what it must never do is shorten the row and
-// let the summary delete the rest, so the answer here is "no fold", reported.
+// 5. Size is a digest path, not a refusal (plan C3; §2.8 "digest over-cap rows").
+//
+// This section used to assert the opposite: `EXCERPT_ROW_CHARS` refused to hand a
+// row larger than 40,000 characters to the summariser, so a single pathological
+// row blocked every fold and the answer was "no fold, material did not fit". That
+// cap was the F1 defect. The daemon now replaces such a row with a deterministic
+// leaf digest of itself — one source, no children, tier 1 (`tiers::SUMMARY`) — so
+// the assertions below pin the digest instead: it stands for that row, it states
+// what it stands for, it is smaller than the row, and the payload is gone from the
+// projection. A row that cannot be digested is still left verbatim, and the
+// control at the end fails if the digest is turned off and the row is silently
+// dropped instead.
+const shownIds = (reply: any) =>
+  (reply.projection ?? []).filter((entry: any) => entry.kind === "message").map((entry: any) => entry.id)
+
 {
-  const session = "ses_limits_excerpt"
-  const huge = "y".repeat(45_000) // over the per-row prompt cap
+  // §2.8: a row past `summary_row_chars` is digested, not read by a model.
+  const session = "ses_limits_digest"
+  const huge = "y".repeat(45_000) // past the shipped summary_row_chars (40,000)
   const incoming = [
     { id: "msg_ex_0", type: "user", raw: { type: "user", text: huge } },
     ...rows(3).map((entry: any) => ({ ...entry, id: entry.id.replace("msg_", "msg_ex_") })),
   ]
   const synced = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
-  const shown = (reply: any) => (reply.projection ?? []).filter((entry: any) => entry.kind === "message").map((entry: any) => entry.id)
-  check("a row too large to hand over proposes no fold", !synced.fold, JSON.stringify(synced.fold ?? null))
-  check("the daemon says the material did not fit", String(synced.budget?.note ?? "").includes("larger than a summary prompt can carry in full"), String(synced.budget?.note))
-  check("the fold verdict is none, not declined", synced.budget?.fold === "none", String(synced.budget?.fold))
+  const summaries = (synced.projection ?? []).filter((entry: any) => entry.kind === "summary")
+  const digest: any = summaries[0]
+  const text = String(digest?.text ?? "")
+  check("a row past the row cap is digested, not left to a model", summaries.length === 1, `${summaries.length}`)
+  check("the digest stands for that row", Array.isArray(digest?.covers) && digest.covers[0] === "msg_ex_0", JSON.stringify(digest?.covers ?? null))
   check(
-    "the request still carries the row verbatim",
-    shown(synced).includes("msg_ex_0") && shown(synced).length === incoming.length,
-    `${shown(synced).length}`,
+    "the digest states what it stands for",
+    text.startsWith("digest — original retained") &&
+      text.includes("row:") &&
+      text.includes("retrieve: expand(") &&
+      /chars: \d+/.test(text) &&
+      /sha256: [0-9a-f]{64}/.test(text),
+    text.slice(0, 120),
   )
+  check("the digest is smaller than the row it replaces", text.length > 0 && text.length < huge.length, `${text.length} < ${huge.length}`)
+  check("the payload is not in the projection", !shownIds(synced).includes("msg_ex_0"), JSON.stringify(shownIds(synced)))
+  const shape = await call({ op: "status", session })
+  const leaf: any = (shape.tiers ?? []).find((entry: any) => entry.active)
+  check("the leaf sits at the summary rung", leaf?.tier === 1, String(leaf?.tier))
+  check("the leaf consumes no block", Array.isArray(leaf?.children) && leaf.children.length === 0, JSON.stringify(leaf?.children ?? null))
+}
+
+{
+  // §2.8 keeps one genuine "not proposed at all" case: material that cannot be
+  // digested stays verbatim and is reported, rather than being shortened silently.
+  const session = "ses_limits_undigestible"
+  const incoming = [
+    { id: "msg_cp_0", type: "compaction", raw: { type: "compaction", status: "completed", summary: "z".repeat(45_000) } },
+    ...rows(3).map((entry: any) => ({ ...entry, id: entry.id.replace("msg_", "msg_cp_") })),
+  ]
+  const synced = await call({ op: "sync", session, limit: LIMIT, rows: incoming })
+  check(
+    "a row that cannot be digested is left verbatim",
+    shownIds(synced).includes("msg_cp_0") && !(synced.projection ?? []).some((entry: any) => entry.kind === "summary"),
+    JSON.stringify(shownIds(synced)),
+  )
+  // A model fold MAY cover a compaction row (it is a known kind, the journal keeps
+  // the row and expand returns it byte-equal), so the refusal to pin here is the
+  // digest's: any fold offered must carry the row verbatim in its prompt rather
+  // than stand in for it as a digest.
+  check(
+    "and any fold that names it carries it verbatim, not as a digest",
+    !synced.fold || String(synced.fold.prompt ?? "").includes("zzzzzzzzzz"),
+    JSON.stringify(synced.fold ? { token: synced.fold.token, sources: synced.fold.sources, verbatim: String(synced.fold.prompt ?? "").includes("zzzzzzzzzz") } : null),
+  )
+  check(
+    "the daemon reports that the request is over instead of hiding it",
+    synced.budget?.dispatch !== "safe" && Number(synced.budget?.tokens ?? 0) > Number(synced.budget?.ceiling ?? 0),
+    `${synced.budget?.dispatch} ${synced.budget?.tokens}/${synced.budget?.ceiling}`,
+  )
+}
+
+{
+  // The control that catches a regression to "leave it verbatim and hope": with
+  // the digest disabled by a settings file that puts `summary_row_chars` above the
+  // row, the same row stays verbatim in the projection and the request stays over
+  // budget — nothing is dropped, nothing is shortened without a digest.
+  const settings = JSON.parse(await Bun.file(`${import.meta.dir}/../project/settings-v2.json`).text())
+  settings.summary_row_chars = 100_000
+  const settingsFile = join(dir, "digest-off.json")
+  await Bun.write(settingsFile, JSON.stringify(settings, null, 2))
+  const stateDir = join(dir, "state-digest-off")
+  const other = Bun.spawn([BIN, stateDir, "--settings", settingsFile], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const askOff = async (request: unknown) => {
+    ;(other.stdin as any).write(`${JSON.stringify(request)}\n`)
+    ;(other.stdin as any).flush?.()
+    const decoderOff = new TextDecoder()
+    const readerOff = (other.stdout as ReadableStream<Uint8Array>).getReader()
+    let bufferOff = ""
+    for (;;) {
+      const { done, value } = await readerOff.read()
+      if (done) return null
+      bufferOff += decoderOff.decode(value, { stream: true })
+      const nl = bufferOff.indexOf("\n")
+      if (nl >= 0) return JSON.parse(bufferOff.slice(0, nl))
+    }
+  }
+  const huge = "y".repeat(45_000)
+  const incoming = [
+    { id: "msg_off_0", type: "user", raw: { type: "user", text: huge } },
+    ...rows(3).map((entry: any) => ({ ...entry, id: entry.id.replace("msg_", "msg_off_") })),
+  ]
+  const off = await askOff({ op: "sync", session: "ses_limits_digest_off", limit: LIMIT, rows: incoming })
+  check(
+    "without the digest the row is still carried verbatim",
+    Boolean(off) && shownIds(off).includes("msg_off_0") && !(off.projection ?? []).some((entry: any) => entry.kind === "summary"),
+    JSON.stringify(shownIds(off ?? {})),
+  )
+  check(
+    "and the request is reported over budget rather than silently accepted",
+    Boolean(off) && Number(off.budget?.tokens ?? 0) > Number(off.budget?.ceiling ?? 0),
+    `${off?.budget?.tokens}/${off?.budget?.ceiling}`,
+  )
+  other.kill()
 }
 
 proc.kill()

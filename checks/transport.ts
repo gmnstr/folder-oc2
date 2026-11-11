@@ -19,7 +19,8 @@ const DIR = mkdtempSync(join(tmpdir(), "acp-transport-"))
 const STUB = `${DIR}/stub.ts`
 
 const stubSource = `#!/usr/bin/env bun
-// Stub backend: reply order is the point, not the payload.
+// Stub backend: reply order is the point, not the payload. Every reply
+// carries the protocol version, because the shim refuses a line that states none.
 const decoder = new TextDecoder()
 let buffer = ""
 const send = (reply: unknown) => process.stdout.write(JSON.stringify(reply) + "\\n")
@@ -33,14 +34,14 @@ for (;;) {
     buffer = buffer.slice(nl + 1)
     if (!line.trim()) continue
     const seq = JSON.parse(line).seq
-    if (seq === 1) setTimeout(() => send({ op: "ok", seq: 1 }), 300)
-    else if (seq === 2) send({ op: "ok", seq: 2 })
+    if (seq === 1) setTimeout(() => send({ version: 2, ok: true, verb: "sync", seq: 1 }), 300)
+    else if (seq === 2) send({ version: 2, ok: true, verb: "sync", seq: 2 })
     else if (seq === 3) process.exit(7)
     else if (seq === 5) {
       // A line that is not JSON poisons the stream, not just one request.
       process.stdout.write("this is not json\\n")
-      setTimeout(() => send({ op: "ok", seq: 55 }), 50)
-    } else send({ op: "ok", seq })
+      setTimeout(() => send({ version: 2, ok: true, verb: "sync", seq: 55 }), 50)
+    } else send({ version: 2, ok: true, verb: "sync", seq })
   }
 }
 `

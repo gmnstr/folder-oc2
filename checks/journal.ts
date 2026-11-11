@@ -231,9 +231,14 @@ check(
 )
 check(
   "and every file in it is accounted for",
+  // Protocol v2 adds two per-session records next to the journal: `.held` (the
+  // rows this session holds, so an incremental sync can be verified after a
+  // restart) and `.applied` (the fold tokens already applied, so a replayed
+  // commit answers instead of writing twice). The marker protocol's
+  // `.obligations` file is gone with v2 and must not come back.
   Object.keys(end.files).every(
-    (name) => /\.(journal|lineage|floor|obligations|store)$/.test(name) || name.startsWith("."),
-  ),
+    (name) => /\.(journal|lineage|floor|store|held|applied)$/.test(name) || name.startsWith("."),
+  ) && !Object.keys(end.files).some((name) => name.endsWith(".obligations")),
   Object.keys(end.files).join(","),
 )
 
