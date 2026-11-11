@@ -51,6 +51,7 @@ use acp_txn::{
 };
 
 mod config;
+mod rows;
 
 /// Messages kept verbatim at the tail of every projection. The policy also
 /// refuses to cut a group, so this is the minimum, not the exact result.
@@ -3392,6 +3393,10 @@ fn next_span(
         // never goes through the policy.
         let foldable = candidate.covered.iter().all(|id| named(names, host, *id))
             && whole_groups(&host.history, &candidate.covered)
+            // A row the row model will not let go is a wall in a policy span too.
+            // The policy reads history and accounting, not bytes, so an unsettled
+            // or opaque row could still be inside the span it proposes.
+            && span_foldable_rows(host, &candidate.covered)
             // A fold covers plain rows, so a prefix that reaches rows already
             // inside a block cannot be committed as a message range: the
             // projection would name the same row twice. A standing block is
@@ -3436,6 +3441,46 @@ fn named(names: &[String], host: &DurableHost, msg: MsgId) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a row may stand inside a fold at all.
+///
+/// An unsettled row — one whose tool part is still `streaming` or `running` — is
+/// a promise the host has not kept: its output may still be written, so a summary
+/// must never stand for it. An opaque row is one this model cannot read, and a row
+/// it cannot read it cannot safely fold. Both are walls: a run never spans one and
+/// the span never covers one.
+///
+/// A legacy split half is *not* a wall, because a call and its result may still be
+/// folded together; `span_foldable` is the rule that decides that.
+fn row_wall(host: &DurableHost, msg: MsgId) -> bool {
+    host.history
+        .get(msg)
+        .and_then(|message| parse_raw(stored_text(&message.content)))
+        .map(|raw| {
+            let class = rows::classify(&raw);
+            !class.foldable() && !class.is_legacy_half()
+        })
+        // Bytes that do not parse are a row this model cannot read.
+        .unwrap_or(true)
+}
+
+/// Whether the whole span may be folded: every row readable and settled, and every
+/// split exchange inside it with both halves.
+fn span_foldable_rows(host: &DurableHost, ids: &[MsgId]) -> bool {
+    let mut parsed = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(message) = host.history.get(*id) else {
+            return false;
+        };
+        let Some(raw) = parse_raw(stored_text(&message.content)) else {
+            return false;
+        };
+        parsed.push(raw);
+    }
+    let classified: Vec<rows::Classified> = parsed.iter().map(rows::classify).collect();
+    let borrowed: Vec<&rows::Classified> = classified.iter().collect();
+    rows::span_foldable(&borrowed)
+}
+
 /// The oldest run of plain messages that lies wholly outside the kept tail.
 ///
 /// A run is bounded by two summaries or by the tail, which is exactly the shape
@@ -3465,14 +3510,14 @@ fn run_span(
         // row is a wall for the same reason from the other side: it is not in the
         // request at all, so a summary standing over it would name a row the
         // report refuses to cover.
-        if !named(names, host, msg.id) || withheld.contains(&msg.id) {
+        if !named(names, host, msg.id) || withheld.contains(&msg.id) || row_wall(host, msg.id) {
             index += 1;
             continue;
         }
         let start = index;
         while index < end_index {
             let RenderSlot::Message { msg } = &view.slots[index] else { break };
-            if !named(names, host, msg.id) || withheld.contains(&msg.id) {
+            if !named(names, host, msg.id) || withheld.contains(&msg.id) || row_wall(host, msg.id) {
                 break;
             }
             index += 1;
@@ -3490,6 +3535,11 @@ fn run_span(
             end = Some(msg.clone());
         }
         if end.is_none() {
+            continue;
+        }
+        // A half of a split exchange may be folded only with its partner in the
+        // same span; `whole_run` trims at group boundaries, not at pairing.
+        if !span_foldable_rows(host, &covered) {
             continue;
         }
         return Some(Span { covered });
@@ -3638,117 +3688,18 @@ fn id_of(content: &str) -> String {
 /// summary prompt. Read from the row rather than kept beside it, because the id
 /// prefix is the only identity the history has.
 fn kind_of(content: &str) -> String {
-    parse_raw(&decode(content))
-        .and_then(|raw| raw.get("type").and_then(|value| value.as_str()).map(|kind| kind.to_string()))
-        .unwrap_or_else(|| "message".to_string())
+    rows::type_label_text(&decode(content))
 }
 
 fn parse_raw(raw: &str) -> Option<serde_json::Value> {
     serde_json::from_str(raw).ok()
 }
 
-/// The text a reader sees for one stored message.
-///
-/// A rendering for display only: it is never written back, it never reaches the
-/// budget, and nothing is decided on it — identity, drift and recovery all compare
-/// the source bytes — so the rendering cannot hide a change from drift detection.
-/// Reasoning is rendered rather than dropped, because a reader following the
-/// conversation needs it as much as the answers, and a summary prompt has to stand
-/// for it.
-fn render(raw: &serde_json::Value) -> String {
-    let kind = raw.get("type").and_then(|value| value.as_str()).unwrap_or("");
-    match kind {
-        "user" => {
-            let mut out = field(raw, "text");
-            note(&mut out, "files", raw.get("files"));
-            note(&mut out, "skills", raw.get("skills"));
-            out
-        }
-        "system" => field(raw, "text"),
-        "compaction" => format!("[checkpoint {}] {}", field(raw, "status"), field(raw, "summary")),
-        "shell" => {
-            let output = raw.get("output");
-            let text = output
-                .and_then(|out| out.get("output"))
-                .and_then(|value| value.as_str())
-                .map(|text| text.to_string())
-                .unwrap_or_else(|| output.map(|value| value.to_string()).unwrap_or_default());
-            format!("$ {} ({})\n{text}", field(raw, "command"), field(raw, "status"))
-        }
-        "assistant" => raw
-            .get("content")
-            .and_then(|value| value.as_array())
-            .map(|parts| {
-                parts
-                    .iter()
-                    .filter_map(render_part)
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<String>>()
-                    .join("\n")
-            })
-            .unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
-fn render_part(part: &serde_json::Value) -> Option<String> {
-    match part.get("type").and_then(|value| value.as_str())? {
-        "text" => Some(field(part, "text")),
-        // Counted, not dropped: the model reads its own reasoning back on the next
-        // turn, so a projection that hides it bills the window wrongly.
-        "reasoning" => Some(field(part, "text")),
-        "tool" => {
-            let state = part.get("state");
-            let status = state
-                .and_then(|state| state.get("status"))
-                .and_then(|value| value.as_str())
-                .unwrap_or("");
-            let input = state.and_then(|state| state.get("input")).map(json_text).unwrap_or_default();
-            let output = state
-                .and_then(|state| state.get("content").or_else(|| state.get("error")))
-                .map(json_text)
-                .unwrap_or_default();
-            Some(format!("[tool {} {status}] {input} {output}", field(part, "name")).trim_end().to_string())
-        }
-        _ => None,
-    }
-}
-
 /// The rendered ordering of one stored message: what a prompt or a report shows
-/// for a content string the history holds.
+/// for a content string the history holds. The rendering itself is the row model's
+/// (`rows::render`), so a reader and a decision cannot disagree about a row.
 fn render_content(content: &str) -> String {
-    let raw = decode(content);
-    match parse_raw(&raw) {
-        Some(value) => render(&value),
-        // A content string that is not JSON predates this format or was written by
-        // hand; showing it as it stands is the honest answer.
-        None => raw,
-    }
-}
-
-fn field(value: &serde_json::Value, key: &str) -> String {
-    value.get(key).and_then(|field| field.as_str()).unwrap_or("").to_string()
-}
-
-fn note(out: &mut String, label: &str, value: Option<&serde_json::Value>) {
-    if let Some(items) = value.and_then(|value| value.as_array()) {
-        if items.is_empty() {
-            return;
-        }
-        out.push_str(&format!("\n[{label}: {}]", items.len()));
-    }
-}
-
-/// A JSON value as the prompt shows it. No cap: a tool's output is often the
-/// largest thing in a conversation and the exact thing a summary has to stand
-/// for, so cutting it here would delete content the fold then claims to cover.
-/// The excerpt's own row and body caps decide when the material is too large to
-/// hand over at all; nothing is shortened to make it fit.
-fn json_text(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(text) => text.to_string(),
-        other => other.to_string(),
-    }
+    rows::render_text(&decode(content))
 }
 
 fn build_history(rows: &[Row]) -> Result<History, Failure> {
@@ -3777,20 +3728,6 @@ fn fingerprint(text: &str) -> u64 {
         digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
     }
     digest
-}
-
-/// The role a stored row declares.
-///
-/// The shim writes `role`; some producers — the checks among them — write `type`
-/// instead, which is also the field the daemon trusts when it asks whether a row
-/// printed tool output. Reading both keeps grouping from depending on which of
-/// the two a producer happened to write, and a row whose role cannot be read is
-/// grouped with nothing rather than guessed at.
-fn role_of(raw: &serde_json::Value) -> &str {
-    raw.get("role")
-        .or_else(|| raw.get("type"))
-        .and_then(|value| value.as_str())
-        .unwrap_or("")
 }
 
 /// The group each row belongs to, when the row is part of a tool exchange.
@@ -3841,37 +3778,21 @@ fn tool_groups(rows: &[Row]) -> Vec<Option<GroupId>> {
     // between it and its call.
     let mut claims: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, row) in rows.iter().enumerate() {
-        let Some(parts) = row.raw.get("content").and_then(|value| value.as_array()) else {
-            continue;
-        };
-        let role = role_of(&row.raw);
-        if role == "assistant" {
-            let mut calls: Vec<String> = Vec::new();
-            for part in parts {
-                if part.get("type").and_then(|value| value.as_str()) != Some("tool-call") {
-                    continue;
-                }
-                if let Some(id) = part.get("id").and_then(|value| value.as_str()) {
-                    calls.push(id.to_string());
-                }
-            }
-            if calls.is_empty() {
-                continue;
-            }
+        // Which rows are halves of a split exchange, and which ids they name, is
+        // the row model's answer; nothing here re-reads a part type. A live OC2 row
+        // needs no group: its call and its result are parts of one row, which a
+        // fold can only take whole.
+        let class = rows::classify(&row.raw);
+        if !class.call_ids.is_empty() {
             // An id-less row is synthetic and can be replaced between turns, so
             // the call id names the exchange instead of the row.
-            seeds[index] = Some(if row.id.is_empty() { calls[0].clone() } else { row.id.clone() });
-            for call in calls {
-                claims.entry(call).or_default().push(index);
+            seeds[index] = Some(if row.id.is_empty() { class.call_ids[0].to_string() } else { row.id.clone() });
+            for call in &class.call_ids {
+                claims.entry(call.to_string()).or_default().push(index);
             }
-        } else if role == "tool" {
-            for part in parts {
-                if part.get("type").and_then(|value| value.as_str()) != Some("tool-result") {
-                    continue;
-                }
-                if let Some(id) = part.get("id").and_then(|value| value.as_str()) {
-                    claims.entry(id.to_string()).or_default().push(index);
-                }
+        } else {
+            for id in &class.result_ids {
+                claims.entry(id.to_string()).or_default().push(index);
             }
         }
     }
@@ -5185,21 +5106,15 @@ fn payload_exchange(
 /// Permanent exclusion is for payload — a tool result too large to summarise —
 /// and not for prose. Dropping something the user or the assistant wrote would
 /// answer a different question while looking like housekeeping, so a large
-/// prose row is reported as unsafe instead of being excluded.
+/// prose row is reported as unsafe instead of being excluded. Which rows are
+/// payload is the row model's answer: a live OC2 row carries its output inside an
+/// assistant message, a split result row carries it as its own row, and an opaque
+/// row is never payload because no fold stands for the rest of it.
 fn carries_tool_output(content: &str) -> bool {
-    let raw = parse_raw(stored_text(content));
-    let Some(raw) = raw else { return false };
-    if role_of(&raw) == "tool" {
-        return true;
+    match parse_raw(stored_text(content)) {
+        Some(raw) => rows::classify(&raw).carries_tool_output(),
+        None => false,
     }
-    raw.get("content")
-        .and_then(|value| value.as_array())
-        .map(|parts| {
-            parts.iter().any(|part| {
-                part.get("type").and_then(|value| value.as_str()) == Some("tool-result")
-            })
-        })
-        .unwrap_or(false)
 }
 
 /// The first and last reference the issued view holds for these messages.
