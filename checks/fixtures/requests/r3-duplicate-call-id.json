@@ -1,19 +1,77 @@
 {
   "name": "r3-duplicate-call-id: one id on two call parts",
-  "expect": ["R3"],
+  "expect": [
+    "R3"
+  ],
   "request": [
-    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
-    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "You are a synthetic harness."
+        }
+      ]
+    },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "list the synthetic tree"
+        }
+      ]
+    },
     {
       "id": "msg_a1",
       "role": "assistant",
       "content": [
-        { "type": "text", "text": "checking" },
-        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "*" } },
-        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "**" } }
+        {
+          "type": "text",
+          "text": "checking"
+        },
+        {
+          "type": "tool-call",
+          "id": "call_1",
+          "name": "glob",
+          "input": {
+            "pattern": "*"
+          }
+        },
+        {
+          "type": "tool-call",
+          "id": "call_1",
+          "name": "glob",
+          "input": {
+            "pattern": "**"
+          }
+        }
       ]
     },
-    { "role": "tool", "content": [{ "type": "tool-result", "id": "call_1", "name": "glob", "result": { "ok": true } }] },
-    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "synthetic result" }] }
-  ]
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "id": "call_1",
+          "name": "glob",
+          "result": {
+            "ok": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "msg_a2",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "synthetic result"
+        }
+      ]
+    }
+  ],
+  "expectWire": "not-covered"
 }

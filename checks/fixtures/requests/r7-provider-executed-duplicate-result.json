@@ -1,19 +1,79 @@
 {
   "name": "r7-provider-executed-duplicate-result: the inline result is copied into a separate tool message",
-  "expect": ["R7"],
+  "expect": [
+    "R7"
+  ],
   "request": [
-    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
-    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "search the synthetic tree" }] },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "You are a synthetic harness."
+        }
+      ]
+    },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "search the synthetic tree"
+        }
+      ]
+    },
     {
       "id": "msg_a1",
       "role": "assistant",
       "content": [
-        { "type": "text", "text": "checking" },
-        { "type": "tool-call", "id": "call_1", "name": "web_search", "input": { "q": "synthetic" }, "providerExecuted": true },
-        { "type": "tool-result", "id": "call_1", "name": "web_search", "result": { "ok": true }, "providerExecuted": true }
+        {
+          "type": "text",
+          "text": "checking"
+        },
+        {
+          "type": "tool-call",
+          "id": "call_1",
+          "name": "web_search",
+          "input": {
+            "q": "synthetic"
+          },
+          "providerExecuted": true
+        },
+        {
+          "type": "tool-result",
+          "id": "call_1",
+          "name": "web_search",
+          "result": {
+            "ok": true
+          },
+          "providerExecuted": true
+        }
       ]
     },
-    { "role": "tool", "content": [{ "type": "tool-result", "id": "call_1", "name": "web_search", "result": { "ok": true } }] },
-    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "synthetic result" }] }
-  ]
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "id": "call_1",
+          "name": "web_search",
+          "result": {
+            "ok": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "msg_a2",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "synthetic result"
+        }
+      ]
+    }
+  ],
+  "expectWire": "not-covered"
 }

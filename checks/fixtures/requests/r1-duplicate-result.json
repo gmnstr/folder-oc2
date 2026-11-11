@@ -1,26 +1,83 @@
 {
   "name": "r1-duplicate-result",
-  "expect": ["R1"],
+  "expect": [
+    "R1"
+  ],
   "expectRepairs": 0,
   "note": "One call, two results in its window. The daemon only inserts a synthetic result where none exists, so two is not a host transform.",
   "request": [
-    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
-    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "synthetic system prompt"
+        }
+      ]
+    },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "list the synthetic tree"
+        }
+      ]
+    },
     {
       "id": "msg_a1",
       "role": "assistant",
       "content": [
-        { "type": "text", "text": "reading the synthetic tree" },
-        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "synthetic/**/*.png" } }
+        {
+          "type": "text",
+          "text": "reading the synthetic tree"
+        },
+        {
+          "type": "tool-call",
+          "id": "call_1",
+          "name": "glob",
+          "input": {
+            "pattern": "synthetic/**/*.png"
+          }
+        }
       ]
     },
     {
       "role": "tool",
       "content": [
-        { "type": "tool-result", "id": "call_1", "name": "glob", "result": { "matches": ["synthetic-tree.png"] } },
-        { "type": "tool-result", "id": "call_1", "name": "glob", "result": { "matches": ["synthetic-tree.png"] } }
+        {
+          "type": "tool-result",
+          "id": "call_1",
+          "name": "glob",
+          "result": {
+            "matches": [
+              "synthetic-tree.png"
+            ]
+          }
+        },
+        {
+          "type": "tool-result",
+          "id": "call_1",
+          "name": "glob",
+          "result": {
+            "matches": [
+              "synthetic-tree.png"
+            ]
+          }
+        }
       ]
     },
-    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "one image, as expected" }] }
-  ]
+    {
+      "id": "msg_a2",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "one image, as expected"
+        }
+      ]
+    }
+  ],
+  "expectWire": "not-covered"
 }

@@ -50,7 +50,17 @@
  *     array is compared with it allowing only T1 and T2 differences; anything
  *     else is a wire finding and makes the request invalid. With no capture the
  *     wire check reports `not-covered` — an absent comparison is not a pass, and
- *     claiming one would be the silent weakening this file must not do.
+ *     claiming one would be the silent weakening this file must not do. The CLI
+ *     enforces that: `not-covered` fails a document unless it carries an explicit
+ *     `expectWire: "not-covered"`, which names the absence instead of hiding it.
+ *
+ * Known limit: no rule detects a *whole message* duplicated when the message
+ * carries no tool-call id (a duplicated `user` or `system` message). A duplicated
+ * assistant message that carries a call is caught, because its call id repeats
+ * (R3); a duplicated id-less message is indistinguishable from a legitimate
+ * repeated turn by content alone, and R6 skips a media part whose survivor is
+ * ambiguous for the same reason. Adding a rule for it would need a shape signal
+ * this array does not carry.
  */
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
@@ -154,9 +164,20 @@ function isMedia(part: Part): boolean {
 
 /** `providerExecuted` is the host's marker for a call the provider ran itself:
  * to-llm-message.ts:35 sets it from `tool.provider?.executed`, and :89 keeps the
- * result beside such a call instead of lowering it to its own message. */
+ * result beside such a call instead of lowering it to its own message.
+ *
+ * The spelling is not stable across the shapes this oracle is asked to read, so
+ * the declared set is the union of what the two sibling implementations accept:
+ * `part.executed` (OC2 2.2.5, `plugin/admission.ts:301-305`,
+ * `project/src/rows.rs:482-485`), `part.providerExecuted` (the lowered hook array),
+ * `part.provider_executed`, and the older nested `part.provider.executed`
+ * (`project/src/rows.rs:482-485`, declared in PLAN-AMENDMENTS A2). Reading a
+ * vocabulary the other implementations accept is what keeps the two from drifting;
+ * a fixture per spelling pins it. */
 function providerExecuted(part: Part): boolean {
-  return part.providerExecuted === true
+  if (part.executed === true || part.providerExecuted === true || part.provider_executed === true) return true
+  const provider = part.provider
+  return typeof provider === "object" && provider !== null && (provider as Part).executed === true
 }
 
 /** Order-insensitive canonical form. Two media parts are "byte-identical" here
@@ -690,8 +711,11 @@ export function expectedRules(document: unknown): RuleId[] | undefined {
 export function validateDocument(document: unknown): Verdict {
   if (Array.isArray(document)) return validate(document)
   const record = asObject(document)
-  if (!Array.isArray(record.request)) throw new Error("document.request must be an array of messages")
-  return validate(record.request, record.preProjection, record.wire)
+  // Capture-derived fixtures name the array `messages` (it mirrors the hook
+  // payload); hand-written ones name it `request`. Both are the same array.
+  const request = record.request ?? record.messages
+  if (!Array.isArray(request)) throw new Error("document.request must be an array of messages")
+  return validate(request, record.preProjection, record.wire)
 }
 
 /** How many declared-transform repairs the document claims. A fixture that
@@ -740,7 +764,7 @@ function report(file: string, document: unknown) {
     console.log(`WIRE FAIL [${finding.at}] ${finding.detail}`)
   }
   console.log(`wire ${verdict.wire}${verdict.wire === "not-covered" ? " (no capture in document; not a pass)" : ""}`)
-  if (verdict.valid) console.log("ok")
+  if (verdict.valid) console.log("request ok")
   console.log(
     JSON.stringify({
       valid: verdict.valid,
@@ -759,19 +783,27 @@ function report(file: string, document: unknown) {
   if (repairs !== undefined) {
     console.log(`expect repairs ${repairs} ${repairsMatch ? "ok" : `FAIL got ${verdict.repairs.length}`}`)
   }
-  const wireMatch = wire === undefined || wire === verdict.wire
-  if (wire !== undefined) console.log(`expect wire ${wire} ${wireMatch ? "ok" : `FAIL got ${verdict.wire}`}`)
-  return { ok: verdict.valid && (matched ?? true) && repairsMatch && wireMatch, file }
+  const wireMatch = wire === undefined ? verdict.wire !== "not-covered" : wire === verdict.wire
+  if (wire !== undefined) {
+    console.log(`expect wire ${wire} ${wireMatch ? "ok" : `FAIL got ${verdict.wire}`}`)
+  } else if (verdict.wire === "not-covered") {
+    console.log("expect wire FAIL not-covered with no expectWire opt-out (name the absence to accept it)")
+  }
+  const ok = verdict.valid && (matched ?? true) && repairsMatch && wireMatch
+  return { ok, file }
 }
 
 async function single(file: string) {
   const document = JSON.parse(await Bun.file(file).text())
   const result = report(file, document)
+  console.log(`${result.ok ? "ok  " : "FAIL"} ${path.basename(file)}`)
   process.exit(result.ok ? 0 : 1)
 }
 
 async function fixtures(dir: string) {
-  const names = (await fs.readdir(dir)).filter((name) => name.endsWith(".json")).sort()
+  const names = (await fs.readdir(dir))
+    .filter((name) => name.endsWith(".json") && name !== "MANIFEST.json")
+    .sort()
   if (names.length === 0) throw new Error(`no fixtures in ${dir}`)
   const outcomes: Array<{ file: string; expect: RuleId[]; valid: boolean; ok: boolean }> = []
   for (const name of names) {
@@ -783,12 +815,16 @@ async function fixtures(dir: string) {
     const verdict = validateDocument(document)
     const rules = verdict.violations.map((violation) => violation.rule)
     const repairsOk = repairs === undefined || repairs === verdict.repairs.length
-    const wireOk = wire === undefined || wire === verdict.wire
+    const wireOk = wire === undefined ? verdict.wire !== "not-covered" : wire === verdict.wire
     const ok = sameRules(rules, expected) && repairsOk && wireOk
     outcomes.push({ file: name, expect: expected, valid: verdict.valid, ok })
     const extras = [
       repairs === undefined ? "" : ` repairs ${repairs}${repairsOk ? "" : ` got ${verdict.repairs.length}`}`,
-      wire === undefined ? "" : ` wire ${wire}${wireOk ? "" : ` got ${verdict.wire}`}`,
+      wire === undefined
+        ? verdict.wire === "not-covered"
+          ? " wire not-covered (no expectWire opt-out)"
+          : ""
+        : ` wire ${wire}${wireOk ? "" : ` got ${verdict.wire}`}`,
     ].join("")
     console.log(
       `${ok ? "ok  " : "FAIL"} ${name} expect ${expected.join("+") || "none"} got ${rules.join("+") || "none"}${extras}`,
@@ -809,13 +845,19 @@ async function fixtures(dir: string) {
 
 async function main() {
   const args = process.argv.slice(2)
+  // Bare invocation is the gate's mode (`verify.sh` runs every checks/*.ts with no
+  // arguments), so it must be self-sufficient: the checked-in fixtures, no argv.
   if (args.length === 0) {
-    console.log("usage: bun checks/oracle.ts <file.json> | --fixtures [dir]")
-    process.exit(2)
+    await fixtures(FIXTURES)
+    return
   }
   if (args[0] === "--fixtures") {
     await fixtures(args[1] ? path.resolve(args[1]) : FIXTURES)
     return
+  }
+  if (args[0].startsWith("--")) {
+    console.log("usage: bun checks/oracle.ts [<file.json> | --fixtures [dir]]  (no arguments = --fixtures)")
+    process.exit(2)
   }
   await single(path.resolve(args[0]))
 }

@@ -88,6 +88,9 @@ interface Pair {
   readonly kind: HttpRecord["kind"]
   readonly sessionID: string
   readonly maxTokens?: number
+  /** The array the hook was handed, before the probe mutated it. R5/R6 compare
+   * this with `request`; without it they would silently never run. */
+  readonly pre: ReadonlyArray<RequestMessage>
   readonly request: ReadonlyArray<RequestMessage>
   readonly body: unknown
   readonly sha256: string
@@ -218,6 +221,10 @@ const pairTag = async (
       continue
     }
     const audit = audits.get(hook.invocation)
+    const pre = [
+      { role: "system", content: [...hook.system] },
+      ...hook.messages,
+    ]
     pairs.push({
       tag,
       invocation: hook.invocation,
@@ -225,6 +232,7 @@ const pairTag = async (
       kind: match.kind,
       sessionID: hook.sessionID,
       maxTokens: hook.maxTokens,
+      pre,
       request: [
         { role: "system", content: [...hook.system] },
         ...(audit?.finalMessages ?? hook.messages),
@@ -423,7 +431,7 @@ const inspect = async (directory: string): Promise<Result> => {
   const ledger = await loadLedger(directory)
 
   for (const pair of all) {
-    const verdict = validate(pair.request)
+    const verdict = validate(pair.request, pair.pre)
     verdicts.set(`${pair.tag}#${pair.invocation}`, verdict)
     if (!verdict.valid) {
       findings.push(
@@ -493,9 +501,15 @@ const emitFixtures = async (result: Result, directory: string, outDir: string): 
       tag: pair.tag,
       kind: pair.kind,
       sessionID: pair.sessionID,
+      preProjection: pair.pre,
       messages: pair.request,
       maxTokens: pair.maxTokens,
       expected: { admission: "ok" },
+      // The wire for this capture is the provider body in T3 form (content
+      // strings, tool_calls, image_url), not a hook-shaped array; comparing it is
+      // checks/oracle-live.ts's job. Naming the absence here keeps a bare
+      // `checks/oracle.ts` run from reporting an unnamed not-covered.
+      expectWire: "not-covered",
       ...(repaired ? { repair: true } : {}),
     }
     const text = `${JSON.stringify(document, null, 2)}\n`
@@ -530,11 +544,38 @@ const emitFixtures = async (result: Result, directory: string, outDir: string): 
   await writeFile(path.join(outDir, "MANIFEST.json"), `${JSON.stringify(manifest, null, 2)}\n`)
 }
 
+/** Bare mode: the gate runs every checks/*.ts with no arguments, so this must be
+ * self-sufficient from checked-in inputs. It sweeps the emitted WP1a fixtures and
+ * names the live pairing as pending — an absent capture is never a pass. */
+const fixtureSweep = async (outDir: string): Promise<number> => {
+  const names = (await readdir(outDir)).filter((name) => name.endsWith(".json") && name !== "MANIFEST.json").sort()
+  let failed = 0
+  for (const name of names) {
+    const document = JSON.parse(await readFile(path.join(outDir, name), "utf8")) as {
+      tag?: string
+      messages?: unknown
+      preProjection?: unknown
+      expected?: { admission?: string }
+    }
+    const expected = document.expected?.admission
+    const verdict = validate(document.messages, document.preProjection)
+    const ok = expected === "ok" ? verdict.valid : true
+    if (!ok) failed += 1
+    const found = verdict.violations.map((violation) => `${violation.rule}[${violation.side}:${violation.message}]`).join("+")
+    console.log(`${ok ? "ok  " : "FAIL"} ${name} admission=${expected ?? "unstated"} got=${verdict.valid ? "ok" : found}`)
+  }
+  console.log(JSON.stringify({ fixtures: names.length, failed }))
+  console.log(`PEND live pairing not covered in bare mode: run \`bun checks/oracle-live.ts --captures <dir>\` (checked-in fixtures only here; no capture directory was read)`)
+  console.log(`${failed === 0 ? "ok  " : "FAIL"} fixtures=${names.length} failed=${failed}`)
+  return failed === 0 ? 0 : 1
+}
+
 const main = async (): Promise<number> => {
   const argv = process.argv.slice(2)
   const at = argv.indexOf("--captures")
+  if (argv.length === 0) return await fixtureSweep(path.join(import.meta.dir, "fixtures", "wp1a"))
   if (at === -1 || argv[at + 1] === undefined) {
-    console.log("usage: bun checks/oracle-live.ts --captures <dir> [--emit-fixtures <dir>]")
+    console.log("usage: bun checks/oracle-live.ts [--captures <dir> [--emit-fixtures <dir>]]  (no arguments = sweep checks/fixtures/wp1a)")
     return 2
   }
   const directory = argv[at + 1]
@@ -554,8 +595,9 @@ const main = async (): Promise<number> => {
     const wire = result.findings.some((finding) => finding.startsWith(`req-${String(pair.seq).padStart(3, "0")}`))
       ? "mismatch"
       : "matched"
+    const pre = verdict === undefined ? "pre=absent" : `pre=${verdict.violations.map((violation) => violation.rule).join("+") || "ok"}`
     console.log(
-      `pair ${pair.tag} hook${pair.invocation} req-${String(pair.seq).padStart(3, "0")} kind=${pair.kind} sha=${pair.sha256.slice(0, 12)} messages=${pair.request.length} wire=${wire} repairs=${repaired.length}${verdict !== undefined && verdict.repairs.length > 0 ? ` t2=${verdict.repairs.length}` : ""}`,
+      `pair ${pair.tag} hook${pair.invocation} req-${String(pair.seq).padStart(3, "0")} kind=${pair.kind} sha=${pair.sha256.slice(0, 12)} messages=${pair.request.length} wire=${wire} repairs=${repaired.length}${verdict !== undefined && verdict.repairs.length > 0 ? ` t2=${verdict.repairs.length}` : ""} ${pre}`,
     )
   }
 

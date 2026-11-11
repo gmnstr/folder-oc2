@@ -308,6 +308,27 @@ const MUTATIONS: ReadonlyArray<Mutation> = [
     },
   },
   {
+    // A whole assistant message repeated. Its call id repeats with it, so R3 is
+    // the rule that speaks; the first copy's results sit after the duplicate, so
+    // R1 records the repair the daemon would perform rather than a violation.
+    id: "duplicate-assistant-message",
+    expect: ["R3"],
+    repairs: 1,
+    apply(request) {
+      // Exactly one call, and not provider-executed: a longer message would repeat
+      // several ids and make R3 fire once per id, which the assertion cannot state.
+      const index = request.findIndex(
+        (message) =>
+          message.role === "assistant" &&
+          message.content.filter(isCallPart).length === 1 &&
+          message.content.every((part) => !isCallPart(part) || part.providerExecuted !== true),
+      )
+      if (index < 0) return null
+      const copy = { ...request[index], content: [...request[index].content] }
+      return [...request.slice(0, index + 1), copy, ...request.slice(index + 1)]
+    },
+  },
+  {
     // A text-only assistant message loses every part. Tool-call messages are
     // excluded so the mutant stays an R4 mutant and does not also break pairing.
     id: "empty-assistant-message",

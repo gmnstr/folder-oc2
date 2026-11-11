@@ -1,13 +1,26 @@
 {
   "name": "r6-media-replaced: the image payload is swapped for text inside a row that survives",
-  "expect": ["R6"],
+  "expect": [
+    "R6"
+  ],
   "preProjection": [
-    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "You are a synthetic harness."
+        }
+      ]
+    },
     {
       "id": "msg_u1",
       "role": "user",
       "content": [
-        { "type": "text", "text": "what is in the synthetic tree?" },
+        {
+          "type": "text",
+          "text": "what is in the synthetic tree?"
+        },
         {
           "type": "media",
           "mediaType": "image/png",
@@ -16,18 +29,51 @@
         }
       ]
     },
-    { "id": "msg_a1", "role": "assistant", "content": [{ "type": "text", "text": "synthetic result" }] }
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "synthetic result"
+        }
+      ]
+    }
   ],
   "request": [
-    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "You are a synthetic harness."
+        }
+      ]
+    },
     {
       "id": "msg_u1",
       "role": "user",
       "content": [
-        { "type": "text", "text": "what is in the synthetic tree?" },
-        { "type": "text", "text": "[synthetic media]" }
+        {
+          "type": "text",
+          "text": "what is in the synthetic tree?"
+        },
+        {
+          "type": "text",
+          "text": "[synthetic media]"
+        }
       ]
     },
-    { "id": "msg_a1", "role": "assistant", "content": [{ "type": "text", "text": "synthetic result" }] }
-  ]
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "synthetic result"
+        }
+      ]
+    }
+  ],
+  "expectWire": "not-covered"
 }

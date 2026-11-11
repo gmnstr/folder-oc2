@@ -1,18 +1,64 @@
 {
   "name": "r4-empty-message: a message with no parts at all",
-  "expect": ["R4"],
+  "expect": [
+    "R4"
+  ],
   "request": [
-    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
-    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "You are a synthetic harness."
+        }
+      ]
+    },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "list the synthetic tree"
+        }
+      ]
+    },
     {
       "id": "msg_a1",
       "role": "assistant",
       "content": [
-        { "type": "text", "text": "checking" },
-        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "*" } }
+        {
+          "type": "text",
+          "text": "checking"
+        },
+        {
+          "type": "tool-call",
+          "id": "call_1",
+          "name": "glob",
+          "input": {
+            "pattern": "*"
+          }
+        }
       ]
     },
-    { "role": "tool", "content": [{ "type": "tool-result", "id": "call_1", "name": "glob", "result": { "ok": true } }] },
-    { "id": "msg_a2", "role": "assistant", "content": [] }
-  ]
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "id": "call_1",
+          "name": "glob",
+          "result": {
+            "ok": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "msg_a2",
+      "role": "assistant",
+      "content": []
+    }
+  ],
+  "expectWire": "not-covered"
 }

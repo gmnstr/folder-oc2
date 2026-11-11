@@ -2,12 +2,23 @@
   "name": "valid-after-projection: three rows folded into a summary, the id-less result dropped with its owner",
   "expect": [],
   "preProjection": [
-    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "You are a synthetic harness."
+        }
+      ]
+    },
     {
       "id": "msg_u1",
       "role": "user",
       "content": [
-        { "type": "text", "text": "what is in the synthetic tree?" },
+        {
+          "type": "text",
+          "text": "what is in the synthetic tree?"
+        },
         {
           "type": "media",
           "mediaType": "image/png",
@@ -20,18 +31,93 @@
       "id": "msg_a1",
       "role": "assistant",
       "content": [
-        { "type": "text", "text": "checking" },
-        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "*" } }
+        {
+          "type": "text",
+          "text": "checking"
+        },
+        {
+          "type": "tool-call",
+          "id": "call_1",
+          "name": "glob",
+          "input": {
+            "pattern": "*"
+          }
+        }
       ]
     },
-    { "role": "tool", "content": [{ "type": "tool-result", "id": "call_1", "name": "glob", "result": { "ok": true } }] },
-    { "id": "msg_u2", "role": "user", "content": [{ "type": "text", "text": "thanks" }] },
-    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "done" }] }
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "id": "call_1",
+          "name": "glob",
+          "result": {
+            "ok": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "msg_u2",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "thanks"
+        }
+      ]
+    },
+    {
+      "id": "msg_a2",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "done"
+        }
+      ]
+    }
   ],
   "request": [
-    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
-    { "role": "user", "content": [{ "type": "text", "text": "checkpoint: 3 rows folded" }] },
-    { "id": "msg_u2", "role": "user", "content": [{ "type": "text", "text": "thanks" }] },
-    { "id": "msg_a2", "role": "assistant", "content": [{ "type": "text", "text": "done" }] }
-  ]
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "You are a synthetic harness."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "checkpoint: 3 rows folded"
+        }
+      ]
+    },
+    {
+      "id": "msg_u2",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "thanks"
+        }
+      ]
+    },
+    {
+      "id": "msg_a2",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "done"
+        }
+      ]
+    }
+  ],
+  "expectWire": "not-covered"
 }
