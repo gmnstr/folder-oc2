@@ -1,0 +1,49 @@
+{
+  "schema": "acp-oc2-soak-pairs/v1",
+  "seed": 20261111,
+  "model": {
+    "name": "soak-stub",
+    "kind": "bounded"
+  },
+  "gate": "estimate",
+  "budget": 120000,
+  "note": "Frozen pair order. The seed is recorded so an operator can reproduce the shuffle without trusting this file's content.",
+  "pairs": [
+    {
+      "pair": "ses_soak_long_tools@20261111",
+      "session": "ses_soak_long_tools",
+      "seed": 20261111,
+      "order": [
+        "baseline",
+        "candidate"
+      ]
+    },
+    {
+      "pair": "ses_soak_overflow@20261111",
+      "session": "ses_soak_overflow",
+      "seed": 20261111,
+      "order": [
+        "candidate",
+        "baseline"
+      ]
+    },
+    {
+      "pair": "ses_soak_toolheavy@20261111",
+      "session": "ses_soak_toolheavy",
+      "seed": 20261111,
+      "order": [
+        "candidate",
+        "baseline"
+      ]
+    },
+    {
+      "pair": "ses_soak_compaction@20261111",
+      "session": "ses_soak_compaction",
+      "seed": 20261111,
+      "order": [
+        "baseline",
+        "candidate"
+      ]
+    }
+  ]
+}
