@@ -288,8 +288,10 @@ export interface ContextDeps {
   /** Per (provider, model) calibration, in memory for the life of the plugin. */
   calibration?: Map<string, Calibration>
   /** Admitted arrays, keyed by prepared request, so a retry of the same body is
-   * answered from memory instead of taking a second move (P6). */
-  requests?: Map<string, Message[]>
+   * answered from memory instead of taking a second move (P6). Stored readonly: the
+   * array is written into the event and read back, never edited in place, and a mutable
+   * slot would invite an edit that the memo's key no longer describes. */
+  requests?: Map<string, ReadonlyArray<Message>>
   /** C5 (c): folds whose commit reply was lost. A real run uses the module-level
    * store; a check injects its own so scenarios do not share one. */
   unresolved?: Map<string, Unresolved>
@@ -344,7 +346,19 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, what: string): P
   })
 }
 
-type Child = ReturnType<typeof Bun.spawn>
+/** Every daemon in this file is spawned with piped stdin and stdout. The helper exists
+ * so the type below is the type of *that* call: `ReturnType<typeof Bun.spawn>` fills
+ * Bun's default arguments and types `stdin` as `FileSink | number`, and the numeric arm
+ * is the "inherit"/"ignore" form, which has no `write` and no `flush`. */
+function spawnBackend(argv: string[]) {
+  return Bun.spawn(argv, {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "inherit",
+  })
+}
+
+type Child = ReturnType<typeof spawnBackend>
 type Sink = NonNullable<Child["stdin"]>
 
 interface Waiter {
@@ -507,11 +521,7 @@ export class Backend {
     // The daemon validates the file before it answers anything, so a bad one ends
     // the process with a message on stderr instead of running a policy nobody chose.
     if (this.settingsFile !== undefined) argv.push("--settings", this.settingsFile)
-    const process = Bun.spawn(argv, {
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "inherit",
-    })
+    const process = spawnBackend(argv)
     this.process = process
     this.buffer = ""
     void this.pump(process)
@@ -547,6 +557,24 @@ export class Backend {
       }
     }
   }
+}
+
+/** The host's session context is `unknown` at the boundary — `ContextDeps` says so, and
+ * nothing in this plugin can check the host's own types. A value that is not an array is
+ * refused by name here: reading it as an empty history would take the no-rows path and
+ * admit the request unmeasured, and letting `rowsOf` throw a TypeError would leave the
+ * turn to the host's error channel with no stated reason. */
+function contextOf(context: unknown): ReadonlyArray<any> {
+  if (!Array.isArray(context)) {
+    const shape = context === null ? "null" : typeof context
+    throw new Refusal(
+      "host_invalid",
+      `the host's session context is ${shape}, not an array of messages (field: session.context); the message budget cannot ` +
+        `be measured against it, so the turn is refused here rather than admitted unmeasured`,
+      { field: "session.context", shape },
+    )
+  }
+  return context
 }
 
 /** Plain row projection: the id and the row exactly as OC2 holds it. */
@@ -1032,12 +1060,14 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         room: room.room,
       }
     }
-    if (room.room < reserve) {
-      // F11 guard: the room the answer is about to get is smaller than the reserve
-      // the size gate already subtracted. Admitting here would dispatch a request
-      // sized against one number and answered under another.
-      return { ok: false, need: Math.max(1, Math.ceil(reserve - room.room)), ceiling: room.maxTokens, room: room.room }
-    }
+    // No F11 guard on this arm. The old one compared `room.room` — a field the
+    // accepted arm does not carry — so it read `undefined` and never fired, and the
+    // only repair that keeps its stated intent (`maxTokens < reserve`) refuses every
+    // model whose catalogue caps the answer below the configured reserve: a
+    // legitimate, conservative configuration that checks/hook.ts:588 exercises.
+    // Nothing is lost by dropping it: the accepted arm already refuses below the
+    // floor (`!room.ok` above), and a limit clamped under the reserve is room the
+    // size gate withheld, not room the answer lost.
     const holder = (event as { options?: Record<string, unknown> } | undefined)?.options
     if (holder !== undefined && holder !== null && typeof holder === "object") {
       holder.maxTokens = room.maxTokens
@@ -1113,7 +1143,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
     log("an identical request was remembered but no longer admits; asking the daemon again")
   }
 
-  const rows = rowsOf(await ctx.session.context({ sessionID }))
+  const rows = rowsOf(contextOf(await ctx.session.context({ sessionID })))
   if (rows.length === 0) {
     // C5: an empty history gives the daemon nothing to fold, so no sync is sent —
     // but the host's own array can still be larger than the window, and no other
@@ -1148,7 +1178,9 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   }
 
   let deficit = 0
-  let previousSignature = ""
+  /** The previous daemon answer's signature, absent until there is one. `undefined` and
+   * `""` both mean "nothing to compare", which is why this is not `string`. */
+  let previousSignature: string | undefined = undefined
   let folds = 0
   let moves = 0
   /** Folds whose commit the daemon acknowledged in this attempt, reconciliation
@@ -1373,30 +1405,51 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         // it is gated on its own size rather than dispatched hopefully.
         log("the daemon's projection could not be materialised; the host's own request is gated instead")
         const verdict = decideSize(budget, hostCount, settings.size_gate)
-        if (verdict.ok) {
-          if (setOutputLimit(verdict.est + overheadTokens).ok) {
-            deps.events?.append("admission", sessionID, {
-              tier: verdict.tier,
+        if (!verdict.ok) {
+          const refusal = new Refusal(
+            "projection_invalid_over_budget",
+            `the projection could not be materialised and the host's own request is ${verdict.evidence.deciding} tokens ` +
+              `against a ${budget}-token budget; the turn is refused here`,
+            verdict.evidence,
+          )
+          log(refusal.message)
+          throw refusal
+        }
+        const answer = setOutputLimit(verdict.est + overheadTokens)
+        if (!answer.ok) {
+          // The host's array fits the message budget but the answer would be cut at the
+          // floor. This is a different refusal from the one above and says so: the size
+          // is admitted and the room is not, which is the same pair the no-rows path
+          // reports.
+          const refusal = new Refusal(
+            "projection_invalid_over_budget",
+            `the projection could not be materialised and the host's own request fits the message budget at ` +
+              `${verdict.est} tokens, but the answer would be left under its ${settings.output_floor_tokens}-token ` +
+              `floor by ${answer.need} tokens; the turn is refused here`,
+            {
+              budget,
               est: verdict.est,
               upper: hostCount.upper,
-              budget,
-              model: key,
+              need: answer.need,
+              room: answer.room,
               messages: messages.length,
-              dispatch: "host",
-            })
-            record(messages)
-            info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
-            return
-          }
+            },
+          )
+          log(refusal.message)
+          throw refusal
         }
-        const refusal = new Refusal(
-          "projection_invalid_over_budget",
-          `the projection could not be materialised and the host's own request is ${verdict.evidence.deciding} tokens ` +
-            `against a ${budget}-token budget; the turn is refused here`,
-          verdict.evidence,
-        )
-        log(refusal.message)
-        throw refusal
+        deps.events?.append("admission", sessionID, {
+          tier: verdict.tier,
+          est: verdict.est,
+          upper: hostCount.upper,
+          budget,
+          model: key,
+          messages: messages.length,
+          dispatch: "host",
+        })
+        record(messages)
+        info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
+        return
       }
     }
 
@@ -1409,30 +1462,50 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       // daemon never measured.
       log(`the projection introduced a structural violation (${violationsDetail(origin.introduced)}); discarding it`)
       const verdict = decideSize(budget, hostCount, settings.size_gate)
-      if (verdict.ok) {
-        if (setOutputLimit(verdict.est + overheadTokens).ok) {
-          deps.events?.append("admission", sessionID, {
-            tier: verdict.tier,
+      if (!verdict.ok) {
+        const refusal = new Refusal(
+          "projection_invalid_over_budget",
+          `the projection broke the request's tool grammar and the host's own array is ` +
+            `${verdict.evidence.deciding} tokens against a ${budget}-token budget; the turn is refused here`,
+          { introduced: origin.introduced, ...verdict.evidence },
+        )
+        log(refusal.message)
+        throw refusal
+      }
+      const answer = setOutputLimit(verdict.est + overheadTokens)
+      if (!answer.ok) {
+        // Same split as the unmaterialisable site above: the host's array is within the
+        // message budget and the answer is not, and the refusal says which.
+        const refusal = new Refusal(
+          "projection_invalid_over_budget",
+          `the projection broke the request's tool grammar and the host's own array fits the message budget at ` +
+            `${verdict.est} tokens, but the answer would be left under its ${settings.output_floor_tokens}-token ` +
+            `floor by ${answer.need} tokens; the turn is refused here`,
+          {
+            introduced: origin.introduced,
+            budget,
             est: verdict.est,
             upper: hostCount.upper,
-            budget,
-            model: key,
+            need: answer.need,
+            room: answer.room,
             messages: messages.length,
-            dispatch: "host",
-          })
-          record(messages)
-          info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
-          return
-        }
+          },
+        )
+        log(refusal.message)
+        throw refusal
       }
-      const refusal = new Refusal(
-        "projection_invalid_over_budget",
-        `the projection broke the request's tool grammar and the host's own array is ` +
-          `${verdict.evidence.deciding} tokens against a ${budget}-token budget; the turn is refused here`,
-        { introduced: origin.introduced, ...verdict.evidence },
-      )
-      log(refusal.message)
-      throw refusal
+      deps.events?.append("admission", sessionID, {
+        tier: verdict.tier,
+        est: verdict.est,
+        upper: hostCount.upper,
+        budget,
+        model: key,
+        messages: messages.length,
+        dispatch: "host",
+      })
+      record(messages)
+      info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
+      return
     }
 
     const finalCount = count(final)
@@ -1483,7 +1556,10 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
               // the daemon answer against the new history.
               const carried = Array.isArray(reply.projection) ? reply.projection : []
               if (carried.length === 0) {
-                deficit = verdict.deficit
+                // This verdict is the accepting arm and carries no `deficit`; what is
+                // still owed is the distance between the array this attempt measured and
+                // the fold target, which is the number the next sync is sent with.
+                deficit = Math.max(0, verdict.est - target)
                 previousSignature = undefined
                 continue
               }

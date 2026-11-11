@@ -22,31 +22,108 @@ const session = "ses_bound_checks"
 const LIMIT = 1000
 const FILLER = "lorem ipsum dolor sit amet "
 
-const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+// Every wait is bounded and every waiter carries the child it was issued on, so a
+// request whose reply never arrives fails the suite by name inside the bound
+// instead of hanging it (R26), and a reply from a replaced child is never read as
+// the answer to a later request. The shape is the plugin's own (R22 sweep,
+// plugin/index.ts:440-471).
+const BOUND_MS = 15_000
+let generations = 0
+type Waiter = {
+  generation: number
+  verb: string
+  settle: (reply: any) => void
+  fail: (error: Error) => void
+}
 
-let buffer = ""
-const waiting: ((value: any) => void)[] = []
-const decoder = new TextDecoder()
-const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
-void (async () => {
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) return
-    buffer += decoder.decode(value, { stream: true })
-    for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
-      const line = buffer.slice(0, nl)
-      buffer = buffer.slice(nl + 1)
-      if (line.trim()) waiting.shift()?.(JSON.parse(line))
+/** One child's request lane: bounded waits, and waiters tagged with the child. */
+function transport(child: ReturnType<typeof Bun.spawn>, generation: number) {
+  let buffer = ""
+  let waiting: Waiter[] = []
+  const decoder = new TextDecoder()
+  const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
+  const failOutstanding = (why: string) => {
+    const doomed = waiting
+    waiting = []
+    if (doomed.length === 0) return
+    const verbs = doomed.map((waiter) => waiter.verb).join(", ")
+    for (const waiter of doomed) {
+      waiter.fail(new Error(`${why}: ${doomed.length} request(s) outstanding (${verbs}) on child ${generation}`))
     }
   }
-})()
+  const pump = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        failOutstanding("the daemon exited")
+        return
+      }
+      buffer += decoder.decode(value, { stream: true })
+      for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, nl)
+        buffer = buffer.slice(nl + 1)
+        if (!line.trim()) continue
+        const waiter = waiting.shift()
+        if (waiter === undefined) continue
+        try {
+          waiter.settle(JSON.parse(line))
+        } catch (error) {
+          waiter.fail(new Error(`the daemon's reply to "${waiter.verb}" is not JSON: ${String(error)}`))
+        }
+      }
+    }
+  })()
+  const call = (request: unknown, boundMs = BOUND_MS): Promise<any> => {
+    const verb = String((request as any)?.verb ?? "request")
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const waiter: Waiter = {
+        generation,
+        verb,
+        settle: (reply) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve(reply)
+        },
+        fail: (error) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          reject(error)
+        },
+      }
+      timer = setTimeout(() => {
+        // A timeout is fatal to the transport, never just to this request: the
+        // child would still write its answer and a later request would read it.
+        failOutstanding(`the daemon did not answer "${verb}" within ${boundMs} ms`)
+        child.kill()
+      }, boundMs)
+      waiting.push(waiter)
+      try {
+        ;(child.stdin as any).write(`${JSON.stringify(request)}\n`)
+        const flushed = (child.stdin as any).flush?.()
+        if (flushed instanceof Promise) {
+          void flushed.catch((error: unknown) =>
+            waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`)),
+          )
+        }
+      } catch (error) {
+        waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`))
+      }
+    })
+  }
+  return { call, failOutstanding, pump }
+}
 
-function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
-    ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-    ;(proc.stdin as any).flush?.()
-  })
+const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const main = transport(proc, ++generations)
+
+function call(request: unknown, boundMs = BOUND_MS): Promise<any> {
+  // Protocol v2: every request carries `version: 2` (PROTOCOL-V2.md:7), so the
+  // envelope is stamped at this one choke point and no call site can forget it.
+  return main.call({ version: 2, ...(request as Record<string, unknown>) }, boundMs)
 }
 
 const rows = (n: number) =>
@@ -173,29 +250,9 @@ async function withSettings(tag: string, shape: (file: any) => void) {
   await Bun.write(path, JSON.stringify(policy, null, 2))
   const scratch = join(dir, `state-${tag}`)
   const child = Bun.spawn([BIN, scratch, "--settings", path], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
-  let text = ""
-  const pending: ((value: any) => void)[] = []
-  const dec = new TextDecoder()
-  const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
-  void (async () => {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) return
-      text += dec.decode(value, { stream: true })
-      for (let nl = text.indexOf("\n"); nl >= 0; nl = text.indexOf("\n")) {
-        const line = text.slice(0, nl)
-        text = text.slice(nl + 1)
-        if (line.trim()) pending.shift()?.(JSON.parse(line))
-      }
-    }
-  })()
-  const ask = (request: unknown) =>
-    new Promise<any>((resolve) => {
-      pending.push(resolve)
-      ;(child.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as object) })}\n`)
-      ;(child.stdin as any).flush?.()
-    })
-  return { ask, stop: () => child.kill() }
+  const lane = transport(child, ++generations)
+  const ask = (request: unknown, boundMs = BOUND_MS) => lane.call({ version: 2, ...(request as object) }, boundMs)
+  return { ask, stop: () => { lane.failOutstanding("the daemon was stopped"); child.kill() } }
 }
 
 const longHistory = chatty(50, 4_000) // 200,000 characters, 50 rows

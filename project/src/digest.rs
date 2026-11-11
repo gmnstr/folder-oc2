@@ -92,7 +92,7 @@ pub fn text(seq: u64, raw: &str, max_chars: usize) -> Result<String, Refusal> {
     if rendered.trim().is_empty() {
         return Err(Refusal::new("the row renders to nothing, so a digest would say less than the row does"));
     }
-    let digest = build(seq, classified.kind.label(), &rendered, raw, max_chars);
+    let digest = build(seq, classified.kind.label(), &rendered, raw, max_chars)?;
     if digest.chars().count() >= rendered.chars().count() {
         return Err(Refusal::new("the digest would not be smaller than the row it replaces"));
     }
@@ -131,27 +131,62 @@ fn saved_output_markers(rendered: &str) -> Vec<&str> {
     found
 }
 
-fn build(seq: u64, kind: &str, rendered: &str, raw: &str, max_chars: usize) -> String {
+fn build(seq: u64, kind: &str, rendered: &str, raw: &str, max_chars: usize) -> Result<String, Refusal> {
     let chars = rendered.chars().count();
     let hash = sha256(raw.as_bytes());
     let mut header = format!(
         "digest — original retained\nrow: {seq}\nretrieve: expand({seq})\nkind: {kind}\nchars: {chars}\nsha256: {hash}\n",
     );
 
-    let markers = saved_output_markers(rendered);
-    let marker_text = if markers.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", markers.join("\n"))
-    };
-
     // The elision line is short but unbounded in principle; reserve room for it
     // before splitting the remainder between the head and the tail.
-    let room = max_chars.saturating_sub(header.chars().count() + marker_text.chars().count() + 48);
+    const ELISION_ROOM: usize = 48;
+    let fixed = header.chars().count() + ELISION_ROOM;
+    // A ceiling that cannot hold the header and the elision line cannot hold a
+    // digest at all. Refusing says so; emitting one past the ceiling would break
+    // the promise the ceiling makes.
+    if max_chars <= fixed {
+        return Err(Refusal::new(
+            "the digest ceiling is too small for a digest's own header, so no digest fits inside it",
+        ));
+    }
+    let budget = max_chars - fixed;
+
+    // The markers are inside the ceiling like everything else. Each one costs its
+    // text and a newline; when they do not all fit, the earliest are kept (they are
+    // the oldest pointers to material the host truncated) and the count of the ones
+    // left out is stated, so a reader knows the digest is not naming every pointer.
+    let markers = saved_output_markers(rendered);
+    let dropped_line = |remaining: usize| -> String {
+        if remaining == 0 {
+            String::new()
+        } else {
+            format!("[… {remaining} saved-output markers dropped …]\n")
+        }
+    };
+    let mut prefix: Vec<usize> = Vec::with_capacity(markers.len() + 1);
+    prefix.push(0);
+    for marker in &markers {
+        let so_far = *prefix.last().expect("the prefix starts at zero");
+        prefix.push(so_far + marker.chars().count() + 1);
+    }
+    let mut kept = markers.len();
+    while kept > 0 && prefix[kept] + dropped_line(markers.len() - kept).chars().count() > budget {
+        kept -= 1;
+    }
+    let mut marker_text = String::new();
+    for marker in &markers[..kept] {
+        marker_text.push_str(marker);
+        marker_text.push('\n');
+    }
+    marker_text.push_str(&dropped_line(markers.len() - kept));
+
+    let room = max_chars
+        .saturating_sub(header.chars().count() + marker_text.chars().count() + ELISION_ROOM);
     header.push_str(&marker_text);
     if chars <= room {
         header.push_str(rendered);
-        return header;
+        return Ok(header);
     }
 
     // A head and a tail of characters, not of lines: one tool output can be a
@@ -169,7 +204,7 @@ fn build(seq: u64, kind: &str, rendered: &str, raw: &str, max_chars: usize) -> S
         header.push_str(&format!("\n[… {elided} characters elided …]\n"));
     }
     header.push_str(&tail);
-    header
+    Ok(header)
 }
 
 /// SHA-256, written out because the daemon has no dependency that offers it and
@@ -311,6 +346,56 @@ mod digest_tests {
         let raw = tool_row(200_000, Some(MARKER));
         let text = text(3, &raw, CEILING).expect("digestible");
         assert!(text.contains(MARKER), "the only pointer to the full output is kept:\n{text}");
+    }
+
+    #[test]
+    fn a_digest_never_exceeds_its_ceiling_even_when_the_saved_output_markers_do() {
+        // Many long saved-output markers: the pointers the digest must keep are
+        // themselves longer than the whole ceiling. The digest still may not exceed
+        // it, so the earliest pointers are kept and the digest says how many it
+        // dropped — a marker is the only route to the material the host truncated.
+        let mut body = String::from("x".repeat(1_000));
+        let mut markers: Vec<String> = Vec::new();
+        for index in 0..40 {
+            let marker = format!(
+                "[showing lines 1-2000 of 40000; full output saved to /home/op/.local/share/opencode/tool-output/tool_{index:02}_{}]",
+                "p".repeat(200)
+            );
+            body.push('\n');
+            body.push_str(&marker);
+            markers.push(marker);
+        }
+        let raw = serde_json::json!({
+            "type": "assistant",
+            "content": [{
+                "type": "tool",
+                "name": "bash",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "cat big.log"},
+                    "content": [{"type": "text", "text": body}]
+                }
+            }]
+        })
+        .to_string();
+        let digest = text(0, &raw, CEILING).expect("a row with many markers is still digestible");
+        assert!(
+            digest.chars().count() <= CEILING,
+            "{} characters is past the {} character ceiling",
+            digest.chars().count(),
+            CEILING
+        );
+        assert!(
+            digest.contains(&markers[0]),
+            "the earliest marker is kept, because it is the oldest pointer to the full output:\n{digest}"
+        );
+        let kept = markers.iter().filter(|marker| digest.contains(*marker)).count();
+        let dropped = markers.len() - kept;
+        assert!(dropped > 0, "the fixture has to overflow the ceiling for this test to mean anything");
+        assert!(
+            digest.contains(&format!("{dropped} saved-output markers dropped")),
+            "the digest says how many pointers it could not keep:\n{digest}"
+        );
     }
 
     #[test]

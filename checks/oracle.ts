@@ -392,10 +392,13 @@ function checkProviderExecuted(messages: ReadonlyArray<RequestMessage>, out: Vio
 /** R5 system-preserved.
  *
  * System messages present before the projection are present after it, in order,
- * unchanged. Pin lowering gives them no row id (`Message.system(message.text)`,
- * to-llm-message.ts:134-135), so identity is the content itself, matched as an
- * order-preserving subsequence — which catches a drop, a rewrite and a reorder
- * with one mechanism.
+ * unchanged, and nothing else is: identity is the content itself (pin lowering
+ * gives them no row id, `Message.system(message.text)`, to-llm-message.ts:134-135).
+ * Two directions, because one mechanism cannot see both faults: the forward pass
+ * is an order-preserving subsequence test, which catches a drop, a rewrite and a
+ * reorder; the per-row counting pass catches an injection, including a repeat of
+ * a row that was already there. A duplicate that the projection did have stays
+ * correct because both directions count it.
  */
 function checkSystemPreserved(
   before: ReadonlyArray<RequestMessage>,
@@ -407,16 +410,16 @@ function checkSystemPreserved(
     if (message.role !== "system") return
     pre.push({ index, key: canonical({ role: message.role, content: message.content }) })
   })
-  const post: string[] = []
-  after.forEach((message) => {
+  const post: Array<{ index: number; key: string }> = []
+  after.forEach((message, index) => {
     if (message.role !== "system") return
-    post.push(canonical({ role: message.role, content: message.content }))
+    post.push({ index, key: canonical({ role: message.role, content: message.content }) })
   })
   let cursor = 0
   for (const entry of pre) {
     let found = -1
     for (let index = cursor; index < post.length; index += 1) {
-      if (post[index] === entry.key) {
+      if (post[index].key === entry.key) {
         found = index
         break
       }
@@ -432,6 +435,21 @@ function checkSystemPreserved(
       continue
     }
     cursor = found + 1
+  }
+  const expected = new Map<string, number>()
+  for (const entry of pre) expected.set(entry.key, (expected.get(entry.key) ?? 0) + 1)
+  const seen = new Map<string, number>()
+  for (const entry of post) {
+    const count = (seen.get(entry.key) ?? 0) + 1
+    seen.set(entry.key, count)
+    if (count <= (expected.get(entry.key) ?? 0)) continue
+    out.push({
+      rule: "R5",
+      side: "request",
+      message: entry.index,
+      part: "-",
+      detail: `system message ${entry.index} is not in the pre-projection array, or repeats a row the projection did not repeat`,
+    })
   }
 }
 
@@ -459,7 +477,9 @@ function mediaOf(messages: ReadonlyArray<RequestMessage>) {
  *  - A media part inside a row that survived must still be there, at the same
  *    index of that message's content. The projection copies messages verbatim
  *    (`applyProjection` moves whole `Message` objects, plugin/projection.ts:163-178),
- *    so a part that moved inside a surviving message was not the projection.
+ *    so a part that moved inside a surviving message was not the projection. A
+ *    row id that appears more than once is checked once per surviving copy;
+ *    duplication makes a copy harder to attribute, never exempt.
  *
  * A row the projection dropped is not a violation: folding a question that
  * carried an image replaces it with the summary by design, and the daemon bills
@@ -515,15 +535,24 @@ function checkMediaPreserved(
   for (const part of pre) {
     if (!part.owner) continue
     const targets = survivors.get(part.owner)
-    if (!targets || targets.length !== 1) continue
-    const changed = after[targets[0]].content[part.offset]
-    if (changed && isMedia(changed) && canonical(changed) === part.key) continue
+    // A dropped row is not a violation (above). A row that survived, however
+    // often, must still carry the media at the same index of its content: a
+    // duplicated id makes every copy checkable, not none.
+    if (!targets) continue
+    const lost = targets.filter((index) => {
+      const changed = after[index].content[part.offset]
+      return !(changed !== undefined && isMedia(changed) && canonical(changed) === part.key)
+    })
+    if (lost.length === 0) continue
     out.push({
       rule: "R6",
       side: "pre",
       message: part.message,
       part: "media",
-      detail: `media part pre[${part.message}][${part.offset}] (row ${part.owner}) is gone or altered in the request`,
+      detail:
+        targets.length === 1
+          ? `media part pre[${part.message}][${part.offset}] (row ${part.owner}) is gone or altered in the request`
+          : `media part pre[${part.message}][${part.offset}] (row ${part.owner}) is gone or altered in ${lost.length} of ${targets.length} surviving copies of the row`,
     })
   }
 }
@@ -535,7 +564,7 @@ type Token =
   | { kind: "media"; json: string; at: string }
   | { kind: "call"; id: string; json: string; at: string }
   | { kind: "result"; id: string; json: string; at: string }
-  | { kind: "part"; json: string; at: string; label: string }
+  | { kind: "part"; json: string; at: string; label: string; type: string }
 
 function tokens(messages: ReadonlyArray<RequestMessage>): Token[] {
   const out: Token[] = []
@@ -547,7 +576,7 @@ function tokens(messages: ReadonlyArray<RequestMessage>): Token[] {
       if (isMedia(part)) return out.push({ kind: "media", json, at })
       if (isCall(part)) return out.push({ kind: "call", id: partId(part), json, at })
       if (isResult(part)) return out.push({ kind: "result", id: partId(part), json, at })
-      out.push({ kind: "part", json, at, label: partLabel(part) })
+      out.push({ kind: "part", json, at, label: partLabel(part), type: typeof part.type === "string" ? part.type : "" })
     })
   })
   return out
@@ -632,12 +661,14 @@ export function compareWire(
       continue
     }
     if (left.kind === "media" && right.kind !== "message") {
-      if (right.kind !== "media") {
-        from += 1
-        to += 1
-        continue
+      if (right.kind === "media") {
+        if (right.json !== left.json) findings.push({ at: left.at, detail: "media part differs between hook and wire" })
+      } else if (right.kind !== "part" || right.type !== "text") {
+        // T1 is `unsupportedParts` replacing a media part with a text part, one
+        // slot for one slot (model-request.ts:310). A call, a result or any
+        // non-text part standing in that slot is not the declared transform.
+        findings.push({ at: left.at, detail: `wire has ${describe(right)}, hook has ${describe(left)}` })
       }
-      if (right.json !== left.json) findings.push({ at: left.at, detail: "media part differs between hook and wire" })
       from += 1
       to += 1
       continue

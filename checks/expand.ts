@@ -94,7 +94,7 @@ try {
   // PROTOCOL-V2: `sources` is the covered set; `span` is the two-id descriptor, so
   // the row count comes from `sources` and the descriptor is checked against it.
   const sources: string[] = Array.isArray(first.fold?.sources) ? first.fold.sources.map(String) : [];
-  const span: string[] = Array.isArray(first.fold?.sources) ? first.fold.span.map(String) : [];
+  const span: string[] = Array.isArray(first.fold?.span) ? first.fold.span.map(String) : [];
   check(
     "the fold's span descriptor bounds its covered sources",
     sources.length === 0 ? span.length === 0 : span.length === 2 && span[0] === sources[0] && span[1] === sources[sources.length - 1],
@@ -148,7 +148,18 @@ try {
 
   const unknownRow = await daemon.call({ version: 2, verb: "expand", session: "ses_expand", handle: "row:99999", depth: "full" });
   check("an unknown row handle is answered the same way", unknownRow.ok === true && (unknownRow.items ?? []).length === 0, unknownRow);
-  check("a retrieval never panicked the daemon", true);
+  // "Never panicked" is not a claim a reply can make about itself. What it means
+  // operationally, and what is asserted here, is that the daemon answers a further
+  // verb in its own terms after two retrievals it could not resolve — a panicked
+  // process answers nothing (PROTOCOL-V2.md:94: an unresolvable handle is a plain
+  // `ok:true` reply, and both retrieval verbs are read-only).
+  const alive = await daemon.call({ version: 2, verb: "status", session: "ses_expand" });
+  check(
+    "the daemon still answers its next verb after two retrievals it could not resolve",
+    alive.ok === true && Number(alive.active_blocks) >= 1 && Array.isArray(alive.tiers),
+    `ok=${String(alive.ok)} active_blocks=${String(alive.active_blocks)} ` +
+      `tiers=${Array.isArray(alive.tiers) ? alive.tiers.length : "none"}`,
+  );
 
   // --- search ----------------------------------------------------------------
   const found = await daemon.call({ version: 2, verb: "search", session: "ses_expand", query: "lorem ipsum", max_results: 3 });

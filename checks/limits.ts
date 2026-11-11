@@ -119,7 +119,9 @@ const pump = (async () => {
 function call(request: unknown): Promise<any> {
   return new Promise((resolve, reject) => {
     park(verbOf(request), resolve, reject)
-    ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
+    // Protocol v2: every request carries `version: 2` (PROTOCOL-V2.md:7), so the
+    // envelope is stamped at this one choke point and no call site can forget it.
+    ;(proc.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
     ;(proc.stdin as any).flush?.()
   })
 }
@@ -205,10 +207,21 @@ async function turn(session: string, incoming: unknown[], summary: string) {
 
   const kept = await call({ version: 2, verb: "status", session })
   check("the rows the fold would have covered are untouched", kept.blocks === 0 && kept.messages === 9, `blocks=${kept.blocks} messages=${kept.messages}`)
+  // Two separate facts, and this fixture puts them on opposite sides of the line:
+  // the projection really is above the configured soft ceiling, while the daemon
+  // reports `state` against `target_tokens` (PROTOCOL-V2.md:51), which this
+  // projection is still inside. One must not stand in for the other, and a check
+  // that demanded "over" here would be asking the daemon to answer a question it
+  // is not being asked.
   check(
     "the projection is still over the soft ceiling",
-    over(first) && Number(first.tokens) > ceilingOf(first),
-    `state=${first.state} tokens=${first.tokens} ceiling=${ceilingOf(first)}`,
+    Number(first.tokens) > ceilingOf(first),
+    `tokens=${first.tokens} ceiling=${ceilingOf(first)}`,
+  )
+  check(
+    "and the daemon measures its state against the window, not the ceiling",
+    first.state === (Number(first.tokens) <= Number(first.target_tokens) ? "within" : "over"),
+    `state=${first.state} tokens=${first.tokens} target=${first.target_tokens} ceiling=${ceilingOf(first)}`,
   )
 
   // Nothing was committed, so the next turn must ask again rather than treat the
@@ -254,10 +267,13 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   // The row that cannot be folded must not be inside the span either: the bound
   // matching the replaced material would also hold for a span that swallowed the
   // huge row and asked for a summary the size of the whole turn.
+  const covered = Array.isArray(fold?.sources) ? fold.sources.map(String) : []
+  const hugeAt = incoming.findIndex((entry: any) => entry.id === "msg_huge")
+  const beforeHuge = incoming.slice(0, hugeAt < 0 ? 0 : hugeAt).map((entry: any) => entry.id)
   check(
     "and the span stops before the row it cannot carry",
-    typeof fold?.prompt === "string" && !fold.prompt.includes("msg_huge"),
-    `sources=${fold?.sources?.length}`,
+    covered.length > 0 && !covered.includes("msg_huge") && covered.every((id) => beforeHuge.includes(id)),
+    `sources=${JSON.stringify(covered)} foldable-before=${JSON.stringify(beforeHuge)}`,
   )
   const exact = ("word ".repeat(Number(fold?.bound_tokens ?? 0) + 1)).slice(0, Number(fold?.bound_tokens ?? 0) * 4)
   const equal = await call({ version: 2, verb: "commit", session, fold: fold?.token, summary: exact })
@@ -335,20 +351,19 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   check("the session stalls after gaining nothing", !stalled.fold, JSON.stringify(stalled.fold ?? null))
   // v1 could say *why* nothing was proposed: `budget.note` distinguished a fold
   // declined because the last one gained nothing from a projection with nothing
-  // foldable left in it. PROTOCOL-V2.md:96-101 removes `budget` whole, and v2 as
-  // it stands answers "irreducible" for both, so a suppressed fold and an empty
-  // material set produced byte-identical replies and the sentence this check used
-  // to print could not be decided by anything on the wire. Ruling (parent,
-  // 2026-11-11): the terminal carries `not_converged` with a reason token
-  // (`stalled_summary_gain` or `nudge_declined`) for an over-target turn that
-  // proposed nothing because of a stall or a settings decline, and keeps
-  // `irreducible` only for material that cannot be planned at all. The two
-  // assertions below are written against that contract and are RED on the binary
-  // under test until the daemon emits it. They are left red rather than weakened:
-  // weakening this clause is exactly what made the v1 read look like a pass.
-  // The reason token is not on the terminal directly: `terminal` is
-  // `{kind, certificate}` and the certificate is the daemon's own account of the
-  // material it looked at, so its `reason` is where the stall is named.
+  // foldable left in it. PROTOCOL-V2.md:96-101 removes `budget` whole, so the
+  // sentence this check used to print could not be decided by anything on the
+  // wire. The daemon now carries the distinction: `project/src/main.rs:1676-1691`
+  // answers `not_converged` with the reason on the certificate for a declined
+  // plan, and keeps `irreducible` for material that cannot be planned at all
+  // (`DECLINED_STALLED = "stalled_summary_gain"` at `project/src/main.rs:985`,
+  // set by the stall gate at `project/src/main.rs:3353-3358`). Section 4 above
+  // asserts the exact token; the two assertions below are live on the pinned
+  // binary and are the same contract read through either stall reason, because a
+  // settings gate may decline before the stall gate is reached. The reason token
+  // is not on the terminal directly: `terminal` is `{kind, certificate}` and the
+  // certificate is the daemon's own account of the material it looked at, so its
+  // `reason` is where the stall is named.
   const stalledReason = (reply: any): string =>
     String(reply?.terminal?.reason ?? reply?.terminal?.certificate?.reason ?? "")
   check(
@@ -486,20 +501,64 @@ const shownIds = (reply: any) =>
   await Bun.write(settingsFile, JSON.stringify(settings, null, 2))
   const stateDir = join(dir, "state-digest-off")
   const other = Bun.spawn([BIN, stateDir, "--settings", settingsFile], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
-  const askOff = async (request: unknown) => {
-    ;(other.stdin as any).write(`${JSON.stringify(request)}\n`)
-    ;(other.stdin as any).flush?.()
-    const decoderOff = new TextDecoder()
-    const readerOff = (other.stdout as ReadableStream<Uint8Array>).getReader()
-    let bufferOff = ""
-    for (;;) {
-      const { done, value } = await readerOff.read()
-      if (done) return null
-      bufferOff += decoderOff.decode(value, { stream: true })
-      const nl = bufferOff.indexOf("\n")
-      if (nl >= 0) return JSON.parse(bufferOff.slice(0, nl))
-    }
-  }
+  // The digest-off control drives a second daemon, and it used to read that
+  // daemon's answer with a bare `for (;;) await readerOff.read()` loop: no
+  // deadline, no exit handling. A child killed mid-answer left the read pending
+  // forever, so the leg was reported as a hang rather than as a failure (R26).
+  // The bound is the same one every other call in this file is held to — it names
+  // the verb and what was outstanding — and the child's exit and the end of its
+  // stdout both settle the waiter instead of parking it.
+  const askOff = (request: unknown): Promise<any> =>
+    new Promise((resolve, reject) => {
+      const verb = verbOf(request)
+      const decoderOff = new TextDecoder()
+      const readerOff = (other.stdout as ReadableStream<Uint8Array>).getReader()
+      let bufferOff = ""
+      let pending = 0
+      let settled = false
+      const settleWith = (value: any, failed: boolean) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        pending = 0
+        if (!failed) return resolve(value)
+        reject(value instanceof Error ? value : new Error(String(value)))
+      }
+      const fail = (reason: string) => {
+        const outstanding = pending
+        settleWith(new Error(`${reason}; ${outstanding} call(s) were outstanding`), true)
+      }
+      const timer = setTimeout(() => {
+        const outstanding = pending
+        settleWith(
+          new Error(`the daemon did not answer ${verb} within ${CALL_TIMEOUT_MS}ms; ${outstanding} call(s) outstanding and no reply line arrived`),
+          true,
+        )
+      }, CALL_TIMEOUT_MS)
+      // This daemon is its own process: its exit is a failure signal, not a slow
+      // answer, so it fails the waiter instead of leaving `read()` parked.
+      void other.exited.then(() => fail(`the daemon exited before answering ${verb}`))
+      pending += 1
+      void (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await readerOff.read()
+            if (done) return fail(`the daemon closed its stdout before answering ${verb}`)
+            bufferOff += decoderOff.decode(value, { stream: true })
+            const nl = bufferOff.indexOf("\n")
+            if (nl >= 0) return settleWith(JSON.parse(bufferOff.slice(0, nl)), false)
+          }
+        } catch (error) {
+          fail(`the daemon's reply to ${verb} could not be read: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      })()
+      try {
+        ;(other.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
+        ;(other.stdin as any).flush?.()
+      } catch (error) {
+        fail(`the daemon's stdin refused a ${verb} request: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    })
   const huge = "y".repeat(45_000)
   const incoming = [
     { id: "msg_off_0", type: "user", raw: { type: "user", text: huge } },

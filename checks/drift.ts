@@ -203,12 +203,12 @@ const rewriteSession = "ses_drift_rewrite"
     JSON.stringify(rewrite?.reproject ?? null),
   )
 
-  const after = await d.call({ verb: "status", session: rewriteSession })
+  const after = await d.call({ version: 2, verb: "status", session: rewriteSession })
   check("the projection is renderable again", typeof after.tokens === "number", JSON.stringify(after))
   check("the re-projection advanced the commit revision", after.commit_rev > commitsBefore, `${commitsBefore} -> ${after.commit_rev}`)
 
   const extended = [...drifted, ...rows(48).slice(drifted.length)]
-  const resumed = await d.call({ verb: "sync", session: rewriteSession, target_tokens: LIMIT, rows: extended })
+  const resumed = await d.call({ version: 2, verb: "sync", session: rewriteSession, target_tokens: LIMIT, rows: extended })
   check("folding resumes without a reset", Boolean(resumed.fold), `tokens=${resumed.tokens}`)
   const prompt = String(resumed.fold?.prompt ?? "")
   check("the new fold summarises the new bytes", prompt.includes("REWRITTEN BY THE HOST"))

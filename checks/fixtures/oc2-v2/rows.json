@@ -409,7 +409,7 @@
             "settled": true,
             "foldable": true,
             "carries": false,
-            "render": ""
+            "render": "Context checkpoint requested."
           }
         }
       ]
@@ -723,7 +723,7 @@
     },
     {
       "name": "idle-skill",
-      "note": "Structural rows that lower to nothing: idle, a location switch and a skill. They are named kinds, not opaque ones; none of them carries a message the daemon can read.",
+      "note": "Structural rows that lower to nothing: idle and a location switch carry no message the daemon can read, so a fold covering them loses nothing and they render empty. A skill row is the exception in this fixture: it carries `text`, `classify` counts that text, and a fold may cover it — so its rendering states the text (`H1`).",
       "rows": [
         {
           "id": "msg_i2",
@@ -783,7 +783,7 @@
             "settled": true,
             "foldable": true,
             "carries": false,
-            "render": ""
+            "render": "skill note"
           }
         }
       ]

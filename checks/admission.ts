@@ -215,6 +215,61 @@ const pdf = () => ({
   check("media: without media the same bound is still certain", fits.ok && fits.tier === "certain", JSON.stringify(fits))
 }
 
+// ------------------------------------------------- media with no known price
+//
+// D1: a flat cost is a claim about how the provider bills a kind. For an image or
+// a PDF that claim is C6.6. An audio or video attachment is billed by duration —
+// a fact its part count cannot express and its byte count cannot bound — so it has
+// no flat cost and must not be elided either: elision would drop the payload from
+// the measured bytes while a made-up flat cost stood in for it, and the request
+// would read as cheap when a long recording can cost orders of magnitude more.
+//
+// The invariant: `upper` stays an upper bound on what the provider may charge under
+// the family's cost model, and `est` never undercounts a payload we cannot price —
+// so an unpriced kind keeps its payload in the measured bytes and gets no flat
+// credit on top of them, while the known kinds keep today's treatment exactly.
+const audio = (bytes: number) => ({
+  type: "media",
+  media: { source: { type: "base64", data: "C".repeat(bytes), mediaType: "audio/wav" } },
+  filename: "voice.wav",
+})
+const video = () => ({
+  type: "media",
+  media: { source: { type: "base64", data: "D".repeat(4_096), mediaType: "video/mp4" } },
+  filename: "clip.mp4",
+})
+{
+  const ratio = 0.3
+  const loud = [{ id: "m1", role: "user", content: [text("listen"), audio(40_000)] }]
+  const quiet = [{ id: "m1", role: "user", content: [text("listen"), audio(16)] }]
+  const bigAudio = countRequest(loud, { kind: "unbounded", ratio })
+  const smallAudio = countRequest(quiet, { kind: "unbounded", ratio })
+  check(
+    "media: an unpriced kind keeps its payload in the measured bytes",
+    bigAudio.upper >= 40_000 && bigAudio.upper > smallAudio.upper,
+    `${bigAudio.upper} vs ${smallAudio.upper}`,
+  )
+  check(
+    "media: an unpriced kind earns no flat credit on top of its bytes",
+    bigAudio.est === Math.ceil(measuredChars(loud) * ratio),
+    `${bigAudio.est} vs ${Math.ceil(measuredChars(loud) * ratio)}`,
+  )
+  check(
+    "media: an unpriced kind is never estimated below its own payload",
+    bigAudio.est >= Math.ceil(measuredChars(loud) * ratio) && bigAudio.est <= bigAudio.upper!,
+    `${bigAudio.est} within [${Math.ceil(measuredChars(loud) * ratio)}, ${bigAudio.upper}]`,
+  )
+  check("media: an unpriced kind is still one media part", bigAudio.media === 1, `${bigAudio.media}`)
+  const clip = countRequest([{ id: "m1", role: "user", content: [text("watch"), video()] }], { kind: "unbounded", ratio })
+  check("media: a video payload is measured, not elided either", clip.upper! >= 4_096, `${clip.upper}`)
+  const unpricedGate = decideSize(100_000, countRequest(loud, { kind: "bounded", ratio }), "upper_bound")
+  check(
+    "media: a request carrying an unpriced kind is never certain",
+    unpricedGate.ok && unpricedGate.tier === "estimated",
+    JSON.stringify(unpricedGate),
+  )
+}
+
 
 const counter = (upper: number | null, est: number, kind: "bounded" | "validated" | "unbounded" = "bounded"): Counter => ({ upper, est, kind })
 {
@@ -550,6 +605,30 @@ for (const test of controlCases) {
   }
   const ordinary = classifyFailure(new Error("provider.internal: 500"))
   check("failure: an ordinary internal fault is not read as an overflow", !ordinary.provider_overflow)
+
+  // D5: a class is a claim about *why* the call failed, so it must follow a
+  // discriminating signal — the error's own name or code, or a word boundary in its
+  // prose — never a substring that happens to be there. `"AbortError: socket timed
+  // out"` is a socket fault whose message mentions an abort; `author` is not `auth`,
+  // and `4000` is not `400`.
+  const decoys: ReadonlyArray<{ name: string; error: unknown; expect: string }> = [
+    { name: "a socket timeout whose prose mentions AbortError", error: new Error("AbortError: socket timed out"), expect: "provider.transport" },
+    { name: "an abort only named in prose", error: "AbortError", expect: "unknown" },
+    { name: "a message that merely contains author", error: new Error("the author of the patch is unknown"), expect: "unknown" },
+    { name: "a number that merely starts with 400", error: new Error("the fold covered 4000 tokens of history"), expect: "unknown" },
+  ]
+  for (const item of decoys) {
+    const failure = classifyFailure(item.error)
+    check(`failure: ${item.name} is not classified by substring`, failure.class === item.expect, `${failure.class}`)
+  }
+  // The names that do discriminate: a DOMException abort, an `AbortSignal.timeout()`
+  // abort (`TimeoutError`), and Node's own error code for the same fact.
+  const domAbort = classifyFailure(Object.assign(new Error("The operation was aborted"), { name: "TimeoutError" }))
+  check("failure: an AbortSignal timeout is an abort by its name", domAbort.class === "aborted", domAbort.class)
+  const nodeAbort = classifyFailure(Object.assign(new Error("The operation was aborted"), { code: "ABORT_ERR" }))
+  check("failure: Node's ABORT_ERR code is an abort", nodeAbort.class === "aborted", nodeAbort.class)
+  const notAnAuthor = classifyFailure(Object.assign(new Error("the author of the patch is unknown"), { name: "Error" }))
+  check("failure: a named ordinary error is not read as an auth failure", notAnAuthor.class === "unknown", notAnAuthor.class)
 }
 
 // ---------------------------------------------------------- the ratio ceiling

@@ -1,0 +1,19 @@
+{
+  "tag": "refusal-system-injected",
+  "kind": "hand-authored",
+  "preProjection": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "role": "system", "content": [{ "type": "text", "text": "Second system row." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "hello" }] }
+  ],
+  "messages": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "role": "system", "content": [{ "type": "text", "text": "Injected between the preserved rows." }] },
+    { "role": "system", "content": [{ "type": "text", "text": "Second system row." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "hello" }] }
+  ],
+  "expected": { "admission": "refused" },
+  "expect": ["R5"],
+  "expectRepairs": 0,
+  "expectWire": "not-covered"
+}

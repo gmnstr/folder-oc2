@@ -336,7 +336,21 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
   const first = await attempt(world, "ses_storm")
   check("S3: the unmaterialisable projection is refused, not dispatched", !first.ok && first.refusal?.code === "projection_invalid_over_budget", String(first.refusal?.code ?? "admitted"))
   check("S3: the refused attempt left the host's array untouched", JSON.stringify(first.event.messages) === JSON.stringify(messages))
-  check("S3: the refusal says the projection was not applied", first.refusal?.evidence?.projectionApplied === undefined || first.refusal?.code === "projection_invalid_over_budget")
+  // Two separable facts, each asserted on its own: the refusal carries the size
+  // verdict that refused it, and it carries no claim that the projection was
+  // applied. `projectionApplied` is not an optional field this refusal may omit —
+  // the plugin sets it only on a `host_invalid` refusal (plugin/index.ts:675), so
+  // its absence here is the fact, asserted as an absence rather than as a
+  // disjunct that the matching code alone would satisfy.
+  const refusalEvidence = (first.refusal?.evidence ?? {}) as Record<string, unknown>
+  check(
+    "S3: the refusal carries the size verdict and no claim that the projection was applied",
+    first.refusal?.code === "projection_invalid_over_budget" &&
+      typeof refusalEvidence.deciding === "number" &&
+      !("projectionApplied" in refusalEvidence),
+    `code=${String(first.refusal?.code ?? "none")} deciding=${String(refusalEvidence.deciding)} ` +
+      `keys=${Object.keys(refusalEvidence).join(",") || "none"}`,
+  )
   const second = await attempt(world, "ses_storm")
   check("S3: the next attempt asks the daemon again", second.syncRequests.length === 1, `${second.syncRequests.length} sync(s)`)
   check("S3: the next attempt admits the fresh projection", second.ok && JSON.stringify(second.event.messages).includes("Condensed."), second.ok ? "" : second.error)

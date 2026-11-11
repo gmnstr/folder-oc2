@@ -218,7 +218,10 @@ const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the
     String(withdrawn.error?.detail ?? "").includes("the rewrite is in memory and nothing is recorded"),
     String(withdrawn.error?.detail ?? "").slice(0, 120),
   )
-  faulty.kill()
+  // Awaiting the exit is what releases the state-directory lock: a restart that
+  // races a process still holding it is refused with `state_dir_locked`, which is
+  // the flaky restart the `kill()` doc above is about.
+  await faulty.kill()
   // The next boot finds the marker the failed withdrawal left behind, replays it,
   // and the withdrawal is then served: the failure poisoned no durable state.
   const recovered = start(dir)

@@ -71,27 +71,36 @@ function freshness(): { ok: boolean; detail: string } {
   return { ok: true, detail: `binary newer than ${newestFile || "every source"}` }
 }
 
+// The legs this file reports, declared once so the stale-binary path and the live
+// path name exactly the same facts. A leg with a `reason` is one this file does
+// not implement: it is printed as a PEND on both paths and never counted as
+// coverage, so a green exit cannot imply coverage that does not exist.
+const V1_PRICE =
+  "v1 leg: PROTOCOL-V2.md:96-100 removes budget, dispatch, dispatch_tokens, observed and request_tokens, so the price this leg named is not on the v2 wire; the surviving fact is \"a measurement does not change the daemon's own estimate\", asserted live below"
+const FOLD_LEGS = "not this file's leg: the fold proposal and its commit are asserted in checks/bound.ts and checks/limits.ts"
+const LEGS: { name: string; reason?: string }[] = [
+  // Implemented live below; the names here must match those checks verbatim.
+  { name: "the daemon answers a sync" },
+  { name: "a plain sync is priced from the projection" },
+  { name: "the daemon states one estimate for the projection it returned" },
+  { name: "and says where that lands against the target it restates" },
+  { name: "a measurement does not change the daemon's own estimate" },
+  // Declared, not implemented.
+  { name: "with no measurement the dispatch tokens are this turn's projection", reason: V1_PRICE },
+  { name: "a sync carrying a measurement is priced with it", reason: V1_PRICE },
+  { name: "the measurement raises dispatch_tokens above the projection", reason: V1_PRICE },
+  { name: "a measured request past the window is not called safe", reason: V1_PRICE },
+  { name: "the measurement is dropped when the revision it described is gone", reason: V1_PRICE },
+  { name: "the daemon proposes a fold to commit", reason: FOLD_LEGS },
+  { name: "the fold commits", reason: FOLD_LEGS },
+  { name: "the fold validator refuses a fold that names several roots", reason: "unreachable from the wire: fn admit at project/src/main.rs:6214 is called only from fn prepare at :6243, fed daemon-built proposals with one root" },
+]
+
 const fresh = freshness()
 if (!fresh.ok) {
-  for (const name of [
-    "the daemon answers a sync",
-    "a plain sync is priced from the projection",
-    "with no measurement the dispatch tokens are this turn's projection",
-    "a sync carrying a measurement is priced with it",
-    "the measurement raises dispatch_tokens above the projection",
-    "a measured request past the window is not called safe",
-    "the daemon proposes a fold to commit",
-    "the fold commits",
-    "the measurement is dropped when the revision it described is gone",
-  ]) {
-    pend(name, fresh.detail)
-  }
-  pend(
-    "the fold validator refuses a fold that names several roots",
-    "unreachable from the wire: fn admit at project/src/main.rs:6214 is called only from fn prepare at :6243, fed daemon-built proposals with one root",
-  )
+  for (const leg of LEGS) pend(leg.name, leg.reason ?? fresh.detail)
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
-  console.log(`coverage: PASS (10 pend, 0 failed)`)
+  console.log(`coverage: PASS (${pends} pend, 0 failed)`)
   console.log("a PEND is owed work: the acceptance criterion is not yet measurable, not met")
   process.exit(0)
 }
@@ -233,11 +242,9 @@ try {
   // proposal the daemon builds carries exactly one root (`ops: vec![leaf_op(…)]`
   // at project/src/main.rs:3331). No request can put a second root in a fold, so
   // no wire-level check can observe the guard; a unit test inside project/** is
-  // what closes it.
-  pend(
-    "the fold validator refuses a fold that names several roots",
-    "unreachable from the wire: fn admit at project/src/main.rs:6214 is called only from fn prepare at :6243, fed daemon-built proposals with one root",
-  )
+  // what closes it. Every declared-but-unimplemented leg is named here, from the
+  // same list the stale-binary path uses.
+  for (const leg of LEGS) if (leg.reason) pend(leg.name, leg.reason)
 } finally {
   try {
     proc.kill()

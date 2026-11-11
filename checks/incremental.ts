@@ -72,14 +72,43 @@ if (!fresh.ok) {
 
 // --- transport -----------------------------------------------------------------
 interface Daemon {
-  call(request: Record<string, unknown>): Promise<any>
+  call(request: Record<string, unknown>, boundMs?: number): Promise<any>
   stop(): void
 }
 
+// Every wait is bounded and every waiter carries the child it was issued on, so a
+// request whose reply never arrives fails the suite by name inside the bound
+// instead of hanging it (R26), and a reply from a replaced child is never read as
+// the answer to a later request. The shape is the plugin's own (R22 sweep,
+// plugin/index.ts:440-471).
+const BOUND_MS = 15_000
+// Section D carries row sets up to 20 MiB, and a sync over that material is heavy
+// legitimate work rather than a hang: it gets its own bound so the deadline
+// measures a stuck daemon and not a large request. Any bound is still a bound — an
+// unanswering daemon fails the suite by name inside it (R26).
+const HEAVY_MS = 180_000
+let generations = 0
+type Waiter = {
+  generation: number
+  verb: string
+  settle: (reply: any) => void
+  fail: (error: Error) => void
+}
+
 function daemon(dir: string): Daemon {
+  const generation = ++generations
   const child = spawn(BIN, [dir], { stdio: ["pipe", "pipe", "inherit"] })
-  const waiters: Array<(reply: any) => void> = []
+  let waiters: Waiter[] = []
   let buffer = ""
+  const failOutstanding = (why: string) => {
+    const doomed = waiters
+    waiters = []
+    if (doomed.length === 0) return
+    const verbs = doomed.map((waiter) => waiter.verb).join(", ")
+    for (const waiter of doomed) {
+      waiter.fail(new Error(`${why}: ${doomed.length} request(s) outstanding (${verbs}) on child ${generation}`))
+    }
+  }
   child.stdout.setEncoding("utf8")
   child.stdout.on("data", (chunk: string) => {
     buffer += chunk
@@ -90,19 +119,51 @@ function daemon(dir: string): Daemon {
       buffer = buffer.slice(newline + 1)
       if (line.trim() === "") continue
       const waiter = waiters.shift()
-      if (waiter !== undefined) waiter(JSON.parse(line))
+      if (waiter === undefined) continue
+      try {
+        waiter.settle(JSON.parse(line))
+      } catch (error) {
+        waiter.fail(new Error(`the daemon's reply to "${waiter.verb}" is not JSON: ${String(error)}`))
+      }
     }
   })
+  child.on("exit", () => failOutstanding("the daemon exited"))
   return {
-    call(request: Record<string, unknown>) {
+    call(request: Record<string, unknown>, boundMs = BOUND_MS) {
+      const verb = String(request?.verb ?? "request")
       return new Promise((resolve, reject) => {
-        waiters.push(resolve)
-        child.stdin.write(`${JSON.stringify({ version: 2, ...request })}\n`, error => {
-          if (error) reject(error)
+        let settled = false
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const waiter: Waiter = {
+          generation,
+          verb,
+          settle: (reply) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            resolve(reply)
+          },
+          fail: (error) => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            reject(error)
+          },
+        }
+        timer = setTimeout(() => {
+          // A timeout is fatal to the transport, never just to this request: the
+          // child would still write its answer and a later request would read it.
+          failOutstanding(`the daemon did not answer "${verb}" within ${boundMs} ms`)
+          child.kill()
+        }, boundMs)
+        waiters.push(waiter)
+        child.stdin.write(`${JSON.stringify({ version: 2, ...request })}\n`, (error) => {
+          if (error) waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`))
         })
       })
     },
     stop() {
+      failOutstanding("the daemon was stopped")
       child.kill()
     },
   }
@@ -135,15 +196,18 @@ function pairOf(reply: any): { count: number; digest: string } | undefined {
 }
 
 /** The pair the daemon currently holds, read from a deliberate resync reply. */
-async function bootstrap(target: Daemon, session: string, target_tokens: number) {
-  const refused = await target.call({
-    verb: "sync",
-    session,
-    target_tokens,
-    deficit: 0,
-    rows: [],
-    held: { count: 0, digest: "not-a-digest" },
-  })
+async function bootstrap(target: Daemon, session: string, target_tokens: number, boundMs = BOUND_MS) {
+  const refused = await target.call(
+    {
+      verb: "sync",
+      session,
+      target_tokens,
+      deficit: 0,
+      rows: [],
+      held: { count: 0, digest: "not-a-digest" },
+    },
+    boundMs,
+  )
   return resynced(refused) ? pairOf(refused) : undefined
 }
 
@@ -299,19 +363,22 @@ try {
     ]
     for (const size of sizes) {
       const carried = Array.from({ length: size.count * 1024 }, (_unused, i) => row(i, "x".repeat(1024)))
-      await one.call({ verb: "sync", session, target_tokens: 40_000_000, deficit: 0, rows: carried })
-      const pair = await bootstrap(one, session, 40_000_000)
+      await one.call({ verb: "sync", session, target_tokens: 40_000_000, deficit: 0, rows: carried }, HEAVY_MS)
+      const pair = await bootstrap(one, session, 40_000_000, HEAVY_MS)
       const next = Array.from({ length: 64 }, (_unused, i) => row(size.count * 1024 + i, "settled turn"))
       const fullBytes = bytes(carried.concat(next))
       const incBytes = bytes(next)
-      const inc = await one.call({
-        verb: "sync",
-        session,
-        target_tokens: 40_000_000,
-        deficit: 0,
-        rows: next,
-        ...(pair === undefined ? {} : { held: { count: pair.count, digest: pair.digest } }),
-      })
+      const inc = await one.call(
+        {
+          verb: "sync",
+          session,
+          target_tokens: 40_000_000,
+          deficit: 0,
+          rows: next,
+          ...(pair === undefined ? {} : { held: { count: pair.count, digest: pair.digest } }),
+        },
+        HEAVY_MS,
+      )
       check(
         `incremental sends strictly fewer row bytes at ${size.label}`,
         incBytes < fullBytes && pair !== undefined && inc?.ok === true && !resynced(inc),

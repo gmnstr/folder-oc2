@@ -76,8 +76,9 @@ mod rows;
 /// Messages kept verbatim at the tail of every projection. The policy also
 /// refuses to cut a group, so this is the minimum, not the exact result.
 /// The protocol version this build speaks. Every reply states it, and a request
-/// that states a different one is answered once with `version_mismatch` and the
-/// connection closes: a client on another version cannot read what follows.
+/// that states a different one — or none at all — is answered once with
+/// `version_mismatch`; the connection stays open, so the caller can see the code
+/// and speak again correctly.
 const PROTOCOL: u64 = 2;
 
 const KEEP_RECENT: usize = 8;
@@ -300,7 +301,6 @@ fn main() {
             std::process::exit(3);
         }
     };
-    let trace = std::env::var_os("ACP_OC2_TRACE").map(|_| state_dir.join("trace.log"));
     let mut daemon = Daemon::new(state_dir, policy_file);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -310,23 +310,7 @@ fn main() {
             continue;
         }
         let (reply, close) = daemon.handle(&line);
-        if let Some(path) = trace.as_ref() {
-            let op = serde_json::from_str::<serde_json::Value>(&line)
-                .ok()
-                .and_then(|v| {
-                    ["verb"]
-                        .iter()
-                        .find_map(|key| v.get(*key).and_then(|word| word.as_str()))
-                        .map(|word| word.to_string())
-                })
-                .unwrap_or_else(|| "?".to_string());
-            let shown: String = reply.chars().take(2000).collect();
-            let entry = format!("{op} -> {shown}\n");
-            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = file.write_all(entry.as_bytes());
-            }
-            eprintln!("[acp-oc2d] {op}");
-        }
+        daemon.trace(&line, &reply);
         if writeln!(stdout, "{}", reply).is_err() {
             break;
         }
@@ -351,6 +335,16 @@ struct Daemon {
     /// its whole life, and a session that started under one file must not silently
     /// continue under another.
     settings: Option<config::Config>,
+    /// The trace file the loop appends to, when `ACP_OC2_TRACE` asked for one, and
+    /// how many entries have been written to it. `status` publishes both so a caller
+    /// can line its own view up with the file without reading it.
+    events: Option<Trace>,
+}
+
+/// The trace file and the sequence number of its last written entry.
+struct Trace {
+    path: PathBuf,
+    seq: u64,
 }
 
 impl Daemon {
@@ -359,17 +353,55 @@ impl Daemon {
             Ok(here) if dir.is_relative() => here.join(&dir),
             _ => dir.clone(),
         });
-        Daemon { dir, abs, sessions: HashMap::new(), tick: 0, settings }
+        let events = std::env::var_os("ACP_OC2_TRACE")
+            .map(|_| Trace { path: abs.join("trace.log"), seq: 0 });
+        Daemon { dir, abs, sessions: HashMap::new(), tick: 0, settings, events }
+    }
+
+    /// A daemon that traces to `path`, for the tests: the environment variable is
+    /// process-wide and no test may set it under its neighbours.
+    #[cfg(test)]
+    fn traced(mut self, path: PathBuf) -> Daemon {
+        self.events = Some(Trace { path, seq: 0 });
+        self
+    }
+
+    /// Append one request/reply line to the trace, when the trace is on.
+    ///
+    /// The sequence number counts the entries this process has actually written, so
+    /// `status` never claims an entry the file does not hold: a failed write leaves
+    /// the number where it was. The console note is the daemon's own, and says only
+    /// which verb it answered.
+    fn trace(&mut self, line: &str, reply: &str) {
+        let Some(events) = self.events.as_mut() else { return };
+        let op = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| {
+                ["verb"]
+                    .iter()
+                    .find_map(|key| v.get(*key).and_then(|word| word.as_str()))
+                    .map(|word| word.to_string())
+            })
+            .unwrap_or_else(|| "?".to_string());
+        let shown: String = reply.chars().take(2000).collect();
+        let entry = format!("{op} -> {shown}\n");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&events.path) {
+            if file.write_all(entry.as_bytes()).is_ok() {
+                events.seq += 1;
+            }
+        }
+        eprintln!("[acp-oc2d] {op}");
     }
 
     /// One request, one reply, and whether the connection should close after it.
     ///
-    /// A request that states a protocol version other than [`PROTOCOL`] is
-    /// answered exactly once with `version_mismatch` and the loop closes: a client
-    /// that speaks a different version cannot read the rest of what this build
-    /// would send, so answering again would be noise. A request that states no
-    /// version at all is the daemon's own pre-negotiation shape (the checks speak
-    /// it), and is answered in the same vocabulary it asked in.
+    /// A request that states no protocol version, or one other than [`PROTOCOL`],
+    /// is answered exactly once with `version_mismatch` and the connection stays
+    /// open: the caller sees the code, and a request that does state this build's
+    /// version is answered normally on the same process. An absent version is not
+    /// a shape this daemon accepts — a request that names no version has not said
+    /// what its fields mean, and reading it anyway is the fail-open shape that
+    /// guessing buys.
     fn handle(&mut self, line: &str) -> (String, bool) {
         let req = match serde_json::from_str::<serde_json::Value>(line) {
             Ok(req) => req,
@@ -378,14 +410,21 @@ impl Daemon {
                 return (Self::refuse(&failure, None), false);
             }
         };
-        if let Some(stated) = req.get("version") {
-            if stated.as_u64() != Some(PROTOCOL) {
+        match req.get("version") {
+            Some(stated) if stated.as_u64() == Some(PROTOCOL) => {}
+            Some(stated) => {
                 let detail = format!(
-                    "this daemon speaks protocol version {PROTOCOL}; the request states {}",
-                    stated
+                    "this daemon speaks protocol version {PROTOCOL}; the request states {stated}"
                 );
                 let failure = Failure::new("version_mismatch", &detail);
-                return (Self::refuse(&failure, None), true);
+                return (Self::refuse(&failure, None), false);
+            }
+            None => {
+                let detail = format!(
+                    "this daemon speaks protocol version {PROTOCOL}; the request states none"
+                );
+                let failure = Failure::new("version_mismatch", &detail);
+                return (Self::refuse(&failure, None), false);
             }
         }
         let verb = req
@@ -801,6 +840,19 @@ impl Daemon {
                     "path": self.abs.join(".lock").to_string_lossy(),
                     "held": true,
                 }),
+            );
+            // The trace log, when the daemon keeps one, and how far it has got. A
+            // caller that cannot see the file still learns whether tracing is on
+            // (`path` null) and whether anything has been answered since it looked.
+            object.insert(
+                "events".into(),
+                match self.events.as_ref() {
+                    Some(events) => serde_json::json!({
+                        "path": events.path.to_string_lossy(),
+                        "seq": events.seq,
+                    }),
+                    None => serde_json::json!({"path": serde_json::Value::Null, "seq": 0}),
+                },
             );
         }
         Ok(reply)
@@ -1522,6 +1574,26 @@ impl Session {
         }
     }
 
+    /// Whether the projection is inside the target the caller stated.
+    ///
+    /// This is the advisory `state` v2 publishes, and it is measured against the
+    /// number the caller gave — `target_tokens` on a sync, kept as the session's
+    /// window — not against the daemon's own tighter folding band. The two differ by
+    /// design: the band is where the daemon starts reducing, the target is where the
+    /// caller wanted the window to sit, and a caller that reads `over` from a
+    /// projection inside its own target is being told about the daemon's policy
+    /// rather than about its window.
+    ///
+    /// Nothing refuses on this. The shim's own count of what it dispatches is the
+    /// only size proof v2 accepts, and this number is a report, not a gate.
+    fn state_of(&self, tokens: u64) -> &'static str {
+        if tokens <= self.limit {
+            "within"
+        } else {
+            "over"
+        }
+    }
+
     /// The tier a plan distils, as the kernel policy names it.
     ///
     /// Stored tiers are what the file writes and what the kernel keeps: a leaf is
@@ -1533,7 +1605,6 @@ impl Session {
     fn policy_rung(tier: u8) -> u8 {
         tier.saturating_add(1).min(tiers::ARCHIVE)
     }
-
 
     fn journal_path(&self) -> PathBuf {
         self.dir.join(format!("{}.journal", self.name))
@@ -1591,7 +1662,7 @@ impl Session {
         // `state` is the daemon's own verdict on the projection it just measured.
         // It is advisory: the shim bills the array it actually dispatches, and a
         // checkpoint envelope it adds can push a `within` over.
-        let state = if tokens <= self.ceiling_tokens() { "within" } else { "over" };
+        let state = self.state_of(tokens);
         // `est_tokens` is the daemon's estimate for the projection it is returning:
         // `tokens`, the same number, under the name protocol v2 promises. It is
         // equal to `tokens` by construction, because the daemon has no second
@@ -2057,10 +2128,6 @@ impl Session {
         Ok(state)
     }
 
-    /// Record the history the kernel now holds. Called after every successful
-    /// change to it — bootstrap, append, rewrite — and never in place of one: the
-    /// file describes a state the journal already carries.
-    ///
     /// Record what the kernel now holds, as a record appended to the log. Called
     /// after every successful change to the history — bootstrap, append, rewrite —
     /// and never in place of one: the file describes a state the journal already
@@ -2217,14 +2284,17 @@ impl Session {
         self.dir.join(format!("{}.proposal", self.name))
     }
 
-    /// The proposal this session last offered: its wire token and the rows it
-    /// would fold.
+    /// The proposal this session last offered: its wire token, the rows it would
+    /// fold, and the id its commit will carry.
     ///
     /// Written when the proposal is minted, before it is returned, because a
-    /// daemon that dies between the journal write and the reply must still be
-    /// able to answer whether that fold landed. The `.applied` record cannot:
-    /// it is written after the journal, so a crash in that window leaves none.
-    fn remember_proposal(&self, token: &str, span: &[MsgId]) -> Result<(), Failure> {
+    /// daemon that dies between the journal write and the reply must still be able
+    /// to answer whether that fold landed. The `.applied` record cannot: it is
+    /// written after the journal, so a crash in that window leaves none. The id is
+    /// what makes the answer about *this* token: the committed state's applied map
+    /// is keyed by it, and a re-minted id is refused by the range check in
+    /// `reconciled`.
+    fn remember_proposal(&self, token: &str, span: &[MsgId], proposal: u64) -> Result<(), Failure> {
         let span: Vec<serde_json::Value> = span.iter().map(|id| serde_json::Value::from(id.0)).collect();
         // A list, not a slot: a sync that mints a new proposal must not erase the
         // record of the one whose reply the shim lost, because the reconciliation
@@ -2232,7 +2302,7 @@ impl Session {
         // for the same reason: a token older than the last sixty-four proposals
         // cannot still be in flight.
         let mut kept = self.remembered_proposals();
-        kept.push(serde_json::json!({ "token": token, "span": span }));
+        kept.push(serde_json::json!({ "token": token, "span": span, "proposal": proposal }));
         if kept.len() > 64 {
             let excess = kept.len() - 64;
             kept.drain(..excess);
@@ -2256,8 +2326,13 @@ impl Session {
         }
     }
 
-    /// The span a remembered proposal stated, if this session minted that token.
-    fn remembered_span(&self, token: &str) -> Option<Vec<MsgId>> {
+    /// The span a remembered proposal stated, with the id its commit will carry,
+    /// if this session minted that token.
+    ///
+    /// A record written by an earlier build names only the token and the span, so
+    /// it cannot prove that this token's own proposal is the one in the journal;
+    /// it answers `None` rather than guessing from coverage.
+    fn remembered_proposal(&self, token: &str) -> Option<(Vec<MsgId>, u64)> {
         let entries = self.remembered_proposals();
         let entry = entries.iter().find(|entry| entry.get("token").and_then(|v| v.as_str()) == Some(token))?;
         let span = entry
@@ -2266,34 +2341,44 @@ impl Session {
             .iter()
             .filter_map(|id| id.as_u64().map(MsgId))
             .collect::<Vec<MsgId>>();
-        (!span.is_empty()).then_some(span)
+        let proposal = entry.get("proposal")?.as_u64()?;
+        (!span.is_empty()).then_some((span, proposal))
     }
 
     /// Whether the committed state says `token` was applied, and at which
     /// revision.
     ///
-    /// The `.applied` record answers the ordinary replay. After a crash in the
-    /// window between the journal write and the reply, there is no such record,
-    /// so the answer comes from the journal itself: the proposal recorded when it
-    /// was minted names the rows it would fold, and the committed state says
-    /// whether a block now covers them.
+    /// Two records can answer, and neither is the coverage of the rows the token
+    /// named. The `.applied` record answers the ordinary replay. After a crash in
+    /// the window between the journal write and the reply there is no such record,
+    /// so the answer comes from the journal itself: the proposal record names the
+    /// id this token's commit carried, and the committed state's applied map says
+    /// whether that proposal is in the journal — with its folded range equal to the
+    /// span the token was minted for, because an unapplied id can be re-minted
+    /// after a restart.
+    ///
+    /// Span coverage is deliberately not consulted. A later fold may cover the same
+    /// rows while this token's own fold never landed, and answering `applied: true`
+    /// from that would tell a shim to stop retrying a fold that is not in the
+    /// journal (M3 in the review register).
     fn reconciled(&self, token: &str) -> Option<u64> {
         if let Some((_, rev)) = self.applied().iter().find(|(seen, _)| seen == token) {
             return Some(*rev);
         }
-        let span = self.remembered_span(token)?;
+        let (span, proposal) = self.remembered_proposal(token)?;
         let host = self.host.as_ref()?;
-        let state = host.kernel.state();
-        let covered = span
-            .iter()
-            .all(|id| state.accounting.get(id).is_some_and(|seen| seen.cover.is_some()));
-        covered.then_some(state.commit_rev.0)
+        let applied = host.kernel.state().applied.get(&ProposalId(proposal))?;
+        let (start, end) = (span.first()?, span.last()?);
+        let folds_this_span = applied.proposal.ops.iter().any(|op| match op {
+            Op::FoldRange { range, .. } => match (&range.start, &range.end) {
+                (RangePoint::Msg(first), RangePoint::Msg(last)) => first.id == *start && last.id == *end,
+                _ => false,
+            },
+            _ => false,
+        });
+        folds_this_span.then_some(applied.commit_rev.0)
     }
 
-    /// Remember that `token` was applied at `rev`. The list is capped: a token
-    /// older than the last sixty-four folds can no longer be replayed by a shim
-    /// that is still speaking to this daemon, and the journal remains the
-    /// authority for everything the daemon cannot say here.
     /// The prefix this session holds, as C10a names it: how many rows the journal
     /// already has, and a hash over their ids and stored bytes in order. The shim
     /// computes the same thing over the rows it believes the daemon holds.
@@ -2405,6 +2490,10 @@ impl Session {
             .map_err(|error| Failure::new("held_record", &format!("the held-row record could not be written: {}", error.detail)))
     }
 
+    /// Remember that `token` was applied at `rev`. The list is capped at sixty-four:
+    /// an older token can no longer be replayed by a shim that is still speaking to
+    /// this daemon, and the journal remains the authority for what the daemon cannot
+    /// say here.
     fn record_applied(&self, token: &str, rev: u64) -> Result<(), Failure> {
         let mut entries = self.applied();
         if entries.iter().any(|(seen, _)| seen == token) {
@@ -2993,9 +3082,11 @@ impl Session {
         // Every handle the system renders or documents is accepted (R9): `blk:<n>`
         // and `b<n>` name a block; `row:<n>`, `m<n>` (the projection's slot label)
         // and a bare decimal name a row sequence number — the digest leaf's
-        // `retrieve:` line puts a bare seq in front of the model. The prefix
-        // decides the namespace; a form that names neither is answered with the
-        // empty page and a reason, never an error.
+        // `retrieve:` line puts a bare seq in front of the model. A form that names
+        // neither is answered with the empty page and a reason, never an error.
+        // Precedence: the block prefixes own their namespace outright, `row:<n>` is
+        // always the sequence, and `m<n>`/bare decimals are readings that yield to an
+        // exact host-id match (register L1).
         let block_number = handle
             .strip_prefix("blk:")
             .or_else(|| handle.strip_prefix('b'))
@@ -3053,25 +3144,33 @@ impl Session {
             }
         } else {
             // A row handle is `row:<seq>`, `m<seq>`, a bare seq (the digest leaf's
-            // `retrieve: expand(<seq>)`) or the caller's own id for the row.
-            let seq = handle
-                .strip_prefix("row:")
-                .or_else(|| handle.strip_prefix('m'))
-                .and_then(|rest| rest.parse::<u64>().ok())
-                .or_else(|| handle.parse::<u64>().ok());
-            let found = match seq {
-                Some(seq) => state
+            // `retrieve: expand(<seq>)`) or the caller's own id for the row. The
+            // prefix decides the namespace; a form that names neither is answered
+            // with the empty page and a reason, never an error.
+            //
+            // `m<seq>` and a bare decimal are *readings*, not namespaces: a host
+            // may mint a row id that is the literal string `m3` or `7`, so an exact
+            // id match is tried first and only a handle no row is called by falls
+            // back to the sequence reading (register L1). `row:<seq>` stays
+            // explicit — it is the one form that always means the sequence.
+            let named = state.binding.items.iter().find(|item| id_of(&item.content) == handle);
+            let by_seq = |seq: u64| {
+                state
                     .binding
                     .items
                     .iter()
                     .find(|item| item.seq.0 == seq)
-                    .map(|item| (item.seq.0, item.content.clone())),
-                None => state
-                    .binding
-                    .items
-                    .iter()
-                    .find(|item| id_of(&item.content) == handle)
-                    .map(|item| (item.seq.0, item.content.clone())),
+                    .map(|item| (item.seq.0, item.content.clone()))
+            };
+            let found = match handle.strip_prefix("row:").and_then(|rest| rest.parse::<u64>().ok()) {
+                Some(seq) => by_seq(seq),
+                None => named.map(|item| (item.seq.0, item.content.clone())).or_else(|| {
+                    handle
+                        .strip_prefix('m')
+                        .and_then(|rest| rest.parse::<u64>().ok())
+                        .or_else(|| handle.parse::<u64>().ok())
+                        .and_then(by_seq)
+                }),
             };
             match found {
                 Some((seq, content)) => entries.push(serde_json::json!({
@@ -3175,6 +3274,9 @@ impl Session {
             "commit_rev": state.commit_rev.0,
             "history_rev": host.history.rev().0,
             "tokens": tokens,
+            // The same advisory verdict `sync` reports, against the same number: the
+            // target the caller stated. It refuses nothing; see `state_of`.
+            "state": self.state_of(tokens),
             "pending_fold": self.pending.as_ref().map(|p| &p.token),
             // The last checkpoint, or the reason there was none: a checkpoint is an
             // optimisation of the file, so its failure is reported rather than
@@ -3341,13 +3443,15 @@ impl Session {
         let token: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
         // Recorded before the proposal leaves the daemon: a commit whose reply is
         // lost must be answerable from committed state alone, and the `.applied`
-        // record is written only after the journal. A rollup names blocks rather
-        // than rows, so it has no span to test coverage against.
-        if let Plan::Fold { span } = &plan {
-            self.remember_proposal(&token, &span.covered)?;
-        }
+        // record is written only after the journal. The record carries the id the
+        // commit will present, so the answer can name *this* proposal rather than
+        // any fold covering the same rows. A rollup names blocks rather than rows,
+        // so it has no span to record.
         let proposal = self.next_proposal;
         self.next_proposal += 1;
+        if let Plan::Fold { span } = &plan {
+            self.remember_proposal(&token, &span.covered, proposal)?;
+        }
         let prompt = format!(
             "{}\n\nWrite at most {bound} tokens: this fold stands for {replaced} tokens of history, and a longer summary is refused, leaving the rows as they are.\n\n{}",
             plan.instructions(),
@@ -3563,8 +3667,9 @@ impl Session {
         }
         // A summary past the bound the proposal was issued with makes the
         // projection worse than the one it was meant to fix. Refusing here leaves
-        // the projection exactly as it was and the next sync proposes again; a
-        // wrong answer never becomes state.
+        // the projection exactly as it was, and the rows it covered are
+        // remembered as refused so the next sync does not propose the same work
+        // again; a wrong answer never becomes state.
         let size = budget::estimate_tokens(text);
         if size > pending.bound {
             self.pending = None;
@@ -3572,7 +3677,10 @@ impl Session {
             if let Plan::Rollup { rollup } = &pending.plan {
                 // The merge is refused, so it must not be offered again until the
                 // host's rows change: an answer that came back over its bound is
-                // the same merge, asked a second time, with the same outcome. The
+                // the same merge, asked a second time, with the same outcome. A
+                // leaf fold is deliberately not recorded here — the refusal is
+                // about the summary's size, and the next sync offers the same
+                // span again so a smaller answer can land (checks/bound.ts). The
                 // record is written before the error is returned, so a crash
                 // between here and the next sync cannot cost the suppression; if
                 // it cannot be written, that is reported instead of the refusal,
@@ -4624,13 +4732,6 @@ fn view_tokens(view: &RenderView) -> u64 {
     view.slots.iter().map(slot_tokens).sum()
 }
 
-/// The same sum, taken from a pure rendering.
-///
-/// `Kernel::render` walks the committed state and returns the sequence; it issues
-/// no view, so nothing is retained for a measurement. The report is a report: it
-/// prices the projection it is about to describe and hands back no reference the
-/// kernel would have to keep, which is one less thing that has to survive a
-/// restart and one less place the durable store can grow.
 /// The bytes the shim wraps a summary block in before the host reads it.
 ///
 /// `plugin/projection.ts` owns this text (`checkpointParts`): an open tag naming
@@ -4659,6 +4760,13 @@ fn summary_tokens(block: BlockId, summary: &str) -> u64 {
     chars.div_ceil(budget::CHARS_PER_TOKEN)
 }
 
+/// The same sum as `view_tokens`, taken from a pure rendering.
+///
+/// `Kernel::render` walks the committed state and returns the sequence; it issues
+/// no view, so nothing is retained for a measurement. The report is a report: it
+/// prices the projection it is about to describe and hands back no reference the
+/// kernel would have to keep, which is one less thing that has to survive a
+/// restart and one less place the durable store can grow.
 fn rendered_tokens(rendered: &[Rendered]) -> u64 {
     rendered
         .iter()
@@ -4786,8 +4894,13 @@ fn build_history(rows: &[Row]) -> Result<History, Failure> {
     Ok(history)
 }
 
-/// The stable number that names one tool exchange, or any other string whose
-/// value should not be readable in the id it produces.
+/// A stable 64-bit fingerprint (FNV-1a) of one tool exchange, or of any other
+/// string whose identity should survive a restart.
+///
+/// It is not a hash function in the security sense and must not be read as one:
+/// FNV-1a is invertible for short inputs and collides by construction, so it hides
+/// nothing. What it gives is the same number for the same string in every process,
+/// which is what a group id needs.
 fn fingerprint(text: &str) -> u64 {
     let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.as_bytes() {
@@ -5871,9 +5984,9 @@ static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
 /// arms one failure, and the first attempt at that step returns before doing it. The
 /// flag is consumed by the attempt, so the replay that follows sees a clean run —
 /// which is what lets a check prove that a retry repairs the half-finished
-/// transition without `reset`. `gap` is the one fault that does not return: it ends
+/// transition without `reset`. `gap` is one of the two faults that does not return: it ends
 /// the process after the durable write and before the reply, which is the crash the
-/// shim's obligation marker exists to survive. `compact` is the other: it ends the
+/// shim's fail-closed branch exists to survive. `compact` is the other: it ends the
 /// process immediately after a checkpoint has replaced the journal with one
 /// committed pair, which is how a check proves the store still opens, still
 /// renders the same projection and still commits after the rewrite — the
@@ -6302,11 +6415,11 @@ impl Plan {
 /// covering rows forever leaves the blocks that already stand for the older
 /// conversation in the projection side by side, and nothing else retires them.
 /// Below the cap, covering rows is preferred because it releases the most — one
-/// block replaces the rows it stands for with one text. Either way a merge that
-/// was just refused for producing an oversized summary, or that would put back
-/// together a block the splitter took apart, is not offered again: both are the
-/// same question asked a second time, with the same answer, until the host's rows
-/// change.
+/// block replaces the rows it stands for with one text. Either way a merge or a
+/// leaf fold that was just refused for producing an oversized summary, or a merge
+/// that would put back together a block the splitter took apart, is not offered
+/// again: each is the same question asked a second time, with the same answer,
+/// until the host's rows change.
 fn plan_for(
     host: &DurableHost,
     view: &RenderView,
@@ -6349,6 +6462,12 @@ fn plan_for(
         }
     }
     if let Some(span) = next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars) {
+        // A leaf fold is not filtered through the suppression record. What an
+        // over-bound refusal rejects is the summary the caller wrote, not the
+        // rows the proposal named, so the same span with a smaller answer is a
+        // different question and is offered again (checks/bound.ts pins that
+        // retry). A merge is different: the same two blocks always price the
+        // same, so re-deriving it could only reach the same answer.
         return Some(Plan::Fold { span });
     }
     merged.map(|rollup| Plan::Rollup { rollup })
@@ -7936,6 +8055,69 @@ mod digest_leaf_tests {
         assert_eq!(refusal.detail, "a fold that consumes blocks names no rows, not 1");
     }
 
+    /// The references the issued view holds for the first `n` rows of a fresh store.
+    ///
+    /// `admit` reads only the shape, but the references still have to be ones the
+    /// daemon could really name, so they come from a view rather than being built
+    /// by hand.
+    fn view_refs(tag: &str, n: usize) -> Vec<MsgRef> {
+        let rows = material(n);
+        let mut session = Session::new(scratch(tag), "ses_refs", 1000);
+        session.sync(&rows, None, None).expect("sync");
+        let host = session.host.as_mut().expect("host");
+        let base = host.kernel.issue_view(&host.history).expect("view");
+        let view = host.kernel.view(base).expect("view");
+        (0..n).map(|index| view.msg_ref_at(index).expect("row")).collect()
+    }
+
+    #[test]
+    fn admit_refuses_a_childless_fold_of_many_rows() {
+        let refusal = admit(&[Op::Fold {
+            sources: view_refs("admit-many", 2),
+            children: Vec::new(),
+            summary: "two rows".into(),
+            tier: tiers::SUMMARY,
+        }])
+        .expect_err("a childless fold of two rows is refused");
+        assert!(
+            refusal.contains("stands for exactly one row"),
+            "the refusal names the rule the shape breaks: {refusal}"
+        );
+        assert!(refusal.ends_with("not 2"), "the refusal counts the rows it was handed: {refusal}");
+    }
+
+    #[test]
+    fn admit_refuses_a_childless_fold_of_no_rows() {
+        let refusal = admit(&[Op::Fold {
+            sources: Vec::new(),
+            children: Vec::new(),
+            summary: "nothing".into(),
+            tier: tiers::SUMMARY,
+        }])
+        .expect_err("a childless fold of no rows is refused");
+        assert!(
+            refusal.contains("stands for exactly one row"),
+            "the refusal names the rule the shape breaks: {refusal}"
+        );
+        assert!(refusal.ends_with("not 0"), "the refusal counts the rows it was handed: {refusal}");
+    }
+
+    #[test]
+    fn admit_refuses_a_fold_that_names_rows_and_blocks() {
+        let refusal = admit(&[Op::Fold {
+            sources: view_refs("admit-both", 1),
+            children: vec![BlockId(1)],
+            summary: "rows and a block".into(),
+            tier: tiers::SUMMARY,
+        }])
+        .expect_err("a fold that consumes blocks names no rows");
+        assert!(
+            refusal.contains("consumes blocks names no rows"),
+            "the refusal names the rule the shape breaks: {refusal}"
+        );
+        assert!(refusal.ends_with("not 1"), "the refusal counts the rows it was handed: {refusal}");
+    }
+
     #[test]
     fn a_digest_leaf_sits_at_the_summary_rung() {
         let rows = rows_with_a_tool_output(2);
@@ -8226,6 +8408,261 @@ mod incremental_tests {
         copy
     }
 
+    /// `state` is defined against the target the caller stated, not against the
+    /// daemon's own tighter folding band (register M2, `PROTOCOL-V2.md:49`).
+    ///
+    /// The fixture is chosen so the two readings differ: six material rows are
+    /// inside a 1,000-token target and past the shipped three-quarter band, so a
+    /// daemon that measured its band would answer `over` here.
+    #[test]
+    fn the_state_is_measured_against_the_target_the_caller_stated() {
+        let mut session = Session::new(scratch("state-target"), "ses_state_target", 1_000);
+        let rows = material(6);
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let tokens = reply["tokens"].as_u64().expect("the reply states its estimate");
+        assert!(tokens <= 1_000, "the fixture is inside the target: {tokens}");
+        assert!(
+            tokens > 750,
+            "and past the daemon's own band, so the two readings differ: {tokens}"
+        );
+        assert_eq!(
+            reply["state"],
+            serde_json::Value::from("within"),
+            "PROTOCOL-V2.md:49 measures `state` against `target_tokens`: {reply}"
+        );
+    }
+
+    /// `status` states where the projection stands and how far the trace has got
+    /// (register M4, `PROTOCOL-V2.md:149-155`).
+    #[test]
+    fn status_states_the_state_and_the_trace_sequence() {
+        let dir = scratch("status-fields");
+        let trace_path = dir.join("trace.log");
+        let mut daemon = Daemon::new(dir.clone(), None).traced(trace_path.clone());
+        let rows = material(3);
+        let line = serde_json::json!({
+            "version": 2, "verb": "sync",
+            "session": "ses_status_fields",
+            "target_tokens": 4_000,
+            "rows": wire(&rows),
+        })
+        .to_string();
+        let (reply, _) = daemon.handle(&line);
+        daemon.trace(&line, &reply);
+        let status = ask(&mut daemon, serde_json::json!({"version": 2, "verb": "status", "session": "ses_status_fields"}));
+        assert_eq!(
+            status["state"],
+            serde_json::Value::from("within"),
+            "a three-row projection is inside a four-thousand-token target: {status}"
+        );
+        assert_eq!(
+            status["events"]["path"],
+            serde_json::Value::from(trace_path.to_string_lossy().to_string()),
+            "the status names the trace file the daemon writes: {status}"
+        );
+        assert_eq!(
+            status["events"]["seq"],
+            serde_json::Value::from(1),
+            "and the sequence it has reached: {status}"
+        );
+    }
+
+    /// A reconciliation answer is about one token, not about the rows it named.
+    ///
+    /// The register's M3: `reconciled` answered from span coverage, so a token
+    /// whose own commit never landed was reported `applied: true` as soon as *any*
+    /// later fold covered its rows. The shim reads that as "the fold is in the
+    /// journal" and stops retrying a fold that was never applied. Both directions
+    /// are asserted: the token that landed answers true, the token that was
+    /// abandoned answers false even though the span is now covered.
+    #[test]
+    fn a_token_whose_fold_never_landed_is_not_applied_because_another_fold_covers_its_span() {
+        let mut daemon = Daemon::new(scratch("reconcile-span"), None);
+        let rows = material(12);
+        let request = |token: Option<&str>| {
+            let mut body = serde_json::json!({
+                "version": 2, "verb": "sync",
+                "session": "ses_reconcile",
+                "target_tokens": 400,
+                "rows": wire(&rows),
+            });
+            if let Some(token) = token {
+                body["fold_token"] = serde_json::Value::from(token);
+            }
+            body
+        };
+
+        let first = ask(&mut daemon, request(None));
+        let first_token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        // The first fold never lands: its shim gives up on it before committing.
+        let abandoned = ask(
+            &mut daemon,
+            serde_json::json!({"version": 2, "verb": "abandon", "session": "ses_reconcile", "fold": first_token}),
+        );
+        assert_eq!(abandoned["abandoned"], serde_json::Value::from(true), "{abandoned}");
+
+        // A second proposal over the same rows is the one that lands.
+        let second = ask(&mut daemon, request(None));
+        let second_token = second["fold"]["token"].as_str().expect("the same fold is offered again").to_string();
+        assert_ne!(second_token, first_token, "a token is single-use");
+        let committed = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "commit",
+                "session": "ses_reconcile",
+                "fold": second_token,
+                "summary": "A short summary standing for the twelve rows.",
+            }),
+        );
+        assert!(
+            committed["commit_rev"].as_u64().is_some() && committed["applied"] == serde_json::Value::from(true),
+            "the second fold lands: {committed}"
+        );
+
+        // The token whose fold landed answers `applied: true`.
+        let settled = ask(&mut daemon, request(Some(&second_token)));
+        assert_eq!(
+            settled["reconciliation"]["applied"],
+            serde_json::Value::from(true),
+            "the token that landed is still reported applied: {settled}"
+        );
+
+        // The token whose fold never landed answers `applied: false`, even though
+        // the same rows are now covered by the second fold.
+        let stale = ask(&mut daemon, request(Some(&first_token)));
+        assert_eq!(
+            stale["reconciliation"]["applied"],
+            serde_json::Value::from(false),
+            "coverage of the span is not evidence that this token's fold landed: {stale}"
+        );
+    }
+
+    /// An exact host id wins over the sequence readings `m<n>` and a bare decimal
+    /// (register L1, `project/src/main.rs:3057-3074`): a host may mint a row id that
+    /// is the literal string `m3` or `7`, and the caller naming that row must reach
+    /// it. The documented forms still work: `row:<seq>` and `blk:<n>`/`b<n>` name
+    /// their own namespace, and `m<n>`/bare decimals still read as sequence numbers
+    /// when no row carries that id.
+    #[test]
+    fn a_handle_that_is_also_a_host_id_names_the_row_it_spells() {
+        let dir = scratch("handle-collision");
+        let mut session = Session::new(dir, "ses_handle_collision", 400);
+        let rows: Vec<Row> = (0..10)
+            .map(|i| {
+                let id = match i {
+                    0 => "m3".to_string(),
+                    1 => "b1".to_string(),
+                    2 => "7".to_string(),
+                    _ => format!("msg_{i:03}"),
+                };
+                Row {
+                    id,
+                    raw: serde_json::json!({
+                        "type": "user",
+                        "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(40)),
+                    }),
+                }
+            })
+            .collect();
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let token = reply["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        session.commit("A summary of the ten rows.", &token).expect("commit");
+
+        let named = |session: &Session, handle: &str| {
+            let page = session
+                .expand(&serde_json::json!({"handle": handle, "depth": "full"}))
+                .expect("expand answers");
+            let items = page["items"].as_array().expect("items").clone();
+            assert_eq!(items.len(), 1, "`{handle}` resolves to exactly one row: {page}");
+            (items[0]["handle"].as_str().expect("a handle").to_string(), items[0]["text"].as_str().expect("text").to_string())
+        };
+
+        // `m3` is both a slot label and, here, the first row's own id. The id wins:
+        // row 0 (id `m3`) is sequence 1, where the slot reading would answer 3.
+        let (handle, text) = named(&session, "m3");
+        assert_eq!(handle, "row:1", "`m3` names the row whose id is `m3`, not slot 3");
+        assert!(text.contains("row 0 "), "and the text is that row's: {text}");
+
+        // The same for a bare decimal: the row that carries the id `7` is sequence 3.
+        let (handle, text) = named(&session, "7");
+        assert_eq!(handle, "row:3", "`7` names the row whose id is `7`, not slot 7");
+        assert!(text.contains("row 2 "), "and the text is that row's: {text}");
+
+        // The explicit forms still name their namespace.
+        assert_eq!(named(&session, "row:7").0, "row:7", "`row:<seq>` still names the sequence");
+        assert_eq!(named(&session, "row:3").0, "row:3", "`row:<seq>` is not shadowed by an id");
+
+        // A block handle stays a block handle even though row 1's id is `b1`.
+        let block = session.expand(&serde_json::json!({"handle": "b1"})).expect("expand answers");
+        assert_eq!(
+            block["items"][0]["kind"],
+            serde_json::Value::from("block"),
+            "`b1` names block 1, the documented form, whatever a row's id spells: {block}"
+        );
+        assert_eq!(named(&session, "row:2").0, "row:2", "and that row is reachable by its sequence");
+
+        // With no id of that shape, `m<n>` still reads as the slot label.
+        assert_eq!(named(&session, "m5").0, "row:5", "`m5` names slot 5 when no row is called that");
+    }
+
+    #[test]
+    fn a_leaf_fold_refused_as_over_bound_is_offered_again_with_a_smaller_answer() {
+        let dir = scratch("over-bound-leaf");
+        let mut session = Session::new(dir, "ses_over_bound_leaf", 400);
+        let rows = material(12);
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let fold = &reply["fold"];
+        let token = fold["token"].as_str().expect("a fold is proposed").to_string();
+        let bound = fold["bound_tokens"].as_u64().expect("a bound");
+        let oversized = "a summary that is far too long ".repeat(bound as usize / 4 + 64);
+        let refused = session.commit(&oversized, &token).expect_err("an over-bound summary is refused");
+        assert_eq!(refused.kind, "over_bound");
+
+        // The refusal is about the summary the caller wrote, not about the rows
+        // it named, so the same span comes back and a smaller answer lands:
+        // refusing the proposal outright would leave the projection unfixed for
+        // a reason the caller can repair. checks/bound.ts pins this retry on the
+        // wire; this pins it where the decision is made.
+        let again = session.sync(&rows, None, None).expect("sync");
+        assert_eq!(
+            again["fold"]["span"], reply["fold"]["span"],
+            "the same rows are offered again after an over-bound refusal: {again}"
+        );
+        let smaller = "a short answer";
+        let accepted = session.commit(smaller, again["fold"]["token"].as_str().expect("a retry token"));
+        assert_eq!(
+            accepted.expect("a summary inside the bound lands")["accept"], "committed",
+            "a smaller answer for the same rows is accepted"
+        );
+    }
+
+    #[test]
+    fn an_unversioned_request_is_refused_and_the_daemon_stays_up() {
+        let dir = scratch("no-version");
+        let mut daemon = Daemon::new(dir, None);
+        let rows = wire(&material(3));
+        let mut bare = serde_json::json!({
+            "verb": "sync",
+            "session": "ses_no_version",
+            "target_tokens": 100_000,
+            "deficit": 0,
+            "rows": rows,
+        });
+        let refused = ask(&mut daemon, bare.clone());
+        assert_eq!(refused["ok"], serde_json::json!(false), "an unversioned sync is refused: {refused}");
+        assert_eq!(
+            refused["error"]["code"], "version_mismatch",
+            "a request that states no version is refused as a version mismatch: {refused}"
+        );
+
+        // The same process, the same request, one field added: the daemon is still
+        // speaking, and the refusal cost the caller nothing but the reply.
+        bare["version"] = serde_json::json!(2);
+        let accepted = ask(&mut daemon, bare);
+        assert_eq!(accepted["ok"], serde_json::json!(true), "the versioned sync succeeds: {accepted}");
+        assert_eq!(accepted["verb"], "sync");
+    }
+
     fn copy_dir(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).expect("copy target");
         for entry in std::fs::read_dir(from).expect("copy source") {
@@ -8253,12 +8690,12 @@ mod incremental_tests {
             let whole = ask(
                 &mut full,
                 serde_json::json!({
-                    "verb": "sync", "session": "ses_c10a", "limit": 400, "rows": wire(&rows[..upto]),
+                    "version": 2, "verb": "sync", "session": "ses_c10a", "limit": 400, "rows": wire(&rows[..upto]),
                 }),
             );
             let mut part = Daemon::new(before.clone(), None);
             let mut request = serde_json::json!({
-                "verb": "sync",
+                "version": 2, "verb": "sync",
                 "session": "ses_c10a",
                 "limit": 400,
                 "rows": wire(&rows[upto - 1..upto]),
@@ -8295,7 +8732,7 @@ mod incremental_tests {
         let first = ask(
             &mut daemon,
             serde_json::json!({
-                "verb": "sync", "session": "ses_c10a", "limit": 400, "rows": wire(&rows[..3]),
+                "version": 2, "verb": "sync", "session": "ses_c10a", "limit": 400, "rows": wire(&rows[..3]),
             }),
         );
         assert!(first["ok"].as_bool().unwrap_or(false));
@@ -8303,7 +8740,7 @@ mod incremental_tests {
         let refused = ask(
             &mut daemon,
             serde_json::json!({
-                "verb": "sync",
+                "version": 2, "verb": "sync",
                 "session": "ses_c10a",
                 "limit": 400,
                 "rows": wire(&rows[3..]),
@@ -8318,7 +8755,7 @@ mod incremental_tests {
         let again = ask(
             &mut daemon,
             serde_json::json!({
-                "verb": "sync", "session": "ses_c10a", "limit": 400, "rows": wire(&rows),
+                "version": 2, "verb": "sync", "session": "ses_c10a", "limit": 400, "rows": wire(&rows),
             }),
         );
         assert!(again["ok"].as_bool().unwrap_or(false));
@@ -8340,14 +8777,14 @@ mod incremental_tests {
         let first = ask(
             &mut daemon,
             serde_json::json!({
-                "verb": "sync", "session": "ses_reconcile", "target_tokens": 900, "rows": wire(&rows),
+                "version": 2, "verb": "sync", "session": "ses_reconcile", "target_tokens": 900, "rows": wire(&rows),
             }),
         );
         let token = first["fold"]["token"].as_str().expect("a fold is due over the window").to_string();
         let committed = ask(
             &mut daemon,
             serde_json::json!({
-                "verb": "commit", "session": "ses_reconcile", "fold": token, "summary": "The rows in order.",
+                "version": 2, "verb": "commit", "session": "ses_reconcile", "fold": token, "summary": "The rows in order.",
             }),
         );
         assert_eq!(committed["applied"], serde_json::json!(true), "the fold is applied: {committed}");
@@ -8366,7 +8803,7 @@ mod incremental_tests {
         let again = ask(
             &mut daemon,
             serde_json::json!({
-                "verb": "sync",
+                "version": 2, "verb": "sync",
                 "session": "ses_reconcile",
                 "target_tokens": 900,
                 "fold_token": token,

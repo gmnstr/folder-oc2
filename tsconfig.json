@@ -1,0 +1,29 @@
+// Typecheck gate for the OpenCode shim (`plugin/**/*.ts`), run by
+// `checks/typecheck.ts` as `tsc --noEmit -p .`.
+//
+// `strict` is on: the whole family, not a subset. A gate that leaves a strictness
+// flag off is a gate whose blind spot is exactly the class of mistake it exists to
+// catch, so the annotations were brought up to the baseline rather than the baseline
+// down to the annotations. `strictNullChecks` in particular is what makes TypeScript
+// narrow a discriminated union at all — with it off, a correct `if (!verdict.ok)`
+// stops narrowing and the compiler reports false positives instead of arm mistakes
+// (measured on this tree before the annotations were repaired: 51 diagnostics with
+// `strict` off, 14 with it on).
+//
+// Nothing is exempted: no per-file overrides, no includes narrowed to skip a file
+// that does not conform.
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ESNext", "DOM"],
+    "types": ["bun"],
+    "typeRoots": ["/usr/lib/node_modules/@types", "./node_modules/@types"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["plugin/**/*.ts"]
+}

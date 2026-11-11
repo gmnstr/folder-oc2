@@ -1,0 +1,30 @@
+{
+  "tag": "refusal-media-altered",
+  "kind": "hand-authored",
+  "preProjection": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "what is in this image?" },
+        { "type": "media", "mediaType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg" }
+      ]
+    }
+  ],
+  "messages": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "what is in this image?" },
+        { "type": "media", "mediaType": "image/png", "data": "iVBORw0KGgoDIFFERENTBYTES" }
+      ]
+    }
+  ],
+  "expected": { "admission": "refused" },
+  "expect": ["R6"],
+  "expectRepairs": 0,
+  "expectWire": "not-covered"
+}

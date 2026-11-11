@@ -42,31 +42,101 @@ function check(name: string, ok: boolean, detail = "") {
 
 const dir = mkdtempSync(join(tmpdir(), "acp-hardening-"))
 
+// Every wait is bounded and every waiter carries the child it was issued on, so a
+// request whose reply never arrives fails the suite by name inside the bound
+// instead of hanging it (R26), and a reply from a replaced child is never read as
+// the answer to a later request. The shape is the plugin's own (R22 sweep,
+// plugin/index.ts:440-471).
+const BOUND_MS = 15_000
+let generations = 0
+type Waiter = {
+  generation: number
+  verb: string
+  settle: (reply: any) => void
+  fail: (error: Error) => void
+}
+
 function daemon() {
+  const generation = ++generations
   const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
-  const waiting: ((value: any) => void)[] = []
+  let waiting: Waiter[] = []
   const decoder = new TextDecoder()
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
+  const failOutstanding = (why: string) => {
+    const doomed = waiting
+    waiting = []
+    if (doomed.length === 0) return
+    const verbs = doomed.map((waiter) => waiter.verb).join(", ")
+    for (const waiter of doomed) {
+      waiter.fail(new Error(`${why}: ${doomed.length} request(s) outstanding (${verbs}) on child ${generation}`))
+    }
+  }
   const pump = (async () => {
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
+      if (done) {
+        failOutstanding("the daemon exited")
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
         const line = buffer.slice(0, nl)
         buffer = buffer.slice(nl + 1)
-        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+        if (!line.trim()) continue
+        const waiter = waiting.shift()
+        if (waiter === undefined) continue
+        try {
+          waiter.settle(JSON.parse(line))
+        } catch (error) {
+          waiter.fail(new Error(`the daemon's reply to "${waiter.verb}" is not JSON: ${String(error)}`))
+        }
       }
     }
   })()
-  const call = (request: unknown): Promise<any> =>
-    new Promise((resolve) => {
-      waiting.push(resolve)
-      ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-      ;(proc.stdin as any).flush?.()
+  const call = (request: unknown, boundMs = BOUND_MS): Promise<any> => {
+    const verb = String((request as any)?.verb ?? "request")
+    return new Promise((resolve, reject) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const waiter: Waiter = {
+        generation,
+        verb,
+        settle: (reply) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolve(reply)
+        },
+        fail: (error) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          reject(error)
+        },
+      }
+      timer = setTimeout(() => {
+        // A timeout is fatal to the transport, never just to this request: the
+        // child would still write its answer and a later request would read it.
+        failOutstanding(`the daemon did not answer "${verb}" within ${boundMs} ms`)
+        proc.kill()
+      }, boundMs)
+      waiting.push(waiter)
+      try {
+        ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
+        const flushed = (proc.stdin as any).flush?.()
+        if (flushed instanceof Promise) {
+          void flushed.catch((error: unknown) =>
+            waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`)),
+          )
+        }
+      } catch (error) {
+        waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`))
+      }
     })
+  }
   const stop = async () => {
+    failOutstanding("the daemon was stopped")
     proc.kill()
     await pump
   }

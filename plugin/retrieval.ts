@@ -99,6 +99,15 @@ function unavailableReason(reason: unknown): string {
   return detail.startsWith("no longer available") ? detail : `no longer available: ${detail}`
 }
 
+/** The daemon's own refusal, described the way a thrown daemon error is described:
+ * `<code>: <detail>`, both read from the reply and neither invented. */
+function refusalOf(reply: Record<string, unknown>): string {
+  const error = asRecord(reply.error)
+  const code = typeof error.code === "string" && error.code.length > 0 ? error.code : "no code"
+  const detail = typeof error.detail === "string" && error.detail.length > 0 ? error.detail : "no detail"
+  return `${code}: ${detail}`
+}
+
 function itemsOf(reply: Record<string, unknown>): ExpandItem[] {
   const raw = Array.isArray(reply.items) ? reply.items : []
   const items: ExpandItem[] = []
@@ -128,6 +137,11 @@ export async function expand(
   depth?: "up" | "full",
   page?: number,
 ): Promise<ExpandOutcome> {
+  if (target.session.length === 0) {
+    // Nothing can be asked of the daemon without a session, and a request with an
+    // empty one is a malformed request, not a handle that failed to resolve.
+    return { ok: false, unavailable: false, error: "cannot expand without a session: this context carries no session id" }
+  }
   const request: Record<string, unknown> = { verb: "expand", session: target.session, handle }
   if (depth === "full" || depth === "up") request.depth = depth
   if (typeof page === "number" && Number.isFinite(page) && page > 0) request.page = Math.floor(page)
@@ -140,22 +154,32 @@ export async function expand(
   } catch (error) {
     return { ok: false, unavailable: false, error: `the daemon could not be asked: ${detailOf(error)}` }
   }
+  if (reply.ok === false) {
+    // A refusal is not an answer about this handle: the protocol reserves
+    // `ok:false` for a request that was wrong or a daemon that could not answer,
+    // and rendering either as retired material would tell the model to stop
+    // asking for material that is still there.
+    return { ok: false, unavailable: false, error: `the daemon refused the request: ${refusalOf(reply)}` }
+  }
   const items = itemsOf(reply)
   if (items.length === 0) {
     // An unresolvable handle is an answer with no items and a reason, not an
     // error: the protocol reserves `ok:false` for requests that were wrong.
     return { ok: false, unavailable: true, reason: unavailableReason(reply.reason) }
   }
+  // An item whose text is empty adds no line to the body, so it is neither shown
+  // nor counted: a count the body cannot account for is one fact too many.
+  const filled = items.filter((item) => item.text.length > 0)
   const first = items[0]
-  const pageNumber = typeof first.page === "number" ? first.page : typeof page === "number" ? page : 1
+  // The page the reply says it delivered. The page we asked for is our request,
+  // not an answer: echoing it back tells a caller who asked for page three that
+  // page three is what arrived.
+  const pageNumber = typeof first.page === "number" ? first.page : 1
   const pageCount = typeof first.pages === "number" ? first.pages : 1
   return {
     ok: true,
-    text: items
-      .map((item) => item.text)
-      .filter((text) => text.length > 0)
-      .join("\n\n"),
-    items,
+    text: filled.map((item) => item.text).join("\n\n"),
+    items: filled,
     page: pageNumber,
     pages: pageCount,
   }
@@ -193,6 +217,9 @@ export async function search(
   maxResults?: number,
 ): Promise<SearchOutcome> {
   const text = typeof query === "string" ? query : ""
+  if (target.session.length === 0) {
+    return { ok: false, error: "cannot search without a session: this context carries no session id" }
+  }
   if (text.trim().length === 0) return { ok: false, error: "empty query" }
   const request: Record<string, unknown> = { verb: "search", session: target.session, query: text }
   const limit = typeof maxResults === "number" ? maxResults : target.maxResults
@@ -201,6 +228,11 @@ export async function search(
   }
   try {
     const reply = asRecord(await target.backend.call(request, target.timeoutMs))
+    // `ok:false` is a refusal, not an empty match list: a daemon fault must not
+    // read as "nothing here".
+    if (reply.ok === false) {
+      return { ok: false, error: `the daemon refused the request: ${refusalOf(reply)}` }
+    }
     return { ok: true, matches: hitsOf(reply) }
   } catch (error) {
     return { ok: false, error: `the daemon could not be asked: ${detailOf(error)}` }

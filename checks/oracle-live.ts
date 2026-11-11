@@ -276,42 +276,40 @@ const wireResult = (result: unknown): string => {
 const lower = (messages: ReadonlyArray<RequestMessage>): WireMessage[] =>
   messages.flatMap((message) => {
     const parts = [...message.content]
+    // A result lowers to its own `role:"tool"` message emitted after the message
+    // that carried it (to-llm-message.ts:101-112, and the T3 contract above), so
+    // the carrier is lowered from the remaining parts and the results follow it.
+    // Splitting first is what keeps a carrier that also holds text, media or a
+    // call from vanishing: returning the result messages alone drops the rest.
     const results = parts.filter((part) => part.type === "tool-result")
-    if (results.length > 0) {
-      return results.map((part) => ({
-        role: "tool",
-        tool_call_id: String(part.id ?? ""),
-        content: wireResult(part.result),
-      }))
-    }
+    const carried = parts.filter((part) => part.type !== "tool-result")
+    const texts = carried.filter((part) => part.type === "text")
+    const media = carried.filter((part) => part.type === "media")
+    const calls = carried.filter((part) => part.type === "tool-call")
 
-    const texts = parts.filter((part) => part.type === "text")
-    const media = parts.filter((part) => part.type === "media")
-    const calls = parts.filter((part) => part.type === "tool-call")
-
-    if (message.role === "system") {
-      return [{ role: "system", content: texts.map((part) => String(part.text ?? "")).join("\n") }]
-    }
-
-    if (message.role === "assistant") {
-      const content = texts.length === 0 ? null : textOf(texts)
-      if (calls.length === 0) return [{ role: "assistant", content }]
-      return [
-        {
-          role: "assistant",
-          content,
-          tool_calls: calls.map((part) => ({
-            id: String(part.id ?? ""),
-            type: "function",
-            function: { name: String(part.name ?? ""), arguments: JSON.stringify(part.input ?? {}) },
-          })),
-        },
-      ]
-    }
-
-    if (media.length > 0) {
-      return [
-        {
+    const carrier: WireMessage[] = []
+    // A message whose parts are all results has no carrier of its own (that is
+    // the ordinary lowered tool row). Everything else keeps a carrier even when
+    // it is empty, which is the shape the binding produces for, say, a
+    // reasoning-only assistant turn.
+    if (carried.length > 0 || results.length === 0) {
+      if (message.role === "system") {
+        carrier.push({ role: "system", content: texts.map((part) => String(part.text ?? "")).join("\n") })
+      } else if (message.role === "assistant") {
+        const content = texts.length === 0 ? null : textOf(texts)
+        if (calls.length === 0) carrier.push({ role: "assistant", content })
+        else
+          carrier.push({
+            role: "assistant",
+            content,
+            tool_calls: calls.map((part) => ({
+              id: String(part.id ?? ""),
+              type: "function",
+              function: { name: String(part.name ?? ""), arguments: JSON.stringify(part.input ?? {}) },
+            })),
+          })
+      } else if (media.length > 0) {
+        carrier.push({
           role: message.role,
           content: [
             ...texts.map((part) => ({ type: "text", text: String(part.text ?? "") })),
@@ -323,11 +321,20 @@ const lower = (messages: ReadonlyArray<RequestMessage>): WireMessage[] =>
               }
             }),
           ],
-        },
-      ]
+        })
+      } else {
+        carrier.push({ role: message.role, content: textOf(texts) })
+      }
     }
 
-    return [{ role: message.role, content: textOf(texts) }]
+    return [
+      ...carrier,
+      ...results.map((part) => ({
+        role: "tool",
+        tool_call_id: String(part.id ?? ""),
+        content: wireResult(part.result),
+      })),
+    ]
   })
 
 /** Compare the T3 lowering with the body; T2 insertions are declared, nothing else is. */
@@ -544,38 +551,92 @@ const emitFixtures = async (result: Result, directory: string, outDir: string): 
   await writeFile(path.join(outDir, "MANIFEST.json"), `${JSON.stringify(manifest, null, 2)}\n`)
 }
 
+/** The admission vocabulary a fixture may state. `refused` is the decision word
+ * the soak protocol uses for the same verdict (reports/soak-protocol.md:158
+ * `decision: admitted|refused`); `ok` is the word the emitted fixtures already
+ * carry. Nothing else is understood. */
+const ADMISSIONS = ["ok", "refused"] as const
+type Admission = (typeof ADMISSIONS)[number]
+
+const isAdmission = (value: string | undefined): value is Admission =>
+  value !== undefined && (ADMISSIONS as ReadonlyArray<string>).includes(value)
+
 /** Bare mode: the gate runs every checks/*.ts with no arguments, so this must be
  * self-sufficient from checked-in inputs. It sweeps the emitted WP1a fixtures and
- * names the live pairing as pending — an absent capture is never a pass. */
-const fixtureSweep = async (outDir: string): Promise<number> => {
-  const names = (await readdir(outDir)).filter((name) => name.endsWith(".json") && name !== "MANIFEST.json").sort()
+ * the hand-authored refusal fixtures and names the live pairing as pending — an
+ * absent capture is never a pass, and neither is an expectation this sweep does
+ * not understand: a fixture that states no admission, or one outside
+ * ADMISSIONS, fails rather than being trusted (`expected.admission` is the
+ * assertion, so an unread assertion is an unverified fixture).
+ *
+ * Both directions are graded: `ok` requires a valid array, `refused` requires at
+ * least one rule to fire. Grading only the `ok` direction would leave every
+ * refusal fixture passing on nothing. */
+const fixtureSweep = async (outDirs: ReadonlyArray<string>): Promise<number> => {
+  const counts = { admit: 0, refused: 0, unstated: 0, unrecognised: 0 }
+  let total = 0
   let failed = 0
-  for (const name of names) {
-    const document = JSON.parse(await readFile(path.join(outDir, name), "utf8")) as {
-      tag?: string
-      messages?: unknown
-      preProjection?: unknown
-      expected?: { admission?: string }
+  for (const dir of outDirs) {
+    const names = (await readdir(dir)).filter((name) => name.endsWith(".json") && name !== "MANIFEST.json").sort()
+    for (const name of names) {
+      const document = JSON.parse(await readFile(path.join(dir, name), "utf8")) as {
+        tag?: string
+        messages?: unknown
+        preProjection?: unknown
+        expected?: { admission?: string }
+      }
+      const expectation = document.expected?.admission
+      const verdict = validate(document.messages, document.preProjection)
+      const found = verdict.violations.map((violation) => `${violation.rule}[${violation.side}:${violation.message}]`).join("+")
+      let ok: boolean
+      if (expectation === "ok") {
+        counts.admit += 1
+        ok = verdict.valid
+      } else if (expectation === "refused") {
+        counts.refused += 1
+        ok = !verdict.valid
+      } else if (expectation === undefined) {
+        counts.unstated += 1
+        ok = false
+      } else {
+        counts.unrecognised += 1
+        ok = false
+      }
+      total += 1
+      if (!ok) failed += 1
+      console.log(
+        `${ok ? "ok  " : "FAIL"} ${path.basename(dir)}/${name} admission=${expectation ?? "unstated"} got=${verdict.valid ? "ok" : found}`,
+      )
     }
-    const expected = document.expected?.admission
-    const verdict = validate(document.messages, document.preProjection)
-    const ok = expected === "ok" ? verdict.valid : true
-    if (!ok) failed += 1
-    const found = verdict.violations.map((violation) => `${violation.rule}[${violation.side}:${violation.message}]`).join("+")
-    console.log(`${ok ? "ok  " : "FAIL"} ${name} admission=${expected ?? "unstated"} got=${verdict.valid ? "ok" : found}`)
   }
-  console.log(JSON.stringify({ fixtures: names.length, failed }))
+  console.log(
+    JSON.stringify({
+      fixtures: total,
+      failed,
+      admit: counts.admit,
+      refused: counts.refused,
+      unstated: counts.unstated,
+      unrecognised: counts.unrecognised,
+    }),
+  )
   console.log(`PEND live pairing not covered in bare mode: run \`bun checks/oracle-live.ts --captures <dir>\` (checked-in fixtures only here; no capture directory was read)`)
-  console.log(`${failed === 0 ? "ok  " : "FAIL"} fixtures=${names.length} failed=${failed}`)
+  console.log(`${failed === 0 ? "ok  " : "FAIL"} fixtures=${total} failed=${failed}`)
   return failed === 0 ? 0 : 1
 }
 
 const main = async (): Promise<number> => {
   const argv = process.argv.slice(2)
   const at = argv.indexOf("--captures")
-  if (argv.length === 0) return await fixtureSweep(path.join(import.meta.dir, "fixtures", "wp1a"))
+  if (argv.length === 0) {
+    return await fixtureSweep([
+      path.join(import.meta.dir, "fixtures", "wp1a"),
+      path.join(import.meta.dir, "fixtures", "refusal"),
+    ])
+  }
   if (at === -1 || argv[at + 1] === undefined) {
-    console.log("usage: bun checks/oracle-live.ts [--captures <dir> [--emit-fixtures <dir>]]  (no arguments = sweep checks/fixtures/wp1a)")
+    console.log(
+      "usage: bun checks/oracle-live.ts [--captures <dir> [--emit-fixtures <dir>]]  (no arguments = sweep checks/fixtures/wp1a and checks/fixtures/refusal)",
+    )
     return 2
   }
   const directory = argv[at + 1]

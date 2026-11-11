@@ -163,9 +163,10 @@ export class Unmeasurable extends Error {
 
 /** The text the counters measure. The serialized array rather than a hand-picked
  * subset: property names and punctuation are bytes the provider also reads, so
- * counting them over-counts the estimate and strengthens the bound, never weakens
- * either. A value that cannot be serialised throws `Unmeasurable`: it is refused,
- * never admitted on a zero measurement. */
+ * counting them over-counts rather than under-counts, and an over-count cannot
+ * make the byte bound false — it only makes that bound looser and the estimate
+ * larger, which is the safe direction for both. A value that cannot be serialised
+ * throws `Unmeasurable`: it is refused, never admitted on a zero measurement. */
 function serialise(messages: unknown): string {
   let text: string | undefined
   try {
@@ -186,31 +187,50 @@ export function measuredChars(messages: unknown): number {
   return Array.from(stripMedia(messages).text).length
 }
 
-/** Flat cost of one media part (plan C6.6).
+/** Flat cost of one media part the plan prices (C6.6).
  *
  * The provider bills an image by pixels, not by the size of the base64 envelope:
  * a 3 MB PNG is one image. Counting its payload as text would put the estimate
- * three times over the real cost and refuse requests that fit comfortably. */
+ * three times over the real cost and refuse requests that fit comfortably.
+ *
+ * Only the kinds in this table have an established price. A part of any other
+ * kind is measured rather than flat-costed; see `mediaKind`. */
 export const MEDIA_TOKEN_COST = { image: 1500, document: 2000 } as const
+
+/** The media kinds this module can price from a part alone. */
+type MediaKind = keyof typeof MEDIA_TOKEN_COST | "unpriced"
 
 export interface MediaCost {
   readonly images: number
   readonly documents: number
+  /** Media parts whose price is not established: audio, video, anything else. */
+  readonly unpriced: number
   /** Media parts in total; each is costed once. */
   readonly parts: number
-  /** The tokens their flat cost adds to the request. */
+  /** The tokens their flat cost adds to the request; an unpriced part adds none. */
   readonly tokens: number
 }
 
-const NO_MEDIA: MediaCost = { images: 0, documents: 0, parts: 0, tokens: 0 }
+const NO_MEDIA: MediaCost = { images: 0, documents: 0, unpriced: 0, parts: 0, tokens: 0 }
 
-/** Whether a content part carries media, and which flat cost it earns.
+/** Filename spellings of an image, used only when the part states no media type. */
+const IMAGE_FILENAME = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|avif|svg)$/i
+
+/** Whether a content part carries media, and whether its price is established.
  *
  * The lowered hook array uses `type: "media"` with the payload under
  * `media.source` (WP1a P11); `image` and `file` are the other spellings a part
- * from a tool result takes, and both are costed the same way rather than by the
- * length of whatever the adapter put in `data`. */
-function mediaKind(part: Record<string, unknown>): "image" | "document" | null {
+ * from a tool result takes. An image and a PDF carry C6.6's flat cost rather
+ * than the length of whatever the adapter put in `data`.
+ *
+ * Everything else is `unpriced`. Audio and video are billed by duration — a fact
+ * a part count cannot express and a byte count cannot bound — and a `file` part
+ * whose type says nothing about how it is billed is in the same position. A flat
+ * number for such a part would be invented, and inventing one is how an hour of
+ * recording comes out cheaper than the tokens it costs. An unpriced part is
+ * therefore left intact and measured as bytes; the price it is really charged at
+ * is never asserted. */
+function mediaKind(part: Record<string, unknown>): MediaKind | null {
   const type = part.type
   if (type !== "media" && type !== "image" && type !== "file") return null
   const media = part.media as Record<string, unknown> | undefined
@@ -218,10 +238,15 @@ function mediaKind(part: Record<string, unknown>): "image" | "document" | null {
   const mediaType = String(source?.mediaType ?? media?.mediaType ?? part.mediaType ?? part.mime ?? "")
   const filename = String(part.filename ?? part.name ?? "")
   if (/pdf/i.test(mediaType) || /\.pdf$/i.test(filename)) return "document"
-  return "image"
+  if (type === "image") return "image"
+  // An absent media type is not an image: `file` on its own says nothing about
+  // the price, so it is measured rather than flat-costed.
+  const image = mediaType === "" ? IMAGE_FILENAME.test(filename) : /^image\//i.test(mediaType)
+  return image ? "image" : "unpriced"
 }
 
-/** A media part with its payload removed, so the byte bound does not count it. */
+/** A priced media part with its payload removed, so the byte bound does not count
+ * it. A part whose price is not established is never passed through here. */
 function elided(part: Record<string, unknown>): Record<string, unknown> {
   const copy: Record<string, unknown> = { ...part }
   for (const key of ["data", "url", "base64"]) {
@@ -248,7 +273,7 @@ function elided(part: Record<string, unknown>): Record<string, unknown> {
  * it. A JSON document off the wire can never be circular, so this guard only ever
  * fires on a caller that built one by hand — and that request is not measurable. */
 function stripMedia(messages: unknown): { readonly text: string; readonly media: MediaCost } {
-  const tally = { images: 0, documents: 0 }
+  const tally = { images: 0, documents: 0, unpriced: 0 }
   const seen = new WeakSet<object>()
   const walk = (value: unknown): unknown => {
     if (Array.isArray(value)) {
@@ -263,26 +288,32 @@ function stripMedia(messages: unknown): { readonly text: string; readonly media:
     seen.add(value as object)
     const record = value as Record<string, unknown>
     const kind = mediaKind(record)
-    if (kind !== null) {
+    if (kind === "document" || kind === "image") {
       if (kind === "document") tally.documents++
       else tally.images++
       const elision = elided(record)
       seen.delete(value as object)
       return elision
     }
+    // An unpriced part keeps its payload. The flat table has no price for it, so
+    // eliding it would put the payload in neither the measured bytes nor the flat
+    // credit, and the counters would then report a request that is smaller than
+    // the one being sent. It falls through and is copied like any other object.
+    if (kind === "unpriced") tally.unpriced++
     const copy: Record<string, unknown> = {}
     for (const [key, entry] of Object.entries(record)) copy[key] = walk(entry)
     seen.delete(value as object)
     return copy
   }
   const text = serialise(walk(messages))
-  const parts = tally.images + tally.documents
+  const parts = tally.images + tally.documents + tally.unpriced
   if (parts === 0) return { text, media: NO_MEDIA }
   return {
     text,
     media: {
       images: tally.images,
       documents: tally.documents,
+      unpriced: tally.unpriced,
       parts,
       tokens: tally.images * MEDIA_TOKEN_COST.image + tally.documents * MEDIA_TOKEN_COST.document,
     },
@@ -321,9 +352,12 @@ export function estimateChars(chars: number, ratio: number): number {
 }
 
 export function countRequest(messages: unknown, options: CountOptions): Counter {
-  // Media parts are lifted out of the text before it is measured: their base64
-  // payload is not what the provider bills, and counting it would both break the
-  // estimate and make the byte bound meaningless (C6.6).
+  // A priced media part is lifted out of the text before it is measured: its
+  // base64 payload is not what the provider bills, and counting it would both
+  // break the estimate and make the byte bound meaningless (C6.6). A part whose
+  // price is not established is not lifted out: it stays in the measured text and
+  // earns no flat credit, so the counters describe bytes that are really sent
+  // instead of a payload they cannot price.
   const { text, media } = stripMedia(messages)
   const measured = sizes(text)
   const est = Math.ceil(measured.ascii * ratioOf(options.ratio) + measured.nonAsciiBytes) + media.tokens
@@ -331,8 +365,11 @@ export function countRequest(messages: unknown, options: CountOptions): Counter 
   // model uses, so the byte count plus framing is a real upper bound for every
   // kind — not only for a `bounded` one. It is not a *certified* bound (no
   // derivation says how loose it is), so only a `bounded` model may spend it on
-  // the certain tier; see `decideSize`. Media add their flat cost to the bound
-  // too, because no byte-level derivation covers an image.
+  // the certain tier; see `decideSize`. A priced media part adds its flat cost to
+  // the bound too, because no byte-level derivation covers an image. An unpriced
+  // part needs no addition: its payload is already inside `measured.bytes`, and
+  // nothing here claims the byte bound also bounds a duration-priced part — that
+  // is why any media part keeps the request out of the certain tier.
   const upper = measured.bytes + Math.max(0, options.framingBytes ?? 0) + media.tokens
   if (media.parts === 0) return { upper, est, kind: options.kind }
   return { upper, est, kind: options.kind, media: media.parts }
@@ -845,31 +882,66 @@ export interface Failure {
 const OVERFLOW_MESSAGE =
   /context (length|window|limit)|maximum context|too many tokens|prompt is too long|exceed(s|ed)? (the )?(context|token)/i
 
+/** Failure classes an error names about itself, in the `<class>: <detail>` shape
+ * the daemon writes. The class word is matched at the start of the detail: the
+ * same word inside a sentence is prose, not a signal, and a run of prose that
+ * happens to contain "author" is not an authentication failure. */
+const NAMED_CLASSES: readonly (readonly [RegExp, FailureClass])[] = [
+  [/^invalid[-_ ]output\b/i, "invalid-output"],
+  [/^(provider\.)?invalid[-_ ]request\b/i, "provider.invalid-request"],
+  [/^(provider\.)?auth\b/i, "provider.auth"],
+  [/^(provider\.)?rate[-_ ]?limit\b/i, "provider.rate-limit"],
+  [/^(provider\.)?transport\b/i, "provider.transport"],
+  [/^(provider\.)?internal\b/i, "provider.internal"],
+  [/^(provider\.)?error\b/i, "provider.error"],
+]
+
+/** The HTTP status a failure reports, as a whole number. Whole-number matching is
+ * the discriminating part: a message about 4000 tokens is not a 400. */
+const STATUS_CLASSES: readonly (readonly [RegExp, FailureClass])[] = [
+  [/\b(400|422)\b/, "provider.invalid-request"],
+  [/\b(401|403)\b/, "provider.auth"],
+  [/\b(429|529)\b/, "provider.rate-limit"],
+  [/\b(500|502|503|504)\b/, "provider.internal"],
+]
+
+/** The socket-level codes and phrases a transport failure carries. */
+const TRANSPORT_SIGNAL = /\b(ECONNRESET|ECONNREFUSED|ECONNABORTED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|EHOSTUNREACH|socket|network)\b/i
+
+/** An abort is a fact about the error's type, never about the words in it. A
+ * timeout the layer above reports as "socket timed out" is a transport failure
+ * even when its prose mentions AbortError, and the type is the only field
+ * `AbortSignal`, the DOM and Node agree on: `abort()` throws `AbortError`,
+ * `AbortSignal.timeout()` throws `TimeoutError`, and Node's own abort carries
+ * `ABORT_ERR` (Bun's fetch uses `ERR_CANCELED`). */
+function isAbort(name: string, code: string): boolean {
+  return (
+    name === "AbortError" ||
+    name === "TimeoutError" ||
+    name === "CanceledError" ||
+    code === "ABORT_ERR" ||
+    code === "ERR_CANCELED"
+  )
+}
+
+function classOf(table: readonly (readonly [RegExp, FailureClass])[], text: string): FailureClass | null {
+  for (const [pattern, klass] of table) if (pattern.test(text)) return klass
+  return null
+}
+
 export function classifyFailure(error: unknown): Failure {
   if (error === null || error === undefined) {
     // `finish = error` without an error object, and an abort, both land here.
     return { class: "unknown", provider_overflow: false, detail: "no error object" }
   }
   const record = (typeof error === "object" ? error : {}) as Record<string, unknown>
-  const name = String(record.name ?? "")
+  const name = typeof record.name === "string" ? record.name : ""
+  const code = typeof record.code === "string" ? record.code : ""
   const detail = String(record.message ?? record.detail ?? error)
-  const haystack = `${name} ${detail}`
-  const klass: FailureClass = /abort/i.test(haystack)
+  const klass: FailureClass = isAbort(name, code)
     ? "aborted"
-    : /invalid[- ]request|bad request|400/i.test(haystack)
-      ? "provider.invalid-request"
-      : /auth|401|403/i.test(haystack)
-        ? "provider.auth"
-        : /rate[- ]?limit|429/i.test(haystack)
-          ? "provider.rate-limit"
-          : /transport|network|ECONN|socket/i.test(haystack)
-            ? "provider.transport"
-            : /internal|500|502|503|504/i.test(haystack)
-              ? "provider.internal"
-              : /provider/i.test(haystack)
-                ? "provider.error"
-                : /invalid[- ]output|parse/i.test(haystack)
-                  ? "invalid-output"
-                  : "unknown"
+    : (classOf(NAMED_CLASSES, detail) ??
+      classOf(STATUS_CLASSES, detail) ??
+      (TRANSPORT_SIGNAL.test(detail) ? "provider.transport" : "unknown"))
   return { class: klass, provider_overflow: OVERFLOW_MESSAGE.test(detail), detail }
 }

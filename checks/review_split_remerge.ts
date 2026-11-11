@@ -41,38 +41,113 @@ const TIGHT = 200
 const FILLER = "lorem ipsum dolor sit amet "
 const CAP = 64
 
+// Every wait is bounded and every waiter carries the child it was issued on, so a
+// request whose reply never arrives fails the suite by name inside the bound
+// instead of hanging it (R26), and this suite restarts the daemon on purpose: a
+// reply from a replaced child is never read as the answer to a request aimed at
+// its successor. The shape is the plugin's own (R22 sweep, plugin/index.ts:440-471).
+const BOUND_MS = 15_000
+type Waiter = {
+  generation: number
+  verb: string
+  settle: (reply: any) => void
+  fail: (error: Error) => void
+}
+
 let proc: any = null
-let buffer = ""
-let waiting: ((value: any) => void)[] = []
+let generation = 0
+let waiting: Waiter[] = []
+const children = new Map<number, any>()
 const decoder = new TextDecoder()
 
+function failOutstanding(gen: number, why: string): void {
+  const [doomed, rest] = [waiting.filter((waiter) => waiter.generation === gen), waiting.filter((waiter) => waiter.generation !== gen)]
+  waiting = rest
+  if (doomed.length === 0) return
+  const verbs = doomed.map((waiter) => waiter.verb).join(", ")
+  for (const waiter of doomed) {
+    waiter.fail(new Error(`${why}: ${doomed.length} request(s) outstanding (${verbs}) on child ${gen}`))
+  }
+}
+
 function start(): any {
+  if (proc !== null) failOutstanding(generation, "the daemon was replaced before it answered")
+  generation += 1
+  const mine = generation
   const child = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
-  buffer = ""
+  children.set(mine, child)
+  // The decoder buffer belongs to this child: a leftover partial line from a
+  // replaced daemon must never be joined to the next child's first reply.
+  let text = ""
   waiting = []
   const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
   void (async () => {
     for (;;) {
       const { done, value } = await reader.read()
-      if (done) return
-      buffer += decoder.decode(value, { stream: true })
-      for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
-        const line = buffer.slice(0, nl)
-        buffer = buffer.slice(nl + 1)
-        if (line.trim()) waiting.shift()?.(JSON.parse(line))
+      if (done) {
+        failOutstanding(mine, "the daemon exited")
+        return
+      }
+      text += decoder.decode(value, { stream: true })
+      for (let nl = text.indexOf("\n"); nl >= 0; nl = text.indexOf("\n")) {
+        const line = text.slice(0, nl)
+        text = text.slice(nl + 1)
+        if (!line.trim()) continue
+        const waiter = waiting.shift()
+        if (waiter === undefined) continue
+        try {
+          waiter.settle(JSON.parse(line))
+        } catch (error) {
+          waiter.fail(new Error(`the daemon's reply to "${waiter.verb}" is not JSON: ${String(error)}`))
+        }
       }
     }
   })()
   return child
 }
 
-function call(request: unknown): Promise<any> {
-  return new Promise((resolve) => {
-    waiting.push(resolve)
-    // Protocol v2: the version is stated once, here, and the envelope carries
-    // `verb` — the v1 `op` field is gone.
-    ;(proc.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
-    ;(proc.stdin as any).flush?.()
+function call(request: unknown, boundMs = BOUND_MS): Promise<any> {
+  const gen = generation
+  const verb = String((request as any)?.verb ?? "request")
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const waiter: Waiter = {
+      generation: gen,
+      verb,
+      settle: (reply) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(reply)
+      },
+      fail: (error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(error)
+      },
+    }
+    timer = setTimeout(() => {
+      // A timeout is fatal to the transport, never just to this request: the
+      // child would still write its answer and a later request would read it.
+      failOutstanding(gen, `the daemon did not answer "${verb}" within ${boundMs} ms`)
+      children.get(gen)?.kill()
+    }, boundMs)
+    waiting.push(waiter)
+    try {
+      // Protocol v2: the version is stated once, here, and the envelope carries
+      // `verb` — the v1 `op` field is gone.
+      ;(proc.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
+      const flushed = (proc.stdin as any).flush?.()
+      if (flushed instanceof Promise) {
+        void flushed.catch((error: unknown) =>
+          waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`)),
+        )
+      }
+    } catch (error) {
+      waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`))
+    }
   })
 }
 
@@ -185,9 +260,9 @@ async function buildBlock(session: string, n: number, from = 0) {
   return { last, merged: false, n: used }
 }
 
-// Started after the state it touches is declared: `start()` resets `buffer` and
-// `waiting`, and a call placed above their `let` bindings reads them in the
-// temporal dead zone.
+// Started after the state it touches is declared: `start()` reinitialises the
+// waiter list and the decoder buffer, and a call placed above their `let`
+// bindings reads them in the temporal dead zone.
 proc = start()
 
 async function splitOnce(session: string, n: number, from = 0) {

@@ -81,9 +81,17 @@ async function printPolicy(path: string): Promise<{ code: number; stdout: string
 // below is "did both sides read 0.45 as 9/20", not "do two f64s look alike".
 function rational(value: number | null): { numerator: string; denominator: string } | null {
   if (value === null) return null
-  const [whole, fraction = ""] = String(value).split(".")
-  const numerator = BigInt(whole) * 10n ** BigInt(fraction.length) + BigInt(fraction || "0")
-  const denominator = 10n ** BigInt(fraction.length)
+  // JSON states a small ratio as `1e-7` as readily as `0.0000001`, and `String()`
+  // renders the shortest text that round-trips, so that is the literal to read —
+  // splitting on "." turned `1e-7` into BigInt("1e-7") and threw, while the daemon
+  // answered 1/10000000 for the same file.
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/.exec(String(value))
+  if (match === null) throw new Error(`not a decimal literal: ${String(value)}`)
+  const [, sign, whole, fraction = "", exponent = "0"] = match
+  const digits = BigInt(`${whole}${fraction}`) * (sign === "-" ? -1n : 1n)
+  const scale = Number(exponent) - fraction.length
+  const numerator = scale >= 0 ? digits * 10n ** BigInt(scale) : digits
+  const denominator = scale >= 0 ? 1n : 10n ** BigInt(-scale)
   const reduce = (a: bigint, b: bigint): bigint => (b === 0n ? a : reduce(b, a % b))
   const divisor = reduce(numerator, denominator)
   return { numerator: Number(numerator / divisor), denominator: Number(denominator / divisor) }
@@ -513,11 +521,34 @@ if (!daemonCurrent) {
         disagreements.length === 0,
         disagreements.slice(0, 4).join("; "),
       )
+      // An exponent literal is a decimal like any other: `1e-7` in the file is the
+      // pair 1/10000000 in the daemon's printout, and this file must read the same
+      // literal the same way rather than throwing on a policy the daemon accepted.
+      const exponentDocument = clone(CANONICAL) as Record<string, any>
+      exponentDocument.min_pressure_benefit_ratio = 1e-7
+      const exponentFile = join(dir, "exponent.json")
+      writeFileSync(exponentFile, JSON.stringify(exponentDocument, null, 2))
+      const exponentPrinted = await printPolicy(exponentFile)
+      let exponentShown: unknown = null
+      try {
+        exponentShown = JSON.parse(exponentPrinted.stdout)
+      } catch {
+        exponentShown = null
+      }
+      const exponentFindings =
+        exponentShown === null
+          ? ["the daemon printed nothing"]
+          : differences(exponentShown, expectedPolicy(exponentDocument))
+      check(
+        "an exponent-form ratio is read as the pair the daemon prints",
+        exponentFindings.length === 0,
+        exponentFindings.slice(0, 4).join("; "),
+      )
       // The roll-up the campaign tracks: one line saying the daemon's policy is the
       // document's policy, on every field, in the values the kernel compares.
       check(
         "settings:daemon-parity",
-        fromDocument.length === 0 && fromShim.length === 0 && disagreements.length === 0,
+        fromDocument.length === 0 && fromShim.length === 0 && disagreements.length === 0 && exponentFindings.length === 0,
         "the daemon holds the policy the document states",
       )
     }

@@ -302,19 +302,27 @@ pub fn span_foldable(rows: &[&Classified<'_>]) -> bool {
     calls.iter().all(|id| results.contains(id)) && results.iter().all(|id| calls.contains(id))
 }
 
-/// Classify one stored row.
+/// The label a row classifies by.
 ///
 /// The `role` field is read before `type` because an earlier host wrote one half
 /// of a split exchange with `role` and the other with `type`; the daemon has
 /// always grouped and withheld by whichever field it found, and reading the same
 /// field first keeps those rows exactly where they were.
-pub fn classify(raw: &Value) -> Classified<'_> {
-    let bytes = stored_bytes(raw);
-    let label = raw
-        .get("role")
+///
+/// `classify` and `render` both read this, so a shape that classifies is a shape
+/// that renders: the two must not prefer different fields, or a row a fold admits
+/// can be a row whose rendering is empty (`H1` in the review register).
+fn label_of(raw: &Value) -> &str {
+    raw.get("role")
         .and_then(Value::as_str)
         .or_else(|| raw.get("type").and_then(Value::as_str))
-        .unwrap_or("");
+        .unwrap_or("")
+}
+
+/// Classify one stored row.
+pub fn classify(raw: &Value) -> Classified<'_> {
+    let bytes = stored_bytes(raw);
+    let label = label_of(raw);
     match label {
         "user" => user(raw, bytes),
         "system" => row(Kind::System, vec![Segment::Text(text_of(raw, "text"))], bytes),
@@ -544,15 +552,17 @@ pub fn type_label_text(raw: &str) -> String {
 /// conversation needs it as much as the answers, and a summary prompt has to stand
 /// for it.
 pub fn render(raw: &Value) -> String {
-    let kind = raw.get("type").and_then(Value::as_str).unwrap_or("");
-    match kind {
+    match label_of(raw) {
         "user" => {
-            let mut out = field(raw, "text");
+            let mut out = text_or_parts(raw);
             note(&mut out, "files", raw.get("files"));
             note(&mut out, "skills", raw.get("skills"));
             out
         }
-        "system" => field(raw, "text"),
+        // Rows whose whole content is one text field, whatever the field is
+        // called: a v2 `system`/`synthetic` row writes `text`, and a split
+        // exchange's call row is read by `classify` from `content` parts.
+        "system" | "synthetic" | "skill" => text_or_parts(raw),
         "compaction" => format!("[checkpoint {}] {}", field(raw, "status"), field(raw, "summary")),
         "shell" => {
             let output = raw.get("output");
@@ -563,12 +573,42 @@ pub fn render(raw: &Value) -> String {
                 .unwrap_or_else(|| output.map(|value| value.to_string()).unwrap_or_default());
             format!("$ {} ({})\n{text}", field(raw, "command"), field(raw, "status"))
         }
-        "assistant" => raw
-            .get("content")
-            .and_then(Value::as_array)
-            .map(|parts| parts.iter().filter_map(render_part).filter(|text| !text.is_empty()).collect::<Vec<String>>().join("\n"))
-            .unwrap_or_default(),
+        // An assistant row and a legacy result row are both content parts: the
+        // legacy host wrote the answer to a call as a `tool-result` part under
+        // `role: "tool"`, and `classify` admits that row to a fold beside its
+        // call, so the rendering must read the same parts.
+        "assistant" | "tool" => parts(raw),
         _ => String::new(),
+    }
+}
+
+/// The rendering of a row's `content` parts, joined in order.
+fn parts(raw: &Value) -> String {
+    raw.get("content")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(render_part)
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<String>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// A row's own text, or the text of its parts when it states none.
+///
+/// The field is preferred where it exists — it is what the v2 host wrote and what
+/// a reader saw — and the parts are the same material in the shape an earlier host
+/// used. A row whose text is empty and whose parts are not must still render:
+/// `classify` has already counted it as content a fold may stand for.
+fn text_or_parts(raw: &Value) -> String {
+    let text = field(raw, "text");
+    if text.is_empty() {
+        parts(raw)
+    } else {
+        text
     }
 }
 
@@ -587,6 +627,20 @@ fn render_part(part: &Value) -> Option<String> {
                 .map(json_text)
                 .unwrap_or_default();
             Some(format!("[tool {} {status}] {input} {output}", field(part, "name")).trim_end().to_string())
+        }
+        // The split shape: a call and its answer are separate parts in separate
+        // rows. Both render, because both rows may be covered by one fold.
+        "tool-call" => Some(
+            format!("[tool-call {}] {}", field(part, "id"), field(part, "name")).trim_end().to_string(),
+        ),
+        "tool-result" => {
+            let payload = part
+                .get("result")
+                .or_else(|| part.get("output"))
+                .or_else(|| part.get("content"))
+                .or_else(|| part.get("error"));
+            let payload = payload.map(json_text).unwrap_or_default();
+            Some(format!("[tool-result {}] {payload}", field(part, "id")).trim_end().to_string())
         }
         _ => None,
     }
@@ -972,6 +1026,71 @@ mod tests {
         ]});
         let running = classify(&running_raw);
         assert!(!span_foldable(&[&call, &result, &running]));
+    }
+
+    /// A fold that admits a row must be able to stand for it. The legacy result
+    /// row is the case that failed: it classifies (by `role`) and `span_foldable`
+    /// admits it beside its call, but `render` read `type` only and answered the
+    /// empty string, so the summariser prompt and `expand` both said nothing about
+    /// a row the fold removed.
+    #[test]
+    fn a_legacy_result_row_renders_the_payload_it_stands_for() {
+        let raw = json!({"role": "tool", "content": [
+            {"type": "tool-result", "id": "call_2", "result": {"output": "x"}},
+        ]});
+        assert_eq!(classify(&raw).kind, Kind::LegacyResult);
+        assert!(
+            !render(&raw).trim().is_empty(),
+            "a span_foldable span may cover this row, so its rendering must carry what the row says"
+        );
+    }
+
+    /// The rule behind the test above, over the whole corpus: every row a fold can
+    /// admit, and that carries anything at all, has a rendering.
+    ///
+    /// A row with no content of its own (a switch, an idle notice) may render to
+    /// nothing — a fold covering it loses nothing. A row with segments or a split
+    /// half's call/result ids is different: the fold removes the row and replaces
+    /// it with the rendering, so an empty rendering would drop material the fold
+    /// claims to stand for. The digest path already refuses such a row
+    /// (`digest.rs:92-94`); this is the same standard for the fold path.
+    #[test]
+    fn every_row_a_fold_can_admit_renders_something() {
+        let text = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../checks/fixtures/oc2-v2/rows.json"));
+        let file: serde_json::Value = serde_json::from_str(text).expect("fixtures parse");
+        let fixtures = file.get("fixtures").and_then(serde_json::Value::as_array).expect("fixtures array");
+        let mut checked = 0;
+        for fixture in fixtures {
+            let name = fixture.get("name").and_then(serde_json::Value::as_str).unwrap_or("?");
+            let rows = fixture.get("rows").and_then(serde_json::Value::as_array).expect("rows");
+            let raws: Vec<&serde_json::Value> = rows.iter().filter_map(|row| row.get("raw")).collect();
+            let classified: Vec<Classified<'_>> = raws.iter().map(|raw| classify(raw)).collect();
+            let refs: Vec<&Classified<'_>> = classified.iter().collect();
+            let whole_span = span_foldable(&refs);
+            for (index, (raw, class)) in raws.iter().zip(&classified).enumerate() {
+                let carries = !class.segments.is_empty() || !class.pair_ids().is_empty();
+                if !carries {
+                    // Nothing of the row's own would be lost by covering it.
+                    continue;
+                }
+                // A split half is admitted only beside its partner, so the span
+                // check stands for the row when the fixture holds the whole pair.
+                let paired = class.is_legacy_half()
+                    && classified.iter().enumerate().any(|(other_index, other)| {
+                        other_index != index && other.pair_ids().iter().any(|id| class.pair_ids().contains(id))
+                    });
+                if !(class.foldable() || (whole_span && paired)) {
+                    continue;
+                }
+                checked += 1;
+                assert!(
+                    !render(raw).trim().is_empty(),
+                    "{name}: a fold admits this row ({}), so its rendering must not be empty",
+                    class.kind.label()
+                );
+            }
+        }
+        assert!(checked >= 40, "the corpus exercised the rule, checked {checked}");
     }
 
     /// Digest text is taken from `command`, but the row is billed and carried as

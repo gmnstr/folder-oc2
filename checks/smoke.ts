@@ -10,6 +10,8 @@
  *
  * Run: bun checks/smoke.ts
  */
+import { rmSync } from "node:fs"
+
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 
 let failures = 0
@@ -31,7 +33,7 @@ class Daemon {
   private process: ReturnType<typeof Bun.spawn>
   private buffer = ""
   private ready: string[] = []
-  private waiters: ((line: string) => void)[] = []
+  private waiters: { resolve: (line: string) => void; reject: (error: Error) => void }[] = []
 
   constructor(stateDir: string) {
     this.process = Bun.spawn([BIN, stateDir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
@@ -56,15 +58,30 @@ class Daemon {
   }
 
   private deliver(line: string) {
-    const resolve = this.waiters.shift()
-    if (resolve) resolve(line)
+    const waiter = this.waiters.shift()
+    if (waiter) waiter.resolve(line)
     else this.ready.push(line)
   }
 
-  private nextLine(): Promise<string> {
-    const line = this.ready.shift()
-    if (line !== undefined) return Promise.resolve(line)
-    return new Promise((resolve) => this.waiters.push(resolve))
+  private nextLine(): { line: Promise<string>; cancel: (error: Error) => void } {
+    const ready = this.ready.shift()
+    if (ready !== undefined) return { line: Promise.resolve(ready), cancel: () => {} }
+    const waiter = { resolve: (_line: string) => {}, reject: (_error: Error) => {} }
+    const line = new Promise<string>((resolve, reject) => {
+      waiter.resolve = resolve
+      waiter.reject = reject
+    })
+    this.waiters.push(waiter)
+    return {
+      line,
+      cancel: (error) => {
+        // Take the waiter back out before rejecting. A resolver left in the queue
+        // is handed the next reply, so every later read would be one reply behind
+        // — a desync that reads like a daemon fault instead of this file's timeout.
+        this.waiters = this.waiters.filter((entry) => entry !== waiter)
+        waiter.reject(error)
+      },
+    }
   }
 
   async send(request: unknown): Promise<any> {
@@ -78,11 +95,16 @@ class Daemon {
       // reason instead of the run dying on an unhandled EPIPE.
       return { version: null, ok: false, error: { code: "pipe_closed", detail: String(error) } }
     }
-    const line = await Promise.race([
-      this.nextLine(),
-      new Promise<string>((_, reject) => setTimeout(() => reject(new Error("daemon timeout")), 10_000)),
-    ])
-    return JSON.parse(line)
+    const pending = this.nextLine()
+    // The timer is cleared as soon as the reply lands, and the waiter is withdrawn
+    // as soon as it fires: a losing `Promise.race` used to leave a rejection with
+    // no handler once the run moved on.
+    const timer = setTimeout(() => pending.cancel(new Error("daemon timeout")), 10_000)
+    try {
+      return JSON.parse(await pending.line)
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   stop() {
@@ -105,6 +127,13 @@ function rows(count: number) {
 }
 
 const dir = `/tmp/work/acp-oc2-smoke-${process.pid}`
+// The state directory is this run's scratch, not evidence: remove it on every exit
+// path, including a thrown assertion, so repeated runs stop filling /tmp/work.
+process.on("exit", () => {
+  try {
+    rmSync(dir, { recursive: true, force: true })
+  } catch {}
+})
 const session = "ses_smoke"
 const all = rows(12)
 

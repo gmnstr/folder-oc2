@@ -1,0 +1,18 @@
+{
+  "name": "r5-system-injected-between-preserved",
+  "expect": ["R5"],
+  "expectRepairs": 0,
+  "note": "R5 direction (b): a system row the projection did not have must be a finding. The preserved rows are still present and in order, so the forward subsequence pass is satisfied; only the reverse direction sees the injected row.",
+  "preProjection": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "role": "system", "content": [{ "type": "text", "text": "Second synthetic rule." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] }
+  ],
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "role": "system", "content": [{ "type": "text", "text": "Injected synthetic instruction." }] },
+    { "role": "system", "content": [{ "type": "text", "text": "Second synthetic rule." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] }
+  ],
+  "expectWire": "not-covered"
+}

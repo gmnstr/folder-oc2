@@ -199,7 +199,10 @@ function call(request: unknown): Promise<any> {
     }, CALL_TIMEOUT_MS)
     waiting.push(waiter)
     try {
-      child.stdin.write(`${JSON.stringify(request)}\n`)
+      // Protocol v2: every request carries `version: 2` (PROTOCOL-V2.md:7), so the
+      // envelope is stamped at this one choke point and no call site can forget
+      // it — a request that names no version is refused, not read.
+      child.stdin.write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
       child.stdin.flush?.()
     } catch (error) {
       // The process is gone: the call fails here rather than waiting for a reply
@@ -236,6 +239,18 @@ function bytes(): { total: number; files: Record<string, number> } {
     }
   }
   return { total, files }
+}
+
+// The state directory holds one journal per session, so a whole-directory sum is
+// not a measurement of any one run: it also counts the journals every earlier leg
+// of this suite left behind. A size claim about one session's store is measured
+// over that session's own files — its journal plus the checkpoint temp a killed
+// process can leave beside it.
+function sessionBytes(session: string): { total: number; journal: number } {
+  const files = bytes().files
+  const journal = files[`${session}.journal`] ?? 0
+  const temp = files[`${session}.journal.compact.tmp`] ?? 0
+  return { total: journal + temp, journal }
 }
 
 // A checkpoint renames a fresh file over the journal; a process killed between
@@ -513,7 +528,7 @@ if (journalBeforeRestartWork >= 256 * 1024) {
   const cadenceState = Number(cadenceCheckpoint?.bytes_after ?? 0)
   const removed = Number(cadenceCheckpoint?.records_removed ?? 0)
   const shrinkFrom = Number(cadenceCheckpoint?.bytes_before ?? 0)
-  const settled = bytes().total
+  const settled = sessionBytes(CADENCE_SESSION).total
   console.log(
     `checkpoint cadence: turns=${cadenceRows.length} commits=${cadenceCommits} records_removed=${removed} ` +
       `bytes_before=${shrinkFrom} bytes_after=${cadenceState} store=${settled}`,
@@ -529,9 +544,9 @@ if (journalBeforeRestartWork >= 256 * 1024) {
     `records_removed=${removed} before=${shrinkFrom} after=${cadenceState}`,
   )
   check(
-    "after a checkpoint the store is two states plus one checkpoint's worth",
+    "after a checkpoint the cadence session's journal is two states plus one checkpoint's worth",
     settled > 0 && cadenceState > 0 && settled <= 2 * cadenceState + COMPACT_BYTES,
-    `store=${settled} two-states=${2 * cadenceState} compact=${COMPACT_BYTES}`,
+    `journal=${settled} two-states=${2 * cadenceState} compact=${COMPACT_BYTES}`,
   )
 }
 
@@ -562,7 +577,7 @@ if (journalBeforeRestartWork >= 256 * 1024) {
   let wideStep = 0
   let wideReply: any = null
   for (let turn = 0; turn < WIDE_TURNS; turn += 1) {
-    const turnStart = bytes().total
+    const turnStart = sessionBytes(WIDE_SESSION).total
     wideRows.push(wideRow(turn))
     wideReply = await call({ verb: "sync", session: WIDE_SESSION, target_tokens: WIDE_LIMIT, deficit: 0, rows: wideRows })
     if (wideReply?.ok !== true) break
@@ -578,12 +593,12 @@ if (journalBeforeRestartWork >= 256 * 1024) {
         wideReply = done
       }
     }
-    const now = bytes()
-    const journalNow = now.files[`${WIDE_SESSION}.journal`] ?? 0
+    const now = sessionBytes(WIDE_SESSION)
+    const journalNow = now.journal
     if (now.total > widePeak.total) widePeak = { total: now.total, journal: journalNow, at: turn }
     if (now.total - turnStart > wideStep) wideStep = now.total - turnStart
   }
-  const wideEnd = bytes()
+  const wideEnd = sessionBytes(WIDE_SESSION)
   // The state size this run actually reached, from the daemon's own report: a
   // checkpoint record's `bytes_after` is the state it settled on, so the bound is
   // this run's number rather than a constant the check guesses.
@@ -607,7 +622,7 @@ if (journalBeforeRestartWork >= 256 * 1024) {
     `state=${wideState} commits=${wideCommits} cadence=${COMPACT_EVERY}`,
   )
   check(
-    "and its peak is two states plus one checkpoint plus one turn, with the turn count nowhere in it",
+    "and its journal's peak is two states plus one checkpoint plus one turn, with the turn count nowhere in it",
     widePeak.total > 0 && widePeak.total <= bound,
     `peak=${widePeak.total}@turn${widePeak.at} bound=${bound} two-states=${2 * wideState} ` +
       `compact=${COMPACT_BYTES} step=${wideStep} over ${wideRows.length} turns, commits=${wideCommits}`,

@@ -22,7 +22,7 @@ Bun.plugin({
 })
 
 const { ACPOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
-const { EXPAND_TOOL, PREVIEW_CHARS, SEARCH_TOOL } = await import("../plugin/retrieval.ts")
+const { EXPAND_TOOL, PREVIEW_CHARS, SEARCH_TOOL, expand: expandCall, search: searchCall } = await import("../plugin/retrieval.ts")
 
 // DECISIONS.md D6, verbatim, held here as a literal on purpose: comparing the
 // registered description against the module's own constant would pass even if
@@ -223,6 +223,89 @@ function sentLines(marker: string): any[] {
     expand.options?.codemode === false && search.options?.codemode === false && expand.options?.permission === "allow",
     JSON.stringify([expand.options, search.options]),
   )
+}
+
+// (g) A daemon error is a failure, not retired material (D2). At the module
+// boundary the reply is raw, so this is where the branch belongs: the real
+// `Backend` above turns `ok:false` into a throw, which is why the tool-surface
+// half of this case is a guard rather than the red one.
+{
+  const failing = { version: 2, ok: false, verb: "expand", error: { code: "bad_request", detail: "malformed handle" } }
+  const outcome = await expandCall(
+    { backend: { call: async () => failing }, session: SESSION, timeoutMs: 1_000 },
+    "blk:1",
+  )
+  check("an ok:false reply is not reported as retired material", outcome.ok === false, JSON.stringify(outcome))
+  check(
+    "an ok:false reply carries the daemon's own failure",
+    outcome.ok === false && !("unavailable" in outcome && outcome.unavailable === true) &&
+      /bad_request/.test(String((outcome as any).error)) && /malformed handle/.test(String((outcome as any).error)),
+    String((outcome as any).error),
+  )
+  const badSearch = await searchCall(
+    { backend: { call: async () => ({ ...failing, verb: "search" }) }, session: SESSION, timeoutMs: 1_000 },
+    "anything",
+  )
+  check("search does not read an ok:false reply as an empty match list", badSearch.ok === false, JSON.stringify(badSearch))
+
+  const { bin } = await daemon("d-refused", [
+    ["verb\":\"expand", { version: 2, ok: false, verb: "expand", error: { code: "bad_request", detail: "malformed handle" } }],
+  ])
+  const { expand } = await setUp(bin)
+  const refused = textOf(await expand.execute({ handle: "blk:1" }, { sessionID: SESSION }))
+  check("a refused expand is not rendered as unavailable", !/no longer available/.test(refused), refused)
+  check("a refused expand names the daemon's failure", /^the daemon could not be asked: .*bad_request/.test(refused), refused)
+}
+
+// (h) The page reported is the page delivered (D3).
+{
+  const { bin } = await daemon("d-page", [
+    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", kind: "block", tier: 0, text: "PAGE BODY" }] }],
+  ])
+  const { expand } = await setUp(bin)
+  const result = await expand.execute({ handle: "blk:1", page: 3 }, { sessionID: SESSION })
+  check("a reply with no paging reports page 1", result?.structured?.page === 1, JSON.stringify(result?.structured))
+  check("a reply with no paging reports one page", result?.structured?.pages === 1, JSON.stringify(result?.structured))
+}
+
+// (i) No session id is a local refusal (D4).
+{
+  const calls: unknown[] = []
+  const target = {
+    backend: { call: async (request: unknown) => { calls.push(request); return { version: 2, ok: true, verb: "expand", items: [] } } },
+    session: "",
+    timeoutMs: 1_000,
+  }
+  const outcome = await expandCall(target, "blk:1")
+  check("an expand without a session is refused locally", outcome.ok === false, JSON.stringify(outcome))
+  check(
+    "the local refusal names the missing session",
+    outcome.ok === false && /session/i.test(String((outcome as any).error)),
+    String((outcome as any).error),
+  )
+  check("a session-less expand never reaches the daemon", calls.length === 0, String(calls.length))
+  const searched = await searchCall({ ...target, backend: { call: async (request: unknown) => { calls.push(request); return { version: 2, ok: true, verb: "search", matches: [] } } } }, "anything")
+  check("a session-less search is refused locally", searched.ok === false && calls.length === 0, JSON.stringify(searched))
+
+  const { bin, marker } = await daemon("d-nosession", [
+    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", text: "BODY", page: 1, pages: 1 }] }],
+  ])
+  const { expand } = await setUp(bin)
+  const fromTool = textOf(await expand.execute({ handle: "blk:1" }, {}))
+  check("the tool refuses a context with no session id", /session/i.test(fromTool), fromTool)
+  check("a context with no session id never reaches the daemon", sentLines(marker).length === 0, String(sentLines(marker).length))
+}
+
+// (j) The item count and the body are the same fact (D6).
+{
+  const { bin } = await daemon("d-blank", [
+    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", tier: 0, text: "REAL ROW TEXT", page: 1, pages: 1 }, { handle: "blk:2", tier: 0, text: "", page: 1, pages: 1 }] }],
+  ])
+  const { expand } = await setUp(bin)
+  const result = await expand.execute({ handle: "blk:1" }, { sessionID: SESSION })
+  const count = typeof result?.structured?.items === "number" ? result.structured.items : -1
+  check("an empty item contributes to neither the count nor the body", count === 1, `${count} items`)
+  check("the body and the count agree", textOf(result) === "REAL ROW TEXT" && count === 1, `${count} items, ${JSON.stringify(textOf(result))}`)
 }
 
 rmSync(root, { recursive: true, force: true })

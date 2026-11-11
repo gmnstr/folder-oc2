@@ -219,7 +219,15 @@ const swapped = [...current]
 ;[swapped[2], swapped[3]] = [swapped[3], swapped[2]]
 current = swapped
 const reordered = await live.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: current })
-check("the reorder is applied", reordered.ok === true, reordered.error?.detail ?? `epoch=${reordered.rewrite?.epoch}`)
+check(
+  "the reorder is applied as a rewrite",
+  reordered.ok === true &&
+    Boolean(reordered.rewrite) &&
+    Number(reordered.rewrite?.changed) === 0 &&
+    Number(reordered.rewrite?.dropped) === 0,
+  reordered.error?.detail ??
+    `rewrite=${JSON.stringify(reordered.rewrite ?? null)}`,
+)
 await live.stop()
 await reopen("after a reorder", current)
 

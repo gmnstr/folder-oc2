@@ -99,17 +99,21 @@ const MUTANTS: RustMutant[] = [
     file: "project/src/main.rs",
     find: "if sources.len() != 1 {",
     replace: "if false {",
-    check: bun("checks/spans.ts"),
-    note: "a leaf-shaped fold may name several rows; the kernel would then commit a leaf no single row explains",
+    check: cargo("digest_leaf_tests::", "cargo test digest_leaf_tests::"),
+    note: "a leaf-shaped fold may name several rows, or none, and a fold may name rows and blocks at once; the kernel would then commit a leaf no single row explains",
   },
-  {
-    id: "budget-ignores-the-observation",
-    file: "project/src/main.rs",
-    find: "observed.map_or(tokens, |observation| observation.tokens.max(tokens))",
-    replace: "tokens",
-    check: bun("checks/coverage.ts"),
-    note: "a measured turn is priced as an estimate, so a request that is over the window can be called safe",
-  },
+  // `budget-ignores-the-observation` used to live here: it patched the one span
+  // where a measured observation could outbid the daemon's own count --
+  // `observed.map_or(tokens, |observation| observation.tokens.max(tokens))` ->
+  // `tokens`. That span is gone. PROTOCOL-V2.md:89-92 deleted `budget.observed`,
+  // and `fn sync` now discards the measurement outright -- `let _ = measured;` at
+  // project/src/main.rs:1573 -- so `tokens` is read from the projection report at
+  // :1590 and `est_tokens` is inserted from that same number at :1645. No code
+  // path is left for a measurement to travel into the estimate, so no
+  // single-span mutation can redden the assertion that carries this fact:
+  // checks/coverage.ts:224-228, "a measurement does not change the daemon's own
+  // estimate". A row here would patch a span that does not exist and measure
+  // only the runner's own error path.
 ]
 
 interface Run {

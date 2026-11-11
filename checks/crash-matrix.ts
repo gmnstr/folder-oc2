@@ -516,8 +516,15 @@ async function C1(): Promise<void> {
   const again = await commit(second, String(foldB.token), summary);
   if (TRACE) console.log(`     <- repeat ${JSON.stringify({ ...again, projection: `<${Array.isArray(again.projection) ? again.projection.length : 0} entries>`, budget: "<budget>" }).slice(0, 900)}`);
   const doubleApplied = again.ok === true && again.applied === true;
+  // `applied` must be *stated*, not merely not-true: a reply that omits the field
+  // says nothing about whether the fold went in a second time, and an assertion
+  // that treats omission as success is the check's defect, not the daemon's. On an
+  // accepted reply the daemon always sets the boolean (project/src/main.rs:745 for
+  // the repeat path, :766 for a first commit); on a refusal it answers
+  // `commit_unresolved` instead, and a refusal carries no `applied` at all.
   const refused = again.ok === false && again.error?.code === "commit_unresolved";
-  check("C1 a repeated commit does not apply twice", !doubleApplied && (again.applied === false || refused), `applied=${String(again.applied)} code=${String(again.error?.code)}`);
+  const stated = again.ok === true ? again.applied === false : refused;
+  check("C1 a repeated commit does not apply twice", !doubleApplied && stated, `ok=${String(again.ok)} applied=${JSON.stringify(again.applied)} code=${String(again.error?.code)}`);
   check("C1 the projection is unchanged by the repeated commit", JSON.stringify(again.projection ?? null) === projectionAfterCommit);
   const walkAfterRepeat = walkJournal(journal);
   check("C1 the journal still holds exactly one new commit record", commitRecords(walkAfterRepeat) === baselineCommits + 1, `records=${commitRecords(walkAfterRepeat)}`);
@@ -1263,10 +1270,19 @@ async function C7(): Promise<void> {
     // the fold it names has to be reconcilable, not silently applied a second time.
     if (faulted.token !== null) {
       const replay = await commit(second, faulted.token, "C7 replay of the commit whose reply was lost");
+      // The daemon must state the answer, so the field's presence is part of the
+      // claim: an accepted reply states `applied:false` with the reconciliation
+      // naming the fold that is in the journal (project/src/main.rs:742-757), and a
+      // refusal states `commit_unresolved` because the journal cannot say
+      // (PROTOCOL-V2.md:67). A reply that omits `applied` while `ok` is true used to
+      // satisfy the disjunction below without answering anything.
+      const replayStated =
+        (replay.ok === true && typeof replay.applied === "boolean" && replay.applied === false) ||
+        (replay.ok === false && replay.error?.code === "commit_unresolved");
       check(
         "C7 the unacknowledged commit is not applied twice",
-        replay.ok !== true || replay.applied !== true || Number(replay.commit_rev) === answeredRev + 1,
-        `ok=${String(replay.ok)} applied=${String(replay.applied)} commit_rev=${String(replay.commit_rev)}${replay.error ? ` error=${String(replay.error.code)}` : ""}`,
+        replayStated && Number(replay.commit_rev ?? answeredRev + 1) <= answeredRev + 1,
+        `ok=${String(replay.ok)} applied=${JSON.stringify(replay.applied)} commit_rev=${String(replay.commit_rev)} answered=${String(answeredRev)}${replay.error ? ` error=${String(replay.error.code)}` : ""}`,
       );
       const after = await second.call({ verb: "status" });
       check(
