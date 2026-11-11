@@ -925,14 +925,22 @@ enum Plan {
 enum FoldState {
     Idle,
     Due,
-    /// The planner found nothing worth proposing. The reason used to be published
-    /// as the v1 `budget.note`; v2 explains a stop with `terminal`'s certificate
-    /// instead, so nothing reads it and the variant carries no string.
+    /// The planner found nothing worth proposing: no span and no rollup can be
+    /// formed at all. `terminal` reports this as `irreducible`, because there is
+    /// nothing left that a fold could take.
     NoSpan,
-    /// A fold was proposed and this turn declines to make one for a configured
-    /// reason. Same history as `NoSpan`: nothing reads the sentence in v2.
-    Declined,
+    /// A plan existed and this turn declined to make it — because the configured
+    /// gates said the plan was not worth a model call, or because the last summary
+    /// gained nothing and another fold of the same material cannot gain either.
+    /// The token names which of the two, and `terminal` publishes it under
+    /// `not_converged`: the turn is over target with something left to try, which
+    /// is a different fact from "nothing left to fold".
+    Declined(&'static str),
 }
+
+/// The token a declined turn publishes in its terminal certificate.
+const DECLINED_STALLED: &str = "stalled_summary_gain";
+const DECLINED_NUDGE: &str = "nudge_declined";
 
 /// The numbers one proposal is decided by, whichever way they were chosen.
 ///
@@ -1392,6 +1400,16 @@ impl ObligationDocument {
     }
 }
 
+/// The two-element bound of a proposal's `sources`: first and last handle, or
+/// null when there is nothing to name. A one-row leaf therefore states the same id
+/// twice, which is what the pair means for a leaf (PROTOCOL-V2.md:41).
+fn proposal_span(shown: &[String]) -> serde_json::Value {
+    match (shown.first(), shown.last()) {
+        (Some(first), Some(last)) => serde_json::json!([first, last]),
+        _ => serde_json::Value::Null,
+    }
+}
+
 impl Session {
     fn expire_pending(&mut self) {
         if self.pending.as_ref().is_some_and(|pending| pending.issued.elapsed() >= FOLD_LEASE) {
@@ -1581,13 +1599,27 @@ impl Session {
         let terminal = if tokens <= self.ceiling_tokens() {
             Some(serde_json::json!({ "kind": "within" }))
         } else if fold.is_none() && !moved {
-            // Over target, nothing proposed and nothing done: the projection is what
-            // it is until the history changes. The certificate names what is in the
-            // way, in counts, so a caller can tell a stopped turn from a refused one.
-            Some(serde_json::json!({
-                "kind": "irreducible",
-                "certificate": self.irreducibility(tokens),
-            }))
+            // Over target, nothing proposed and nothing done. Two different facts
+            // live here and the reply must not merge them: a turn that declined a
+            // plan it could have made (a stall, or a configured gate) is
+            // `not_converged`, while a turn with no plan to make at all is
+            // `irreducible`. Both name what stood in the way, in counts.
+            match self.fold_state {
+                FoldState::Declined(reason) => {
+                    let mut certificate = self.irreducibility(tokens);
+                    if let Some(object) = certificate.as_object_mut() {
+                        object.insert("reason".into(), serde_json::Value::from(reason));
+                    }
+                    Some(serde_json::json!({
+                        "kind": "not_converged",
+                        "certificate": certificate,
+                    }))
+                }
+                _ => Some(serde_json::json!({
+                    "kind": "irreducible",
+                    "certificate": self.irreducibility(tokens),
+                })),
+            }
         } else {
             None
         };
@@ -3209,13 +3241,19 @@ impl Session {
         // predicates that own those boundaries. Without a file this gate does not
         // exist, which is what keeps the shipped behaviour unchanged — the ceiling
         // alone has always been the trigger.
+        if self.summary_gain.map(|gain| gain <= 0).unwrap_or(false)
+            && self.stalled_at.map(|size| tokens <= size).unwrap_or(false)
+        {
+            self.fold_state = FoldState::Declined(DECLINED_STALLED);
+            return Ok(None);
+        }
         if let Some(configured) = &self.settings {
             let growth = settings::growth(tokens, self.growth.unwrap_or(0));
             // The sentence that described a decline travelled in the v1
             // `budget.note`; v2 publishes no note, so the gate decides and
             // nothing carries prose.
             if !configured.settings.nudge_due(tokens, growth) {
-                self.fold_state = FoldState::Declined;
+                self.fold_state = FoldState::Declined(DECLINED_NUDGE);
                 return Ok(None);
             }
         }
@@ -3228,12 +3266,6 @@ impl Session {
         // the request as it stands: an explicit `unsafe`, not a silent retry.
         // New material clears the memory, because the next fold has rows the
         // failed one never saw.
-        if self.summary_gain.map(|gain| gain <= 0).unwrap_or(false)
-            && self.stalled_at.map(|size| tokens <= size).unwrap_or(false)
-        {
-            self.fold_state = FoldState::Declined;
-            return Ok(None);
-        }
         // Over budget and with no reason to stand down: this turn is going to make
         // a proposal, so it is the point where a view is worth issuing.
         let view = self.view()?;
@@ -3261,7 +3293,7 @@ impl Session {
                     .settings
                     .tier_nudge_due(Session::policy_rung(plan.tier(host)), replaced, self.limit);
             if declined {
-                self.fold_state = FoldState::Declined;
+                self.fold_state = FoldState::Declined(DECLINED_NUDGE);
                 return Ok(None);
             }
         }
@@ -3304,10 +3336,7 @@ impl Session {
             // that bounds it, derived from `sources` and never authoritative — a
             // one-row leaf states the same id twice.
             "sources": shown.clone(),
-            "span": match (shown.first(), shown.last()) {
-                (Some(first), Some(last)) => serde_json::json!([first, last]),
-                _ => serde_json::Value::Null,
-            },
+            "span": proposal_span(&shown),
             "bound_tokens": bound,
             "prompt": prompt,
             "token": token,
@@ -3477,6 +3506,11 @@ impl Session {
             }
             Plan::Rollup { rollup } => {
                 for block in &rollup.children {
+                    // A rollup's identity is the blocks it consumes, and the handle
+                    // form is the one the daemon already accepts in expand and
+                    // search (`b<n>`). Naming them here is what makes `sources`
+                    // state what a rollup covers instead of an empty list.
+                    shown.push(format!("b{}", block.0));
                     let section = summary_section(host, *block);
                     body.push_str(&section);
                 }
@@ -7560,12 +7594,21 @@ mod configured_tests {
         let reply = session.sync(&rows, None, None).expect("sync");
         assert!(reply["fold"].is_null(), "no fold is proposed: {reply}");
         // v2 publishes no `budget` block (PROTOCOL-V2.md:89-92), so the fact this
-        // assertion is about — the daemon is still over target and has nothing left
-        // to do — is read from `state` and `terminal` instead of a note naming the
-        // gate. The gate itself is still what decides: the same rows under the
-        // shipped policy do propose, above.
+        // assertion is about — the daemon is still over target and declined the plan
+        // it could have made — is read from `state` and `terminal` instead of a note
+        // naming the gate. A declined gate is `not_converged`, not `irreducible`: a
+        // plan existed and the policy stood it down, which is a different fact from
+        // "nothing can be folded at all". The gate itself is still what decides: the
+        // same rows under the shipped policy do propose, above.
         assert_eq!(reply["state"], "over", "the projection is still over target: {reply}");
-        assert_eq!(reply["terminal"]["kind"], "irreducible", "and nothing is left to try: {reply}");
+        assert_eq!(
+            reply["terminal"]["kind"], "not_converged",
+            "and the decline is named as one: {reply}"
+        );
+        assert_eq!(
+            reply["terminal"]["certificate"]["reason"], "nudge_declined",
+            "and the certificate says which gate: {reply}"
+        );
 
         // And so is a growth gate the projection has not reached.
         let mut unreached = explicit();
@@ -7574,7 +7617,11 @@ mod configured_tests {
             .with_settings(Some(parse(&unreached)));
         let reply = session.sync(&rows, None, None).expect("sync");
         assert!(reply["fold"].is_null(), "no fold is proposed: {reply}");
-        assert_eq!(reply["terminal"]["kind"], "irreducible", "and nothing is left to try: {reply}");
+        assert_eq!(
+            reply["terminal"]["kind"], "not_converged",
+            "and the growth gate declines rather than reporting nothing foldable: {reply}"
+        );
+        assert_eq!(reply["terminal"]["certificate"]["reason"], "nudge_declined", "{reply}");
     }
 
     #[test]
@@ -8682,5 +8729,266 @@ mod lineage_log_tests {
         assert!(backwards.contains("goes backwards"), "{backwards}");
         let broken = tampered("{not json");
         assert!(broken.contains("is not JSON"), "{broken}");
+    }
+}
+
+/// A rollup names the blocks it consumes, and a leaf states its own row twice.
+///
+/// PROTOCOL-V2.md:41 makes `sources` the ordered list a proposal covers and
+/// `span` its two-element bound. A `Plan::Fold` always had rows to name; a
+/// `Plan::Rollup` consumed blocks and named nothing, so its proposal was the one
+/// shape a reader could not check against the projection it described.
+#[cfg(test)]
+mod rollup_identity_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("acp-oc2-rollup-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("scratch directory");
+        path
+    }
+
+    fn material(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(60)),
+                }),
+            })
+            .collect()
+    }
+
+    /// The shipped policy with the gates a two-block history can reach: a frontier
+    /// cap of one means the first merge is offered as soon as two blocks stand.
+    fn merging() -> crate::config::Config {
+        let mut file: serde_json::Value =
+            serde_json::from_str(include_str!("../settings-v2.json")).expect("the shipped policy");
+        file["frontier_cap"] = serde_json::json!(1);
+        // The gates are the smallest the schema allows: this fixture is about the
+        // shape of a rollup proposal, and a two-block merge releases a few dozen
+        // tokens, which no production threshold would call worth a model call.
+        file["tier_nudge_tokens"] = serde_json::json!({"t1": 1, "t2": 1, "t3": 1});
+        file["nudge_growth_tokens"] = serde_json::json!(1);
+        file["min_growth_floor"] = serde_json::json!(0);
+        file["min_growth_ratio"] = serde_json::json!(0.0001);
+        file["min_pressure_benefit_tokens"] = serde_json::json!(0);
+        file["min_pressure_benefit_ratio"] = serde_json::json!(0);
+        crate::config::parse(&file.to_string()).expect("the fixture is a complete policy")
+    }
+
+    #[test]
+    fn a_rollup_states_the_blocks_it_consumes() {
+        let dir = scratch("blocks");
+        let mut session = Session::new(dir, "ses_rollup", 400).with_settings(Some(merging()));
+        // The history grows on every turn, because a stall memory is keyed to the
+        // history it was measured on: a later sync over the same rows is a declined
+        // turn, not a fresh attempt. The window is small enough that every turn is
+        // still over target, so each turn has a move to make.
+        let mut rollup = None;
+        for n in 14..=26 {
+            let rows = material(n);
+            let reply = session.sync(&rows, None, None).expect("sync");
+            let fold = &reply["fold"];
+            if fold.is_null() {
+                continue;
+            }
+            let sources: Vec<String> = fold["sources"]
+                .as_array()
+                .expect("sources")
+                .iter()
+                .map(|handle| handle.as_str().expect("a handle").to_string())
+                .collect();
+            if sources.iter().any(|handle| handle.starts_with('b')) {
+                rollup = Some((fold.clone(), sources));
+                break;
+            }
+            let token = fold["token"].as_str().expect("a token").to_string();
+            session.commit("the rows in order", &token).expect("commit");
+        }
+        let (fold, sources) = rollup.expect("a rollup is offered once two blocks stand");
+        assert_eq!(sources.len(), 2, "a rollup consumes the two blocks that stand: {fold}");
+        for handle in &sources {
+            let number = handle
+                .strip_prefix('b')
+                .and_then(|rest| rest.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("`{handle}` is not the block handle form expand accepts"));
+            assert!(number > 0, "a block handle names a real block: {handle}");
+            let page = session
+                .expand(&serde_json::json!({"handle": handle, "depth": "full"}))
+                .expect("expand answers");
+            assert!(
+                !page["items"].as_array().expect("items").is_empty(),
+                "`{handle}` still expands to the block it names: {page}"
+            );
+        }
+        let span = fold["span"].as_array().expect("a span").clone();
+        assert_eq!(
+            span,
+            serde_json::json!([sources[0], sources[1]]).as_array().expect("pair").clone(),
+            "the span is the pair that bounds the sources: {fold}"
+        );
+    }
+
+    #[test]
+    fn a_leaf_states_the_same_row_twice() {
+        // The pair is derived by `proposal_span`, so the control is on that: one
+        // handle yields `[id, id]`, and two yield the two ends in order.
+        assert_eq!(
+            proposal_span(&["msg_000".to_string()]),
+            serde_json::json!(["msg_000", "msg_000"]),
+            "a one-row leaf names its row twice"
+        );
+        assert_eq!(
+            proposal_span(&["b1".to_string(), "b2".to_string()]),
+            serde_json::json!(["b1", "b2"]),
+            "a two-block rollup names both ends"
+        );
+        assert_eq!(proposal_span(&[]), serde_json::Value::Null, "nothing named is null");
+    }
+}
+
+/// `terminal` distinguishes a turn that tried and gained nothing from a turn that
+/// had nothing to try.
+///
+/// Both are over target with no fold in the reply, so before this distinction the
+/// two replies were byte-identical and a shim could not tell a stalled summariser
+/// from an irreducible history — one is worth retrying, the other is not.
+#[cfg(test)]
+mod terminal_kind_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        // Every call gets its own directory: two tests in one process share a pid,
+        // and a shared path would have one removing the other's store underneath it.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "acp-oc2-terminal-{tag}-{}-{serial}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("scratch directory");
+        path
+    }
+
+    /// The shipped policy with two-row protection and the smallest gates the schema
+    /// allows, so a fold leaves open rows behind it and the next turn reaches the
+    /// stall check rather than the planner's end of material.
+    fn tight() -> crate::config::Config {
+        let mut file: serde_json::Value =
+            serde_json::from_str(include_str!("../settings-v2.json")).expect("the shipped policy");
+        file["selection"] = serde_json::json!({"keep_recent": 2, "min_covered": 2, "min_release": 0});
+        file["tier_nudge_tokens"] = serde_json::json!({"t1": 1, "t2": 1, "t3": 1});
+        file["nudge_growth_tokens"] = serde_json::json!(1);
+        file["min_growth_floor"] = serde_json::json!(0);
+        file["min_growth_ratio"] = serde_json::json!(0.0001);
+        file["min_pressure_benefit_tokens"] = serde_json::json!(0);
+        file["min_pressure_benefit_ratio"] = serde_json::json!(0);
+        crate::config::parse(&file.to_string()).expect("the fixture is a complete policy")
+    }
+
+    fn rows(n: usize, width: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(width / 27)),
+                }),
+            })
+            .collect()
+    }
+
+    /// A turn that committed a summary which did not reduce the projection leaves
+    /// the history in a stall; the next turn over the same rows is declined rather
+    /// than offered the same fold again.
+    fn stalled() -> serde_json::Value {
+        let dir = scratch("stalled");
+        let history = rows(30, 6_000);
+        let mut session = Session::new(dir, "ses_stalled", 2_000).with_settings(Some(tight()));
+        let first = session.sync(&history, None, None).expect("sync");
+        let size = first["tokens"].as_u64().expect("a token count");
+        // The state a committed fold leaves when its summary was as large as the
+        // rows it swallowed. It is set rather than driven because the proposal
+        // bound is a fraction of the replaced material, so a commitment through the
+        // wire can never gain zero or less; the *terminal* half — that a stalled
+        // turn is a different kind from an irreducible one — is what this fixture
+        // is about, and it is what a later commit will make reachable.
+        session.summary_gain = Some(0);
+        session.stalled_at = Some(size);
+        session.sync(&history, None, None).expect("sync")
+    }
+
+    /// Nothing can be planned: one row, protected by `keep_recent`, and too small to
+    /// be digested.
+    fn protected() -> serde_json::Value {
+        let dir = scratch("protected");
+        let history = rows(1, 3_000);
+        let mut session = Session::new(dir, "ses_protected", 100);
+        session.sync(&history, None, None).expect("sync")
+    }
+
+    #[test]
+    fn a_turn_that_gained_nothing_says_it_did_not_converge() {
+        let reply = stalled();
+        assert!(
+            reply["fold"].is_null(),
+            "a stalled turn offers no fold: {}",
+            reply["fold"]
+        );
+        assert_eq!(
+            reply["terminal"]["kind"], "not_converged",
+            "a declined turn is not irreducible: {}",
+            reply["terminal"]
+        );
+        assert_eq!(
+            reply["terminal"]["certificate"]["reason"], "stalled_summary_gain",
+            "the certificate names the stall: {}",
+            reply["terminal"]
+        );
+        let ceiling = (reply["target_tokens"].as_u64().unwrap_or(0) * 3) / 4;
+        assert!(
+            reply["tokens"].as_u64().unwrap_or(0) > ceiling,
+            "the turn is still over target: {}",
+            reply["tokens"]
+        );
+    }
+
+    #[test]
+    fn a_history_with_nothing_left_to_try_is_irreducible() {
+        let reply = protected();
+        assert!(reply["fold"].is_null(), "nothing is foldable here: {}", reply["fold"]);
+        assert_eq!(
+            reply["terminal"]["kind"], "irreducible",
+            "no plan can be formed: {}",
+            reply["terminal"]
+        );
+        assert!(
+            reply["terminal"]["certificate"]["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
+            "the certificate names the obstruction: {}",
+            reply["terminal"]
+        );
+    }
+
+    #[test]
+    fn the_two_stops_do_not_collapse_into_one_kind() {
+        let declined = stalled();
+        let irreducible = protected();
+        assert_ne!(
+            declined["terminal"]["kind"], irreducible["terminal"]["kind"],
+            "a stall and an irreducible history must not answer the same kind: {} vs {}",
+            declined["terminal"]["kind"], irreducible["terminal"]["kind"]
+        );
+        assert_ne!(
+            declined["terminal"]["certificate"]["reason"],
+            irreducible["terminal"]["certificate"]["reason"],
+            "and each says which it is: {} vs {}",
+            declined["terminal"]["certificate"], irreducible["terminal"]["certificate"]
+        );
     }
 }
