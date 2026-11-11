@@ -1,3 +1,7 @@
+// A settings fixture states all forty fields of version 2 in one `json!` literal,
+// which expands past the default macro recursion limit.
+#![recursion_limit = "256"]
+
 //! `acp-oc2d` — the ACP host for OpenCode v2 sessions.
 //!
 //! One long-lived process, one JSON request per stdin line, one JSON reply per
@@ -23,8 +27,8 @@
 //! most of a tool result to a 4 000-character cap and dropped reasoning entirely;
 //! a change past the cap was invisible to drift detection and cost budget that was
 //! never counted. The daemon now keeps the source JSON and renders from it on
-//! demand: [`render`] is the single place that decides what the model reads, so
-//! drift, excerpts and token accounting all see the same bytes.
+//! demand: [`rows::render`] is the single place that decides what the model reads,
+//! so drift, excerpts and token accounting all see the same bytes.
 //!
 //! A monotonic lease bounds how long an abandoned in-memory proposal pins a session.
 //! The wall clock is only used to name a stale journal aside on operator reset.
@@ -165,17 +169,28 @@ fn settings_path(argument: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(argument))
 }
 
-/// The state directory and, when it is given, the settings file.
+/// The state directory, the settings file, and whether to print the policy instead.
 ///
 /// The first bare argument is the state directory, as it always was; `--settings`
 /// may stand before or after it. Anything else is refused rather than read as a
 /// directory, because a mistyped flag would otherwise become a second state
 /// directory and the daemon would start empty while looking healthy.
-fn arguments() -> (PathBuf, Option<PathBuf>) {
+///
+/// `--print-settings` is a diagnostic: with `--settings` it prints the policy that
+/// file states, every ratio as an exact pair, and exits before the state directory is
+/// touched. `checks/settings.ts` compares that printout against the policy the shim
+/// read from the same file, which is the only way to prove the two loaders agree on
+/// values and not only on verdicts.
+fn arguments() -> (PathBuf, Option<PathBuf>, bool) {
     let mut state_dir: Option<PathBuf> = None;
     let mut settings_file: Option<PathBuf> = None;
+    let mut print_settings = false;
     let mut argv = std::env::args().skip(1);
     while let Some(argument) = argv.next() {
+        if argument == "--print-settings" {
+            print_settings = true;
+            continue;
+        }
         if argument == "--settings" {
             let Some(path) = argv.next() else {
                 eprintln!("[acp-oc2d] refusing to start: --settings needs a file path");
@@ -205,11 +220,12 @@ fn arguments() -> (PathBuf, Option<PathBuf>) {
     (
         state_dir.unwrap_or_else(|| PathBuf::from(".acp-oc2")),
         settings_file,
+        print_settings,
     )
 }
 
 fn main() {
-    let (state_dir, settings_file) = arguments();
+    let (state_dir, settings_file, print_settings) = arguments();
     // Read before the loop, and before any session exists: a file this build
     // cannot read is not a policy to run with, and a daemon that started anyway
     // would be answering requests under numbers nobody chose.
@@ -223,6 +239,18 @@ fn main() {
             }
         },
     };
+    // A policy printed on request, and nothing else started: the diagnostic answers
+    // with the numbers this build holds, then exits before a state directory exists.
+    if print_settings {
+        match &policy_file {
+            Some(config) => println!("{}", config.to_json()),
+            None => {
+                eprintln!("[acp-oc2d] refusing to start: --print-settings needs --settings <path>");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     let trace = std::env::var_os("ACP_OC2_TRACE").map(|_| state_dir.join("trace.log"));
     let mut daemon = Daemon::new(state_dir, policy_file);
     let stdin = io::stdin();
@@ -5943,20 +5971,51 @@ mod configured_tests {
     /// synthetic: the file states a policy, it does not name a deployment.
     fn explicit() -> serde_json::Value {
         serde_json::json!({
-            "version": 1,
+            "version": 2,
             "leaf_bound_divisor": 5,
             "rollup_bound_divisor": 4,
             "frontier_cap": 3,
-            "settings": {
-                "nudge_growth_tokens": 2000,
-                "min_growth_floor": 500,
-                "min_growth_ratio": { "numerator": 1, "denominator": 2 },
-                "tier_nudge_tokens": { "t1": 2000, "t2": 4000, "t3": 8000 },
-                "tier_mass_share": { "t2": { "numerator": 1, "denominator": 4 }, "t3": null },
-                "max_context_pressure": { "numerator": 2, "denominator": 5 },
-                "min_pressure_benefit_tokens": 1500,
-                "min_pressure_benefit_ratio": { "numerator": 1, "denominator": 10 },
-                "selection": { "keep_recent": 3, "min_covered": 2, "min_release": 400 }
+            "nudge_growth_tokens": 2000,
+            "min_growth_floor": 500,
+            "min_growth_ratio": 0.5,
+            "tier_nudge_tokens": { "t1": 2000, "t2": 4000, "t3": 8000 },
+            "tier_mass_share": { "t2": 0.25, "t3": null },
+            "max_context_pressure": 0.4,
+            "min_pressure_benefit_tokens": 1500,
+            "min_pressure_benefit_ratio": 0.1,
+            "selection": { "keep_recent": 3, "min_covered": 2, "min_release": 400 },
+            "protected_recent_tokens": 0,
+            "protected_min_rows": 1,
+            "summary_prompt_chars": 120000,
+            "summary_row_chars": 40000,
+            "summary_max_tokens": 4000,
+            "summary_input_share": 0.75,
+            "summariser_input_tokens": 200000,
+            "digest_max_tokens": 2000,
+            "digest_text_chars": 4000,
+            "digest_reasoning_chars": 2000,
+            "digest_tool_input_chars": 2000,
+            "digest_tool_head_chars": 1200,
+            "digest_tool_tail_chars": 600,
+            "max_folds_per_turn": 8,
+            "turn_work_budget_ms": 90000,
+            "summariser_timeout_ms": 120000,
+            "daemon_request_timeout_ms": 120000,
+            "output_reserve_floor": 8192,
+            "output_floor_tokens": 1024,
+            "admission_margin": 2048,
+            "estimator_prior_tokens_per_char": 0.3125,
+            "estimator_safety_factor": 1.05,
+            "overflow_step": 1.1,
+            "max_consecutive_overflows": 3,
+            "size_gate": "estimate",
+            "expand_max_tokens": 8000,
+            "models": {
+                "openai/gpt-5.1": {
+                    "kind": "unbounded",
+                    "framing_chars": 0,
+                    "derivation": "synthetic fixture; no count endpoint"
+                }
             }
         })
     }
@@ -6098,7 +6157,7 @@ mod configured_tests {
 
         // One tier threshold nobody reaches is enough to decline the same fold.
         let mut tierless = explicit();
-        tierless["settings"]["tier_nudge_tokens"]["t1"] = serde_json::json!(1_000_000);
+        tierless["tier_nudge_tokens"]["t1"] = serde_json::json!(1_000_000);
         let mut session = Session::new(dir.join("tier"), "ses_configured", 1000)
             .with_settings(Some(parse(&tierless)));
         let reply = session.sync(&rows, None, None).expect("sync");
@@ -6111,7 +6170,7 @@ mod configured_tests {
 
         // And so is a growth gate the projection has not reached.
         let mut unreached = explicit();
-        unreached["settings"]["nudge_growth_tokens"] = serde_json::json!(1_000_000);
+        unreached["nudge_growth_tokens"] = serde_json::json!(1_000_000);
         let mut session = Session::new(dir.join("growth"), "ses_configured", 1000)
             .with_settings(Some(parse(&unreached)));
         let reply = session.sync(&rows, None, None).expect("sync");

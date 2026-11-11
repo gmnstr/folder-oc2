@@ -12,4 +12,8 @@ path = "src/main.rs"
 # The kernel crate at the repository root. This adapter consumes it as a path
 # dependency and never modifies it.
 acp-txn = { package = "acp-transaction-prototype", path = "../../acp-rust" }
-serde_json = "1.0.149"
+# `arbitrary_precision` keeps a number's literal text, so the settings loader can
+# read `0.45` as the exact fraction 9/20 instead of a binary float, and can refuse a
+# literal like `1e999` by the field that states it rather than failing the document.
+# Every other number this daemon reads goes through `as_u64`, which is unaffected.
+serde_json = { version = "1.0.149", features = ["arbitrary_precision"] }

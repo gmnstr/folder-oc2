@@ -443,46 +443,55 @@ file once, and only then accepts a request. With no file nothing changes — the
 constants are the policy, and a projection exactly at the ceiling still fits, as it always
 did.
 
-The file states every field. There are no partial defaults and no named profile: a policy
-that leaves a number out is refused rather than completed from another policy's values, and
-`version` must be `1`. A file that cannot be read, a missing or unknown field, a ratio
-without a non-zero denominator, a share larger than the whole, a zero divisor or cap, and a
-`keep_recent` or `min_covered` below 2 all stop the daemon at startup with the reason on
-stderr. The plugin fails open on that, so the turn is forwarded without a projection
+The file is version 2, flat, and states every field. There are no partial defaults and no
+named profile: a policy that leaves a number out is refused rather than completed from
+another policy's values, and `version` must be `2`. A version 1 file is refused in its own
+terms — `version 1 is not supported; this build reads version 2` — rather than as a list of
+forty keys it does not carry. A missing field, an unknown field, a value of the wrong
+shape, a non-finite number, a zero divisor or cap, a share outside `(0, 1]`, and a
+`keep_recent` or `min_covered` below 2 all stop the daemon at startup with the field named
+on stderr. The plugin fails open on that, so the turn is forwarded without a projection
 instead of running a policy nobody chose.
 
-The sample below is valid JSON as written: copy it and change the numbers. It states the
-adapter-only fields too — the summary bounds keep the shipped shape, a share of the window
-(or of the material a leaf stands for), and the merge bound is the same number as the
-splitter's trigger, so a merge cannot create the block the splitter would take apart.
+Two loaders read the same file: `plugin/settings.ts` for the shim's budget arithmetic and
+timeouts, and `project/src/config.rs` for the daemon's folding. `checks/settings.ts`
+asserts that they accept and refuse the same documents, and — through the daemon's
+`--print-settings` diagnostic — that they hold the same values, shares included.
 
-```json
-{
-  "version": 1,
-  "leaf_bound_divisor": 5,
-  "rollup_bound_divisor": 4,
-  "frontier_cap": 3,
-  "settings": {
-    "nudge_growth_tokens": 2000,
-    "min_growth_floor": 500,
-    "min_growth_ratio": { "numerator": 1, "denominator": 2 },
-    "tier_nudge_tokens": { "t1": 2000, "t2": 4000, "t3": 8000 },
-    "tier_mass_share": { "t2": { "numerator": 1, "denominator": 4 }, "t3": null },
-    "max_context_pressure": { "numerator": 2, "denominator": 5 },
-    "min_pressure_benefit_tokens": 1500,
-    "min_pressure_benefit_ratio": { "numerator": 1, "denominator": 10 },
-    "selection": { "keep_recent": 3, "min_covered": 2, "min_release": 400 }
-  }
-}
-```
+**What the kernel owns.** Nine fields are the kernel's `Settings`, unchanged from version 1
+and unchanged in the kernel itself: `nudge_growth_tokens`, `min_growth_floor`,
+`min_growth_ratio`, `tier_nudge_tokens`, `tier_mass_share`, `max_context_pressure`,
+`min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` and `selection`. Everything else
+in the file is the daemon's own policy: it bounds what the daemon asks a model to write,
+when it asks, how long it waits and what it reserves, and no kernel code reads it.
+
+**Shares are decimals in the file, exact fractions in the daemon.** `0.45` is read as the
+literal nine twentieths and held as `Ratio { 9, 20 }`, never as a binary float, because the
+kernel decides a band boundary by exact comparison and the nearest double is not nine
+twentieths. The file may state any decimal; `--print-settings` answers with each share as
+`{ "numerator": 9, "denominator": 20 }`, which is the value the daemon actually compares.
+
+The complete document this build ships is `project/settings-v2.json` — forty fields, every
+one of them required. Copy it and change the numbers.
 
 | field | decides |
 |---|---|
+| `leaf_bound_divisor`, `rollup_bound_divisor` | the share of a window a leaf fold, or a rollup of summaries, may spend on the material it replaces |
+| `frontier_cap` | how many frontier blocks the projection keeps in view |
 | `max_context_pressure` | the share of the window at which a projection is over budget. The band fires *at* the share, where the shipped ceiling fires strictly over three quarters |
 | `nudge_growth_tokens`, `min_growth_floor`, `min_growth_ratio` | how much the projection must have grown since the last accepted fold before another is worth proposing: the floor is `max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))` |
 | `tier_nudge_tokens`, `tier_mass_share` | the pending mass at a rung that justifies distilling it, and the share of the window it must also be. `null` leaves the share unset |
 | `min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` | the mass a plan must release inside the band before the model call is spent |
 | `selection` | `keep_recent` tail slots never proposed, `min_covered` rows a span must replace, `min_release` gross tokens a span must release |
+| `protected_recent_tokens`, `protected_min_rows` | the tail the planner never proposes, counted in estimated tokens and in rows |
+| `summary_prompt_chars`, `summary_row_chars`, `summary_max_tokens`, `summary_input_share`, `summariser_input_tokens` | what a summariser is asked to read and write: the rendered prompt's bound, one row's bound, the answer's bound, the share of the input budget the material may take, and the input budget itself |
+| `digest_max_tokens`, `digest_text_chars`, `digest_reasoning_chars`, `digest_tool_input_chars`, `digest_tool_head_chars`, `digest_tool_tail_chars` | the digest's bound, and how much of each part of a row it may carry |
+| `max_folds_per_turn`, `turn_work_budget_ms` | how many folds one turn may land, and how long the daemon may spend choosing them |
+| `summariser_timeout_ms`, `daemon_request_timeout_ms` | the shim's bound on the summary model call and on a daemon request. The host has no timeout of its own, so these are the only ones |
+| `output_reserve_floor`, `output_floor_tokens`, `admission_margin` | the room a request leaves for the answer: the reserve floor, the smallest answer the adapter accepts, and the margin between an admitted estimate and the window |
+| `estimator_prior_tokens_per_char`, `estimator_safety_factor`, `overflow_step`, `max_consecutive_overflows`, `size_gate` | how a request is measured and admitted: the prior tokens per character, the factor applied to it, the growth per overflow and how many are tolerated, and whether admission demands a provable upper bound or accepts the estimate |
+| `expand_max_tokens` | the budget a retrieval expansion may spend |
+| `models` | per model, keyed `<provider>/<model>`: `kind` (`bounded`, `validated` or `unbounded`), `framing_chars` and a written `derivation`. A `bounded` model is refused without one, and the table may not be empty |
 
 Tiers keep the numbers they are stored with: a leaf is tier `0`, and the policy's rungs
 start above it — a stored tier `n` is judged at rung `n + 1`, so leaves are judged by `t1`
