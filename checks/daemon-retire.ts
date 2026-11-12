@@ -32,8 +32,15 @@ const STUB = join(DIR, "stub.ts")
 const TURN_MS = 2_000
 // `KILL_GRACE_MS` in plugin/index.ts: how long the shim gives a signalled child.
 const GRACE_MS = 2_000
+// `KILL_REAP_MS` in plugin/index.ts: how long the shim waits for the exit after SIGKILL.
+const REAP_MS = 2_000
 // How long the first child is watched for an exit before it is called a hang.
 const OBSERVE_MS = 5_000
+// The replacement turn's budget: a whole observation window plus the retirement, so a
+// loaded host cannot make a correct replacement look late. The exchange timer only starts
+// once `ensure` has finished retiring (`send` awaits `ensure` first), so the grace and reap
+// are headroom here rather than a charge against this number.
+const RETIRE_BUDGET_MS = GRACE_MS + REAP_MS + OBSERVE_MS
 
 // The fake daemon. Generation 1 is the wedged one: it reads and discards, never replies,
 // and its SIGTERM handler only records the signal. Every later generation answers, so
@@ -169,6 +176,11 @@ async function attempt(seq: number, timeoutMs: number) {
 
 try {
   const first = await attempt(1, TURN_MS)
+  // `fail` signals the child before it rejects the waiter, so this instant is the
+  // SIGTERM's, to within a microtask. The grace is measured from here: dating it from
+  // when the check got around to reading the log would let a regressed grace hide
+  // behind a slow read, and would time a death that already happened.
+  const sentAt = Date.now()
   check(
     "(a) the turn that times out fails with the timeout error",
     !first.ok && first.error.includes(`did not answer within ${TURN_MS}ms`),
@@ -181,7 +193,7 @@ try {
 
   // Issued while the old child is still being retired: this is the turn whose `ensure`
   // has to wait, and under the old code it is the turn that spawned into a live lock.
-  const second = attempt(2, OBSERVE_MS)
+  const second = attempt(2, RETIRE_BUDGET_MS)
 
   const signalledAt = firstPid > 0 ? signalled(firstPid) : null
   check(
@@ -191,11 +203,17 @@ try {
   )
 
   const diedAt =
-    firstPid > 0 ? await until(Date.now() + OBSERVE_MS, () => !alive(firstPid)) : null
-  const lived = diedAt !== null && signalledAt !== null ? diedAt - signalledAt : null
+    firstPid > 0 ? await until(sentAt + OBSERVE_MS, () => !alive(firstPid)) : null
+  const lived = diedAt !== null ? diedAt - sentAt : null
   check(
     "(b) the child ignored SIGTERM and was killed after the grace",
-    lived !== null && lived >= GRACE_MS - 100 && lived <= OBSERVE_MS,
+    // Pinned on both sides: measured from the send, so a grace that regressed upward
+    // fails here instead of hiding under the observation window. The band's upper edge
+    // is the poll interval plus a loaded host, not the window itself.
+    lived !== null &&
+      signalledAt !== null &&
+      lived >= GRACE_MS - 100 &&
+      lived <= GRACE_MS + 1_500,
     lived !== null
       ? `exited ${lived}ms after SIGTERM (grace ${GRACE_MS}ms)`
       : signalledAt === null

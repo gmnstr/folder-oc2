@@ -120,15 +120,21 @@ async function retire(child: any): Promise<void> {
   } catch {
     // Already gone; the lock went with it.
   }
-  const until = Date.now() + RETIRE_MS
-  while (Date.now() < until) {
-    if (child.exitCode !== null) return
+  const began = Date.now()
+  // A child killed by a signal reports `exitCode === null` *and* a `signalCode`, so the
+  // exit code alone never sees a SIGTERM death: the grace would run to its end and the
+  // line below would call a departed child a hang. Both fields are death.
+  const gone = (): boolean => child.exitCode !== null || child.signalCode !== null
+  while (Date.now() < began + RETIRE_MS) {
+    if (gone()) return
     await Bun.sleep(20)
   }
-  if (child.exitCode === null) {
-    console.error(
-      `the daemon ignored SIGTERM for ${RETIRE_MS}ms; killing it (a hang, not a verdict)`,
-    )
+  if (!gone()) {
+    // Not a verdict: whether a stale daemon may ignore SIGTERM is
+    // checks/daemon-retire.ts's subject, and this check stays green on it. The line is
+    // machine-readable so a reader or a log scan cannot mistake an escalated
+    // retirement for a clean one.
+    console.error(`retire: escalated pid=${child.pid} after=${Date.now() - began}`)
     try {
       child.kill("SIGKILL")
     } catch {

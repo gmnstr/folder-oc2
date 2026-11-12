@@ -395,6 +395,11 @@ function detailOf(error: unknown): string {
 /** How long a child that was sent SIGTERM has to leave before it is killed outright. */
 const KILL_GRACE_MS = 2_000
 
+/** How long a child that was sent SIGKILL has to be reaped before it is called
+ * unretirable. SIGKILL cannot be caught, but it can still fail to reap — a child in
+ * uninterruptible sleep lives on — and an unbounded wait there is the wedge itself. */
+const KILL_REAP_MS = 2_000
+
 /** One NDJSON child, one request in flight.
  *
  * The protocol carries no request id, so a reply belongs to the request that is
@@ -412,6 +417,9 @@ export class Backend {
   /** The retirement of a dropped child: it may still be alive, and while it is it may
    * still hold the state-directory lock. `ensure` waits on this before spawning. */
   private retiring: Promise<void> | null = null
+  /** The child `retiring` belongs to. A retirement that fails its reap bound describes a
+   * wait that ended, not a child that is gone; the exit is what releases the lock. */
+  private retiringChild: Child | null = null
   private queue: Promise<unknown> = Promise.resolve()
   private buffer = ""
   private waiters: Waiter[] = []
@@ -431,9 +439,24 @@ export class Backend {
   }
 
   /** Stop the child. Waiters are failed rather than left to hang on a reply that
-   * cannot arrive. */
-  stop() {
+   * cannot arrive, and the exit is awaited: the shim can be disposed while its child
+   * is wedged, and a child that outlives the shim keeps the state-directory `flock`
+   * against the next session's daemon. The wait is `retire`'s, so it is bounded. */
+  async stop(): Promise<void> {
     this.fail(this.process, new Error("the backend was stopped"))
+    const retiring = this.retiring
+    if (retiring !== null) {
+      // Reported rather than thrown: a disposal hook must not fail the host, and this
+      // file does not throw on a daemon fault. The named reason is the point.
+      try {
+        await retiring
+      } catch (error) {
+        log(`the backend could not be retired on shutdown: ${detailOf(error)}`)
+        return
+      }
+      this.retiring = null
+      this.retiringChild = null
+    }
   }
 
   private async send(request: unknown, timeoutMs: number): Promise<Reply> {
@@ -521,11 +544,19 @@ export class Backend {
     this.buffer = ""
     const waiters = this.waiters
     this.waiters = []
-    if (current) this.retiring = this.retire(current)
+    if (current) {
+      const retiring = this.retire(current)
+      // The failure is reported to whoever awaits the retirement — the next `ensure`,
+      // or `stop` — and this keeps a retirement nobody awaits from surfacing as an
+      // unhandled rejection.
+      void retiring.catch(() => undefined)
+      this.retiring = retiring
+      this.retiringChild = current
+    }
     for (const waiter of waiters) waiter.reject(error)
   }
 
-  /** SIGTERM, a bounded grace, then SIGKILL — and the exit is always awaited.
+  /** SIGTERM, a bounded grace, then SIGKILL — and both waits are bounded.
    *
    * `kill()` returns once the signal is sent, and a child that ignores SIGTERM is
    * still running when it does. A daemon that has stopped answering can stop taking
@@ -533,22 +564,32 @@ export class Backend {
    * the child's, not this object's, so a successor started in that window exits 3 with
    * `state_dir_locked` and every later turn fails. The grace is the time a healthy
    * daemon needs to leave; past it SIGKILL is the only thing that ends a wedged one.
-   * The promise resolves on the exit, which is the moment the lock is released. */
+   * The promise resolves on the exit, which is the moment the lock is released.
+   *
+   * The wait *after* SIGKILL is bounded as well. Waiting on `child.exited` with no
+   * bound turns an unkillable child into a permanent wedge of the whole transport:
+   * `retiring` would never settle, and every later `ensure` would queue behind it
+   * forever. When the reap bound expires the retirement fails by name instead, so the
+   * next spawn does not silently proceed over a lock that may still be held. */
   private retire(child: Child): Promise<void> {
     try {
       child.kill()
     } catch {
       // already gone
     }
-    return this.exitWithin(child, KILL_GRACE_MS).then((exited) => {
-      if (!exited) {
-        try {
-          child.kill("SIGKILL")
-        } catch {
-          // already gone
-        }
+    return this.exitWithin(child, KILL_GRACE_MS).then(async (exited) => {
+      if (exited) return
+      try {
+        child.kill("SIGKILL")
+      } catch {
+        // already gone
       }
-      return child.exited.then(() => undefined)
+      if (!(await this.exitWithin(child, KILL_REAP_MS))) {
+        throw new Error(
+          `the backend survived SIGKILL for ${KILL_REAP_MS}ms and cannot be retired; ` +
+            `it may still hold the state-directory lock, so no successor was spawned`,
+        )
+      }
     })
   }
 
@@ -561,6 +602,22 @@ export class Backend {
         resolve(true)
       })
     })
+  }
+
+  /** True when the child is gone, which is the instant its state-directory `flock` is
+   * released. The lock belongs to the child, not to this object, so a retirement that
+   * failed its reap bound is a reason to refuse a successor only while the child is
+   * still there: a child that dies afterwards has already given the lock back. */
+  private gone(child: Child | null): boolean {
+    if (child === null) return true
+    if (child.exitCode !== null || child.signalCode !== null) return true
+    try {
+      process.kill(child.pid, 0)
+      return false
+    } catch (error) {
+      // `ESRCH` is "no such process"; any other refusal (`EPERM`) means it is still there.
+      return (error as { code?: unknown }).code === "ESRCH"
+    }
   }
 
   /** One reply per request: a line nobody is waiting for is a protocol fault, not
@@ -582,8 +639,16 @@ export class Backend {
     // after that and never before.
     const retiring = this.retiring
     if (retiring !== null) {
+      try {
+        await retiring
+      } catch (error) {
+        // The reap bound bounds the wait, not the child. A child that dies after it
+        // still releases the lock, so the retirement is re-examined: refusing a
+        // successor for a lock nobody holds would fail every later turn for good.
+        if (!this.gone(this.retiringChild)) throw error
+      }
       this.retiring = null
-      await retiring
+      this.retiringChild = null
     }
     if (this.process) return
     const argv = [this.bin, this.stateDir]
