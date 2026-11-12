@@ -73,7 +73,7 @@ const text = (body: string) => [{ type: "text", text: body }]
  * 8,192 tokens for the answer and 2,048 as margin, which no fixture window here
  * can afford. The composition under test (budget minus overhead minus carried) is
  * unchanged; only the numbers shrink. */
-const plain = { ...shipped, output_reserve_floor: 0, admission_margin: 0, output_floor_tokens: 1 }
+const plain = { ...shipped, output_reserve_floor: 0, admission_margin: 0, output_floor_tokens: 1, max_context_pressure: 1 }
 
 function deps(backend: Scripted, limit: number, settings = plain): ContextDeps {
   const messages = (backend as any).messages as Array<unknown>
@@ -206,7 +206,11 @@ function backend(replies: any[], messages: Array<unknown>): Scripted {
   ]
   const limit = 200_000
   const reserve = 32_000
-  const settings = { ...shipped, output_reserve_floor: reserve, admission_margin: 2048 }
+  // `max_context_pressure: 1` pins the band at the window, so the target under test is
+// the admission budget this section is about. The band's own arithmetic is
+// covered by checks/pressure-target.ts; leaving the shipped 0.75 here would test
+// min(admission, band) instead of the carried-content subtraction named below.
+const settings = { ...shipped, output_reserve_floor: reserve, admission_margin: 2048, max_context_pressure: 1 }
   const made = backend([{ state: "within", tokens: 40, target_tokens: 1, projection: [] }], messages)
   const request = deps(made, limit, settings)
   const ev = { sessionID: "ses_n3", model: { providerID: "prov", id: "model" }, messages, system: [{ type: "text", text: "x".repeat(800) }] }

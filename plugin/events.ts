@@ -22,7 +22,7 @@ import { join, resolve } from "node:path"
  * host array was dispatched untended and nothing about the turn was folded, measured
  * or reconciled. Recording it as `admission` would put a turn the daemon never saw in
  * the same column as the turns it decided. */
-export type EventKind = "admission" | "refusal" | "calibration" | "size_gate" | "resync" | "unmanaged"
+export type EventKind = "admission" | "refusal" | "calibration" | "size_gate" | "resync" | "unmanaged" | "notice"
 
 export interface EventStatus {
   /** Absolute path of the file this writer appends to. */

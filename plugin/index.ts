@@ -36,9 +36,11 @@
 import { Plugin } from "@opencode/plugin"
 import { realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
-import { applyProjection, checkpointEnvelope, checkpointHandle, hasCheckpointEnvelope } from "./projection"
+import { applyProjection, checkpointAccount, checkpointEnvelope, checkpointHandle, hasCheckpointEnvelope } from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
 import { readSettings } from "./settings"
+import { chatNotifier, foldNoticeText, watchNotices } from "./notice"
+import type { ChatNotifier } from "./notice"
 import { DEFAULT_MAX_RESULTS, registerRetrieval } from "./retrieval"
 import { EventLog } from "./events"
 import type { ModelPolicy, Settings } from "./settings"
@@ -399,6 +401,12 @@ export interface ContextDeps {
    * daemon can skip row transfer. The daemon computes it; this shim only carries it
    * back and drops it when the daemon says the prefix moved (R11). */
   held?: Map<string, HeldPair>
+  /** The chat-visible notice surface, when this evaluation has one. The server
+   * context has none (no `ui`, no `client`, no publish path in OpenCode 2.2.5), so
+   * this is null there and the turn's fold is recorded in the event log instead of
+   * being reported as shown to a human. A host that does expose a surface hands it
+   * in, and every notice goes through it. */
+  notify?: ChatNotifier | null
 }
 
 function log(message: string) {
@@ -1198,13 +1206,33 @@ function preparedKey(sessionID: string, body: string | null): string {
  *
  * Exported because the check has to drive this exact predicate: a copy in the
  * check would pass with this function deleted. */
-export function enveloped(projection: ReadonlyArray<ProjectionEntry>): ProjectionEntry[] {
+export function enveloped(projection: ReadonlyArray<ProjectionEntry>, account?: string): ProjectionEntry[] {
+  let placed = false
   return projection.map((entry) => {
     if (entry.kind !== "summary") return entry
     const text = typeof entry.text === "string" ? entry.text : ""
     if (hasCheckpointEnvelope(text, checkpointHandle(entry.block))) return entry
-    return { ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text) }
+    // The account describes the projection, not one record in it, so it is placed
+    // once — under the first summary — rather than repeated under each.
+    const line = placed ? undefined : account
+    placed = true
+    return { ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text, line) }
   })
+}
+
+/** How many host rows a projection's summaries stand for.
+ *
+ * A fold replaces N rows with one, so a length delta under-counts by the one row
+ * that survives and reports zero when a summary lands in the place of a single
+ * row. `covers` is the daemon's own account of what each summary stands for, which
+ * is the number both the chat notice and the model's account are about. */
+export function coveredRowsOf(projection: ReadonlyArray<ProjectionEntry>): number {
+  let rows = 0
+  for (const entry of projection) {
+    if (entry.kind !== "summary") continue
+    if (Array.isArray(entry.covers)) rows += entry.covers.length
+  }
+  return rows
 }
 
 function violationsDetail(violations: ReadonlyArray<Violation>): string {
@@ -1740,16 +1768,45 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   // shim's own gate (`decideSize`) stays in estimator units, where its safety factor
   // belongs: this conversion is the wire's, not the gate's. */
   const daemonBasis = (chars: number): number => Math.ceil(chars / 4)
-  const target = Math.max(
+  const daemonBudget = inputBudget({
+    contextLimit: limit,
+    outputLimit: reserve,
+    outputReserveFloor: reserve,
+    admissionMargin: settings.admission_margin,
+    overheadTokens: daemonBasis(overhead.chars),
+  })
+  const admissionTarget = Math.max(1, daemonBudget - daemonBasis(carried))
+  // `max_context_pressure` is "the share of the window at which a projection is
+  // over budget" (README, settings table), so its denominator is the **window**, not
+  // the admission budget: for `contextLimit` 1,048,576 and share 0.1 the band is
+  // 104,858. Three figures are easy to confuse here and only one is the contract:
+  // the admission budget of the live 4203 session was 1,027,743 (0.1 × that is
+  // 102,774, which is *not* the band), and 0.1 × the effective input (window minus
+  // reserve and margin) would be 99,012 — also not the band. The band is taken from
+  // the window and then had the unbilled carried content subtracted, because
+  // `target_tokens` is a budget for what the daemon bills.
+  //
+  // This was parsed and then never read: the wire's `target_tokens` was the
+  // *admission* budget, the point at which the request would be refused, so the
+  // daemon's `within` meant "there is still room", not "the context is inside the
+  // band it is supposed to stay in". The same live session shows what that costs:
+  // budget 1,027,743 with `max_context_pressure: 0.1` — a band at 104,858 — and
+  // folds that landed at 128,543, 150,809, 186,063 and 217,722 tokens, each a real
+  // fold and each answered `within` because the request still fitted the admission
+  // budget.
+  //
+  // The daemon only *offers* a fold inside the band, and stops offering once
+  // `tokens <= target_tokens`, so stating the band as the target is what lets it go
+  // on folding until the projection is back inside it. This only ever lowers the
+  // target (the band is below the admission budget for every legal share ≤ 1), and
+  // `max_folds_per_turn`, the repeated-span guard, the 1024-token release floor and
+  // the structural floor still bound the loop, so a projection that cannot reach the
+  // band converges to a documented refusal instead of a search.
+  const pressureTarget = Math.max(
     1,
-    inputBudget({
-      contextLimit: limit,
-      outputLimit: reserve,
-      outputReserveFloor: reserve,
-      admissionMargin: settings.admission_margin,
-      overheadTokens: daemonBasis(overhead.chars),
-    }) - daemonBasis(carried),
+    Math.floor(limit * settings.max_context_pressure) - daemonBasis(carried),
   )
+  const target = Math.min(admissionTarget, pressureTarget)
   // PROTOCOL-V2 l.31: `deficit` is how far the previous measured request ran over
   // `target_tokens`, and it travels in the same unit `target_tokens` does — the
   // daemon's chars/4. An estimator figure cannot stand in for it: `verdict.est` and
@@ -1916,6 +1973,13 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   /** Folds whose commit the daemon acknowledged in this attempt, reconciliation
    * included. C5: this is what a `not_converged` refusal reports as progress. */
   let commits = 0
+  /** Handles of the summaries this attempt's commits wrote, in commit order. The
+   * turn's notice names them; a turn that folded nothing leaves this empty and
+   * emits nothing. */
+  const committedBlocks: string[] = []
+  /** Rows the summaries this attempt committed stand for — the figure the notice
+   * and the model's account report. Zero until a commit lands. */
+  let foldedRows = 0
   let lastFailure: Failure | undefined
   /** What the daemon said it was willing to do next, and why its digests were
    * taken — both reported as they arrived, neither interpreted here. */
@@ -2193,7 +2257,37 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       throw refusal
     }
 
-    const entries = enveloped(Array.isArray(reply.projection) ? reply.projection : [])
+    /** N7/m04377: the model's account of a projection this attempt produced.
+     *
+     * The chat notice and the `notice` event exist for the human and for the log;
+     * the array the provider receives had no description of the fold that shaped
+     * it, so an agent could see its transcript shrink with nothing saying why. The
+     * account rides inside the envelope as its own line (the operator-owned notice
+     * is untouched), states the rows removed and both estimates, and is placed only
+     * when this attempt actually committed a summary — a projection the daemon sent
+     * without a fold behind it gets none, so there is no per-sync text.
+     *
+     * The estimate is measured on the placed array, so it counts the envelope and
+     * the account itself: it is what the provider will bill, not what the rows
+     * weighed before either was written. */
+    const accounted = (projection: ReadonlyArray<ProjectionEntry>): ProjectionEntry[] => {
+      const bare = enveloped(projection)
+      if (commits === 0) return bare
+      const probe = applyProjection(messages, bare)
+      if (probe === (messages as unknown)) return bare
+      const rows = coveredRowsOf(projection) || messages.length - probe.length
+      const before = count(messages).est
+      // The account is itself billed, so a single measurement under-reports the
+      // array it describes by its own length. Measure once, then state the estimate
+      // of the array *with* that line — two passes, and the second is stable because
+      // replacing `283` with `306` does not change the line's length.
+      const first = checkpointAccount({ rows, before, after: count(probe).est })
+      const placed = applyProjection(messages, enveloped(projection, first))
+      const after = placed === (messages as unknown) ? count(probe).est : count(placed).est
+      return enveloped(projection, checkpointAccount({ rows, before, after }))
+    }
+
+    const entries = accounted(Array.isArray(reply.projection) ? reply.projection : [])
     let final = messages
     if (entries.length > 0) {
       final = applyProjection(messages, entries)
@@ -2369,6 +2463,15 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
               // old rule: re-sync and let the daemon answer against the new
               // history.
               const carried = outcome.projection ?? []
+              // The handles this commit's summaries carry, for the turn's notice.
+              // Read before the dispatch decision so a commit whose projection then
+              // fails a gate still names what it wrote; the notice itself is only
+              // emitted on a dispatched array.
+              for (const entry of carried) {
+                if (entry.kind !== "summary") continue
+                const handle = checkpointHandle(entry.block)
+                if (!committedBlocks.includes(handle)) committedBlocks.push(handle)
+              }
               if (carried.length === 0) {
                 // This verdict is the accepting arm and carries no `deficit`; what is
                 // still owed is the distance between the request the daemon just measured
@@ -2386,7 +2489,11 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
               // structural violation the host's own array did not have, or does
               // not fit is not dispatched: the turn re-syncs, which is what an
               // absent projection does.
-              const settled = applyProjection(messages, enveloped(carried))
+              // The model gets the same account the chat surface and the event log
+              // get (m04377): the row count and both estimates, measured on the
+              // array the commit actually produced.
+              foldedRows = coveredRowsOf(carried)
+              const settled = applyProjection(messages, accounted(carried))
               const settledCount = count(settled)
               const settledVerdict = decideSize(budget, settledCount, settings.size_gate)
               const settledOk = settledVerdict.ok ? settledVerdict : null
@@ -2432,6 +2539,33 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           removed: messages.length - final.length,
           dispatch: dispatched,
         })
+        if (commits > 0 && dispatched === "projection") {
+          // The turn's one notice: a fold happened, so say what it removed and where
+          // the material went. Emitted once per dispatched turn that committed, never
+          // per sync — a turn that re-syncs five times and folds once owes one line.
+          // Two audiences share the wording: the event log keeps it, and `notify` shows
+          // it in the conversation when this evaluation has a chat surface.
+          const rows = foldedRows > 0 ? foldedRows : messages.length - final.length
+          const before = count(messages).est
+          const text = foldNoticeText({
+            sessionID,
+            rows,
+            before,
+            after: finalCount.est,
+            handles: committedBlocks,
+          })
+          deps.events?.append("notice", sessionID, {
+            kind: "fold",
+            text,
+            rows,
+            before,
+            after: finalCount.est,
+            handles: committedBlocks,
+            shown: deps.notify != null,
+          })
+          deps.notify?.show(text, sessionID)
+          info(text)
+        }
         // The bound the next request will be measured against: the same characters
         // charged at the ratio this admission used, plus any media cost.
         //
@@ -2756,8 +2890,30 @@ export function statusOf(deps: ContextDeps): Record<string, unknown> {
 
 export const ACPOpenCode = Plugin.define({
   id: "acp-oc2",
+  // The TUI-side evaluation exists for its chat surface, not for the turn: it is
+  // the only place OpenCode 2.2.5 exposes `ui.toast.show` (see `plugin/notice.ts`).
+  tui: true,
   async setup(ctx: any) {
     const options = (ctx.options ?? {}) as Options
+    // Split evaluation: the host loads this plugin in the server process, which owns
+    // the daemon and the folds, and again in the TUI process, which has the chat
+    // surface but no session hook and no daemon binary. The TUI copy returns before
+    // anything is resolved or locked: all it does is read the notices the server
+    // copy recorded and show them, so a client machine that has never seen a
+    // `settings-v2.json` still shows the folds its server made.
+    const chat = chatNotifier(ctx)
+    if (chat !== null && typeof ctx?.session?.hook !== "function") {
+      let where: string
+      try {
+        where = resolveStateDir((ctx.options ?? {})?.stateDir, ctx)
+      } catch (error) {
+        log(`no notices: ${detailOf(error)}`)
+        return () => undefined
+      }
+      const path = join(where, "plugin-events.jsonl")
+      log(`showing fold notices from ${path}`)
+      return watchNotices(path, chat)
+    }
     // O1: one absolute path, resolved and checked here, read here, and passed to the
     // daemon verbatim. A file that cannot be resolved or parsed is a refusal to manage
     // the session, named with the path — the daemon never starts on compiled constants.
@@ -2800,6 +2956,10 @@ export const ACPOpenCode = Plugin.define({
       held: new Map(),
       enabled: true,
       events,
+      // A chat surface exists only in an evaluation the host gives one to; the server
+      // context has none, and a null here is recorded as `shown: false` rather than
+      // mistaken for a human having seen the fold.
+      notify: chat,
     }
     log(`events are written to ${events.status().path}`)
     info(`status ${JSON.stringify(statusOf(deps))}`)

@@ -26,7 +26,11 @@ const shipped = await readSettings(`${import.meta.dir}/../project/settings-v2.js
 // The shipped policy reserves 8,192 tokens for the answer and 2,048 as margin,
 // which no small fixture window can afford; the shipped numbers are exercised in
 // checks/settings.ts and checks/admission.ts.
-const settings = { ...shipped, output_reserve_floor: 0, admission_margin: 0, output_floor_tokens: 1 }
+// `max_context_pressure: 1` keeps the wire target at the admission budget: these
+// sections are about the reserve and the floor, not the pressure band (see
+// checks/pressure-target.ts). Without it a 100 000-token window and the shipped
+// 0.75 share would clamp every target to 75 000 and hide the arithmetic here.
+const settings = { ...shipped, output_reserve_floor: 0, admission_margin: 0, output_floor_tokens: 1, max_context_pressure: 1 }
 
 let failures = 0
 
@@ -119,13 +123,20 @@ const event = () => ({
   check("the projection is applied", ev.messages.length === 2 && ev.messages[1].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
   check("the summary is not pushed into the system block", ev.system.length === 0, JSON.stringify(ev.system))
   // The plugin wraps every summary in the constant envelope before it is placed,
-  // so the text at that position is the production render of the block, not the
-  // daemon's body on its own.
-  const placed = checkpointEnvelope(checkpointHandle(1), "COMMITTED TEXT")
+  // and states the fold's account inside it (the model gets the same numbers the
+  // chat notice does). Assert the production render as a property rather than as
+  // bytes: frame for this handle, the daemon's body, the account line, close.
+  const placedText = String((ev.messages[0] as any)?.content?.[0]?.text ?? "")
+  const placedOk =
+    placedText.startsWith(`<conversation-checkpoint source="acp-oc2" handle="${checkpointHandle(1)}">`) &&
+    placedText.includes("Condensed record of earlier conversation") &&
+    placedText.includes("COMMITTED TEXT") &&
+    /This projection replaced 1 row: estimated \d+ → \d+ tokens\./.test(placedText) &&
+    placedText.trimEnd().endsWith("</conversation-checkpoint>")
   check(
     "the summary takes the position the dropped rows had",
-    ev.messages.length === 2 && (ev.messages[0] as any).content?.[0]?.text === placed && (ev.messages[1] as any).id === "msg_b",
-    JSON.stringify(ev.messages).slice(0, 300),
+    ev.messages.length === 2 && placedOk && ev.messages[1].id === "msg_b",
+    JSON.stringify(placedText).slice(0, 1600),
   )
 }
 
@@ -152,11 +163,13 @@ const event = () => ({
     backend.calls.length === 2,
     `the shim made ${backend.calls.length} backend calls (${backend.calls.map((call) => String(call.request.verb)).join(", ")})`,
   )
-  const placedCommit = checkpointEnvelope(checkpointHandle(2), "COMMITTED BY THE COMMIT")
+  const placedCommitText = String(ev.messages[0]?.content?.[0]?.text ?? "")
   check(
     "D2: the dispatched array is the commit reply's projection",
     ev.messages.length === 2 &&
-      ev.messages[0].content?.[0]?.text === placedCommit &&
+      placedCommitText.startsWith(`<conversation-checkpoint source="acp-oc2" handle="${checkpointHandle(2)}">`) &&
+      placedCommitText.includes("COMMITTED BY THE COMMIT") &&
+      placedCommitText.trimEnd().endsWith("</conversation-checkpoint>") &&
       ev.messages[1].id === "msg_b",
     JSON.stringify(ev.messages).slice(0, 300),
   )

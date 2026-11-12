@@ -133,6 +133,20 @@ authoritative and `acp_expand` returns them unchanged. The daemon applies the sa
 when it renders and bills a summary, so the two sides count the same characters. `keep`
 and `drop` are still reported for diagnostics, and name the same rows.
 
+A fold is also reported twice, once to each reader, and both reports carry the same
+numbers. For the agent, the envelope states what the projection did on its own line —
+`This projection replaced 3 rows: estimated 120000 → 41000 tokens.` — placed between the
+notice and the body, so the operator-owned notice wording is untouched and a multi-record
+projection states it once. For the human, the turn writes one `notice` event to
+`plugin-events.jsonl` (kind `fold`, with rows, before, after, handles and whether a chat
+surface was available) and, when the evaluation has one, calls the host's chat surface:
+`ui.toast.show({message, variant:"info", sessionID})`. That surface exists only in the TUI
+process, so the plugin declares `tui: true` and its TUI-side evaluation watches the same
+event log and raises one toast per new notice; the server-side evaluation has no `ui`, no
+`client` and no publish path, and records `shown: false` rather than claiming a human saw
+it. Nothing is fabricated: no assistant message, no history rewrite, and no notice on a
+turn that folded nothing.
+
 The same reply reports what the decision cost and what it left out. `headroom` is the
 ceiling minus `tokens`. `withheld` carries `rows` and `tokens` for the payload rows the
 projection leaves out, and names them in `ids` only when this request carries an id for
@@ -548,7 +562,7 @@ one of them required. Copy it and change the numbers.
 |---|---|
 | `leaf_bound_divisor`, `rollup_bound_divisor` | the share of a window a leaf fold, or a rollup of summaries, may spend on the material it replaces |
 | `frontier_cap` | how many frontier blocks the projection keeps in view. This is a merge's whole eligibility rule: once that many blocks stand and two adjacent ones share a tier, the next proposal is a rollup of that pair, whatever the summaries and the leaf floor say |
-| `max_context_pressure` | the share of the window at which a projection is over budget. The band fires *at* the share, where the shipped ceiling fires strictly over three quarters |
+| `max_context_pressure` | the share of the window at which a projection is over budget. The band fires *at* the share, where the shipped ceiling fires strictly over three quarters. The shim states `window × share` as the turn's `target_tokens` (never more than the admission budget), so above the band the daemon keeps being asked to fold — the shipped 0.75 on a 1,048,576 window is a 786,432-token target, and 0.1 is 104,858 |
 | `nudge_growth_tokens`, `min_growth_floor`, `min_growth_ratio` | how much the projection must have grown since the last accepted fold before another is worth proposing: the floor is `max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))` |
 | `tier_nudge_tokens`, `tier_mass_share` | the pending mass at a rung that justifies distilling it, and the share of the window it must also be. `null` leaves the share unset. `tier_mass_share` is retained for version 2 schema compatibility and no longer gates a rollup: a merge is eligible on the frontier alone (see below) |
 | `min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` | the mass a plan must release inside the band before the model call is spent |

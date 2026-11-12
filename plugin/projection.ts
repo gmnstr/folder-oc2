@@ -105,9 +105,29 @@ function checkpointParts(handle: string) {
  * The body is neutralised first (N9): the stored bytes are authoritative and are
  * what retrieval returns, but the model-visible copy may not contain anything that
  * parses as this frame. */
-export function checkpointEnvelope(handle: string, body: string): string {
+export function checkpointEnvelope(handle: string, body: string, account?: string): string {
   const { open, notice, close } = checkpointParts(handle)
-  return `${open}\n${notice}\n${neutraliseDelimiters(body.trim())}\n${close}`
+  const line = account === undefined || account === "" ? "" : `${account}\n`
+  return `${open}\n${notice}\n${line}${neutraliseDelimiters(body.trim())}\n${close}`
+}
+
+/** What this projection did, in one line, for the model reading it.
+ *
+ * The envelope's notice is operator-owned text and says what a record *is*; it
+ * says nothing about the fold that produced it, so an agent had no account of an
+ * event that removed rows from its own transcript. This is that account, added as
+ * its own line rather than by rewording the notice: rows removed, and the
+ * estimate before and after, so the model can tell a projection that shrank a
+ * little from one that replaced most of what it could see. The numbers are the
+ * same ones the chat notice and the `notice` event carry, computed once by the
+ * caller. */
+export function checkpointAccount(fold: {
+  rows: number
+  before: number
+  after: number
+}): string {
+  const removed = `${fold.rows} row${fold.rows === 1 ? "" : "s"}`
+  return `This projection replaced ${removed}: estimated ${fold.before} → ${fold.after} tokens.`
 }
 
 /** The opening element, with the source fixed and the handle captured. Matched

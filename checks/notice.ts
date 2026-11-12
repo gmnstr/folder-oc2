@@ -1,0 +1,368 @@
+/**
+ * The fold notice: one line per turn that actually folded, recorded for the event
+ * log and, where the evaluation has a chat surface, shown as a toast.
+ *
+ * Run: bun checks/notice.ts
+ *
+ * The defect these pin: a fold changed what the model saw and said nothing about
+ * it. The projection carries the retained material and a handle, not the row count
+ * or the size either side; the 4203 session folded four times with no visible
+ * account of any of them. The requirement is both audiences — the agent through the
+ * projection and the log, the human through the host's chat surface.
+ *
+ * The interface, measured in the installed 2.2.5 binary rather than assumed:
+ * `/app/dist/opencode-linux-x64/bin/opencode` contains no `showToast` at all
+ * (`grep -a -c showToast` → 0). The chat surface is the TUI-process plugin API's
+ * `ui.toast.show({title?, message, variant?, duration?, sessionID?})` (byte
+ * 170448482), and `tui.toast.show` is the TUI command it runs through (byte
+ * 167653913). The server-side plugin context is a whitelist with no `ui` and no
+ * `client`, so the notice is *recorded* there and *shown* by the TUI-process
+ * evaluation of the same plugin. A check that requires a toast from a server-only
+ * fake is asserting a member the host does not have.
+ */
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+Bun.plugin({
+  name: "stub-opencode-plugin",
+  setup(build) {
+    build.module("@opencode/plugin", () => ({
+      loader: "object",
+      exports: { Plugin: { define: (spec: unknown) => spec } },
+    }))
+  },
+})
+
+const { handleContext, EventLog } = (await import("../plugin/index.ts")) as any
+const { readSettings } = await import("../plugin/settings.ts")
+let noticeModule: any = null
+try {
+  noticeModule = await import("../plugin/notice.ts")
+} catch {
+  noticeModule = null // the pre-notice tree: every notice assertion below fails, by design
+}
+
+const SHIPPED = join(import.meta.dir, "..", "project", "settings-v2.json")
+const root = mkdtempSync(join(tmpdir(), "acp-notice-"))
+
+let failures = 0
+function check(name: string, ok: boolean, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
+  if (!ok) failures++
+}
+
+type Line = { seq: number; ts: string; kind: string; session: string; detail: Record<string, unknown> }
+
+function lines(path: string): Line[] {
+  if (!existsSync(path)) return []
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as Line)
+}
+
+const settings = await readSettings(SHIPPED)
+const MODEL = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: 200_000, output: 32_000 } }
+const KEY = "anthropic/claude-opus-4-6"
+const FOLD_OK = { version: 2, ok: true, verb: "commit", applied: true }
+
+const body = "lorem ipsum dolor sit amet ".repeat(1_850) // ≈ 13,112 daemon tokens
+function user(id: string, text: string) {
+  return { id, role: "user", content: [{ type: "text", text }] }
+}
+function rowsOf(messages: ReadonlyArray<any>) {
+  return messages.map((message) => ({ id: message.id, type: message.role === "assistant" ? "assistant" : "user", raw: message }))
+}
+
+const projection = [{ kind: "summary", block: 7, at: "u1", covers: ["u1", "u2"], text: "Two early rows condensed." }]
+
+/** A daemon that offers one fold and, once committed, projects it. */
+function foldingDaemon() {
+  const syncs: any[] = []
+  const commits: any[] = []
+  return {
+    syncs,
+    commits,
+    async call(request: any) {
+      if (request.verb === "commit") {
+        commits.push(JSON.parse(JSON.stringify(request)))
+        // The real commit reply carries the projection it wrote; that is where the
+        // block handle the notice names comes from.
+        return { ...FOLD_OK, projection }
+      }
+      if (request.verb === "abandon") return { version: 2, ok: true, verb: "abandon", dropped: true }
+      syncs.push(JSON.parse(JSON.stringify(request)))
+      const first = syncs.length === 1
+      return {
+        version: 2,
+        ok: true,
+        verb: "sync",
+        state: first ? "over" : "within",
+        tokens: first ? 26_224 : 300,
+        target_tokens: Number(request.target_tokens),
+        moves: first ? [{ kind: "fold", span: ["u1", "u2"] }] : [],
+        ...(first
+          ? { fold: { token: "f1", sources: ["u1", "u2"], span: ["u1", "u2"], prompt: "Condense the two rows." } }
+          : { projection }),
+        terminal: { kind: "within" },
+      }
+    },
+  }
+}
+
+/** A daemon that never folds: every sync is `within` with nothing to project. */
+function quietDaemon() {
+  return {
+    async call(request: any) {
+      return {
+        version: 2,
+        ok: true,
+        verb: "sync",
+        state: "within",
+        tokens: 300,
+        target_tokens: Number(request.target_tokens),
+        moves: [],
+        terminal: { kind: "within" },
+      }
+    },
+  }
+}
+
+function harness(stateDir: string, backend: any, notify: any) {
+  const events = EventLog.open(stateDir)
+  return {
+    events,
+    deps: {
+      backend,
+      ctx: {
+        session: { context: async () => [] },
+        generate: { text: async () => ({ text: "condensed record" }) },
+      },
+      options: {},
+      windows: new Map([[KEY, 200_000]]),
+      settings,
+      requests: new Map(),
+      calibration: new Map(),
+      enabled: true,
+      events,
+      ...(notify === undefined ? {} : { notify }),
+    },
+  }
+}
+
+function event(messages: unknown, sessionID: string) {
+  return { sessionID, model: MODEL, messages, options: { maxTokens: 1_024 }, system: null, tools: null }
+}
+
+function fakeChat() {
+  const shown: Array<{ text: string; sessionID?: string }> = []
+  return {
+    shown,
+    notifier: {
+      show(text: string, sessionID?: string) {
+        shown.push({ text, ...(sessionID === undefined ? {} : { sessionID }) })
+      },
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1: the text. One line, the numbers, the handle; a long fold names what fits.
+// ---------------------------------------------------------------------------
+{
+  const text = noticeModule?.foldNoticeText
+  const one = typeof text === "function" ? text({ sessionID: "ses_a", rows: 1, before: 49_233, after: 283, handles: ["blk:7"] }) : ""
+  check(
+    "one row reads as one line with the row count, both estimates and the handle",
+    one === "Context folded: 1 row removed, estimated 49233 → 283 tokens, checkpoint blk:7.",
+    JSON.stringify(one),
+  )
+  const two = typeof text === "function" ? text({ sessionID: "ses_a", rows: 2, before: 26_224, after: 300, handles: ["blk:1", "blk:2"] }) : ""
+  check("two handles are both named", two.includes("checkpoints blk:1, blk:2"), JSON.stringify(two))
+  const many = typeof text === "function" ? text({ sessionID: "ses_a", rows: 3, before: 26_224, after: 300, handles: ["blk:1", "blk:2", "blk:3", "blk:4", "blk:5"] }) : ""
+  check(
+    "a long handle list stays inside the event log's 120-character string cap",
+    many.length <= 120 && many.includes("and 3 more"),
+    `${many.length} chars: ${JSON.stringify(many)}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 2: a real fold, through the hook, with a chat surface present.
+// ---------------------------------------------------------------------------
+{
+  const dir = join(root, "toast")
+  mkdirSync(dir, { recursive: true })
+  const chat = fakeChat()
+  const { deps, events } = harness(dir, foldingDaemon(), chat.notifier)
+  const messages = [user("u1", body), user("u2", body), user("u3", "the row the fold leaves behind")]
+  await handleContext(deps, event(messages, "ses_notice"))
+
+  const notices = lines(events.status().path).filter((line) => line.kind === "notice")
+  check("a fold writes exactly one notice event", notices.length === 1, `${notices.length}`)
+  const detail = notices[0]?.detail ?? {}
+  check(
+    "the event carries the fold's rows, estimates, handles and whether it was shown",
+    detail.kind === "fold" &&
+      detail.rows === 2 &&
+      typeof detail.before === "number" &&
+      detail.before > 0 &&
+      typeof detail.after === "number" &&
+      detail.after > 0 &&
+      detail.after < detail.before &&
+      JSON.stringify(detail.handles) === JSON.stringify(["blk:7"]) &&
+      detail.shown === true,
+    JSON.stringify(detail),
+  )
+  check(
+    "the event's text is the one-line notice, with the commit's own block handle",
+    detail.text === `Context folded: 2 rows removed, estimated ${detail.before} → ${detail.after} tokens, checkpoint blk:7.`,
+    JSON.stringify(detail.text),
+  )
+  check("the notice is addressed to the session it happened in", notices[0]?.session === "ses_notice", String(notices[0]?.session))
+  check("the chat surface is called once, with that text and session", chat.shown.length === 1 && chat.shown[0].text === detail.text && chat.shown[0].sessionID === "ses_notice", JSON.stringify(chat.shown))
+  check("the toast body stays a one-liner", chat.shown.every((entry) => entry.text.length <= 200 && !entry.text.includes("\n")))
+}
+
+// ---------------------------------------------------------------------------
+// 3: a turn that folds nothing says nothing — no per-sync traffic.
+// ---------------------------------------------------------------------------
+{
+  const dir = join(root, "quiet")
+  mkdirSync(dir, { recursive: true })
+  const chat = fakeChat()
+  const { deps, events } = harness(dir, quietDaemon(), chat.notifier)
+  await handleContext(deps, event([user("u1", "short")], "ses_quiet"))
+  const notices = lines(events.status().path).filter((line) => line.kind === "notice")
+  check("a turn that folded nothing writes no notice", notices.length === 0, `${notices.length}`)
+  check("and shows no toast", chat.shown.length === 0, `${chat.shown.length}`)
+}
+
+// ---------------------------------------------------------------------------
+// 4: no chat surface (the server-side evaluation) records the notice as unshown
+// rather than pretending a human saw it.
+// ---------------------------------------------------------------------------
+{
+  const dir = join(root, "server")
+  mkdirSync(dir, { recursive: true })
+  const { deps, events } = harness(dir, foldingDaemon(), null)
+  await handleContext(deps, event([user("u1", body), user("u2", body), user("u3", "left behind")], "ses_server"))
+  const notices = lines(events.status().path).filter((line) => line.kind === "notice")
+  check("a fold with no chat surface still records the notice", notices.length === 1, `${notices.length}`)
+  check("and says it was not shown", notices[0]?.detail.shown === false, JSON.stringify(notices[0]?.detail.shown))
+}
+
+// ---------------------------------------------------------------------------
+// 5: the member G9's fake host exposes is not the host's member. A context with
+// `client.tui.showToast` therefore shows nothing through `chatNotifier`, which
+// probes the surface the binary actually has (`ui.toast.show`).
+// ---------------------------------------------------------------------------
+{
+  const dir = join(root, "showtoast")
+  mkdirSync(dir, { recursive: true })
+  const calls: unknown[] = []
+  const fictional = { client: { tui: { showToast: (...args: unknown[]) => calls.push(args) } }, ui: undefined as any }
+  const notifier = noticeModule?.chatNotifier ? noticeModule.chatNotifier(fictional) : null
+  check("a context with only client.tui.showToast yields no chat surface", notifier === null, notifier === null ? "" : "a notifier was built")
+  const real = fakeChat()
+  const realNotifier = noticeModule?.chatNotifier ? noticeModule.chatNotifier({ ui: { toast: real.notifier } }) : null
+  realNotifier?.show("probe")
+  // The host member takes an object; the shim's notifier adapts a plain text call to it.
+  check(
+    "a context with ui.toast.show yields one, and it is called through its owner",
+    real.shown.length === 1 && (real.shown[0].text as any)?.message === "probe" && (real.shown[0].text as any)?.variant === "info",
+    JSON.stringify(real.shown),
+  )
+  check("the fictional member was never called", calls.length === 0, `${calls.length}`)
+}
+
+// ---------------------------------------------------------------------------
+// 6: the TUI-side reader. It starts at the end of the log (a TUI loading
+// mid-session must not replay every fold the session ever made), reports each new
+// notice once, and never reports the same seq twice.
+// ---------------------------------------------------------------------------
+{
+  const dir = join(root, "watch")
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, "plugin-events.jsonl")
+  writeFileSync(
+    path,
+    `${JSON.stringify({ seq: 1, ts: new Date().toISOString(), kind: "notice", session: "ses_old", detail: { kind: "fold", text: "old notice", rows: 1, before: 10, after: 5, handles: ["blk:1"], shown: false } })}\n`,
+  )
+  const chat = fakeChat()
+  const stop = noticeModule?.watchNotices ? noticeModule.watchNotices(path, chat.notifier, 10) : () => undefined
+  await Bun.sleep(40)
+  check("the watcher does not replay notices written before it started", chat.shown.length === 0, JSON.stringify(chat.shown))
+  appendFileSync(
+    path,
+    `${JSON.stringify({ seq: 2, ts: new Date().toISOString(), kind: "notice", session: "ses_new", detail: { kind: "fold", text: "new notice", rows: 2, before: 20, after: 6, handles: ["blk:2"], shown: false } })}\n`,
+  )
+  await Bun.sleep(80)
+  check("it reports a newly appended notice once", chat.shown.length === 1 && chat.shown[0].text === "new notice" && chat.shown[0].sessionID === "ses_new", JSON.stringify(chat.shown))
+  await Bun.sleep(60)
+  check("and does not report it again", chat.shown.length === 1, JSON.stringify(chat.shown))
+  stop()
+  // A partial final line is not a notice: the writer may be mid-append.
+  const cursor = { offset: 0, seen: [] as number[] }
+  appendFileSync(path, `{"seq": 3, "kind": "notice", "session": "ses_x", "detail": {"kind": "fold", "text": "half`)
+  const partial = noticeModule?.readNotices ? noticeModule.readNotices(path, cursor) : []
+  check("a half-written line is left for the next pass", partial.every((entry: any) => entry.text !== "half"), JSON.stringify(partial.map((entry: any) => entry.text)))
+  appendFileSync(path, `"}}\n`)
+  const complete = noticeModule?.readNotices ? noticeModule.readNotices(path, cursor) : []
+  check("and read once it is complete", complete.some((entry: any) => entry.text === "half"), JSON.stringify(complete.map((entry: any) => entry.text)))
+}
+
+// ---------------------------------------------------------------------------
+// 7: the model gets the same account. The checkpoint envelope's notice is
+// operator-owned and says what a record is; the fold that produced it was an
+// event the agent had no description of. The account is its own line, so the
+// frame's wording is untouched and the counts match the chat notice.
+// ---------------------------------------------------------------------------
+{
+  const dir = join(root, "model")
+  mkdirSync(dir, { recursive: true })
+  const chat = fakeChat()
+  const { deps, events } = harness(dir, foldingDaemon(), chat.notifier)
+  const messages = [user("u1", body), user("u2", body), user("u3", "the row the fold leaves behind")]
+  const turn = event(messages, "ses_model")
+  await handleContext(deps, turn)
+
+  const dispatched = (turn as unknown as { messages?: Array<Record<string, any>> }).messages ?? []
+  const text = dispatched
+    .map((message) =>
+      Array.isArray(message?.content)
+        ? message.content.map((part: any) => String(part?.text ?? "")).join("\n")
+        : String(message?.content ?? ""),
+    )
+    .join("\n")
+  const notices = lines(events.status().path).filter((line) => line.kind === "notice")
+  const detail = notices[0]?.detail ?? {}
+  // The account states the estimate of the placed array, so its "after" counts the
+  // envelope and the account line itself; the chat notice reports the same placed
+  // array, so the two agree exactly.
+  check(
+    "the model is told what the projection replaced, with both estimates",
+    text.includes(`This projection replaced 2 rows: estimated ${detail.before} → ${detail.after} tokens.`),
+    text.slice(0, 1200),
+  )
+  check(
+    "the account is stated once, not once per record",
+    text.split("This projection replaced").length - 1 === 1,
+    String(text.split("This projection replaced").length - 1),
+  )
+  check(
+    "and it did not reword the operator-owned notice",
+    text.includes("Condensed record of earlier conversation, generated automatically.") &&
+      (text.match(/<conversation-checkpoint /g) ?? []).length === 1 &&
+      (text.match(/<\/conversation-checkpoint>/g) ?? []).length === 1,
+    text.slice(0, 400),
+  )
+  check("the chat notice and the model account carry the same numbers", chat.shown.length === 1 && text.includes(`estimated ${detail.before} → ${detail.after}`), JSON.stringify(chat.shown))
+}
+
+if (failures > 0) {
+  console.log(`\nFAIL (${failures})`)
+  process.exit(1)
+}
+console.log("\nPASS")
