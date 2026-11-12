@@ -108,22 +108,45 @@ let live: any = null
 let generation = 0
 const decoder = new TextDecoder()
 
-async function start(at = dir, extraEnv: Record<string, string> = {}): Promise<void> {
-  if (live !== null) {
+// SIGTERM, then SIGKILL after a bounded grace. A daemon that has stopped
+// answering can also stop honouring SIGTERM, and a check that waits on it
+// forever reports nothing: the hang is printed by name and the process is
+// killed, so the rest of the check still runs and says what it saw.
+const RETIRE_MS = 2000
+
+async function retire(child: any): Promise<void> {
+  try {
+    child.kill()
+  } catch {
+    // Already gone; the lock went with it.
+  }
+  const until = Date.now() + RETIRE_MS
+  while (Date.now() < until) {
+    if (child.exitCode !== null) return
+    await Bun.sleep(20)
+  }
+  if (child.exitCode === null) {
+    console.error(
+      `the daemon ignored SIGTERM for ${RETIRE_MS}ms; killing it (a hang, not a verdict)`,
+    )
     try {
-      live.kill()
+      child.kill("SIGKILL")
     } catch {
-      // Already gone; the lock went with it.
-    }
-    // The directory lock is released by the exit, not by the kill: spawning the
-    // replacement before this settles makes it refuse to start with
-    // "state_dir_locked", and the first call written to it dies with EPIPE.
-    try {
-      await live.exited
-    } catch {
-      // A killed child exits; its own failure is reported by its reader.
+      // Raced with the exit; the await below settles either way.
     }
   }
+  // The directory lock is released by the exit, not by the kill: spawning the
+  // replacement before this settles makes it refuse to start with
+  // "state_dir_locked", and the first call written to it dies with EPIPE.
+  try {
+    await child.exited
+  } catch {
+    // A killed child exits; its own failure is reported by its reader.
+  }
+}
+
+async function start(at = dir, extraEnv: Record<string, string> = {}): Promise<void> {
+  if (live !== null) await retire(live)
   const child = Bun.spawn([BIN, at], {
     stdin: "pipe",
     stdout: "pipe",

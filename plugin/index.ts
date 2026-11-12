@@ -392,6 +392,9 @@ function detailOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** How long a child that was sent SIGTERM has to leave before it is killed outright. */
+const KILL_GRACE_MS = 2_000
+
 /** One NDJSON child, one request in flight.
  *
  * The protocol carries no request id, so a reply belongs to the request that is
@@ -406,6 +409,9 @@ function detailOf(error: unknown): string {
  * speaks to, and the child is dropped for the rest of the plugin's life. */
 export class Backend {
   private process: Child | null = null
+  /** The retirement of a dropped child: it may still be alive, and while it is it may
+   * still hold the state-directory lock. `ensure` waits on this before spawning. */
+  private retiring: Promise<void> | null = null
   private queue: Promise<unknown> = Promise.resolve()
   private buffer = ""
   private waiters: Waiter[] = []
@@ -504,7 +510,10 @@ export class Backend {
 
   /** Drop the child, clear every queue and fail every waiter. `process` names the
    * child the fault belongs to; a stale report for an already-replaced child is
-   * ignored so it cannot tear down its successor. */
+   * ignored so it cannot tear down its successor.
+   *
+   * The turn is failed here and now, but the child is only *retired*: see `retire` for
+   * why the exit is awaited rather than assumed. */
   private fail(process: Child | null, error: Error) {
     if (process !== null && this.process !== process) return
     const current = this.process
@@ -512,14 +521,46 @@ export class Backend {
     this.buffer = ""
     const waiters = this.waiters
     this.waiters = []
-    if (current) {
-      try {
-        current.kill()
-      } catch {
-        // already gone
-      }
-    }
+    if (current) this.retiring = this.retire(current)
     for (const waiter of waiters) waiter.reject(error)
+  }
+
+  /** SIGTERM, a bounded grace, then SIGKILL — and the exit is always awaited.
+   *
+   * `kill()` returns once the signal is sent, and a child that ignores SIGTERM is
+   * still running when it does. A daemon that has stopped answering can stop taking
+   * signals too, and while it lives it holds the state-directory `flock`; the lock is
+   * the child's, not this object's, so a successor started in that window exits 3 with
+   * `state_dir_locked` and every later turn fails. The grace is the time a healthy
+   * daemon needs to leave; past it SIGKILL is the only thing that ends a wedged one.
+   * The promise resolves on the exit, which is the moment the lock is released. */
+  private retire(child: Child): Promise<void> {
+    try {
+      child.kill()
+    } catch {
+      // already gone
+    }
+    return this.exitWithin(child, KILL_GRACE_MS).then((exited) => {
+      if (!exited) {
+        try {
+          child.kill("SIGKILL")
+        } catch {
+          // already gone
+        }
+      }
+      return child.exited.then(() => undefined)
+    })
+  }
+
+  /** Resolves `true` when the child exits inside the window, `false` when it outlives it. */
+  private exitWithin(child: Child, ms: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), ms)
+      void child.exited.then(() => {
+        clearTimeout(timer)
+        resolve(true)
+      })
+    })
   }
 
   /** One reply per request: a line nobody is waiting for is a protocol fault, not
@@ -534,6 +575,16 @@ export class Backend {
   }
 
   private async ensure(): Promise<void> {
+    if (this.process) return
+    // A child that was dropped is not necessarily gone: it may be ignoring SIGTERM
+    // while it still holds the state-directory lock. `retire` ends it and resolves on
+    // its exit, and the exit is what releases the lock, so the successor is spawned
+    // after that and never before.
+    const retiring = this.retiring
+    if (retiring !== null) {
+      this.retiring = null
+      await retiring
+    }
     if (this.process) return
     const argv = [this.bin, this.stateDir]
     // The daemon validates the file before it answers anything, so a bad one ends
