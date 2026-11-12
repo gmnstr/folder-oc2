@@ -1275,11 +1275,13 @@ const event = () => ({
   )
 }
 
-// (D3) Three ways the commit reply's projection can fail the re-gate: it cannot be
+// (D3) Four ways the commit reply's projection can fail the re-gate: it cannot be
 // materialised at all, it materialises over the size gate, or it introduces a
-// structural violation the host array did not have. Each time the turn must throw
-// the projection away, re-sync against the history the commit wrote, and dispatch
-// the host's own array rather than the bad one. The positive path is (a2) above.
+// structural violation the host array did not have — either a new shape (case iv:
+// a kept tool result whose call the projection dropped) or any other violation the
+// validator names. Each time the turn must throw the projection away, re-sync
+// against the history the commit wrote, and dispatch the host's own array rather
+// than the bad one. The positive path is (a2) above.
 {
   const verbsOf = (backend: Scripted): string => backend.calls.map((call) => call.request?.verb).join(",")
 
@@ -1388,6 +1390,60 @@ const event = () => ({
       "D3: the row the projection removed is the one that is gone",
       !JSON.stringify(ev.messages).includes("u2") && !JSON.stringify(ev.messages).includes("two"),
       JSON.stringify(ev.messages).slice(0, 120),
+    )
+  }
+
+  // (iv) a projection that keeps a tool-call row while dropping the tool-result
+  // row that answers it. The host array below is clean — one call, one result — so
+  // the settled array is the first to carry a settled call with no result, which
+  // `validateStructure` records as the repair `host_repaired_unpaired_call`
+  // (plugin/admission.ts:534-560) and `attribution` reports as origin "projection"
+  // (plugin/admission.ts:585-600). The guard's structural leg is the only thing
+  // that refuses it: `applyProjection` permits this projection (the dropped row is
+  // a result, not a call), so without the leg the turn dispatches an array whose
+  // request the host would have to repair with "Tool result missing".
+  //
+  // The mirrored shape — keeping the result and dropping the call — does NOT
+  // discriminate this leg: `applyProjection` refuses it outright and hands back the
+  // host array (plugin/projection.ts:313-380, `stranded`), so the turn re-syncs on
+  // the identity check instead. Verified by probe before writing this case.
+  {
+    const hostRows = [
+      { id: "u1", role: "user", content: [{ type: "text", text: "read x" }] },
+      {
+        id: "a1",
+        role: "assistant",
+        content: [{ type: "tool-call", id: "call_1", name: "read", input: { path: "x" } }],
+      },
+      { id: "t1", role: "tool", content: [{ type: "tool-result", id: "call_1", result: { output: "x" } }] },
+    ]
+    const backend = scripted([
+      { ok: true, fold: { token: "tok_call", sources: ["t1", "a1"], prompt: "PLEASE SUMMARISE" } },
+      {
+        ok: true,
+        verb: "commit",
+        applied: true,
+        projection: [
+          { kind: "message", id: "u1" },
+          { kind: "message", id: "a1" },
+        ],
+      },
+      { ok: true, state: "within", tokens: 40, target_tokens: 1_000 },
+    ])
+    const ev = { ...event(), messages: hostRows }
+    await handleContext(deps(backend, () => Promise.resolve({ text: "call" })), ev)
+    const verbs = verbsOf(backend)
+    check("D3: a projection that strands a settled call re-syncs", verbs === "sync,commit,sync", verbs)
+    check(
+      "D3: and the array with the unpaired call is dispatched over the host's own array",
+      JSON.stringify(ev.messages) === JSON.stringify(hostRows),
+      `${verbs} dispatched ${JSON.stringify(ev.messages)}`,
+    )
+    check(
+      "D3: the dispatched array still carries both halves of the exchange",
+      JSON.stringify(ev.messages).includes("call_1") &&
+        JSON.stringify(ev.messages).includes("tool-result"),
+      JSON.stringify(ev.messages).slice(0, 160),
     )
   }
 }

@@ -131,10 +131,10 @@ const MUTANTS: ReadonlyArray<Mutant> = [
   {
     id: "index-empty-row-ungated",
     file: "plugin/index.ts",
-    kind: "bun",
+    kind: "dead",
     check: "checks/convergence.ts",
     expect: "kill",
-    note: "F-Z: an empty history still has to fit the window and keep its output floor; the ungated early return dispatches anything",
+    note: "F-Z: an empty history still has to fit the window and keep its output floor; the ungated early return dispatches anything — unreachable today: rowsOf (plugin/index.ts:1048-1054) maps every message to a row, so rows.length === 0 exactly when messages.length === 0, and validateStructure(messages) at plugin/index.ts:1626-1631 refuses an empty array as host_invalid under the empty_messages rule before the empty-rows branch at plugin/index.ts:1862-1863 can run. Declared dead, not counted as a kill; the refusal that makes it unreachable is asserted by checks/hook.ts:484 (F5), checks/hook.ts:856 and checks/convergence.ts:752-753 (S11).",
     find: `    const verdict = decideSize(budget, hostCount, settings.size_gate)
     if (!verdict.ok) {
       const refusal = new Refusal(
@@ -265,7 +265,7 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     kind: "bun",
     check: "checks/hook.ts",
     expect: "kill",
-    note: "the commit reply's projection is re-gated before dispatch; without the structural test a projection can put two assistant rows side by side in a history that never had them",
+    note: "the commit reply's projection is re-gated before dispatch; without the structural test a projection that keeps a tool-call while dropping its result is dispatched, and the host has to repair the request with \"Tool result missing\" — `attribution` reports that introduced repair as origin \"projection\" (plugin/admission.ts:585-600) and checks/hook.ts case D3(iv) holds the refusal",
     find: `                settled === (messages as unknown) ||
                 settledOrigin.origin === "projection" ||`,
     replace: `                settled === (messages as unknown) ||`,
