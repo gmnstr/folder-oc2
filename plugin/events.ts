@@ -39,8 +39,11 @@ const MAX_DEPTH = 4
  * event can be larger than this. */
 const TAIL_BYTES = 64 * 1024
 /** The largest window recovery will read. Growth stops here rather than reading
- * an arbitrarily large log into memory; the widest line this writer produces is
- * far below it. */
+ * an arbitrarily large log into memory. A cost bound, not a proven bound on the
+ * widest line: `structural` caps one string and one collection, not their
+ * composition — a depth-4 nest of 64-wide collections composes to roughly 3.8 GiB,
+ * about 972 times this — so a line wider than the window is a case the code below
+ * handles, not one these caps rule out. */
 const MAX_TAIL_BYTES = 4 * 1024 * 1024
 
 function structuralString(text: string): string {
@@ -49,6 +52,26 @@ function structuralString(text: string): string {
   // eslint-disable-next-line no-control-regex
   const clean = text.replace(/[\u0000-\u001f\u007f]/g, " ")
   return clean.length <= MAX_STRING ? clean : `<${clean.length} chars>`
+}
+
+/** How much of a session id survives verbatim. Long enough for the ids the host
+ * issues, and stated rather than tuned: an id at most this long is written whole. */
+const SESSION_PREFIX = 64
+
+/** The `session` field of an event is the one string a reader correlates log lines
+ * on, so it does not go through `structuralString`: replacing a long id with
+ * `<200 chars>` would erase the very value that ties the line to a turn. Instead an
+ * id past `SESSION_PREFIX` is cut once and stays identifiable — the prefix verbatim,
+ * its full length, and a hash of the whole id, so two ids that agree past the cut
+ * remain distinct and a line can be matched against an id a caller holds. The result
+ * is bounded: 64 + 1 + 10 digits + 1 + 16 hex characters = at most 92 characters,
+ * under `MAX_STRING`, whatever the id's length. */
+function sessionLabel(session: string): string {
+  // Control characters would not survive a JSONL reader intact.
+  // eslint-disable-next-line no-control-regex
+  const clean = session.replace(/[\u0000-\u001f\u007f]/g, " ")
+  if (clean.length <= SESSION_PREFIX) return clean
+  return `${clean.slice(0, SESSION_PREFIX)}…${clean.length}:${Bun.hash(session).toString(16)}`
 }
 
 /** Copies only values an event may carry. Anything else becomes a type name. */
@@ -148,8 +171,12 @@ function readCompleteTail(path: string): string {
       return ""
     }
     if (window >= MAX_TAIL_BYTES) {
-      // The last line is wider than any event this writer emits. Nothing is cut:
-      // with no newline in the window there is no boundary the cut could trust.
+      // No newline anywhere in `MAX_TAIL_BYTES` of tail, so the last line may be
+      // wider than the window. Nothing is cut: with no boundary seen there is none
+      // the cut could trust. The cost of that choice is stated rather than hidden —
+      // recovery returns "" and the log restarts at seq 1 — and it is not ruled out
+      // by `structural`'s caps, which bound one string and one collection, not a
+      // composition of them.
       return ""
     }
     window = Math.min(window * 2, MAX_TAIL_BYTES)
@@ -210,7 +237,7 @@ export class EventLog {
       seq,
       ts: new Date().toISOString(),
       kind,
-      session: structuralString(session),
+      session: sessionLabel(session),
       detail: structural(detail) ?? {},
     })
     try {

@@ -306,6 +306,29 @@ const text = (body: string) => [{ id: "m1", role: "user", content: [{ type: "tex
   })(), JSON.stringify(status))
 }
 
+// ---------------------------------------------------------------------------
+// 10: a long session id stays correlatable. `structuralString` replaces prose over
+// 120 characters with `<N chars>`, which for the `session` field would erase the one
+// value that ties a line to a turn — every long-id session would look alike.
+{
+  const dir = join(root, "session-label")
+  const log = EventLogOnly.open(dir)
+  const base = `ses_${"x".repeat(196)}`
+  const other = `${base.slice(0, 150)}${"y".repeat(base.length - 150)}`
+  log.append("admission", base, {})
+  log.append("admission", other, {})
+  log.append("admission", base, {})
+  log.append("admission", "ses_short", {})
+  const written = lines(log.status().path)
+  const label = written[0]?.session ?? ""
+  check("a long session id keeps a stable prefix", base.length === 200 && label.startsWith(base.slice(0, 64)), label)
+  check("a long session id is not erased from the event", label.length > 0 && !/<200 chars>/.test(label), label)
+  check("the same session id gets the same label twice", written[2]?.session === label, `${written[2]?.session}`)
+  check("ids that differ past the cut stay distinguishable", written[1]?.session !== label, `${written[1]?.session}`)
+  check("the label is bounded", label.length <= 92, `${label.length} chars: ${label}`)
+  check("a short session id is written whole", written[3]?.session === "ses_short", `${written[3]?.session}`)
+}
+
 rmSync(root, { recursive: true, force: true })
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
 process.exit(failures === 0 ? 0 : 1)

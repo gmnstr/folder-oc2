@@ -214,9 +214,9 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     check: "checks/envelope.ts",
     expect: "kill",
     note: "C4: the summary reaches the model inside the envelope; a passthrough ships model text as if the operator wrote it",
-    find: `    if (hasCheckpointEnvelope(text)) return entry
+    find: `    if (hasCheckpointEnvelope(text, checkpointHandle(entry.block))) return entry
     return { ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text) }`,
-    replace: `    if (hasCheckpointEnvelope(text)) return entry
+    replace: `    if (hasCheckpointEnvelope(text, checkpointHandle(entry.block))) return entry
     return { ...entry }`,
   },
   {

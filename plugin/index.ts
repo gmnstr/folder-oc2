@@ -154,6 +154,15 @@ export interface CommitReply {
   readonly ok: true
   readonly verb: "commit"
   readonly applied?: boolean
+  /** The daemon's own description of the history the commit wrote
+   *  (`project/src/main.rs:777-778`). Typed `unknown` here because it arrives
+   *  from outside the shim: the accepting arm uses it only when it is an array,
+   *  and treats every other shape as absent. */
+  readonly projection?: unknown
+  /** The accept outcome the daemon states beside a fresh commit
+   *  (`project/src/main.rs:3924`, e.g. `"committed"`). The shim does not read
+   *  it; it is declared so this type describes the reply the daemon sends. */
+  readonly accept?: string
 }
 
 export type Reply = SyncReply | CommitReply | Record<string, unknown>
@@ -233,6 +242,11 @@ export interface Measurement {
   readonly overhead?: number
   /** The id-less content the daemon carries without the triple covering it. */
   readonly idless?: number
+  /** How many rows carry an id and a hash of those ids in order. `chars`, `overhead`
+   * and `idless` are sums, so two lists whose id-bearing rows differ but whose totals
+   * match are indistinguishable to them; this identity tells those lists apart, and
+   * an entry without it is never judged fresh. */
+  readonly ids?: string
 }
 
 export function measure(messages: ReadonlyArray<unknown>): Measurement {
@@ -653,6 +667,23 @@ function modelKey(model: any): string {
   return `${String(model?.providerID ?? "")}/${String(model?.id ?? "")}`
 }
 
+/** Identity of the rows a projection can name: how many carry a string id and a hash
+ * of those ids in the order they appear. `measure` counts characters, so two lists
+ * whose ids changed but whose lengths match — or whose id-less body grew by exactly
+ * what the ids lost — carry the same `chars`, `overhead` and `idless`. This is the
+ * one thing a stored `Measurement` needs to be told apart from a description of a
+ * different array. Computed from the same array `measure` walks, and without a
+ * serializer: a list it cannot read simply carries no ids. */
+function idIdentity(messages: ReadonlyArray<unknown>): string {
+  const ids: string[] = []
+  for (const message of messages) {
+    if (message === null || typeof message !== "object") continue
+    const id = (message as { id?: unknown }).id
+    if (typeof id === "string" && id.length > 0) ids.push(id)
+  }
+  return `${ids.length}\u0000${Bun.hash(ids.join("\u0000")).toString(16)}`
+}
+
 /** Characters carried by messages the projection cannot name — a checkpoint, a
  * system notice, anything the host appended after the rows were read. The daemon
  * cannot see them, so they are subtracted from the target it is given.
@@ -696,7 +727,7 @@ export function enveloped(projection: ReadonlyArray<ProjectionEntry>): Projectio
   return projection.map((entry) => {
     if (entry.kind !== "summary") return entry
     const text = typeof entry.text === "string" ? entry.text : ""
-    if (hasCheckpointEnvelope(text)) return entry
+    if (hasCheckpointEnvelope(text, checkpointHandle(entry.block))) return entry
     return { ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text) }
   })
 }
@@ -739,6 +770,10 @@ function hostInvalid(violations: ReadonlyArray<Violation>, messages: ReadonlyArr
 export interface FoldOutcome {
   readonly result: "committed" | "abandoned" | "unresolved"
   readonly detail?: string
+  /** The post-commit projection the commit reply carried, when the reply carried
+   *  one as an array. `undefined` means the reply said nothing this shim can
+   *  dispatch, and the caller re-syncs against the history the commit wrote. */
+  readonly projection?: ReadonlyArray<ProjectionEntry>
   /** The host's own class for a failed model move (E4), carried so the refusal a
    *  `summariser_unavailable` terminal produces names what actually went wrong. */
   readonly failure?: Failure
@@ -815,7 +850,15 @@ async function foldOnce(
       deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
     )) as CommitReply
     if (reply.applied === false) info(`fold ${fold.token} was already committed; the journal says so`)
-    return { result: "committed" }
+    // The daemon repeats the post-commit projection on this reply, so the turn
+    // can dispatch the history the commit wrote without a second sync
+    // (project/src/main.rs:777-778). A reply that carries none — or carries a
+    // shape that is not an array — leaves the caller nothing to dispatch, and it
+    // re-syncs rather than guess at what the reply meant.
+    return {
+      result: "committed",
+      projection: Array.isArray(reply.projection) ? reply.projection : undefined,
+    }
   } catch (error) {
     if (error instanceof DaemonError) {
       if (error.code === "commit_unresolved") {
@@ -1157,16 +1200,21 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   // actually dispatches, so the sizes cross the boundary as numbers: the message
   // triple counted by `measure` (the same code path the gate counts with, so the
   // two can never describe different requests) and the overhead outside it. An
-  // entry is offered only while the parts the triple does not cover are unchanged
-  // — a changed tool set or a grown id-less row is re-measured, never served from
-  // a number that described a different request.
+  // entry is offered only while every part the triple does not cover is unchanged
+  // — a changed tool set, a grown id-less row or different id-bearing rows is
+  // re-measured, never served from a number that described a different request.
+  // The daemon currently discards `measured` (`project/src/main.rs:1700-1704`), so
+  // this is about the field staying true to the array it travels with, not about a
+  // size the daemon acts on today.
+  const identity = idIdentity(messages)
   const served = deps.measured?.get(sessionID)
-  const serveFresh = served !== undefined && served.overhead === overhead.chars && served.idless === carried
+  const serveFresh =
+    served !== undefined && served.overhead === overhead.chars && served.idless === carried && served.ids === identity
   if (served !== undefined && !serveFresh) deps.measured?.delete(sessionID)
   const record = (sent: ReadonlyArray<Message>): void => {
     if (deps.measured === undefined) return
     try {
-      deps.measured.set(sessionID, { ...measure(sent), overhead: overhead.chars, idless: carried })
+      deps.measured.set(sessionID, { ...measure(sent), overhead: overhead.chars, idless: carried, ids: idIdentity(sent) })
     } catch {
       // An array the measurement cannot walk is not a measurement; leaving the
       // previous entry would be worse than having none.
@@ -1648,9 +1696,14 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       return
     }
 
-    const finalCount = count(final)
+    let finalCount = count(final)
     const verdict = decideSize(budget, finalCount, settings.size_gate)
     if (verdict.ok) {
+      // The admission the turn ends on. It starts as the verdict for the array this
+      // iteration materialised and is replaced only by the commit reply's own, below;
+      // a separate binding keeps `verdict` `const` so the `ok` arm this block proves
+      // stays narrowed for every read after a reassignment would have discarded it.
+      let accepted = verdict
       const answer = setOutputLimit(verdict.est + overheadTokens)
       if (answer.ok) {
         // A reply that carries a fold and also fits is still a reply that asked for
@@ -1689,12 +1742,14 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
             }
             if (outcome.result === "committed") {
               commits++
-              // The projection in this reply was prepared before the commit, so it
-              // describes a history step the daemon has already moved past — unless
-              // the commit reply itself carries one, which is the daemon describing
-              // the history the commit wrote. Admit that; otherwise re-sync and let
-              // the daemon answer against the new history.
-              const carried = Array.isArray(reply.projection) ? reply.projection : []
+              // The sync reply's projection was prepared before the commit, so it
+              // describes a history step the daemon has already moved past. The
+              // commit reply repeats the projection the commit wrote, and that
+              // array is the one to dispatch — it is why the daemon sends it
+              // (project/src/main.rs:777-778). A reply that carries none keeps the
+              // old rule: re-sync and let the daemon answer against the new
+              // history.
+              const carried = outcome.projection ?? []
               if (carried.length === 0) {
                 // This verdict is the accepting arm and carries no `deficit`; what is
                 // still owed is the distance between the array this attempt measured and
@@ -1703,6 +1758,33 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
                 previousSignature = undefined
                 continue
               }
+              // The commit's projection is a different array from the one this
+              // iteration materialised, validated and sized, so it passes the same
+              // gates here. One that cannot be materialised, introduces a
+              // structural violation the host's own array did not have, or does
+              // not fit is not dispatched: the turn re-syncs, which is what an
+              // absent projection does.
+              const settled = applyProjection(messages, enveloped(carried))
+              const settledCount = count(settled)
+              const settledVerdict = decideSize(budget, settledCount, settings.size_gate)
+              const settledOk = settledVerdict.ok ? settledVerdict : null
+              const settledRoom = settledOk === null ? null : setOutputLimit(settledOk.est + overheadTokens)
+              const settledOrigin = attribution(hostStructure, validateStructure(settled))
+              if (
+                settled === (messages as unknown) ||
+                settledOrigin.origin === "projection" ||
+                settledOk === null ||
+                settledRoom === null ||
+                !settledRoom.ok
+              ) {
+                log("the commit reply's projection cannot be dispatched here; re-syncing against the history it wrote")
+                deficit = Math.max(0, verdict.est - target)
+                previousSignature = undefined
+                continue
+              }
+              final = settled
+              finalCount = settledCount
+              accepted = settledOk
             }
             if (outcome.result === "abandoned" && outcome.failure !== undefined) lastFailure = outcome.failure
           }
@@ -1711,8 +1793,8 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         record(final)
         deps.calibration?.set(key, calibration)
         deps.events?.append("admission", sessionID, {
-          tier: verdict.tier,
-          est: verdict.est,
+          tier: accepted.tier,
+          est: accepted.est,
           upper: finalCount.upper,
           budget,
           model: key,
@@ -1754,8 +1836,8 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           }
         }
         info(
-          `${verdict.tier} tier: ${verdict.est} estimated tokens` +
-            `${verdict.tier === "certain" ? `, ${finalCount.upper} upper bound` : ""} against a ${budget}-token budget`,
+          `${accepted.tier} tier: ${accepted.est} estimated tokens` +
+            `${accepted.tier === "certain" ? `, ${finalCount.upper} upper bound` : ""} against a ${budget}-token budget`,
         )
         return
       }

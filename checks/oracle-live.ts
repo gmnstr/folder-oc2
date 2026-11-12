@@ -137,14 +137,23 @@ const asAudit = (value: unknown): HookAudit | undefined => {
   }
 }
 
-const asHttp = (value: unknown): HttpRecord | undefined => {
+/** One `http-<tag>.jsonl` line. `kind` decides whether the body is a turn or the
+ * host's own title request, so a value this reader does not know cannot be placed:
+ * it is refused here, naming the tag and the request, rather than coerced to
+ * `primary` and analysed as a turn body it never was. */
+const asHttp = (value: unknown, tag: string): HttpRecord | undefined => {
   if (typeof value !== "object" || value === null) return undefined
   const record = value as Record<string, unknown>
   if (record.hook !== "http.request" || typeof record.seq !== "number") return undefined
+  if (record.kind !== "title" && record.kind !== "primary") {
+    throw new Error(
+      `http-${tag} req-${String(record.seq).padStart(3, "0")}: the record's kind is ${JSON.stringify(record.kind ?? null)}, not "title" or "primary", so it cannot be paired as either; a malformed capture is refused rather than analysed as a primary body`,
+    )
+  }
   return {
     seq: record.seq,
     tag: String(record.tag ?? ""),
-    kind: record.kind === "title" ? "title" : "primary",
+    kind: record.kind,
     ts: Number(record.ts ?? 0),
     bodySha256: typeof record.bodySha256 === "string" ? record.bodySha256 : undefined,
   }
@@ -173,7 +182,7 @@ const pairTag = async (
   const httpFile = path.join(directory, `http-${tag}.jsonl`)
   const httpRecords = await readdir(directory)
     .then((names) => names.includes(`http-${tag}.jsonl`))
-    .then(async (present) => (present ? (await jsonl(httpFile)).map(asHttp) : []))
+    .then(async (present) => (present ? (await jsonl(httpFile)).map((record) => asHttp(record, tag)) : []))
     .then((records) => records.filter((record): record is HttpRecord => record !== undefined))
 
   if (httpRecords.length === 0) {
@@ -480,7 +489,9 @@ const inspect = async (directory: string): Promise<Result> => {
   const attributed = new Set<number>()
   for (const name of await readdir(directory)) {
     if (!name.startsWith("http-") || !name.endsWith(".jsonl")) continue
-    for (const record of (await jsonl(path.join(directory, name))).map(asHttp)) {
+    for (const record of (await jsonl(path.join(directory, name))).map((value) =>
+      asHttp(value, name.slice("http-".length, -".jsonl".length)),
+    )) {
       if (record !== undefined) attributed.add(record.seq)
     }
   }
@@ -542,7 +553,9 @@ const emitFixtures = async (result: Result, directory: string, outDir: string): 
   const titled = new Set<number>()
   for (const name of await readdir(directory)) {
     if (!name.startsWith("http-") || !name.endsWith(".jsonl")) continue
-    for (const record of (await jsonl(path.join(directory, name))).map(asHttp)) {
+    for (const record of (await jsonl(path.join(directory, name))).map((value) =>
+      asHttp(value, name.slice("http-".length, -".jsonl".length)),
+    )) {
       if (record?.kind === "title") titled.add(record.seq)
     }
   }
@@ -669,6 +682,28 @@ const captureSweep = async (): Promise<number> => {
   return failed
 }
 
+/** A `kind` this reader does not know must be refused, not coerced to `primary`:
+ * pairing a title request as a turn body would produce a confident finding about
+ * the wrong request, or a clean verdict for a body that was never a turn. The
+ * refusal names the tag and the request so a reader can go straight to the
+ * malformed line. `fixtures/captures/unknown-kind` carries one such record. */
+const kindSweep = async (): Promise<number> => {
+  const directory = path.join(import.meta.dir, "fixtures", "captures", "unknown-kind")
+  try {
+    await inspect(directory)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const named =
+      message.includes("http-unknown-kind") && message.includes("req-001") && message.includes('"other"')
+    console.log(
+      `${named ? "ok  " : "FAIL"} captures/unknown-kind a record whose kind is neither "title" nor "primary" is refused, naming the tag and the request: ${message}`,
+    )
+    return named ? 0 : 1
+  }
+  console.log('FAIL captures/unknown-kind a record whose kind is "other" was analysed as a primary body')
+  return 1
+}
+
 const main = async (): Promise<number> => {
   const argv = process.argv.slice(2)
   const at = argv.indexOf("--captures")
@@ -678,7 +713,8 @@ const main = async (): Promise<number> => {
       path.join(import.meta.dir, "fixtures", "refusal"),
     ])
     const captureFailures = await captureSweep()
-    return fixtureFailures + captureFailures === 0 ? 0 : 1
+    const kindFailures = await kindSweep()
+    return fixtureFailures + captureFailures + kindFailures === 0 ? 0 : 1
   }
   if (at === -1 || argv[at + 1] === undefined) {
     console.log(

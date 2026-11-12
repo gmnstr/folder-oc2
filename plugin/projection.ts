@@ -64,21 +64,26 @@ export function checkpointEnvelope(handle: string, body: string): string {
  * against the frame `checkpointParts` writes, so the two cannot drift. */
 const ENVELOPE_OPEN = new RegExp(`^<conversation-checkpoint source="${CHECKPOINT_SOURCE}" handle="([^"<>\\n]*)">\\n`)
 
-/** Whether a text already carries the envelope. Used to stay idempotent when the
- * daemon has done its job, so the shim never nests one envelope inside another.
+/** Whether a text already carries the envelope *for this handle*. Used to stay
+ * idempotent when the daemon has done its job, so the shim never nests one
+ * envelope inside another.
  *
- * This is a shape test, not a prefix test. A body that merely opens with the
- * framer's literal — model-authored prose quoting it — is not an envelope: the
- * opening element must name a handle, the notice that follows must be the one for
- * that same handle, and the record must be closed by the matching element. The
- * limit is stated rather than hidden: text that reproduces every line
- * `checkpointEnvelope` would write is indistinguishable from it without a key to
- * authenticate, and this predicate has none. What it refuses is a fragment of the
- * frame being taken for the whole and admitted unwrapped. */
-export function hasCheckpointEnvelope(text: string): boolean {
+ * This is a shape test plus one comparison, not an authentication. A body that
+ * merely opens with the framer's literal — model-authored prose quoting it — is
+ * not an envelope: the opening element must name `expectedHandle`, the notice that
+ * follows must be the one for that same handle, and the record must be closed by
+ * the matching element. What it cannot prove is stated rather than hidden: a body
+ * that reproduces every line `checkpointEnvelope` writes for this handle is
+ * indistinguishable from it without a key, and this predicate has none. That is
+ * harmless at the one call site: the only block such a body can be mistaken for is
+ * the block being materialised, which is rendered under exactly that handle either
+ * way. A frame naming any other handle is refused here and stays ordinary body
+ * text inside the shim's own envelope. */
+export function hasCheckpointEnvelope(text: string, expectedHandle: string): boolean {
   const trimmed = text.trimStart()
   const match = ENVELOPE_OPEN.exec(trimmed)
   if (match === null) return false
+  if (match[1] !== expectedHandle) return false
   const { notice, close } = checkpointParts(match[1])
   return trimmed.slice(match[0].length).startsWith(`${notice}\n`) && trimmed.trimEnd().endsWith(`\n${close}`)
 }

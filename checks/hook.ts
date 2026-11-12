@@ -129,6 +129,81 @@ const event = () => ({
   )
 }
 
+// (a2) D2: the commit reply carries the post-commit projection, and the turn
+// dispatches exactly that array instead of syncing a second time. The daemon
+// repeats the projection on the commit reply for this reason
+// (project/src/main.rs:777-778).
+{
+  const committed = [
+    { kind: "summary", block: 2, text: "COMMITTED BY THE COMMIT", at: "msg_a", covers: ["msg_a"] },
+    { kind: "message", id: "msg_b" },
+  ]
+  const backend = scripted([
+    { ok: true, fold: { token: "tok_c", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, verb: "commit", applied: true, projection: committed },
+    // Only reached if the shim re-syncs; that array is *not* the commit's.
+    { ok: true, state: "within", tokens: 40, target_tokens: 1_000, projection: [{ kind: "message", id: "msg_b" }] },
+  ])
+  const request = deps(backend, () => Promise.resolve({ text: "the commit summary" }))
+  const ev = event()
+  await handleContext(request, ev)
+  check(
+    "D2: a commit projection is dispatched without a second sync",
+    backend.calls.length === 2,
+    `the shim made ${backend.calls.length} backend calls (${backend.calls.map((call) => String(call.request.verb)).join(", ")})`,
+  )
+  const placedCommit = checkpointEnvelope(checkpointHandle(2), "COMMITTED BY THE COMMIT")
+  check(
+    "D2: the dispatched array is the commit reply's projection",
+    ev.messages.length === 2 &&
+      ev.messages[0].content?.[0]?.text === placedCommit &&
+      ev.messages[1].id === "msg_b",
+    JSON.stringify(ev.messages).slice(0, 300),
+  )
+}
+
+// (a3) D2 negative control: a commit reply without a projection still re-syncs,
+// because the sync reply describes a history the commit has moved past.
+{
+  const backend = scripted([
+    { ok: true, fold: { token: "tok_n", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, verb: "commit", applied: true },
+    { ok: true, state: "within", tokens: 40, target_tokens: 1_000, projection: [{ kind: "message", id: "msg_b" }] },
+  ])
+  const request = deps(backend, () => Promise.resolve({ text: "the commit summary" }))
+  const ev = event()
+  await handleContext(request, ev)
+  check(
+    "D2: a commit reply without a projection still re-syncs",
+    backend.calls.length === 3 && backend.calls[2]?.request?.verb === "sync",
+    `the shim made ${backend.calls.length} backend calls (${backend.calls.map((call) => String(call.request.verb)).join(", ")})`,
+  )
+  check(
+    "D2: the re-synced array is dispatched",
+    ev.messages.length === 1 && ev.messages[0].id === "msg_b",
+    JSON.stringify(ev.messages).slice(0, 300),
+  )
+}
+
+// (a4) D2 negative control: a `projection` that is not an array is treated as
+// absent — the reply is malformed, and guessing at its meaning would admit an
+// array the daemon never described.
+{
+  const backend = scripted([
+    { ok: true, fold: { token: "tok_m", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, verb: "commit", applied: true, projection: { kind: "message", id: "msg_b" } },
+    { ok: true, state: "within", tokens: 40, target_tokens: 1_000, projection: [{ kind: "message", id: "msg_b" }] },
+  ])
+  const request = deps(backend, () => Promise.resolve({ text: "the commit summary" }))
+  const ev = event()
+  await handleContext(request, ev)
+  check(
+    "D2: a non-array commit projection is treated as absent",
+    backend.calls.length === 3 && backend.calls[2]?.request?.verb === "sync",
+    `the shim made ${backend.calls.length} backend calls (${backend.calls.map((call) => String(call.request.verb)).join(", ")})`,
+  )
+}
+
 // (b) A model call that rejects leaves the request untouched and does not throw.
 {
   const backend = scripted([{ ok: true, fold: { token: "one", id: "one", prompt: "P" } }, { ok: true }])
@@ -927,6 +1002,39 @@ const event = () => ({
     `reason ${JSON.stringify(detail.reason ?? null)} does not name the missing usage`,
   )
   rmSync(dir, { recursive: true, force: true })
+}
+
+// (D1) `serveFresh` compares the overhead and the id-less characters of a turn.
+// Both are blind to the rows a projection can name, so two turns whose ids changed
+// but whose id-less body and overhead match shared one entry, and the second turn
+// was handed the first turn's `measured` triple — a description of a different
+// array. The daemon currently discards `measured` (`project/src/main.rs:1700-1704`),
+// which is why this is a truthfulness fix rather than a size regression; the field
+// is still sent, so it must describe the array it was sent with.
+{
+  const firstRows = [
+    { id: "m1", role: "user", content: [{ type: "text", text: "alpha" }] },
+    { id: "m2", role: "assistant", content: [{ type: "text", text: "omega" }] },
+  ]
+  const secondRows = [
+    { id: "message_identifier_1", role: "user", content: [{ type: "text", text: "alpha" }] },
+    { id: "message_identifier_2", role: "assistant", content: [{ type: "text", text: "omega" }] },
+  ]
+  const backend = scripted([
+    { ok: true, fold: null, state: "within", tokens: 40, target_tokens: 1_000 },
+    { ok: true, fold: null, state: "within", tokens: 40, target_tokens: 1_000 },
+  ])
+  const shared: ContextDeps = { ...deps(backend, () => Promise.resolve({ text: "unused" })), measured: new Map() }
+  await handleContext(shared, { ...event(), messages: firstRows })
+  await handleContext(shared, { ...event(), messages: secondRows })
+  const first = backend.calls[0]?.request?.measured
+  const second = backend.calls[1]?.request?.measured
+  const actual = Array.from(JSON.stringify(secondRows)).length
+  check(
+    "D1: a turn whose id-bearing rows changed is not served the earlier measurement",
+    second === undefined || second.chars === actual,
+    `${JSON.stringify(second ?? null)} was served for an array of ${actual} chars (the first turn's was ${JSON.stringify(first ?? null)})`,
+  )
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
