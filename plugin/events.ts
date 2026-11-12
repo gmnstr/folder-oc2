@@ -32,10 +32,16 @@ export interface EventStatus {
  * that could still carry a sentence of message text. */
 const MAX_STRING = 120
 const MAX_DEPTH = 4
-/** How much of the file is read back to recover `seq`. A partial final line is
- * always at the very end, so the tail is enough and the cost does not grow with
- * the log. */
+/** The first window read back to recover `seq`. A partial final line is always at
+ * the very end, so one window usually holds everything needed and the cost does
+ * not grow with the log — but it is a cost bound, not a bound on what may be
+ * recovered: `structural` caps a string and a collection separately, so a legal
+ * event can be larger than this. */
 const TAIL_BYTES = 64 * 1024
+/** The largest window recovery will read. Growth stops here rather than reading
+ * an arbitrarily large log into memory; the widest line this writer produces is
+ * far below it. */
+const MAX_TAIL_BYTES = 4 * 1024 * 1024
 
 function structuralString(text: string): string {
   // Control characters would not survive a JSONL reader intact; a value this
@@ -68,7 +74,7 @@ export function structural(value: unknown, depth = 0): unknown {
   return String(value)
 }
 
-function readTail(path: string): { bytes: Buffer; size: number } {
+function readTail(path: string, window = TAIL_BYTES): { bytes: Buffer; size: number } {
   let size: number
   try {
     size = statSync(path).size
@@ -76,7 +82,7 @@ function readTail(path: string): { bytes: Buffer; size: number } {
     return { bytes: Buffer.alloc(0), size: 0 }
   }
   if (size <= 0) return { bytes: Buffer.alloc(0), size: 0 }
-  const length = Math.min(TAIL_BYTES, size)
+  const length = Math.min(window, size)
   const buffer = Buffer.alloc(length)
   let handle: number | undefined
   try {
@@ -101,18 +107,53 @@ function readTail(path: string): { bytes: Buffer; size: number } {
  * mid-write, so it is not an event. This writer is the file's only writer, which
  * is what makes cutting the fragment off safe; a file that cannot be cut (read
  * only) keeps the fragment, and recovery simply looks past it.
+ *
+ * The window begins at an arbitrary byte, so it normally opens inside an event.
+ * That leading fragment is skipped, and the window grows when it holds no newline
+ * at all: a fragment can be larger than the window, and a reader that assumes the
+ * window starts on a line boundary either finds no seq or cuts the fragment off at
+ * a byte that is not a boundary.
  */
 function readCompleteTail(path: string): string {
-  const { bytes, size } = readTail(path)
-  if (bytes.length === 0) return ""
-  const end = bytes.lastIndexOf(0x0a)
-  if (end === bytes.length - 1) return bytes.toString("utf8")
-  try {
-    truncateSync(path, Math.max(0, size - (bytes.length - 1 - end)))
-  } catch {
-    // read only: leave the fragment in place, it is skipped by recovery anyway
+  let window = TAIL_BYTES
+  for (;;) {
+    const { bytes, size } = readTail(path, window)
+    if (bytes.length === 0) return ""
+    // `bytes.length < size` means the read did not start at the start of the file,
+    // so its first line is a fragment: step over it.
+    const from = bytes.length < size ? bytes.indexOf(0x0a) + 1 : 0
+    const region = from > 0 ? bytes.subarray(from) : bytes
+    const end = region.lastIndexOf(0x0a)
+    if (end >= 0 && end === region.length - 1) {
+      // The file ends with a newline, so nothing was interrupted.
+      return region.toString("utf8")
+    }
+    if (end >= 0) {
+      // Cut at the last newline this window actually saw, never at `size - window`:
+      // an oversized fragment reaches further back than the window does.
+      try {
+        truncateSync(path, Math.max(0, size - (region.length - 1 - end)))
+      } catch {
+        // read only: leave the fragment in place, it is skipped by recovery anyway
+      }
+      return region.subarray(0, end + 1).toString("utf8")
+    }
+    if (bytes.length >= size) {
+      // The file is one unterminated line: there is no earlier event to keep.
+      try {
+        truncateSync(path, 0)
+      } catch {
+        // read only: recovery returns no seq either way
+      }
+      return ""
+    }
+    if (window >= MAX_TAIL_BYTES) {
+      // The last line is wider than any event this writer emits. Nothing is cut:
+      // with no newline in the window there is no boundary the cut could trust.
+      return ""
+    }
+    window = Math.min(window * 2, MAX_TAIL_BYTES)
   }
-  return end < 0 ? "" : bytes.subarray(0, end + 1).toString("utf8")
 }
 
 /** Drops a final line that has no newline: it was interrupted mid-write. */

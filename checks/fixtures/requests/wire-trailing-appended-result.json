@@ -1,0 +1,32 @@
+{
+  "name": "wire-trailing-appended-result",
+  "expect": [],
+  "expectRepairs": 1,
+  "expectWire": "matched",
+  "note": "Declared host transform T2 in its inline form at the tail of the body: the daemon appends the synthetic `Tool result missing` result to the calling message, so the wire's last token is a result the hook has no counterpart for. The insertion is the declared repair, not an extra wire token, and must be tolerated before the comparison reports the hook side exhausted.",
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "reading the synthetic tree" },
+        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "synthetic/**/*.png" } }
+      ]
+    }
+  ],
+  "wire": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "reading the synthetic tree" },
+        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "synthetic/**/*.png" } },
+        { "type": "tool-result", "id": "call_1", "name": "glob", "result": "Tool result missing" }
+      ]
+    }
+  ]
+}

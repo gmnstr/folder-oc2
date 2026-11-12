@@ -50,8 +50,6 @@ import {
   estimateChars,
   inputBudget,
   measuredChars,
-  observeOverflow,
-  observeUsage,
   outputLimit,
   Unmeasurable,
   validateStructure,
@@ -238,7 +236,16 @@ export interface Measurement {
 }
 
 export function measure(messages: ReadonlyArray<unknown>): Measurement {
-  const chars = Array.from(JSON.stringify(messages) ?? "").length
+  let text: string | undefined
+  try {
+    text = JSON.stringify(messages)
+  } catch (error) {
+    // One cause, one name: a body the serialiser will not take is refused with the
+    // counters' own wording (`plugin/admission.ts:170-179`) instead of escaping as
+    // the engine's `TypeError`. Every caller then has one error to recognise.
+    throw new Unmeasurable(`the message list cannot be serialised: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  const chars = Array.from(text ?? "").length
   return { chars, tokens: Math.ceil(chars / 4), messages: messages.length }
 }
 
@@ -577,6 +584,26 @@ function contextOf(context: unknown): ReadonlyArray<any> {
   return context
 }
 
+/** `event.messages` arrives `unknown` for the same reason the session context does,
+ * and reads wrongly through the same coercion: a value of the wrong shape turned
+ * into `[]` takes the empty branch, so the host is told its message array was empty
+ * — something it never sent — instead of what it did send. A present value of the
+ * wrong shape is refused by name here; a missing field is left to that branch, which
+ * is the honest reading of a host that sent no array at all. */
+function messagesOf(value: unknown): ReadonlyArray<Message> {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) {
+    const shape = value === null ? "null" : typeof value
+    throw new Refusal(
+      "host_invalid",
+      `the host's message list is ${shape}, not an array of messages (field: event.messages); the request cannot be ` +
+        `measured, so the turn is refused here rather than admitted as an empty history`,
+      { field: "event.messages", shape },
+    )
+  }
+  return value
+}
+
 /** Plain row projection: the id and the row exactly as OC2 holds it. */
 function rowsOf(messages: ReadonlyArray<any>) {
   return messages.map((message) => ({
@@ -628,16 +655,19 @@ function modelKey(model: any): string {
 
 /** Characters carried by messages the projection cannot name — a checkpoint, a
  * system notice, anything the host appended after the rows were read. The daemon
- * cannot see them, so they are subtracted from the target it is given. */
+ * cannot see them, so they are subtracted from the target it is given.
+ *
+ * Throws `Unmeasurable` exactly as `measuredChars` does. This used to answer 0 for
+ * anything that would not measure, which made the guard at the target unstateable:
+ * a zero is a size, and standing in an unmeasurable remainder with one would raise
+ * the target for exactly the body the counters refuse. The same value in the same
+ * array is measured whole before this is called, so callers see one cause twice and
+ * give one refusal. */
 function carriedChars(messages: ReadonlyArray<Message>): number {
-  try {
-    const unbound = messages.filter((message) => typeof message?.id !== "string" || message.id.length === 0)
-    // Measured the way the counters measure: a base64 image inside a carried
-    // message is one flat image, not a megabyte of prose.
-    return measuredChars(unbound)
-  } catch {
-    return 0
-  }
+  const unbound = messages.filter((message) => typeof message?.id !== "string" || message.id.length === 0)
+  // Measured the way the counters measure: a base64 image inside a carried
+  // message is one flat image, not a megabyte of prose.
+  return measuredChars(unbound)
 }
 
 /** Identity of one prepared request.
@@ -777,9 +807,12 @@ async function foldOnce(
     return { result: "abandoned", detail: "the summariser returned empty text" }
   }
   try {
+    // The same timeout the sync calls use: `deps.daemonTimeoutMs` is the caller's
+    // bound on this turn, and a commit that ignored it would be the one unbounded
+    // call in the middle of a bounded turn.
     const reply = (await deps.backend.call(
       { verb: "commit", session: sessionID, fold: fold.token, summary: text },
-      deps.settings.daemon_request_timeout_ms,
+      deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
     )) as CommitReply
     if (reply.applied === false) info(`fold ${fold.token} was already committed; the journal says so`)
     return { result: "committed" }
@@ -800,7 +833,11 @@ async function foldOnce(
 
 async function abandonFold(deps: ContextDeps, sessionID: string, token: string): Promise<void> {
   try {
-    await deps.backend.call({ verb: "abandon", session: sessionID, fold: token }, deps.settings.daemon_request_timeout_ms)
+    // Same bound as the commit it is undoing — see `foldOnce`.
+    await deps.backend.call(
+      { verb: "abandon", session: sessionID, fold: token },
+      deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
+    )
   } catch (error) {
     log(`abandon failed: ${detailOf(error)}`)
   }
@@ -903,7 +940,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   if (!sessionID) return
   const model = event?.model ?? {}
   const key = modelKey(model)
-  const messages = (Array.isArray(event?.messages) ? event.messages : []) as ReadonlyArray<Message>
+  const messages = messagesOf(event?.messages)
   if (messages.length === 0) {
     // F5: an empty array is not a turn the host meant to send, and it is not "a
     // session with no rows" either — that is about the daemon's history. A request
@@ -919,6 +956,35 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
     return
   }
   const limit = Number(options.contextLimit ?? 0) || windows.get(key) || 0
+  // F2: one cause gets one refusal whatever is known about the window. A message
+  // list this module cannot measure has no size at all — a value that will not
+  // serialise and one that contains itself both throw in the counter — and the
+  // empty measurement an error would otherwise become is the smallest request there
+  // is, so admitting on it would be the exact failure this gate exists to prevent.
+  // Nothing can be shown to fit, and the turn is refused here, before either arm
+  // decides anything else.
+  const unmeasurable = (detail: string): never => {
+    const refusal = new Refusal(
+      "over_budget",
+      `the request's message list cannot be measured (${detail}), so nothing here can be shown to fit ` +
+        `${limit > 0 ? `a ${limit}-token window` : "the host's window, which is unknown"}; this turn is refused ` +
+        `rather than admitted on a zero measurement`,
+      { unmeasurable: detail, contextLimit: limit > 0 ? limit : null, messages: messages.length },
+    )
+    log(refusal.message)
+    throw refusal
+  }
+  /** The sizes this hook needs for the turn, refused as one cause when any of them
+   * cannot be taken. The unknown-window arm records all three, so measuring only the
+   * message list there would leave the same raw throw in the other two. */
+  const sizes = (): { counted: Measurement; overhead: number; idless: number } => {
+    try {
+      return { counted: measure(messages), overhead: overheadOf(event).chars, idless: carriedChars(messages) }
+    } catch (error) {
+      if (!(error instanceof Unmeasurable)) throw error
+      return unmeasurable(error.detail)
+    }
+  }
   if (!(limit > 0)) {
     // R10: an unknown window is a size question and never a structural one. The
     // size gate cannot run without a window, so the request goes out as the host
@@ -939,19 +1005,15 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       reason: "no context window known",
       model: key,
     })
-    const counted = measure(messages)
-    deps.measured?.set(sessionID, {
-      ...counted,
-      overhead: overheadOf(event).chars,
-      idless: carriedChars(messages),
-    })
+    const sized = sizes()
+    deps.measured?.set(sessionID, { ...sized.counted, overhead: sized.overhead, idless: sized.idless })
     // ... and the turn itself, because it is dispatched. No gate ran here, so the
     // record says `tier: null` and leaves the bound and the budget null rather
     // than inventing numbers for a window nobody knows: what it must still carry is
     // that this array went out and why nothing was folded.
     deps.events?.append("admission", sessionID, {
       tier: null,
-      est: counted.tokens,
+      est: sized.counted.tokens,
       upper: null,
       budget: null,
       model: key,
@@ -980,27 +1042,14 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       maxOverflows: settings.max_consecutive_overflows,
     })
   deps.calibration?.set(key, calibration)
-  // A message list this module cannot measure has no size at all: a value that
-  // will not serialise and one that contains itself both throw in the counter. The
-  // empty measurement an error would otherwise become is the smallest request there
-  // is, so admitting on it would be the exact failure this gate exists to prevent.
-  // Nothing can be shown to fit, and the turn is refused here.
-  const unmeasurable = (error: Unmeasurable): never => {
-    const refusal = new Refusal(
-      "over_budget",
-      `the request's message list cannot be measured (${error.detail}), so nothing here can be shown to fit a ` +
-        `${limit}-token window; this turn is refused rather than admitted on a zero measurement`,
-      { unmeasurable: error.detail, contextLimit: limit, messages: messages.length },
-    )
-    log(refusal.message)
-    throw refusal
-  }
+  // The refusal for a list that will not measure is `unmeasurable` above: one cause,
+  // one reason code, whichever arm reaches it first.
   const count = (array: unknown): Counter => {
     try {
       return countRequest(array, { kind, ratio: calibration.ratio, framingBytes })
     } catch (error) {
       if (!(error instanceof Unmeasurable)) throw error
-      return unmeasurable(error)
+      return unmeasurable(error.detail)
     }
   }
 
@@ -1091,15 +1140,15 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
     }
     return { ok: true }
   }
-  // The carried remainder is measured the same way. A list that cannot be measured
-  // is refused for the same reason: its size cannot be argued about, so a target
-  // derived from it would be a guess dressed as an admission.
+  // The carried remainder is measured the same way, and by the same rule: a list
+  // that cannot be measured is refused with the reason code and words the count
+  // above would have given it, because it is the same body throwing in both places.
   const carried = (() => {
     try {
       return carriedChars(messages)
     } catch (error) {
       if (!(error instanceof Unmeasurable)) throw error
-      return unmeasurable(error)
+      return unmeasurable(error.detail)
     }
   })()
   const target = Math.max(1, budget - estimateChars(carried, calibration.ratio))
@@ -1253,6 +1302,49 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   // request or the loop's own repeat-detection stops it, so this bound is only
   // reached by a daemon that keeps offering re-proposable work without progress.
   const maxMoves = settings.max_folds_per_turn + rows.length + 8
+
+  /** Buy the fold a reply offers and account for it, or refuse a lost commit.
+   *
+   * Two arms take a model move — the one whose input the gate refused, and the one
+   * whose input it admitted while the answer was under its floor — and both do the
+   * same five things: spend a fold, remember the span, ask the summariser, count the
+   * commit, and record a commit whose reply never arrived. Written once here so the
+   * bookkeeping cannot drift between them. Each arm keeps its own preconditions and
+   * its own sentence for a lost commit, because what the turn is short of differs.
+   */
+  const takeFold = async (fold: NonNullable<SyncReply["fold"]>, lostMessage: string): Promise<void> => {
+    const coverage = foldCoverage(fold)
+    const span = coverage.sources
+    folds++
+    if (coverage.key.length > 0) tried.add(coverage.key)
+    const outcome = await foldOnce(deps, sessionID, fold, event?.model, settings.summariser_timeout_ms)
+    if (outcome.result === "unresolved") {
+      // C5 (c): the commit may be durable and may not be. The record is what makes
+      // the next attempt safe, so it is written before the refusal.
+      lost.set(sessionID, {
+        fold_token: fold.token,
+        span: span.length > 0 ? span : undefined,
+        count: coverage.count,
+      })
+      const refusal = new Refusal("commit_unresolved", lostMessage, {
+        fold_token: fold.token,
+        span: span.length > 0 ? span : null,
+        span_descriptor: coverage.span,
+        count: coverage.count ?? null,
+        detail: outcome.detail ?? null,
+      })
+      log(refusal.message)
+      throw refusal
+    }
+    if (outcome.result === "committed") commits++
+    if (outcome.result === "abandoned") {
+      // The summariser failed, timed out or wrote nothing. That is not the end of the
+      // turn: one model-free move may still be taken before the budget stops it, so
+      // that single iteration is exempt from the budget check.
+      grace = true
+      if (outcome.failure !== undefined) lastFailure = outcome.failure
+    }
+  }
 
   for (;;) {
     if (moves > 0 && !grace && Date.now() >= deadline) {
@@ -1630,6 +1722,14 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         })
         // The bound the next request will be measured against: the same characters
         // charged at the ratio this admission used, plus any media cost.
+        //
+        // `learned: false` is the honest half of this event: the ratio is the seeded
+        // prior (`estimator_prior_tokens_per_char * estimator_safety_factor`) and
+        // stays there for the life of the process. `observeUsage`/`observeOverflow`
+        // (plugin/admission.ts:812, :843) can do the pairing PLAN.md C6.2 asks for,
+        // but nothing this plugin is handed carries a provider input count — the
+        // context hook sees messages/system/tools/options only — so there is no
+        // caller for them here and the ratio must not be read as a measurement.
         deps.events?.append("calibration", sessionID, {
           model: key,
           kind: calibration.kind,
@@ -1640,6 +1740,8 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           max_overflows: calibration.maxOverflows,
           bound_tokens: finalCount.est,
           untrusted: calibration.kind !== "bounded" && calibration.overflows >= calibration.maxOverflows,
+          learned: false,
+          reason: "the host supplies no token usage to the context hook",
         })
         if (deps.requests !== undefined) {
           // Bounded so a long session does not hold every admitted array; eight
@@ -1683,12 +1785,72 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         throw refusal
       }
       // The input fits the message budget but leaves the answer under its floor, so
-      // the turn would be truncated: treat it as over budget and let the next move
-      // make room instead of dispatching it.
-      info(`the answer could not leave its ${settings.output_floor_tokens}-token floor; asking for ${answer.need} more tokens of room`)
-      deficit = Math.max(deficit, answer.need)
-      previousSignature = ""
-      continue
+      // dispatching it would truncate the answer. Treat it as over budget and let the
+      // next move make room instead.
+      //
+      // F-a2-2: the daemon may already have offered that move. A fold lowers the
+      // input, and the input is the only thing standing between the answer and its
+      // floor, so the offer is bought here instead of being dropped: dropping it
+      // re-synced into the same reply, spent the move budget on it and ended the turn
+      // in `over_budget` with the fold never run. The refusal below is for the case it
+      // is meant for — no fold offered, or none this hook may take.
+      const need = Math.max(1, answer.need)
+      info(`the answer could not leave its ${settings.output_floor_tokens}-token floor; asking for ${need} more tokens of room`)
+      const shortOf = {
+        floor: settings.output_floor_tokens,
+        need,
+        room: answer.room,
+        est: verdict.est,
+        budget,
+        context_limit: limit,
+        margin: settings.admission_margin,
+        messages: messages.length,
+      }
+      if (reply.fold !== null && reply.fold !== undefined) {
+        const coverage = foldCoverage(reply.fold)
+        if (coverage.key.length > 0 && tried.has(coverage.key)) {
+          // C5 (a): the same span, bought and spent once already. Taking it again
+          // would produce the same failure and buy nothing.
+          const refusal = new Refusal(
+            "over_budget",
+            `the answer is ${need} tokens short of its ${settings.output_floor_tokens}-token floor and the only fold the ` +
+              `daemon offers covers the span (${coverage.key}) this attempt has already spent a move on; the input fits ` +
+              `at ${verdict.est} tokens, so no further run is bought and this turn is refused here`,
+            { ...shortOf, span: coverage.sources, folds, commits, digests },
+          )
+          log(refusal.message)
+          throw refusal
+        }
+        if (folds < settings.max_folds_per_turn) {
+          await takeFold(
+            reply.fold,
+            `a commit of fold ${reply.fold.token} was sent and no reply arrived within ` +
+              `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; nothing is admitted on ` +
+              `this projection, and the next attempt reconciles it with a sync first`,
+          )
+          deficit = Math.max(deficit, need)
+          previousSignature = ""
+          continue
+        }
+      }
+      // Nothing this hook may take that the floor is waiting for. One model-free move
+      // may still lower the measured input, so the daemon gets the sync it would get
+      // anyway; a daemon with nothing new to say is refused by the signature check.
+      if (offer.some((move) => typeof move?.kind === "string" && move.kind !== "fold")) {
+        deficit = Math.max(deficit, need)
+        previousSignature = ""
+        continue
+      }
+      const refusal = new Refusal(
+        "over_budget",
+        `the request fits the ${budget}-token message budget at ${verdict.est} tokens, but the answer is left ${need} ` +
+          `tokens under its ${settings.output_floor_tokens}-token floor (${limit} − ${verdict.est} − ` +
+          `${settings.admission_margin} = ${answer.room} tokens of room) and the daemon offers no fold or model-free ` +
+          `move that could lower the input; the turn is refused here instead of dispatching an answer that would be cut`,
+        { ...shortOf, offered: offer, folds, commits, progress: { commits, folds, moves }, digests },
+      )
+      log(refusal.message)
+      throw refusal
     }
 
     if (reply.fold) {
@@ -1727,42 +1889,12 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         // Otherwise the rest of the ladder is model-free: fall through to the sync
         // below, which is where a daemon-side digest is taken.
       } else {
-        folds++
-        if (spanKey.length > 0) tried.add(spanKey)
-        const token = reply.fold.token
-        const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms)
-        if (outcome.result === "unresolved") {
-          // C5 (c): the commit may be durable and may not be. The record is what
-          // makes the next attempt safe, so it is written before the refusal.
-          lost.set(sessionID, {
-            fold_token: token,
-            span: span.length > 0 ? span : undefined,
-            count: coverage.count,
-          })
-          const refusal = new Refusal(
-            "commit_unresolved",
-            `a commit of fold ${token} was sent and no reply arrived within ` +
-              `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; no further move is taken, ` +
-              `nothing is admitted on this projection, and the next attempt reconciles it with a sync first`,
-            {
-              fold_token: token,
-              span: span.length > 0 ? span : null,
-              span_descriptor: coverage.span,
-              count: coverage.count ?? null,
-              detail: outcome.detail ?? null,
-            },
-          )
-          log(refusal.message)
-          throw refusal
-        }
-        if (outcome.result === "committed") commits++
-        if (outcome.result === "abandoned") {
-          // The summariser failed, timed out or wrote nothing. That is not the end of
-          // the turn: one model-free move may still be taken before the budget stops
-          // it, so that single iteration is exempt from the budget check.
-          grace = true
-          if (outcome.failure !== undefined) lastFailure = outcome.failure
-        }
+        await takeFold(
+          reply.fold,
+          `a commit of fold ${reply.fold.token} was sent and no reply arrived within ` +
+            `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; no further move is taken, ` +
+            `nothing is admitted on this projection, and the next attempt reconciles it with a sync first`,
+        )
         deficit = verdict.deficit
         previousSignature = ""
         continue

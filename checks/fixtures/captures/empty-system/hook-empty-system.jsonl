@@ -1,0 +1,1 @@
+{"ts":1000,"invocation":1,"tag":"empty-system","sessionID":"ses_probe_empty_system","system":[],"messages":[{"id":"msg_u1","role":"user","content":[{"type":"text","text":"list the tree"}]}]}

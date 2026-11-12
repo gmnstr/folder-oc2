@@ -39,8 +39,20 @@ function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
   if (!ok) failures++
 }
+/** The only checks allowed to report PEND, by name.
+ *
+ * Empty on purpose: everything this file can measure, it measures. A name not on
+ * this list that pends is a FAIL, because a line that never runs must not be able
+ * to look green while the file exits 0 — that is the shape `checks/admission.ts`
+ * uses for the same reason. */
+const PENDING_ALLOWED = new Set<string>([])
 function pending(name: string, why: string) {
-  console.log(`PEND ${name} ${why}`)
+  if (PENDING_ALLOWED.has(name)) {
+    console.log(`PEND ${name} ${why}`)
+    return
+  }
+  console.log(`FAIL ${name} (pended but is not an allowed pending check: ${why})`)
+  failures++
 }
 
 /** The daemon's verdict on an argv it should refuse: exit code and stderr. */

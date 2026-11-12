@@ -1,0 +1,6 @@
+{
+  "model": "fake-model",
+  "messages": [
+    { "role": "user", "content": "list the tree" }
+  ]
+}

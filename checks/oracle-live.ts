@@ -221,10 +221,12 @@ const pairTag = async (
       continue
     }
     const audit = audits.get(hook.invocation)
-    const pre = [
-      { role: "system", content: [...hook.system] },
-      ...hook.messages,
-    ]
+    // A capture with `system: []` carries no system prompt at all, so the lowering
+    // must have none either. Manufacturing an empty one would trip the oracle's own
+    // R4 (a message with no parts) and refuse a legitimate capture.
+    const system: RequestMessage[] =
+      hook.system.length > 0 ? [{ role: "system", content: [...hook.system] }] : []
+    const pre = [...system, ...hook.messages]
     pairs.push({
       tag,
       invocation: hook.invocation,
@@ -233,13 +235,20 @@ const pairTag = async (
       sessionID: hook.sessionID,
       maxTokens: hook.maxTokens,
       pre,
-      request: [
-        { role: "system", content: [...hook.system] },
-        ...(audit?.finalMessages ?? hook.messages),
-      ],
+      request: [...system, ...(audit?.finalMessages ?? hook.messages)],
       body: JSON.parse(raw) as unknown,
       sha256: digest,
     })
+  }
+
+  // A primary body nothing consumed is as unvalidated as a hook with no body: its
+  // bytes were never checked against any lowering. The header promises anything
+  // left unpaired is a refusal, so it must be reported, not silently attributed.
+  for (const record of primaries) {
+    if (used.has(record.seq)) continue
+    orphans.push(
+      `${tag} req-${String(record.seq).padStart(3, "0")}: primary body was served but no hook invocation consumed it`,
+    )
   }
 
   const unconsumedTitles = httpRecords.filter((record) => record.kind === "title")
@@ -619,23 +628,61 @@ const fixtureSweep = async (outDirs: ReadonlyArray<string>): Promise<number> => 
       unrecognised: counts.unrecognised,
     }),
   )
-  console.log(`PEND live pairing not covered in bare mode: run \`bun checks/oracle-live.ts --captures <dir>\` (checked-in fixtures only here; no capture directory was read)`)
   console.log(`${failed === 0 ? "ok  " : "FAIL"} fixtures=${total} failed=${failed}`)
-  return failed === 0 ? 0 : 1
+  return failed
+}
+
+/** The checked-in capture fixtures, and the verdict each must produce.
+ *
+ * `ok` requires the pairing, the hook-vs-body comparison and the ledger
+ * cross-check to agree; `refused` requires at least one of them to fire. A
+ * directory that is not listed fails, for the same reason an unstated admission
+ * fails in `fixtureSweep`: a fixture whose assertion is never read is not a test. */
+const CAPTURES: ReadonlyArray<{ dir: string; expect: "ok" | "refused" }> = [
+  { dir: "empty-system", expect: "ok" },
+  { dir: "mixed-result", expect: "ok" },
+  { dir: "mixed-result-dropped", expect: "refused" },
+  { dir: "unconsumed-primary", expect: "refused" },
+]
+
+/** Run the live-pairing grader over the checked-in captures, so the bare run the
+ * gate makes exercises the pairing path instead of naming it pending. */
+const captureSweep = async (): Promise<number> => {
+  let failed = 0
+  for (const entry of CAPTURES) {
+    let result: Result
+    try {
+      result = await inspect(path.join(import.meta.dir, "fixtures", "captures", entry.dir))
+    } catch (error) {
+      failed += 1
+      console.log(`FAIL captures/${entry.dir} ${error instanceof Error ? error.message : String(error)}`)
+      continue
+    }
+    const refused = result.findings.length > 0 || result.orphans.length > 0
+    const clean = [...result.verdicts.values()].every((verdict) => verdict.valid)
+    const ok = entry.expect === "refused" ? refused : !refused && clean
+    if (!ok) failed += 1
+    console.log(
+      `${ok ? "ok  " : "FAIL"} captures/${entry.dir} expect=${entry.expect} got=${refused ? "refused" : "ok"} findings=${result.findings.length} unpaired=${result.orphans.length} repaired=${result.repairs.length}`,
+    )
+  }
+  return failed
 }
 
 const main = async (): Promise<number> => {
   const argv = process.argv.slice(2)
   const at = argv.indexOf("--captures")
   if (argv.length === 0) {
-    return await fixtureSweep([
+    const fixtureFailures = await fixtureSweep([
       path.join(import.meta.dir, "fixtures", "wp1a"),
       path.join(import.meta.dir, "fixtures", "refusal"),
     ])
+    const captureFailures = await captureSweep()
+    return fixtureFailures + captureFailures === 0 ? 0 : 1
   }
   if (at === -1 || argv[at + 1] === undefined) {
     console.log(
-      "usage: bun checks/oracle-live.ts [--captures <dir> [--emit-fixtures <dir>]]  (no arguments = sweep checks/fixtures/wp1a and checks/fixtures/refusal)",
+      "usage: bun checks/oracle-live.ts [--captures <dir> [--emit-fixtures <dir>]]  (no arguments = sweep checks/fixtures/wp1a, checks/fixtures/refusal and checks/fixtures/captures/*)",
     )
     return 2
   }

@@ -60,10 +60,27 @@ export function checkpointEnvelope(handle: string, body: string): string {
   return `${open}\n${notice}\n${body.trim()}\n${close}`
 }
 
+/** The opening element, with the source fixed and the handle captured. Matched
+ * against the frame `checkpointParts` writes, so the two cannot drift. */
+const ENVELOPE_OPEN = new RegExp(`^<conversation-checkpoint source="${CHECKPOINT_SOURCE}" handle="([^"<>\\n]*)">\\n`)
+
 /** Whether a text already carries the envelope. Used to stay idempotent when the
- * daemon has done its job, so the shim never nests one envelope inside another. */
+ * daemon has done its job, so the shim never nests one envelope inside another.
+ *
+ * This is a shape test, not a prefix test. A body that merely opens with the
+ * framer's literal — model-authored prose quoting it — is not an envelope: the
+ * opening element must name a handle, the notice that follows must be the one for
+ * that same handle, and the record must be closed by the matching element. The
+ * limit is stated rather than hidden: text that reproduces every line
+ * `checkpointEnvelope` would write is indistinguishable from it without a key to
+ * authenticate, and this predicate has none. What it refuses is a fragment of the
+ * frame being taken for the whole and admitted unwrapped. */
 export function hasCheckpointEnvelope(text: string): boolean {
-  return text.trimStart().startsWith(`<conversation-checkpoint source="${CHECKPOINT_SOURCE}"`)
+  const trimmed = text.trimStart()
+  const match = ENVELOPE_OPEN.exec(trimmed)
+  if (match === null) return false
+  const { notice, close } = checkpointParts(match[1])
+  return trimmed.slice(match[0].length).startsWith(`${notice}\n`) && trimmed.trimEnd().endsWith(`\n${close}`)
 }
 
 /** The handle a projection entry's block is expanded by. */

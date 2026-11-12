@@ -640,6 +640,21 @@ export function compareWire(
   while (from < hookTokens.length || to < wireTokens.length) {
     const left = hookTokens[from]
     const right = wireTokens[to]
+    // T2 is declared, so it is settled before either side is called exhausted: a
+    // repair at the tail of the body leaves the hook with nothing left to pair
+    // against, and reading that as "the wire has an extra message" would refuse a
+    // body the header (lines 36-39) declares acceptable. Both tolerances are
+    // keyed on the wire side only, so neither needs `left`.
+    if (isInsertedRepairMessage(wireTokens, to, repaired, hookResultIds)) {
+      to += 1
+      while (to < wireTokens.length && wireTokens[to].kind !== "message") to += 1
+      continue
+    }
+    if (right !== undefined && right.kind === "result" && repaired.has(right.id) && !hookResultIds.has(right.id)) {
+      // T2 inline repair: the daemon appended the invented result to the call's message.
+      to += 1
+      continue
+    }
     if (left === undefined) {
       findings.push({ at: right.at, detail: `wire body has an extra ${describe(right)}` })
       to += 1
@@ -648,16 +663,6 @@ export function compareWire(
     if (right === undefined) {
       findings.push({ at: left.at, detail: `wire body is missing ${describe(left)}` })
       from += 1
-      continue
-    }
-    if (isInsertedRepairMessage(wireTokens, to, repaired, hookResultIds)) {
-      to += 1
-      while (to < wireTokens.length && wireTokens[to].kind !== "message") to += 1
-      continue
-    }
-    if (right.kind === "result" && repaired.has(right.id) && !hookResultIds.has(right.id)) {
-      // T2 inline repair: the daemon appended the invented result to the call's message.
-      to += 1
       continue
     }
     if (left.kind === "media" && right.kind !== "message") {

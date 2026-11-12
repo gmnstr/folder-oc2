@@ -127,7 +127,9 @@ pub fn text(seq: u64, raw: &str, max_chars: usize) -> Result<String, Refusal> {
 /// How far past the suffix the closing bracket may sit. A marker's path is host text
 /// with no stated length, but an unbounded search would absorb the rest of a row
 /// whose newlines arrive escaped (one long line), so the closer has to be found
-/// within a window rather than anywhere in the row.
+/// within a window rather than anywhere in the row. The window is counted in
+/// characters, because it bounds how far the scan *looks*: a byte offset is a cut,
+/// and a cut lands inside a multi-byte character whenever the path is not ASCII.
 const MARKER_CLOSE_WINDOW: usize = 1_024;
 
 fn saved_output_markers(rendered: &str) -> Vec<&str> {
@@ -154,9 +156,8 @@ fn saved_output_markers(rendered: &str) -> Vec<&str> {
             continue;
         }
         let from = saved + SUFFIX.len();
-        let span_end = (from + MARKER_CLOSE_WINDOW).min(candidate.len());
         let mut close = None;
-        for (offset, ch) in candidate[from..span_end].char_indices() {
+        for (offset, ch) in candidate[from..].char_indices().take(MARKER_CLOSE_WINDOW) {
             if ch != ']' {
                 continue;
             }
@@ -437,6 +438,35 @@ mod digest_tests {
         let genuine = "[showing lines 1-2 of 9; full output saved to /tmp/out[1].log]";
         let rendered = format!("before {genuine} after");
         assert_eq!(saved_output_markers(&rendered), vec![genuine]);
+    }
+
+    #[test]
+    fn a_multibyte_path_across_the_close_window_does_not_panic_the_scan() {
+        // F-a1-3: the window is a bound on how far the scan looks, not a byte index
+        // to slice at. A byte offset that lands inside a multi-byte character is a
+        // panic in Rust ("byte index 1024 is not a char boundary"), which a row
+        // rendered from a non-ASCII path reaches whenever the path is long enough.
+        // The `]` here sits 1 023 characters after the suffix — inside the window —
+        // and its path is `/tmp/` (5 bytes) plus 1 017 `a`s, so the `€` occupies
+        // bytes 1 022..1 025 and byte 1 024 lands inside it.
+        let genuine = format!(
+            "[showing lines 1-2 of 9; full output saved to /tmp/{}\u{20ac}]",
+            "a".repeat(1_017)
+        );
+        let rendered = format!("before {genuine} after");
+        assert_eq!(saved_output_markers(&rendered), vec![genuine.as_str()]);
+    }
+
+    #[test]
+    fn a_multibyte_path_past_the_close_window_is_not_a_marker() {
+        // The window still bounds the look: a closer beyond it is not searched for,
+        // so the scan moves on to the next opening instead of absorbing the row.
+        let rendered = format!(
+            "[showing lines 1-2 of 9; full output saved to /tmp/{}\u{20ac}]\n{}",
+            "a".repeat(4_000),
+            MARKER,
+        );
+        assert_eq!(saved_output_markers(&rendered), vec![MARKER]);
     }
 
     #[test]

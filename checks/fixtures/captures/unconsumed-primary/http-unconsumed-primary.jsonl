@@ -1,0 +1,2 @@
+{"hook":"http.request","seq":1,"tag":"unconsumed-primary","kind":"primary","ts":1000,"bodySha256":"9f9f189bd079cfa691782edd9bbfcd3a0be5cb8796c3d8cb47830f45339fd075"}
+{"hook":"http.request","seq":2,"tag":"unconsumed-primary","kind":"primary","ts":1000,"bodySha256":"781f3bce369aae07409b74d9db7afefa1793b66cfd6360090770e91602194c98"}

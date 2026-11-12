@@ -197,7 +197,42 @@ const text = (body: string) => [{ id: "m1", role: "user", content: [{ type: "tex
 }
 
 // ---------------------------------------------------------------------------
-// 7: message text never reaches the file. The sentinel is planted in a text
+// 6b: the tail window is a bound on cost, not a bound on what may be recovered.
+// `structural` caps strings and collections separately, so one legal event can be
+// larger than the window; a reader that starts inside it can neither see its seq
+// nor find the boundary a repair may cut at.
+{
+  const dir = join(root, "oversized")
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, "plugin-events.jsonl")
+  const event = (seq: number, pad: number) =>
+    `${JSON.stringify({ seq, ts: "2026-01-01T00:00:00.000Z", kind: "refusal", session: "s", detail: { code: "over_budget", pad: "x".repeat(pad) } })}\n`
+  writeFileSync(path, event(1, 0) + event(2, 0) + event(3, 200 * 1024))
+  const log = EventLogOnly.open(dir)
+  check("an event larger than the tail window is still read for its seq", log.status().seq === 3, String(log.status().seq))
+  log.append("refusal", "s", { code: "over_budget" })
+  const continued = lines(log.status().path)
+  check("after an oversized event the seq continues instead of restarting", continued.map((l) => l.seq).join(",") === "1,2,3,4", continued.map((l) => l.seq).join(","))
+}
+
+// ---------------------------------------------------------------------------
+// 6c: a fragment larger than the window is still cut at a line boundary. The old
+// window cut `size - window` bytes and so removed content in front of the
+// fragment as well.
+{
+  const dir = join(root, "oversized-fragment")
+  mkdirSync(dir, { recursive: true })
+  const path = join(dir, "plugin-events.jsonl")
+  const whole = (seq: number) => `${JSON.stringify({ seq, ts: "2026-01-01T00:00:00.000Z", kind: "admission", session: "s", detail: {} })}\n`
+  writeFileSync(path, whole(1) + whole(2) + `{"seq":3,"ts":"2026-01-01T00:00:00.000Z","kind":"admission","detail":{"pad":"${"x".repeat(200 * 1024)}`)
+  const before = readFileSync(path, "utf8").length
+  const log = EventLogOnly.open(dir)
+  const after = readFileSync(path, "utf8")
+  check("a cut final line larger than the window is removed whole", after === whole(1) + whole(2), `${before} -> ${after.length} bytes`)
+  check("the seq before an oversized fragment is recovered", log.status().seq === 2, String(log.status().seq))
+}
+
+
 // part, in a tool result, and in a summary-shaped string; the log is then read
 // whole. The assertion that the file has lines is what makes this fail when the
 // feature is removed — an empty file would otherwise pass.

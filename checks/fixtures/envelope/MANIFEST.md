@@ -1,7 +1,8 @@
 # Envelope goldens (WP5)
 
 Byte-exact `Buffer` comparison of what `plugin/projection.ts:checkpointEnvelope`
-renders for each case, via the shim's render step `plugin/index.ts:536-543`.
+renders for each case: the two summary cases through `enveloped()`, the rest
+through `checkpointEnvelope` directly.
 Regenerate with `bun checks/envelope.ts --capture`; a diff here is a decision
 point, not a routine update.
 
@@ -40,15 +41,16 @@ means the wording moved without the decision.
 
 Recorded so a later reader never has to trust a session transcript.
 
-1. **The shim is mirrored, not imported.** There is no `render` export in
-   `plugin/`. The production render step is the private `enveloped()` in
-   `plugin/index.ts`, which wraps a summary with
+1. **The production render step is imported and driven, not mirrored.**
+   `enveloped()` is exported by `plugin/index.ts` and this check imports it
+   and calls it directly: it wraps a summary with
    `checkpointEnvelope(checkpointHandle(entry.block), text)` unless
-   `hasCheckpointEnvelope(text)` already holds. `checks/envelope.ts` copies
-   those three lines (it may not edit `plugin/index.ts`, owned by another
-   implementer) and asserts textually that `plugin/index.ts` still contains
-   both calls. If that assertion fails, the check is describing a path the
-   plugin no longer takes: treat it as a finding, not as a golden diff.
+   `hasCheckpointEnvelope(text)` already holds. The two summary goldens are
+   rendered through a literal copy of those three lines (`shimRender`) so that
+   a golden can be produced without the plugin's internals, and a separate
+   assertion compares that literal with `enveloped()`'s output on the same
+   entry — if the plugin's step changes or becomes a passthrough, that
+   assertion fails. Nothing in this file reads `plugin/index.ts` as text.
 2. **The compaction refusal is a twin.** `project/src/digest.rs` decides
    digestibility in Rust, and the Rust daemon cannot be built where this
    check runs without a container stage. The check reproduces the two
@@ -58,9 +60,10 @@ Recorded so a later reader never has to trust a session transcript.
    is present, asserts both strings appear in it verbatim. A change to the
    Rust refusal wording makes that assertion fail rather than silently
    passing a stale twin.
-3. **No typecheck target.** The repository has no `package.json` or
-   `tsconfig.json`, so `bun checks/envelope.ts` (type stripping) is the only
-   compile-level check available for TypeScript here.
+3. **The typecheck gate is elsewhere.** This file is compiled by the
+   repository's `tsconfig.json` through `checks/typecheck.ts`
+   (`tsc --noEmit -p tsconfig.json`); `bun checks/envelope.ts` runs it, and
+   is not itself a compile-level check.
 
 ## Not covered here
 

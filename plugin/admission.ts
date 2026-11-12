@@ -19,15 +19,18 @@
  *   2. **Size.** A request fits when the number the gate trusts is at or below the
  *      message budget. Two numbers come out of one `Counter`: `upper`, which the
  *      provider cannot exceed and which only a `bounded` model has, and `est`,
- *      which is calibrated from observed usage. `upper <= budget` admits in the
+ *      which is the ratio-scaled estimate described below. `upper <= budget` admits in the
  *      **certain** tier; `est <= budget < upper` admits in the **estimated** tier
  *      and the residual risk of a provider overflow is accepted and logged with
  *      both numbers; `est > budget` is `over_budget` with a deficit the daemon can
  *      be asked to close.
  *
  * The estimate is `ceil(ascii_chars * ratio + non_ascii_bytes)`: ASCII at the
- * learned tokens-per-character ratio, everything else at its UTF-8 byte length,
- * because that is where a prose-derived ratio fails worst.
+ * operating tokens-per-character ratio — in the plugin that is
+ * `estimator_prior_tokens_per_char * estimator_safety_factor`, unchanged for the
+ * life of the process, because the host supplies no usage to learn from —
+ * everything else at its UTF-8 byte length, because that is where a prose-derived
+ * ratio fails worst.
  */
 import type { ModelKind } from "./settings"
 
@@ -43,7 +46,7 @@ export interface Counter {
    * certain tier is reserved for a model explicitly declared `bounded` with a
    * written derivation and never inferred. */
   readonly upper: number | null
-  /** The calibrated operating estimate. */
+  /** The operating estimate at the caller's ratio. */
   readonly est: number
   readonly kind: ModelKind
   /** Media parts in the request, each counted once.
@@ -68,7 +71,11 @@ export const RATIO_CEILING = 1
 /** What a counter needs to know about the model it is counting for. */
 export interface CountOptions {
   readonly kind: ModelKind
-  /** Operating ratio: the learned maximum already multiplied by the safety factor. */
+  /** Operating ratio: the prior already multiplied by the safety factor.
+   *
+   * `observeUsage` can only raise it, and only for a caller that has a provider
+   * count for the request it measured; the plugin has none, so there the ratio is
+   * whatever `calibrationOf` seeded. */
   readonly ratio: number
   /** Non-payload bytes the byte bound adds for one request. Bounded models only. */
   readonly framingBytes?: number
@@ -769,10 +776,15 @@ export interface TokenUsage {
   readonly cache_write: number
 }
 
-/** What the gate has learned about one (provider, model), in memory only.
+/** The state of the gate for one (provider, model), in memory only.
  *
- * `ratio` already includes the safety factor. Nothing here is durable: calibration
- * is evidence for this process, and a restart starts from the prior. */
+ * `ratio` already includes the safety factor. In the plugin it never moves: it is
+ * seeded by `calibrationOf` from configuration, and the host supplies no provider
+ * count to observe it with — the `calibration` event therefore says
+ * `learned: false` and names that reason. `observeUsage`/`observeOverflow` can
+ * move it for a caller that does have usage (the checks, the soak driver). Nothing
+ * here is durable: calibration is evidence for this process, and a restart starts
+ * from the prior. */
 export interface Calibration {
   readonly kind: ModelKind
   readonly ratio: number
@@ -805,6 +817,14 @@ export function calibrationOf(options: CalibrationOptions): Calibration {
 /** A provider-reported input count for one request, paired with the characters
  * measured for *that* request.
  *
+ * Nothing in the plugin calls this: the one hook it registers
+ * (`ctx.session.hook("context", …)` in `plugin/index.ts`) carries messages,
+ * system, tools and options and no usage, and `ContextDeps.ctx` types no usage
+ * reader. So the production ratio stays at its seeded prior and the `calibration`
+ * event says `learned: false`. Callers today are `checks/admission.ts` and
+ * `reports/soak-drive.ts` — a seam for a caller that does have the provider's
+ * count, not a production path.
+ *
  * The ratio is the running maximum and is never lowered: an observation that came
  * in under the current ratio says nothing about unseen content, and lowering it
  * would trade a guarantee for a number that is smaller today. Uncached, cache-read
@@ -832,6 +852,10 @@ export interface OverflowResult {
 }
 
 /** Learn from a provider overflow.
+ *
+ * Same standing as `observeUsage`: the plugin has no provider rejection to feed
+ * this (its daemon reports over-budget before dispatch, not the provider after
+ * it), so today's callers are the checks and the soak driver.
  *
  * A stated count is a true observation and is used directly. Otherwise the
  * rejection proves only `tokens > limit`, a lower bound on the ratio, so the ratio

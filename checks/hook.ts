@@ -755,5 +755,179 @@ const event = () => ({
   rmSync(dir, { recursive: true, force: true })
 }
 
+// (n) F-a2-2: the fold a reply offers is bought when the answer misses its floor.
+//
+// The input fits the message budget but leaves the answer under
+// `output_floor_tokens`, so dispatching it would truncate the answer. That arm
+// re-synced and dropped the reply's fold on the floor, so the daemon re-offered
+// the same span on the next sync and the turn ended at `maxMoves` — `over_budget`
+// reached by spending every move instead of refusing. A fold lowers the input,
+// which is the only thing that raises the answer's room, so it is the move the
+// floor is waiting for; the refusal is right only when no fold is offered.
+{
+  const { calibrationOf, countRequest } = await import("../plugin/admission.ts")
+  const calibration = calibrationOf({
+    kind: "unbounded",
+    prior: shipped.estimator_prior_tokens_per_char,
+    safetyFactor: shipped.estimator_safety_factor,
+    overflowStep: shipped.overflow_step,
+    maxOverflows: shipped.max_consecutive_overflows,
+  })
+  const bulky = () => [
+    { id: "msg_a", role: "user", content: [{ type: "text", text: "x".repeat(3_000) }] },
+    { id: "msg_b", role: "assistant", content: [{ type: "text", text: "y".repeat(1_000) }] },
+  ]
+  const est = countRequest(bulky(), { kind: "unbounded", ratio: calibration.ratio, framingBytes: 0 }).est
+  // The answer's floor is just over half the request and the room is 100 tokens
+  // under it: `est` fits the budget, `budget − est` misses the floor, and nothing
+  // caps the answer under the floor (the host states no output limit here), so this
+  // is the under-floor arm and not the F10 ceiling refusal above it.
+  const floor = Math.max(200, Math.floor(est / 2))
+  const contextLimit = est + floor - 100
+  const floored = { ...settings, output_floor_tokens: floor, admission_margin: 0, output_reserve_floor: 0, max_folds_per_turn: 8 }
+  const twice = 2
+
+  const prompts: any[] = []
+  const summarise = (args: any) => {
+    prompts.push(args)
+    return Promise.resolve({ text: "the summary" })
+  }
+
+  // A daemon that offers the move the floor needs: the fold covers both rows, and
+  // the sync after the commit answers with the shrunken projection.
+  const folding = scripted([
+    { ok: true, fold: { token: "f_floor", prompt: "PLEASE SUMMARISE" }, projection: null },
+    { ok: true, verb: "commit", applied: true },
+    {
+      ok: true,
+      fold: null,
+      state: "within",
+      tokens: 40,
+      target_tokens: 100,
+      projection: [{ kind: "summary", block: 1, text: "the summary", at: "msg_a", covers: ["msg_a", "msg_b"] }],
+    },
+  ])
+  const offered: any = { ...event(), messages: bulky() }
+  let refused: Error | null = null
+  try {
+    await handleContext(
+      { ...deps(folding, summarise), options: { contextLimit }, settings: { ...floored, summariser_timeout_ms: 1_000 } },
+      offered,
+    )
+  } catch (error) {
+    refused = error as Error
+  }
+  const verbs = folding.calls.map((call) => call.request?.verb)
+  check("F-a2-2: a fold offered under the floor is run", prompts.length === 1, JSON.stringify(verbs))
+  check("F-a2-2: the fold is committed before the turn is settled", verbs.join(",") === "sync,commit,sync", JSON.stringify(verbs))
+  check(
+    "F-a2-2: the commit names the offered fold and the summary it produced",
+    folding.calls[1]?.request?.fold === "f_floor" && folding.calls[1]?.request?.summary === "the summary",
+    JSON.stringify(folding.calls[1]?.request ?? {}),
+  )
+  check("F-a2-2: the turn is admitted once the fold has made room", refused === null, String(refused))
+  check(
+    "F-a2-2: what is dispatched is the projection the fold produced",
+    offered.messages.length === 1,
+    JSON.stringify(offered.messages.length),
+  )
+
+  // The negative control: the same under-floor request with no fold on offer is
+  // still refused, and the refusal says what it is short of instead of spending
+  // moves on the same answer. `twice` is the number of replies a loop that drops
+  // the floor on the reply would need before the daemon runs out of them.
+  const silent = scripted(Array.from({ length: twice }, () => ({ ok: true, fold: null, projection: null })))
+  const bare: any = { ...event(), messages: bulky() }
+  let bareRefused: Error | null = null
+  try {
+    await handleContext(
+      { ...deps(silent, summarise), options: { contextLimit }, settings: { ...floored, summariser_timeout_ms: 1_000 } },
+      bare,
+    )
+  } catch (error) {
+    bareRefused = error as Error
+  }
+  check("F-a2-2: an under-floor answer with no fold is still refused", (bareRefused as any)?.code === "over_budget", String(bareRefused))
+  check(
+    "F-a2-2: the refusal names the floor and the room it is short of",
+    Boolean(bareRefused && bareRefused.message.includes(`${floor}-token floor`) && /no fold/.test(bareRefused.message)),
+    bareRefused?.message ?? "",
+  )
+  check(
+    "F-a2-2: the refusal costs one sync and no movement",
+    silent.calls.length === 1 && silent.calls.every((call) => call.request?.verb === "sync") && bare.messages.length === 2,
+    JSON.stringify(silent.calls.map((call) => call.request?.verb)),
+  )
+}
+
+// (o) F-a2-1, narrowed by R44: the production path has no calibration writer.
+//
+// PLAN.md C6.2 wants the ratio learned by pairing the provider's reported input
+// count (uncached + cache-read + cache-write) with the characters measured for
+// *that* request, kept as a running maximum never lowered within a process.
+// `observeUsage` (plugin/admission.ts:812) and `observeOverflow` (:843) implement
+// exactly that pairing and stay exported and tested — they are a seam, not dead
+// code — but nothing the shim is handed carries a provider count: `ContextDeps.ctx`
+// types `session.context` and `generate.text` only (plugin/index.ts:279-284), the
+// single hook it registers is `ctx.session.hook("context", …)`, whose event carries
+// messages, system, tools and options and no usage, and `PluginSpec.setup(context:
+// any)` (plugin/opencode-plugin.d.ts:13-22) declares nothing more — that file is
+// this tree's whole claim about the host. So the ratio cannot leave its seeded
+// prior (`estimator_prior_tokens_per_char * estimator_safety_factor`), and the
+// honest surface is the narrower one this block pins: the plugin carries no
+// calibration writer, and the `calibration` event says the ratio was not learned
+// and why, so a consumer cannot read a constant for a measurement.
+//
+// The seam's own behaviour is asserted in checks/admission.ts; this file only
+// pins what the production path claims.
+{
+  const { EventLog } = await import("../plugin/events.ts")
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+
+  const source = readFileSync(join(import.meta.dir, "..", "plugin", "index.ts"), "utf8")
+  // Comments are prose, not surface: strip them, then ask whether the plugin names
+  // a calibration writer anywhere in code (an import it never calls, or a call).
+  const code = source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:])\/\/[^\n]*/g, "$1 ")
+  const writers = ["observeUsage", "observeOverflow"].filter((name) => new RegExp(`\\b${name}\\b`).test(code))
+  check(
+    "F-a2-1: the plugin carries no calibration writer",
+    writers.length === 0,
+    `plugin/index.ts still names ${writers.join(", ")}, so the import surface claims a learning path this hook has no input for`,
+  )
+
+  const dir = mkdtempSync(join(tmpdir(), "acp-hook-a2-1-"))
+  const lines = (path: string): any[] => {
+    let body = ""
+    try {
+      body = readFileSync(path, "utf8")
+    } catch {
+      return []
+    }
+    return body
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line))
+  }
+  const speak = scripted([{ ok: true, fold: null, state: "within", tokens: 40, target_tokens: 100 }])
+  const log = EventLog.open(dir)
+  const quiet = { ...deps(speak, async () => ({ ok: true, text: "summary" })), calibration: new Map(), events: log }
+  await handleContext(quiet, event()).catch(() => undefined)
+  const emitted = lines(log.status().path).filter((line) => line.kind === "calibration")
+  const detail = emitted.at(-1)?.detail ?? {}
+  check(
+    "F-a2-1: the calibration event says the ratio was not learned",
+    detail.learned === false,
+    `${emitted.length} calibration event(s); the last one carries ${JSON.stringify(detail)}`,
+  )
+  check(
+    "F-a2-1: the calibration event states why the ratio was not learned",
+    typeof detail.reason === "string" && /usage/.test(detail.reason),
+    `reason ${JSON.stringify(detail.reason ?? null)} does not name the missing usage`,
+  )
+  rmSync(dir, { recursive: true, force: true })
+}
+
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
 process.exit(failures === 0 ? 0 : 1)

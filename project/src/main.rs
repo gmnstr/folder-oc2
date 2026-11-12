@@ -671,7 +671,26 @@ impl Daemon {
                     },
                 }));
             }
-            rows = session.held_rows(claimed);
+            rows = match session.held_rows(claimed) {
+                Ok(rows) => rows,
+                // A prefix the daemon cannot rebuild is not a prefix it holds: one
+                // of the stored rows will not read back, so any plan made over the
+                // rest would be a plan over fewer rows than the digest promised.
+                // The shim knows one recovery from `resync` — send every row again
+                // — so this answers the same way a prefix mismatch does.
+                Err(failure) => {
+                    let (_, current) = session.held_prefix(count);
+                    return Ok(serde_json::json!({
+                        "ok": false,
+                        "resync": true,
+                        "held": { "count": count, "digest": current },
+                        "error": {
+                            "code": "resync",
+                            "detail": failure.detail,
+                        },
+                    }));
+                }
+            };
         }
         rows.extend(rows_of(req)?);
         // Taken before the sync, because the sync may mint a new proposal and the
@@ -683,7 +702,15 @@ impl Daemon {
             .get("fold_token")
             .and_then(|v| v.as_str())
             .map(|token| (token, session.reconciled(token)));
-        let mut reply = session.sync(&rows, req.get("measured"), req.get("overhead"))?;
+        let mut reply = if landed.is_some() {
+            // A request that carries a token is a question about a commit reply
+            // the shim lost, and the answer may not carry a new move: this entry
+            // point skips the structural pass and the proposal pass
+            // (PROTOCOL-V2.md:31, :69).
+            session.sync_reconciling(&rows)?
+        } else {
+            session.sync(&rows, req.get("measured"), req.get("overhead"))?
+        };
         // The daemon's own statement of what it now holds, for the next C10a
         // question and for a daemon that starts again on this directory.
         session.remember_held()?;
@@ -722,17 +749,18 @@ impl Daemon {
 
     fn commit(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
         // A session the daemon chose to reclaim had its proposal dropped with it,
-        // and a dropped proposal was never applied: the journal says so, because
-        // nothing durable is written until a commit is accepted. Answering it as
-        // `applied: false` is what the protocol asks for when the daemon can say,
-        // and it lets a shim whose fold was reclaimed continue instead of aborting.
+        // and a dropped proposal was never applied: nothing durable is written
+        // until a commit is accepted. The token therefore never existed as far as
+        // this daemon can say, and `PROTOCOL-V2.md:67` answers a token that never
+        // existed with `bad_request` — not with `applied: false`, which would tell
+        // a shim the fold is in the journal and let it continue on a summary that
+        // is not there.
         if let Some(name) = req.get("session").and_then(|v| v.as_str()) {
             if !self.sessions.contains_key(name) && self.sessions.len() >= SESSION_CAP {
-                return Ok(serde_json::json!({
-                    "applied": false,
-                    "unresolved": true,
-                    "detail": "the session was reclaimed before this commit arrived; no fold of that token was applied",
-                }));
+                return Err(Failure::new(
+                    "bad_request",
+                    "the session was reclaimed before this commit arrived; no fold of that token was applied — sync to establish a new proposal",
+                ));
             }
         }
         let session = self.session(req)?;
@@ -813,7 +841,10 @@ impl Daemon {
                 session.pending = None;
             }
         }
-        Ok(serde_json::json!({"abandoned":cleared,"fold":token}))
+        // `dropped` is the protocol's word for this outcome (`PROTOCOL-V2.md:81`),
+        // and the reply says nothing else: the shim reads no other field, and a
+        // second spelling of the same fact is a second vocabulary to keep in step.
+        Ok(serde_json::json!({"dropped": cleared}))
     }
 
 
@@ -1637,6 +1668,31 @@ impl Session {
         measured: Option<&serde_json::Value>,
         overhead: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, Failure> {
+        self.sync_turn(rows, measured, overhead, true)
+    }
+
+    /// The sync a shim sends while it carries a `fold_token`: reconcile, report
+    /// the projection the daemon now holds, and start no new move.
+    ///
+    /// `PROTOCOL-V2.md:31` — "The daemon answers in `reconciliation` and starts no
+    /// new move in that reply" — and `:69`, which wants `reconciliation` answered
+    /// "before any new move", are one rule: this entry point runs no `structure()`
+    /// and no `maybe_propose()`, so the reply carries the held projection and
+    /// nothing the shim has not already been told about. The shim treats a commit
+    /// reply's projection as authoritative (R5) and budgets one move per turn; a
+    /// reply to a lost-commit question that also proposed or committed would be a
+    /// move planned against a state the shim never saw.
+    fn sync_reconciling(&mut self, rows: &[Row]) -> Result<serde_json::Value, Failure> {
+        self.sync_turn(rows, None, None, false)
+    }
+
+    fn sync_turn(
+        &mut self,
+        rows: &[Row],
+        measured: Option<&serde_json::Value>,
+        overhead: Option<&serde_json::Value>,
+        moves_allowed: bool,
+    ) -> Result<serde_json::Value, Failure> {
         self.ensure_open(rows)?;
         // Stamped before `reconcile`, which can commit a rewrite and move the
         // revision: a size measured against a history that was rewritten since is a
@@ -1651,9 +1707,9 @@ impl Session {
         // so the report describes the state the request will actually be built
         // from: one exclusion or one split per sync, at most, and only while the
         // projection is over budget.
-        let structural = self.structure()?;
+        let structural = if moves_allowed { self.structure()? } else { None };
         let report = self.report()?;
-        let fold = self.maybe_propose()?;
+        let fold = if moves_allowed { self.maybe_propose()? } else { None };
         let mut out = report;
         // `maybe_propose` decides the fold state after the report was built, so
         // the budget block is rewritten to describe the decision the caller is
@@ -1674,7 +1730,13 @@ impl Session {
         // verdict was measured against without holding the request.
         let target = self.limit;
         let moved = structural.is_some();
-        let terminal = if tokens <= self.ceiling_tokens() {
+        // A reconciliation turn makes no plan at all, so it has no verdict to
+        // give: it reports what the daemon holds and leaves the next plain sync to
+        // say whether the conversation is within target. `irreducible` here would
+        // claim "no plan can be formed" from a turn that never looked for one.
+        let terminal = if !moves_allowed {
+            None
+        } else if tokens <= self.ceiling_tokens() {
             Some(serde_json::json!({ "kind": "within" }))
         } else if fold.is_none() && !moved {
             // Over target, nothing proposed and nothing done. Two different facts
@@ -1718,6 +1780,30 @@ impl Session {
             if let Some(terminal) = terminal {
                 object.insert("terminal".into(), terminal);
             }
+            // `PROTOCOL-V2.md:52`: `moves` lists the moves the daemon is willing to
+            // make next, in order, without committing state — the shim reads it for
+            // progress and diagnostics only. So it is the plan, not a transcript: the
+            // structural moves this turn planned plus the fold it offers, and it is
+            // stated whenever there is at least one of them. A list that only
+            // appeared from the second move on left a single planned move unreported,
+            // which is the case a reader most needs to see.
+            let mut planned_moves: Vec<serde_json::Value> = Vec::new();
+            if let Some(list) = structural
+                .as_ref()
+                .and_then(|structural| structural.get("structural_moves"))
+                .and_then(|list| list.as_array())
+            {
+                planned_moves.extend(list.iter().cloned());
+            }
+            if let Some(fold) = fold.as_ref() {
+                planned_moves.push(serde_json::json!({
+                    "kind": "fold",
+                    "span": fold.get("span").cloned().unwrap_or(serde_json::Value::Null),
+                }));
+            }
+            if !planned_moves.is_empty() {
+                object.insert("moves".into(), serde_json::Value::from(planned_moves));
+            }
             if let Some(fold) = fold {
                 object.insert("fold".into(), fold);
             }
@@ -1725,15 +1811,19 @@ impl Session {
                 object.insert("rewrite".into(), rewrite);
             }
             if let Some(mut structural) = structural {
-                // Protocol v2 names `moves` as the list of structural moves a sync
-                // made (PROTOCOL-V2.md:49); the direct checks read the last one as
-                // `structural`. Both point at the same descriptors.
-                if let Some(list) = structural.get("structural_moves") {
-                    object.insert("moves".into(), list.clone());
-                    structural.as_object_mut().map(|inner| inner.remove("structural_moves"));
+                // `structural` stays the last move's own descriptor, which is the
+                // shape the direct checks already read; the plan is `moves` above.
+                if let Some(inner) = structural.as_object_mut() {
+                    inner.remove("structural_moves");
                 }
                 object.insert("structural".into(), structural);
             }
+            // `PROTOCOL-V2.md:57`: `views` counts the render views this session has
+            // asked the kernel for, ever. `report` wrote its copy before this turn
+            // planned anything, so the number it carried left out the view the fold
+            // proposal has just taken; the reply states the count as it stands when
+            // the reply is written.
+            object.insert("views".into(), serde_json::Value::from(self.views_issued));
             // Recovery cleared a marker whose transition was already recorded, so
             // the caller learns that this open finished an interrupted transition
             // rather than replaying one.
@@ -2447,14 +2537,26 @@ impl Session {
 
     /// The rows behind `held.count`, rebuilt as the caller would have sent them,
     /// so an incremental sync plans over the same history a full sync would.
-    fn held_rows(&self, upto: usize) -> Vec<Row> {
+    ///
+    /// A stored row that will not read back is refused rather than skipped: the
+    /// digest in `held` is computed over the stored bytes, so the shim's prefix
+    /// check passes and a plan built from the rows that did decode would stand for
+    /// fewer rows than the daemon said it held (`PROTOCOL-V2.md:58`). The shim has
+    /// exactly one recovery from `resync` — send every row again — so the caller
+    /// answers that, not a shorter history.
+    fn held_rows(&self, upto: usize) -> Result<Vec<Row>, Failure> {
         self.held_items()
             .into_iter()
             .take(upto)
-            .filter_map(|(id, content)| {
+            .map(|(id, content)| {
                 serde_json::from_str(&decode(&content))
-                    .ok()
-                    .map(|raw| Row { id, raw })
+                    .map(|raw| Row { id: id.clone(), raw })
+                    .map_err(|error| {
+                        Failure::new(
+                            "resync",
+                            &format!("row {id} is stored but does not read back as a row ({error}); send every row again"),
+                        )
+                    })
             })
             .collect()
     }
@@ -2872,11 +2974,17 @@ impl Session {
     /// the kernel's own refusal is the honest answer: the rows are there, but nothing
     /// was accepted for them and inventing a fallback view would hide that.
     fn view(&mut self) -> Result<RenderView, Failure> {
-        self.views_issued = self.views_issued.saturating_add(1);
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-        host.kernel
+        let view = host
+            .kernel
             .issue_render_view(&host.history)
-            .map_err(|e| Failure::new("projection", &format!("{e:?}")))
+            .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
+        // Counted only once the kernel has issued it. `PROTOCOL-V2.md:57` counts the
+        // render views "this session has asked the kernel for, ever", and a session
+        // that is not open, or a render the kernel refused, asked for nothing —
+        // counting it made the number report work the daemon never did.
+        self.views_issued = self.views_issued.saturating_add(1);
+        Ok(view)
     }
 
     /// The ordered projection the model should see, derived from the committed
@@ -3400,12 +3508,50 @@ impl Session {
         // back under budget.
         let keep = fit_keep(&view, limit, policy.keep_recent);
         let withheld = self.obligations.rows(&host.history);
-        let Some(plan) = plan_for(host, &view, keep, &self.suppressed, &self.ids, &withheld, &policy)
-        else {
+        // The planner cuts the rows a span covers to `prompt_chars`, but the prompt
+        // is the instruction header plus those rows, so a span that used the whole
+        // budget was handed to the summariser over it: `PROTOCOL-V2.md:53` bounds the
+        // rendered result, not the rows alone. Each pass measures the assembled
+        // prompt and re-plans with only the room the header left; the header is a few
+        // hundred characters, so the second pass fits, and a plan that still cannot
+        // fit is not offered rather than sent oversized.
+        let mut budget = policy.prompt_chars;
+        let mut chosen: Option<(Plan, u64, u64, Vec<String>, String, u64)> = None;
+        for _ in 0..3 {
+            let narrowed = Policy { prompt_chars: budget, ..policy };
+            let Some(candidate) =
+                plan_for(host, &view, keep, &self.suppressed, &self.ids, &withheld, &narrowed)
+            else {
+                break;
+            };
+            let replaced = candidate.replaces(&view, host);
+            let bound = candidate.bound(limit, replaced, &policy);
+            let (shown, body) = self.excerpt(host, &candidate)?;
+            let prompt = fold_prompt(&candidate, bound, replaced, &body);
+            let length = prompt.chars().count() as u64;
+            // The room the rows may use is the budget less this pass's header, so the
+            // next pass cuts rows rather than hoping the overflow happens to cross a
+            // boundary: rows are whole and a budget one character smaller can still
+            // select the same ones.
+            let header = fold_prompt(&candidate, bound, replaced, "").chars().count() as u64;
+            let fits = length <= policy.prompt_chars;
+            chosen = Some((candidate, replaced, bound, shown, prompt, length));
+            if fits {
+                break;
+            }
+            budget = policy.prompt_chars.saturating_sub(header.saturating_add(1));
+        }
+        let Some((plan, replaced, bound, shown, prompt, length)) = chosen else {
             self.fold_state = FoldState::NoSpan;
             return Ok(None);
         };
-        let replaced = plan.replaces(&view, host);
+        if length > policy.prompt_chars {
+            // No span the planner can cut fits beside the header, so this turn has no
+            // fold it could hand over inside the budget: offering one would send the
+            // summariser more than the budget says it may read.
+            self.fold_state = FoldState::NoSpan;
+            return Ok(None);
+        }
         // Three gates about *this* plan rather than the turn: what it would
         // release, and whether the tier it distils has reached the mass the file
         // asks for. Each declines in its own terms so the status reply names the
@@ -3432,8 +3578,9 @@ impl Session {
                 return Ok(None);
             }
         }
-        let bound = plan.bound(limit, replaced, &policy);
-        let (shown, body) = self.excerpt(host, &plan)?;
+        // `bound`, `shown` and `prompt` were fixed by the pass that fitted the prompt
+        // to the budget; the gates below judge the plan that pass chose, not the
+        // wider one it started from.
         // Independent random wire token prevents late responses matching a new
         // proposal after eviction or daemon restart, even if kernel IDs repeat.
         let mut nonce = [0u8; 16];
@@ -3452,11 +3599,10 @@ impl Session {
         if let Plan::Fold { span } = &plan {
             self.remember_proposal(&token, &span.covered, proposal)?;
         }
-        let prompt = format!(
-            "{}\n\nWrite at most {bound} tokens: this fold stands for {replaced} tokens of history, and a longer summary is refused, leaving the rows as they are.\n\n{}",
-            plan.instructions(),
-            body
-        );
+        // The prompt was assembled and measured in the pass that chose this plan, so
+        // it is inside the budget `PROTOCOL-V2.md:53` names or this turn would not
+        // have a fold.
+        debug_assert!(prompt.chars().count() as u64 <= policy.prompt_chars);
         self.pending = Some(Pending {
             proposal,
             token: token.clone(),
@@ -3532,6 +3678,7 @@ impl Session {
         // Read before the host is borrowed: the ceiling is policy, and a daemon
         // started without a settings file falls back to the shipped budget.
         let ceiling = self.digest_ceiling();
+        let divisor = self.policy().leaf_divisor.max(1) as usize;
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let base = host
             .kernel
@@ -3549,6 +3696,14 @@ impl Session {
             .and_then(|view| view.msg_ref(id))
             .ok_or_else(|| Failure::new("row_gone", &format!("row {index} is not in the issued view")))?;
         let seq = reference.seq.0;
+        // `SETTINGS-V2.md:59` bounds a digest by two numbers, not one: the character
+        // budget above (`digest_max_tokens*4`) and the share of the row the digest
+        // replaces — `replaced_chars/leaf_bound_divisor`, and shorter than the row,
+        // which `digest::text` refuses on its own. The share is the term that binds
+        // on a small row: without it a fold may release a fraction of what it stands
+        // for while the token budget alone says the digest was fine.
+        let replaced_chars = rows::render_text(&decode(&content)).chars().count();
+        let ceiling = ceiling.min(replaced_chars / divisor);
         let text = digest::text(seq, &decode(&content), ceiling).map_err(|refusal| {
             Failure::new(
                 "not_digestible",
@@ -3908,15 +4063,19 @@ impl Session {
         match last {
             Some(mut reply) => {
                 if let Some(object) = reply.as_object_mut() {
-                    if moves.len() > 1 {
-                        // `moves` is the list protocol v2 names (PROTOCOL-V2.md:49);
-                        // `move_count` repeats its length for callers that only want
-                        // the number, and `attempts` says how many moves were tried,
-                        // which is >= the count whenever one did not shrink anything.
-                        // `structural` stays the last move's own descriptor, which is
-                        // the shape the direct checks already read.
-                        // The list travels under a private name because the last
-                        // move's own descriptor may already say `moves` with a
+                    if !moves.is_empty() {
+                        // `PROTOCOL-V2.md:59`: `planned` is the number of moves the
+                        // sync planned, `attempts` the number it tried — neither is
+                        // `moves`, which at the top level is the planned list itself
+                        // (`:52`). Both are reported for a single move too: a list
+                        // that only appeared from the second move on made a one-move
+                        // turn indistinguishable from an idle one, and `planned`
+                        // would have disagreed with the list it counts.
+                        // `move_count` repeats the length for callers that only want
+                        // the number. `structural` stays the last move's own
+                        // descriptor, which is the shape the direct checks already
+                        // read. The list travels under a private name because the
+                        // last move's own descriptor may already say `moves` with a
                         // different meaning (an omission counts the rows it
                         // withholds), and `sync` lifts the list to the reply where
                         // protocol v2 names it. The scalar inside the descriptor is
@@ -6135,6 +6294,32 @@ mod lease_tests {
     }
 
     #[test]
+    fn a_commit_for_a_reclaimed_session_is_a_bad_request() {
+        let mut daemon = Daemon::new(PathBuf::from("unused"), None);
+        for i in 0..SESSION_CAP {
+            let id = format!("ses_gone_{i}");
+            daemon
+                .sessions
+                .insert(id.clone(), Session::new(PathBuf::from("unused"), &id, 1000));
+        }
+        let late = serde_json::json!({
+            "session": "ses_reclaimed",
+            "fold": "0123456789abcdef",
+            "summary": "A summary that arrives after the session was reclaimed.",
+        });
+        // PROTOCOL-V2.md:67: a token that never existed answers `bad_request`. The
+        // reclaimed session's proposal was dropped with it, so `applied: false` here
+        // would tell a shim the fold is in the journal when the daemon holds none of
+        // it — and the shim would continue on a summary that is not there.
+        match daemon.commit(&late) {
+            Err(failure) => assert_eq!(failure.kind, "bad_request", "{}", failure.detail),
+            Ok(reply) => panic!("a commit for a reclaimed session was answered: {reply}"),
+        }
+        assert_eq!(daemon.sessions.len(), SESSION_CAP);
+        assert!(!daemon.sessions.contains_key("ses_reclaimed"));
+    }
+
+    #[test]
     fn expired_and_wrong_tokens_cannot_commit() {
         let mut session = Session::new(PathBuf::from("unused"), "ses_test", 1000);
         session.pending = Some(pending("new", Instant::now()));
@@ -6406,6 +6591,20 @@ impl Plan {
             Plan::Rollup { .. } => ROLLUP_INSTRUCTIONS,
         }
     }
+}
+
+/// The whole summariser instruction: the plan's own instructions, the bound the
+/// summary must respect, and the rows the fold stands for.
+///
+/// Protocol v2 publishes this as one string (`fold.prompt`) and the shim never
+/// assembles or edits it, so it is assembled in exactly one place — which is also
+/// where its length is measured against the prompt budget (`PROTOCOL-V2.md:53`).
+fn fold_prompt(plan: &Plan, bound: u64, replaced: u64, body: &str) -> String {
+    format!(
+        "{}\n\nWrite at most {bound} tokens: this fold stands for {replaced} tokens of history, and a longer summary is refused, leaving the rows as they are.\n\n{}",
+        plan.instructions(),
+        body
+    )
 }
 
 /// The next thing the policy wants done, in the order it prefers.
@@ -7967,8 +8166,17 @@ mod digest_leaf_tests {
         let reply = session.digest_row(3).expect("row 3 is digestible");
         assert_eq!(reply["kind"], "digest", "the move says what it did");
         let seq = reply["seq"].as_u64().expect("a digest names its row");
-        let text = digest::text(seq, &decode(&rows[3].content()), digest::ceiling(digest::DEFAULT_MAX_TOKENS))
-            .expect("digestible");
+        // The ceiling a digest is written under is the smaller of the token budget
+        // and the share of the row it replaces (`SETTINGS-V2.md:59`), so the
+        // expectation is built the way the daemon builds it: a test that asked only
+        // for `digest::ceiling` would pin the token budget alone and pass while the
+        // share term went unenforced.
+        let replaced = rows::render_text(&decode(&rows[3].content()))
+            .chars()
+            .count();
+        let divisor = session.policy().leaf_divisor.max(1) as usize;
+        let ceiling = digest::ceiling(digest::DEFAULT_MAX_TOKENS).min(replaced / divisor);
+        let text = digest::text(seq, &decode(&rows[3].content()), ceiling).expect("digestible");
         assert_eq!(
             reply["chars"].as_u64().expect("a character count"),
             text.chars().count() as u64
@@ -8132,6 +8340,116 @@ mod digest_leaf_tests {
         assert!(block.children.is_empty(), "it consumes no block");
     }
 
+    /// `moves` is the plan, not a transcript (`PROTOCOL-V2.md:52`), and it is
+    /// reported for a one-move turn too: it used to appear only from the second
+    /// move on, so a turn that made exactly one move was indistinguishable from
+    /// an idle one and `planned` disagreed with the list it counts (`:59`).
+    #[test]
+    fn a_single_structural_move_is_reported_as_the_plan_list() {
+        let mut rows = material(3);
+        for i in 0..6 {
+            rows.push(tool_row(100 + i, 45_000));
+        }
+        let mut session = Session::new(scratch("one-move"), "ses_one_move", 1_000);
+        session.move_cap = Some(1);
+        let reply = session.sync(&rows, None, None).expect("sync terminates");
+        let moves = reply["moves"].as_array().expect("a one-move turn still reports its plan");
+        assert_eq!(
+            moves[0]["kind"], reply["structural"]["kind"],
+            "the list starts with the move the descriptor describes: {reply}"
+        );
+        assert_eq!(moves.len(), 2, "the structural move and the fold it left room for: {moves:?}");
+        assert_eq!(moves[1]["kind"], "fold", "{moves:?}");
+        assert_eq!(
+            moves[1]["span"], reply["fold"]["span"],
+            "the fold entry names the span the proposal names: {reply}"
+        );
+        assert_eq!(
+            reply["structural"]["planned"],
+            serde_json::json!(1),
+            "planned counts the list it names: {}",
+            reply["structural"]
+        );
+        assert_eq!(
+            reply["structural"]["attempts"],
+            serde_json::json!(1),
+            "one attempt was made: {}",
+            reply["structural"]
+        );
+    }
+
+    /// `fold.prompt` is the complete instruction, and the daemon bounds it by the
+    /// prompt budget (`PROTOCOL-V2.md:53`): the rows are cut to it, and the
+    /// assembled prompt — instructions and the bound sentence included — stays
+    /// inside it, because the shim sends it whole and never edits it. A span that
+    /// only fits when the header is not counted is not handed over at all: the
+    /// rows are cut again with the header taken off the budget.
+    #[test]
+    fn the_prompt_stays_inside_the_prompt_budget() {
+        // One row worth folding, and enough recent rows that `keep_recent` protects
+        // those instead of it.
+        let mut rows = vec![Row {
+            id: "msg_000".to_string(),
+            raw: serde_json::json!({"type": "user", "text": "b".repeat(40_000)}),
+        }];
+        rows.extend(material(4).into_iter().enumerate().map(|(i, mut row)| {
+            row.id = format!("msg_{:03}", 100 + i);
+            row
+        }));
+        // The budget is one row wide, so the row alone is what the planner can
+        // reach and the header is what used to be spent on top of it.
+        let mut tight =
+            config::parse(include_str!("../settings-v2.json")).expect("the shipped policy");
+        tight.limits.summary_prompt_chars = 40_100;
+        tight.settings.selection.min_covered = 1;
+        let mut session = Session::new(scratch("prompt-budget"), "ses_prompt_budget", 900)
+            .with_settings(Some(tight));
+        // No structural pass: the turn asks what the proposal would carry.
+        session.move_cap = Some(0);
+        let budget = session.policy().prompt_chars;
+        assert_eq!(budget, 40_100, "the settings file sets the budget");
+        let reply = session.sync(&rows, None, None).expect("sync");
+        if let Some(prompt) = reply["fold"]["prompt"].as_str() {
+            let length = prompt.chars().count() as u64;
+            assert!(
+                length <= budget,
+                "{length} characters is past the {budget}-character budget, and the prompt is sent whole"
+            );
+        }
+        assert!(
+            reply["fold"].is_null(),
+            "the one row worth folding fits only when the header is not counted, so no proposal \
+             inside the budget exists: {}",
+            reply["fold"]
+        );
+    }
+
+    /// `views` counts the render views this session has asked the kernel for
+    /// (`PROTOCOL-V2.md:57`): a view that was never issued is not counted, and
+    /// the reply carries the count as it stands when the reply is built.
+    #[test]
+    fn views_counts_the_views_the_kernel_issued() {
+        let rows = material(12);
+        let mut session = Session::new(scratch("views"), "ses_views", 900);
+        let reply = session.sync(&rows, None, None).expect("sync");
+        assert!(reply["fold"].is_object(), "the window is over, so a proposal is due: {reply}");
+        assert!(
+            session.views_issued > 0,
+            "the proposal took a view: {}",
+            session.views_issued
+        );
+        assert_eq!(
+            reply["views"],
+            serde_json::json!(session.views_issued),
+            "the reply reports the count the session holds: {reply}"
+        );
+
+        // Nothing to issue against: the view is refused and nothing is counted.
+        let mut closed = Session::new(scratch("views-closed"), "ses_views_closed", 900);
+        assert!(closed.view().is_err(), "there is no kernel to issue a view");
+        assert_eq!(closed.views_issued, 0, "a view that was never issued is not counted");
+    }
+
     #[test]
     fn the_digest_ceiling_follows_the_settings_file() {
         let rows = rows_with_a_tool_output(3);
@@ -8160,6 +8478,35 @@ mod digest_leaf_tests {
             "a lower budget makes a shorter digest: {} vs {}",
             full_digest.chars().count(),
             tight_digest.chars().count()
+        );
+    }
+
+    #[test]
+    fn a_digest_is_also_bounded_by_the_share_of_the_row_it_replaces() {
+        // `SETTINGS-V2.md:59` states two terms, and this is the one the token budget
+        // does not state: a digest may not keep more than `1/leaf_bound_divisor` of
+        // the row it stands for. The row here renders to about twenty thousand
+        // characters, so the shipped divisor of four allows about five thousand —
+        // fewer than the eight thousand `digest_max_tokens` would allow unaccompanied.
+        let rows = rows_with_a_tool_output(3);
+        let mut session = Session::new(scratch("share"), "ses_share", 1000);
+        session.sync(&rows, None, None).expect("sync");
+        let (replaced, divisor) = {
+            let host = session.host.as_ref().expect("host");
+            let item = &host.history.items()[3];
+            let replaced = rows::render_text(&decode(&item.content)).chars().count();
+            (replaced, session.policy().leaf_divisor.max(1) as usize)
+        };
+        assert!(
+            replaced / divisor < session.digest_ceiling(),
+            "the share has to be the binding term for this test to mean anything: {replaced} characters under a divisor of {divisor}"
+        );
+        session.digest_row(3).expect("the row is digestible");
+        let text = summary_texts(&session).pop().expect("one summary");
+        assert!(
+            text.chars().count() <= replaced / divisor,
+            "{} characters keeps more of the {replaced}-character row than a divisor of {divisor} allows",
+            text.chars().count()
         );
     }
 
@@ -8499,7 +8846,7 @@ mod incremental_tests {
             &mut daemon,
             serde_json::json!({"version": 2, "verb": "abandon", "session": "ses_reconcile", "fold": first_token}),
         );
-        assert_eq!(abandoned["abandoned"], serde_json::Value::from(true), "{abandoned}");
+        assert_eq!(abandoned["dropped"], serde_json::Value::from(true), "{abandoned}");
 
         // A second proposal over the same rows is the one that lands.
         let second = ask(&mut daemon, request(None));
@@ -8761,16 +9108,18 @@ mod incremental_tests {
         assert!(again["ok"].as_bool().unwrap_or(false));
     }
 
-    /// A sync that carries a token from a reply the shim lost must say whether
-    /// that fold landed even when the same request mints a new proposal.
+    /// A sync that carries a token from a reply the shim lost must answer that
+    /// token and start no new move.
     ///
-    /// The proposal record holds the newest token, so an answer looked up after
-    /// the request has proposed compares the carried token against a record the
-    /// request itself overwrote: the fold that is in the journal reports
-    /// `applied: false`, and a shim whose commit reply was lost re-commits a fold
-    /// the daemon already holds.
+    /// The request names a commit whose reply the shim never heard, so the only
+    /// thing it can act on is what the daemon already holds. `PROTOCOL-V2.md:31`
+    /// and `:69` make that literal: the daemon answers in `reconciliation` and
+    /// starts no new move in that reply. A proposal minted here would be a move
+    /// the shim never budgeted for, planned against a projection it had not been
+    /// told about yet — and the fold it could commit would rest on a plan the shim
+    /// never saw.
     #[test]
-    fn a_lost_reply_is_reconciled_after_a_new_proposal_is_minted() {
+    fn a_lost_reply_is_reconciled_and_no_new_proposal_is_minted() {
         let rows = material(12);
         let dir_path = scratch("reconcile-order");
         let mut daemon = Daemon::new(dir_path.clone(), None);
@@ -8793,8 +9142,9 @@ mod incremental_tests {
         // absent and committed state is the only thing that can answer. Removing
         // it is what a kill between the two writes leaves behind.
         std::fs::remove_file(dir_path.join("ses_reconcile.applied")).expect("the applied record is removed");
-        // New material puts the request over the window again, so this sync
-        // mints a second proposal before it answers about the first.
+        // New material puts the request over the window again. Before the
+        // protocol rule was enforced this sync minted a second proposal on its way
+        // to answering about the first; now the answer is the only thing it does.
         let mut grown = material(12);
         grown.extend(material(12).into_iter().enumerate().map(|(i, mut row)| {
             row.id = format!("msg_{:03}", 200 + i);
@@ -8810,12 +9160,70 @@ mod incremental_tests {
                 "rows": wire(&grown),
             }),
         );
-        assert!(again["fold"].is_object(), "the new row set is over the window, so a proposal is offered: {again}");
         assert_eq!(
             again["reconciliation"]["applied"],
             serde_json::json!(true),
             "the fold that is in the journal is reported applied: {again}"
         );
+        assert!(
+            again["fold"].is_null(),
+            "a reconciliation reply starts no new move, so no proposal is minted (the report's own `fold` slot stays null): {again}"
+        );
+        assert!(
+            again.get("structural").is_none(),
+            "a reconciliation reply makes no structural move: {again}"
+        );
+        assert!(
+            again.get("moves").is_none(),
+            "a reconciliation reply offers no move: {again}"
+        );
+        assert!(
+            again.get("terminal").is_none(),
+            "a turn that planned nothing has no verdict to give: {again}"
+        );
+        // The projection it answers with is the one the daemon holds, which is
+        // exactly the row set this request carried — nothing was folded away.
+        assert_eq!(
+            again["held"]["count"],
+            serde_json::json!(grown.len()),
+            "the reply describes the rows the request held: {again}"
+        );
+    }
+
+    /// A stored row that does not read back as a row is never silently left out
+    /// of the prefix the daemon plans over: the prefix digest covers bytes the
+    /// plan would not have seen, so the reply asks for every row again — the one
+    /// recovery the shim has from `resync` (`PROTOCOL-V2.md:58`).
+    #[test]
+    fn an_unreadable_held_row_asks_for_every_row_again() {
+        let rows = material(2);
+        let dir_path = scratch("held-unreadable");
+        let mut daemon = Daemon::new(dir_path.clone(), None);
+        let junk = "not a row";
+        let stored = serde_json::json!([{ "id": "msg_000", "content": junk }]);
+        std::fs::write(
+            dir_path.join("ses_unreadable.held"),
+            serde_json::to_vec(&stored).expect("the record is JSON"),
+        )
+        .expect("the held record is written");
+        let digest = digest::sha256(format!("msg_000\u{1f}{junk}\n").as_bytes());
+        let reply = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_unreadable",
+                "target_tokens": 900,
+                "held": { "count": 1, "digest": digest },
+                "rows": wire(&rows),
+            }),
+        );
+        assert_eq!(reply["ok"], serde_json::json!(false), "the turn cannot proceed: {reply}");
+        assert_eq!(
+            reply["error"]["code"],
+            serde_json::json!("resync"),
+            "the shim's one recovery is named: {reply}"
+        );
+        assert_eq!(reply["resync"], serde_json::json!(true), "{reply}");
+        assert_eq!(reply["held"]["count"], serde_json::json!(1), "{reply}");
     }
 }
 
@@ -9594,11 +10002,16 @@ mod terminal_kind_tests {
         let first = session.sync(&history, None, None).expect("sync");
         let size = first["tokens"].as_u64().expect("a token count");
         // The state a committed fold leaves when its summary was as large as the
-        // rows it swallowed. It is set rather than driven because the proposal
-        // bound is a fraction of the replaced material, so a commitment through the
-        // wire can never gain zero or less; the *terminal* half — that a stalled
-        // turn is a different kind from an irreducible one — is what this fixture
-        // is about, and it is what a later commit will make reachable.
+        // rows it swallowed. It is set rather than driven: the bound a proposal may
+        // commit at is at most the material it replaces, and a summary costs at most
+        // its bound, so a commit always shrinks the projection and `fn commit`
+        // records a positive gain — three attempts to drive `gain <= 0` through the
+        // wire ended at 400, 4 and 48 tokens of release. `fn commit` does write both
+        // fields when it sees a gain that is not positive; the wire path to that,
+        // and `PROTOCOL-V2.md:54`'s claim that all three reasons are reachable, is
+        // reported rather than settled here. What this fixture is about is the
+        // *terminal* half — that a stalled turn is a different kind from an
+        // irreducible one.
         session.summary_gain = Some(0);
         session.stalled_at = Some(size);
         session.sync(&history, None, None).expect("sync")
@@ -9682,6 +10095,7 @@ mod terminal_kind_tests {
             declined["terminal"]["certificate"], irreducible["terminal"]["certificate"]
         );
     }
+
 }
 
 // R29: one row rule for both paths. A span offered to a model must satisfy
