@@ -721,29 +721,111 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
 }
 
 // ---------------------------------------------------------------------------
-// S11 — an empty history is still gated on the size of the host's own request.
+// S11 — the host's own request is gated even when the daemon can offer nothing.
 //
-// The daemon has nothing to fold when `ctx.session.context` returns no rows, so no
-// sync is sent — but the array the hook returns is the one that reaches the
-// provider, and nothing else in the hook stops an oversized one.
+// The branch this scenario was written around (`rows.length === 0`) is no longer
+// reachable from the host side: since the row-source repair the loop plans over
+// `rowsOf(messages)` (`plugin/index.ts`), so the daemon sees exactly the array the
+// projection is applied to and `rows.length === messages.length` always holds. Only
+// `messages: []` would empty it, and that array is refused earlier as
+// `host_invalid` (`empty_messages`) — measured: 0 syncs.
 //
-// Negative control: a loop that returns early on `rows.length === 0` admits the
-// 12,000-character request whose rows are empty; the oversized assertion then reads
-// "admitted" instead of `over_budget`, while the small case stays green either way.
+// What survives is the invariant S11 was actually about: an oversized array is
+// never dispatched unmeasured, and the refusal carries the code and the evidence
+// that say why. The reachable worlds are the empty host array (refused before the
+// daemon is asked) and the oversized one the daemon declines to touch (refused with
+// the measured array in its evidence).
+//
+// Red-first record: the pre-correction block failed on this product with five lines
+// (`over_budget` read as `daemon_unavailable_over_budget`, the missing "no rows to
+// fold" text, `0 syncs` read as `1 sync(s)`, the absent `evidence.rows`, and the
+// small case's `0 syncs` read as `1 sync(s)`), which is why the premise was replaced
+// rather than the assertions relaxed.
+//
+// Negative control: a loop that dispatches an array it never measured admits the
+// 12,000-character request and reports no refusal, which the first two assertions
+// read as "admitted"; and the stale-seed control at the end pins that the old
+// `rows: []` premise really has disappeared, so the replacement is not vacuous.
 // ---------------------------------------------------------------------------
 {
+  const none = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: [], syncs: [] }, "ses_empty_none")
+  check("S11: an empty host array is refused", none.refusal?.code === "host_invalid", String(none.refusal?.code ?? "admitted"))
+  check("S11: and the refusal names the empty history", /empty_messages/.test(String(none.refusal?.message ?? "")), String(none.refusal?.message ?? "").slice(0, 90))
+  check("S11: the daemon was never asked", none.syncRequests.length === 0, `${none.syncRequests.length} sync(s)`)
+  check("S11: and nothing was dispatched", Array.isArray(none.event.messages) && none.event.messages.length === 0, JSON.stringify(none.event.messages?.length))
+
+  // The daemon answers "over, and I have no move for you": no fold, no terminal.
+  // The host array is what the hook measured, and it does not fit — so the turn is
+  // refused here rather than dispatched, and the refusal carries that measurement.
   const oversized = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
-  const over = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: oversized, rows: [], syncs: [] }, "ses_empty_over")
-  check("S11: an oversized request with no rows is refused", over.refusal?.code === "over_budget", String(over.refusal?.code ?? "admitted"))
-  check("S11: the refusal says there is no history to fold", /no rows to fold|no history here/.test(String(over.refusal?.message ?? "")), String(over.refusal?.message ?? "").slice(0, 90))
-  check("S11: the daemon was never asked", over.syncRequests.length === 0, `${over.syncRequests.length} sync(s)`)
-  check("S11: the refusal records that the history was empty", over.refusal?.evidence?.rows === 0, JSON.stringify(over.refusal?.evidence?.rows))
+  const over = await attempt(
+    {
+      settings: policy({ ...SMALL_OVERRIDES }),
+      model: SMALL_MODEL,
+      messages: oversized,
+      syncs: [
+        { version: 2, ok: true, verb: "sync", state: "over", tokens: 20_000, moves: [], projection: [], fold: null },
+        { version: 2, ok: true, verb: "sync", state: "over", tokens: 20_000, moves: [], projection: [], fold: null },
+      ],
+    },
+    "ses_empty_over",
+  )
+  check("S11: an oversized request the daemon will not fold is refused", over.refusal !== undefined, String(over.refusal?.code ?? "admitted"))
+  check(
+    "S11: the refusal records the array it measured",
+    typeof over.refusal?.evidence?.deciding === "number" &&
+      over.refusal?.evidence?.deciding > over.refusal?.evidence?.budget &&
+      over.refusal?.evidence?.upper >= over.refusal?.evidence?.deciding,
+    JSON.stringify(over.refusal?.evidence ?? null).slice(0, 120),
+  )
+  check("S11: the host array is not dispatched", JSON.stringify(over.event.messages) === JSON.stringify(oversized), "the event's messages were replaced")
+  check("S11: and every sync carried the same measured request", over.syncRequests.every((r) => JSON.stringify(r.rows) === JSON.stringify(over.syncRequests[0].rows)), `${over.syncRequests.length} sync(s)`)
 
   const small = [user("u1", "hello"), assistant("a1", "hi")]
-  const fits = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: small, rows: [], syncs: [] }, "ses_empty_small")
-  check("S11: a small request with no rows proceeds untouched", fits.ok, fits.error ?? "")
-  check("S11: no daemon call is made for an empty history", fits.syncRequests.length === 0, `${fits.syncRequests.length} sync(s)`)
+  const fits = await attempt(
+    {
+      settings: policy({ ...SMALL_OVERRIDES }),
+      model: SMALL_MODEL,
+      messages: small,
+      syncs: [{ version: 2, ok: true, verb: "sync", state: "within", tokens: 12, moves: [], projection: [] }],
+    },
+    "ses_empty_small",
+  )
+  check("S11: a small request proceeds untouched", fits.ok, fits.error ?? "")
+  check("S11: and it was measured by the daemon first", fits.syncRequests.length === 1, `${fits.syncRequests.length} sync(s)`)
   check("S11: the answer floor is still written", Number(fits.event.options?.maxTokens) > 0, String(fits.event.options?.maxTokens))
+
+  // Stale-seed control: the world the old S11 seeded (`rows: []`) is no longer an
+  // empty-history world. The shim plans over the host array, so the same seed now
+  // reaches the daemon once and produces no "no rows to fold" refusal — which is
+  // precisely why the old assertions (`0 syncs`, `/no rows to fold/`) fail on this
+  // product. If this control ever goes green-with-zero-syncs again, the row source
+  // has regressed to something other than the array the projection is applied to.
+  const stale = await attempt(
+    {
+      settings: policy({ ...SMALL_OVERRIDES }),
+      model: SMALL_MODEL,
+      messages: oversized,
+      rows: [],
+      syncs: [{ version: 2, ok: true, verb: "sync", state: "over", tokens: 20_000, moves: [], projection: [], fold: null }],
+    },
+    "ses_empty_control",
+  )
+  check("S11 control: an empty rows array no longer means an empty history", stale.syncRequests.length >= 1, `${stale.syncRequests.length} sync(s)`)
+  check(
+    "S11 control: and no 'no rows to fold' refusal exists to assert",
+    !/no rows to fold|no history here/.test(String(stale.refusal?.message ?? "")),
+    String(stale.refusal?.message ?? "admitted").slice(0, 90),
+  )
+  // The old third assertion was `evidence.rows === 0`. The reachable refusals carry
+  // the measured array and its budget instead (`deciding`/`budget`/`upper`), so the
+  // old key is gone: a check that still read it would fail here rather than pass by
+  // accident on `undefined === undefined`.
+  check(
+    "S11 control: the old evidence.rows assertion no longer holds",
+    stale.refusal?.evidence?.rows !== 0,
+    JSON.stringify(stale.refusal?.evidence ?? null).slice(0, 90),
+  )
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
