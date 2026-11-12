@@ -209,9 +209,9 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     model: WIDE_MODEL,
     messages,
     syncs: [
-      { version: 2, ok: true, verb: "sync", state: "over", tokens: 700_000, target_tokens: 165_952, moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense the first row." } },
-      { version: 2, ok: true, verb: "sync", state: "over", tokens: 480_000, target_tokens: 165_952, moves: [{ kind: "fold", span: ["u2"] }], fold: { token: "f2", span: ["u2"], prompt: "Condense the second row." } },
-      { version: 2, ok: true, verb: "sync", state: "over", tokens: 260_000, target_tokens: 165_952, moves: [{ kind: "fold", span: ["u3"] }], fold: { token: "f3", span: ["u3"], prompt: "Condense the third row." } },
+      { version: 2, ok: true, verb: "sync", state: "over", tokens: 700_000, target_tokens: 165_952, moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", sources: ["u1"], span: ["u1"], prompt: "Condense the first row." } },
+      { version: 2, ok: true, verb: "sync", state: "over", tokens: 480_000, target_tokens: 165_952, moves: [{ kind: "fold", span: ["u2"] }], fold: { token: "f2", sources: ["u2"], span: ["u2"], prompt: "Condense the second row." } },
+      { version: 2, ok: true, verb: "sync", state: "over", tokens: 260_000, target_tokens: 165_952, moves: [{ kind: "fold", span: ["u3"] }], fold: { token: "f3", sources: ["u3"], span: ["u3"], prompt: "Condense the third row." } },
       { version: 2, ok: true, verb: "sync", state: "within", tokens: 400, target_tokens: 165_952, estate_tokens: 400, moves: [], projection, terminal: { kind: "within" } },
     ],
   }
@@ -259,8 +259,8 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     model: SMALL_MODEL,
     messages,
     syncFn: (_request, index) => {
-      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }
-      if (index === 1) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "digest", row: "u1", why: "necessity" }, { kind: "fold", span: ["a1"] }], fold: { token: "f2", span: ["a1"], prompt: "Condense row two." } }
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", sources: ["u1"], span: ["u1"], prompt: "Condense row one." } }
+      if (index === 1) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "digest", row: "u1", why: "necessity" }, { kind: "fold", span: ["a1"] }], fold: { token: "f2", sources: ["a1"], span: ["a1"], prompt: "Condense row two." } }
       return {
         version: 2,
         ok: true,
@@ -372,7 +372,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     model: SMALL_MODEL,
     messages,
     syncFn: (_request, index) => {
-      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", sources: ["u1"], span: ["u1"], prompt: "Condense row one." } }
       // Committed progress, and the reply that follows it would admit — the budget
       // is what stops the loop before that second move.
       return {
@@ -414,7 +414,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     model: SMALL_MODEL,
     messages,
     syncFn: (_request, index) => {
-      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", sources: ["u1"], span: ["u1"], prompt: "Condense row one." } }
       // The digest the daemon took in the model-free move is what makes this fit.
       return {
         version: 2,
@@ -453,7 +453,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     model: SMALL_MODEL,
     messages,
     syncFn: (_request, index) => {
-      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", span: ["u1"], prompt: "Condense row one." } }
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", sources: ["u1"], span: ["u1"], prompt: "Condense row one." } }
       if (index === 1)
         return {
           version: 2,
@@ -461,11 +461,11 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
           verb: "sync",
           state: "over",
           moves: [{ kind: "digest", row: "u1", why: "necessity" }, { kind: "fold", span: ["a1"] }],
-          fold: { token: "f2", span: ["a1"], prompt: "Condense row two." },
+          fold: { token: "f2", sources: ["a1"], span: ["a1"], prompt: "Condense row two." },
         }
       // The ladder's last model-free move has been taken and nothing is left but
       // another model fold, which the cap forbids.
-      return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["a1"] }], fold: { token: "f3", span: ["a1"], prompt: "Condense row two." } }
+      return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["a1"] }], fold: { token: "f3", sources: ["a1"], span: ["a1"], prompt: "Condense row two." } }
     },
   }
   const run = await attempt(world, "ses_cap")

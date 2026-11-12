@@ -722,5 +722,81 @@ const WHOLE = [
   )
 }
 
+// --- (5) an id-bearing array whose ids change is measured again --------------
+//
+// The freshness question is asked about the host array: a stored number may stand
+// for this turn only while the id-bearing rows in front of it are the rows the
+// number was taken on. A fold makes the dispatched array a different list than
+// the host array, so an identity taken from the dispatched list describes rows the
+// next turn never had and can never match the next turn's host array.
+
+{
+  const idRows = (tag: string) => [
+    { id: `msg_${tag}1`, role: "user", content: [{ type: "text", text: "one" }] },
+    { id: `msg_${tag}2`, role: "assistant", content: [{ type: "text", text: "two" }] },
+    { id: `msg_${tag}3`, role: "user", content: [{ type: "text", text: "three" }] },
+    { id: `msg_${tag}4`, role: "assistant", content: [{ type: "text", text: "four" }] },
+  ]
+  // Two rows fold into a summary, so the dispatched array carries two ids while
+  // the host array carries four: the two sides of the fold name different lists.
+  const keptFor = (tag: string) => [
+    { kind: "summary", block: 1, text: "S", at: `msg_${tag}1`, covers: [`msg_${tag}1`, `msg_${tag}2`] },
+    { kind: "message", id: `msg_${tag}3` },
+    { kind: "message", id: `msg_${tag}4` },
+  ]
+  let current = idRows("aaa")
+  const measured = new Map<string, any>()
+  const backend = scripted([
+    { projection: keptFor("aaa"), fold: { token: "f1", sources: ["msg_aaa1"], span: ["msg_aaa1", "msg_aaa1"], prompt: "P" } },
+    { accept: "committed", projection: keptFor("aaa") },
+    { projection: keptFor("aaa") },
+    { projection: keptFor("bbb") },
+  ])
+  const driven = {
+    ...deps(backend, measured),
+    ctx: { session: { context: async () => current }, generate: { text: () => Promise.resolve({ text: "the summary" }) } },
+  }
+
+  await handleContext(driven, { ...event(), messages: current })
+  const stored = measured.get("ses_accounting_plugin")
+  check(
+    "the first id-bearing sync carries no measurement",
+    backend.calls[0]?.request?.measured === undefined,
+    JSON.stringify(backend.calls[0]?.request?.measured),
+  )
+
+  // Same ids, same sizes: the entry describes the array in front of this turn and
+  // is handed back. This is the arm the fold defect broke — an identity taken from
+  // the dispatched list never matched, so a clean turn was re-measured forever.
+  await handleContext(driven, { ...event(), messages: current })
+  check(
+    "an unchanged id-bearing array hands its measurement back",
+    backend.calls[2]?.request?.measured?.chars === stored?.chars,
+    `handed=${JSON.stringify(backend.calls[2]?.request?.measured)} stored=${JSON.stringify(stored)}`,
+  )
+
+  // Different ids, identical sizes: only the identity distinguishes the arrays, so
+  // a check that serves this entry is a check that ignores the ids it recorded.
+  const before = measured.get("ses_accounting_plugin")
+  current = idRows("bbb")
+  check(
+    "the two id-bearing arrays are the same size",
+    sizeOf(idRows("aaa")).chars === sizeOf(idRows("bbb")).chars,
+    `aaa=${sizeOf(idRows("aaa")).chars} bbb=${sizeOf(idRows("bbb")).chars}`,
+  )
+  await handleContext(driven, { ...event(), messages: current })
+  check(
+    "an id-bearing array whose ids changed is measured again",
+    backend.calls[3]?.request?.measured === undefined,
+    JSON.stringify(backend.calls[3]?.request?.measured),
+  )
+  const after = measured.get("ses_accounting_plugin")
+  check(
+    "the re-measured entry is the new array's, not the old one",
+    typeof after?.ids === "string" && after.ids !== before?.ids,
+    `before=${JSON.stringify(before)} after=${JSON.stringify(after)}`,
+  )
+}
+
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
 process.exit(failures === 0 ? 0 : 1)

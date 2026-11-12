@@ -270,7 +270,7 @@ const unmeasurable = () => [
 // caller that bounds a turn got one unbounded call in the middle of it.
 {
   const backend = scripted([
-    { ok: true, fold: { token: "tok_timeout", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, fold: { token: "tok_timeout", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
     { ok: true, verb: "commit", applied: true },
     { ok: true, state: "within", tokens: 40, target_tokens: 1_000, projection: [] },
   ])
@@ -291,7 +291,7 @@ const unmeasurable = () => [
   // The abandon is the other daemon call in the fold path: a model that returns
   // nothing abandons the fold, and that call is in the same turn as the syncs.
   const silent = scripted([
-    { ok: true, fold: { token: "tok_timeout2", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, fold: { token: "tok_timeout2", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
     { ok: true, verb: "abandon", applied: true },
     { ok: true, state: "within", tokens: 40, target_tokens: 1_000, projection: [] },
   ])

@@ -19,7 +19,7 @@ Bun.plugin({
   },
 })
 
-const { handleContext } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
+const { handleContext, Refusal } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 const { checkpointEnvelope, checkpointHandle } = await import("../plugin/projection.ts")
 const { readSettings } = await import("../plugin/settings.ts")
 const shipped = await readSettings(`${import.meta.dir}/../project/settings-v2.json`)
@@ -93,7 +93,7 @@ const event = () => ({
   // a commit that read the v1 field pass, because the two names would hold the same
   // value (F14).
   const backend = scripted([
-    { ok: true, fold: { token: "tok_7", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, fold: { token: "tok_7", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
     { ok: true, verb: "commit", applied: true },
     {
       ok: true,
@@ -139,7 +139,7 @@ const event = () => ({
     { kind: "message", id: "msg_b" },
   ]
   const backend = scripted([
-    { ok: true, fold: { token: "tok_c", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, fold: { token: "tok_c", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
     { ok: true, verb: "commit", applied: true, projection: committed },
     // Only reached if the shim re-syncs; that array is *not* the commit's.
     { ok: true, state: "within", tokens: 40, target_tokens: 1_000, projection: [{ kind: "message", id: "msg_b" }] },
@@ -166,7 +166,7 @@ const event = () => ({
 // because the sync reply describes a history the commit has moved past.
 {
   const backend = scripted([
-    { ok: true, fold: { token: "tok_n", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, fold: { token: "tok_n", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
     { ok: true, verb: "commit", applied: true },
     { ok: true, state: "within", tokens: 40, target_tokens: 1_000, projection: [{ kind: "message", id: "msg_b" }] },
   ])
@@ -190,7 +190,7 @@ const event = () => ({
 // array the daemon never described.
 {
   const backend = scripted([
-    { ok: true, fold: { token: "tok_m", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, fold: { token: "tok_m", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
     { ok: true, verb: "commit", applied: true, projection: { kind: "message", id: "msg_b" } },
     { ok: true, state: "within", tokens: 40, target_tokens: 1_000, projection: [{ kind: "message", id: "msg_b" }] },
   ])
@@ -206,7 +206,7 @@ const event = () => ({
 
 // (b) A model call that rejects leaves the request untouched and does not throw.
 {
-  const backend = scripted([{ ok: true, fold: { token: "one", id: "one", prompt: "P" } }, { ok: true }])
+  const backend = scripted([{ ok: true, fold: { token: "one", sources: ["msg_a"], id: "one", prompt: "P" } }, { ok: true }])
   const request = deps(backend, () => Promise.reject(new Error("model unavailable")))
   const ev = event()
   let threw = false
@@ -223,7 +223,7 @@ const event = () => ({
 
 // (c) A model call that never settles is cut off by the summary timeout.
 {
-  const backend = scripted([{ ok: true, fold: { token: "two", id: "two", prompt: "P" } }, { ok: true }])
+  const backend = scripted([{ ok: true, fold: { token: "two", sources: ["msg_a"], id: "two", prompt: "P" } }, { ok: true }])
   const request = deps(backend, () => new Promise(() => {}), 25)
   const ev = event()
   const started = Date.now()
@@ -236,7 +236,7 @@ const event = () => ({
 
 // Empty output is also an abandoned proposal, not a commit.
 {
-  const backend = scripted([{ ok: true, fold: { token: "empty", id: "empty", prompt: "P" } }, { ok: true }])
+  const backend = scripted([{ ok: true, fold: { token: "empty", sources: ["msg_a"], id: "empty", prompt: "P" } }, { ok: true }])
   await handleContext(deps(backend, () => Promise.resolve({ text: "  " })), event())
   check("an empty summary abandons its fold", backend.calls[1]?.request?.verb === "abandon" && backend.calls[1]?.request?.fold === "empty")
 }
@@ -245,7 +245,7 @@ const event = () => ({
 // a thrown hook: the proposal lapses on its own lease, and the request is still
 // the one the host built.
 {
-  const backend = scripted([{ ok: true, fold: { token: "lapsed", id: "lapsed", prompt: "P" } }, new Error("abandon refused")])
+  const backend = scripted([{ ok: true, fold: { token: "lapsed", sources: ["msg_a"], id: "lapsed", prompt: "P" } }, new Error("abandon refused")])
   const ev = event()
   let threw = false
   try {
@@ -569,8 +569,8 @@ const event = () => ({
 {
   const tight = { ...settings, output_floor_tokens: 5_000, admission_margin: 0, output_reserve_floor: 0, max_folds_per_turn: 8 }
   const backend = scripted([
-    { ok: true, fold: { token: "f1", prompt: "PLEASE SUMMARISE" }, projection: null },
-    { ok: true, fold: { token: "f2", prompt: "PLEASE SUMMARISE" }, projection: null },
+    { ok: true, fold: { token: "f1", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" }, projection: null },
+    { ok: true, fold: { token: "f2", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" }, projection: null },
   ])
   const request: ContextDeps = {
     ...deps(backend, () => Promise.resolve({ text: "the summary" })),
@@ -703,7 +703,7 @@ const event = () => ({
     { id: "msg_b", role: "assistant", content: [{ type: "text", text: "hi" }] },
   ]
   const projectionReplies = () => [
-    { ok: true, fold: { token: "tok_r", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, fold: { token: "tok_r", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
     { ok: true, verb: "commit", applied: true },
     {
       ok: true,
@@ -871,7 +871,7 @@ const event = () => ({
   // A daemon that offers the move the floor needs: the fold covers both rows, and
   // the sync after the commit answers with the shrunken projection.
   const folding = scripted([
-    { ok: true, fold: { token: "f_floor", prompt: "PLEASE SUMMARISE" }, projection: null },
+    { ok: true, fold: { token: "f_floor", sources: ["msg_a", "msg_b"], prompt: "PLEASE SUMMARISE" }, projection: null },
     { ok: true, verb: "commit", applied: true },
     {
       ok: true,
@@ -1035,6 +1035,330 @@ const event = () => ({
     second === undefined || second.chars === actual,
     `${JSON.stringify(second ?? null)} was served for an array of ${actual} chars (the first turn's was ${JSON.stringify(first ?? null)})`,
   )
+}
+
+// (D1b) The same array is served again — that is what the entry is for — but only
+// the same array. An identity built from the row ids alone called the edited array
+// below identical to the measured one: its ids are unchanged, it carries no id-less
+// rows, its overhead is the same and its serialisation is the same length, so only
+// the content differs. The field is still sent, so it must describe the array it is
+// sent with, and the identity now hashes that content.
+{
+  const measuredRows = [
+    { id: "m1", role: "user", content: [{ type: "text", text: "alpha" }] },
+    { id: "m2", role: "assistant", content: [{ type: "text", text: "omega" }] },
+  ]
+  const editedRows = [
+    { id: "m1", role: "user", content: [{ type: "text", text: "alpha" }] },
+    { id: "m2", role: "assistant", content: [{ type: "text", text: "omegA" }] },
+  ]
+  const backend = scripted([
+    { ok: true, fold: null, state: "within", tokens: 40, target_tokens: 1_000 },
+    { ok: true, fold: null, state: "within", tokens: 40, target_tokens: 1_000 },
+    { ok: true, fold: null, state: "within", tokens: 40, target_tokens: 1_000 },
+  ])
+  const shared: ContextDeps = { ...deps(backend, () => Promise.resolve({ text: "unused" })), measured: new Map() }
+  await handleContext(shared, { ...event(), messages: measuredRows })
+  await handleContext(shared, { ...event(), messages: measuredRows })
+  await handleContext(shared, { ...event(), messages: editedRows })
+  const again = backend.calls[1]?.request?.measured
+  const edited = backend.calls[2]?.request?.measured
+  const measuredChars = Array.from(JSON.stringify(measuredRows)).length
+  const editedChars = Array.from(JSON.stringify(editedRows)).length
+  check(
+    "D1b: an unchanged array is still served the earlier measurement",
+    again !== undefined && again.chars === measuredChars,
+    `${JSON.stringify(again ?? null)} was served for an unchanged array of ${measuredChars} chars`,
+  )
+  check(
+    "D1b: the edited array keeps the ids and the serialised length of the measured one",
+    editedChars === measuredChars,
+    `${measuredChars} chars became ${editedChars} chars, so this leg no longer isolates content`,
+  )
+  check(
+    "D1b: a turn whose row text changed under the same ids is not served the earlier measurement",
+    edited === undefined,
+    `${JSON.stringify(edited ?? null)} was served for an array whose text differs from the measured one`,
+  )
+}
+
+// (D4) The admission event names the operation that produced the dispatched array.
+// The append is also reached with no projection applied — the daemon offered no
+// fold, the fold budget was spent, the span was already tried, the fold was
+// abandoned — and there `final` is the host's own array. Labelling that with
+// "projection" reports a move the turn did not make.
+{
+  const { EventLog } = await import("../plugin/events.ts")
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const lines = (path: string): unknown[] => {
+    let body = ""
+    try {
+      body = readFileSync(path, "utf8")
+    } catch {
+      return []
+    }
+    return body
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line))
+  }
+  const detailOf = (path: string): Record<string, unknown> => {
+    const admissions = lines(path).filter(
+      (line): line is { kind?: string; detail?: Record<string, unknown> } =>
+        typeof line === "object" && line !== null,
+    )
+    const found = admissions.find((line) => line.kind === "admission")
+    return found?.detail ?? {}
+  }
+
+  // (i) The commit reply carries no projection, so the turn re-syncs and the second
+  // sync names nothing either: the host's own array goes out.
+  {
+    const dir = mkdtempSync(join(tmpdir(), "acp-hook-dispatch-host-"))
+    const log = EventLog.open(dir)
+    const backend = scripted([
+      { ok: true, fold: { token: "tok_host", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
+      { ok: true, verb: "commit", applied: true },
+      { ok: true, state: "within", tokens: 40, target_tokens: 1_000 },
+    ])
+    const ev = event()
+    await handleContext(
+      { ...deps(backend, () => Promise.resolve({ text: "the commit summary" })), events: log },
+      ev,
+    )
+    const detail = detailOf(log.status().path)
+    const verbs = backend.calls.map((call) => call.request?.verb).join(",")
+    check(
+      "D4: a commit with no projection dispatches the host's own array",
+      JSON.stringify(ev.messages) === JSON.stringify(messages()),
+      `${verbs} dispatched ${JSON.stringify(ev.messages)}`,
+    )
+    check(
+      "D4: and the admission event says the host's array was dispatched",
+      detail.dispatch === "host",
+      `${JSON.stringify(detail)} after ${verbs}`,
+    )
+    check(
+      "D4: and it records that nothing was removed",
+      detail.removed === 0,
+      `${JSON.stringify(detail)} after ${verbs}`,
+    )
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  // (ii) The same arm on a turn a projection really did shorten keeps that name.
+  {
+    const dir = mkdtempSync(join(tmpdir(), "acp-hook-dispatch-projection-"))
+    const log = EventLog.open(dir)
+    const backend = scripted([
+      { ok: true, fold: { token: "tok_proj", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
+      { ok: true, verb: "commit", applied: true },
+      { ok: true, state: "within", tokens: 40, target_tokens: 1_000, projection: [{ kind: "message", id: "msg_b" }] },
+    ])
+    const ev = event()
+    await handleContext(
+      { ...deps(backend, () => Promise.resolve({ text: "the commit summary" })), events: log },
+      ev,
+    )
+    const detail = detailOf(log.status().path)
+    const verbs = backend.calls.map((call) => call.request?.verb).join(",")
+    check(
+      "D4: and a projection path keeps the name it earns",
+      detail.dispatch === "projection",
+      `${JSON.stringify(detail)} after ${verbs}`,
+    )
+    check(
+      "D4: and it reports the row the projection removed",
+      detail.removed === 1 && ev.messages.length === 1,
+      `${JSON.stringify(detail)} with ${JSON.stringify(ev.messages)} after ${verbs}`,
+    )
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+// (R50) A fold's identity is the ordered row ids it consumes, and the daemon always
+// sends them: `project/src/main.rs:3612-3625` builds `"sources": shown.clone()`,
+// while `span` is a display descriptor the producer calls never authoritative. A
+// reply whose `sources` are absent or empty therefore proposes a fold with no
+// identity, and the shim refuses that proposal by name rather than inventing a key
+// from the span — an invented key would also let two such folds collide.
+{
+  let generated = 0
+  const backend = scripted([
+    { ok: true, fold: { token: "tok_nosrc", sources: [], span: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
+  ])
+  const ev = event()
+  let refused: unknown = null
+  try {
+    await handleContext(
+      deps(backend, () => {
+        generated += 1
+        return Promise.resolve({ text: "never used" })
+      }),
+      ev,
+    )
+  } catch (error) {
+    refused = error
+  }
+  const code = refused instanceof Refusal ? refused.code : null
+  const said = refused instanceof Error ? refused.message : String(refused)
+  check("R50: a fold that names no sources is refused", refused !== null, said)
+  check("R50: the refusal reports the proposal as malformed", code === "fold_malformed", `code ${JSON.stringify(code)}: ${said}`)
+  check("R50: the refusal names the proposal it refused", /tok_nosrc/.test(said), said)
+  check("R50: no summariser call is made for the refused fold", generated === 0, `${generated} call(s)`)
+  check(
+    "R50: the refused fold is never committed",
+    backend.calls.length === 1 && backend.calls[0]?.request?.verb === "sync",
+    `${backend.calls.length} daemon call(s): ${backend.calls.map((call) => call.request?.verb).join(",")}`,
+  )
+  check(
+    "R50: the request is left as the host built it",
+    JSON.stringify(ev.messages) === JSON.stringify(messages()),
+    JSON.stringify(ev.messages),
+  )
+}
+
+// (D3) Three ways the commit reply's projection can fail the re-gate: it cannot be
+// materialised at all, it materialises over the size gate, or it introduces a
+// structural violation the host array did not have. Each time the turn must throw
+// the projection away, re-sync against the history the commit wrote, and dispatch
+// the host's own array rather than the bad one. The positive path is (a2) above.
+{
+  const verbsOf = (backend: Scripted): string => backend.calls.map((call) => call.request?.verb).join(",")
+
+  // (i) the projection names a row the history no longer has, so `applyProjection`
+  // hands back the host array itself and there is nothing to dispatch.
+  {
+    const backend = scripted([
+      { ok: true, fold: { token: "tok_gone", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
+      { ok: true, verb: "commit", applied: true, projection: [{ kind: "message", id: "msg_gone" }] },
+      { ok: true, state: "within", tokens: 40, target_tokens: 1_000 },
+    ])
+    const ev = event()
+    await handleContext(deps(backend, () => Promise.resolve({ text: "gone" })), ev)
+    const verbs = verbsOf(backend)
+    check("D3: a commit projection that cannot be materialised re-syncs", verbs === "sync,commit,sync", verbs)
+    check(
+      "D3: and the unmaterialisable array is not dispatched",
+      JSON.stringify(ev.messages) === JSON.stringify(messages()),
+      `${verbs} dispatched ${JSON.stringify(ev.messages)}`,
+    )
+  }
+
+  // (ii) the projection materialises into an array that blows the window.
+  {
+    const huge = "z".repeat(4_000)
+    const backend = scripted([
+      { ok: true, fold: { token: "tok_big", sources: ["msg_a"], prompt: "PLEASE SUMMARISE" } },
+      {
+        ok: true,
+        verb: "commit",
+        applied: true,
+        projection: [{ kind: "summary", block: 1, text: huge, at: "msg_a", covers: ["msg_a"] }],
+      },
+      { ok: true, state: "within", tokens: 40, target_tokens: 1_000 },
+    ])
+    const ev = event()
+    await handleContext(
+      { ...deps(backend, () => Promise.resolve({ text: "big" })), options: { contextLimit: 500 } },
+      ev,
+    )
+    const verbs = verbsOf(backend)
+    check("D3: a commit projection over the size gate re-syncs", verbs === "sync,commit,sync", verbs)
+    check(
+      "D3: and the oversized array is not dispatched",
+      JSON.stringify(ev.messages) === JSON.stringify(messages()),
+      `${verbs} dispatched ${JSON.stringify(ev.messages).slice(0, 120)}`,
+    )
+    check(
+      "D3: the dispatched array carries no part of the summary",
+      !JSON.stringify(ev.messages).includes("zzzz"),
+      JSON.stringify(ev.messages).slice(0, 120),
+    )
+  }
+
+  // (iii) the projection is smaller than the host array and structurally invalid:
+  // keeping two assistant rows that the host history kept apart is a violation the
+  // host array did not have, so the projection is not something to dispatch.
+  {
+    const hostRows = [
+      { id: "u1", role: "user", content: [{ type: "text", text: "one" }] },
+      { id: "a1", role: "assistant", content: [{ type: "text", text: "first" }] },
+      { id: "u2", role: "user", content: [{ type: "text", text: "two" }] },
+      { id: "a2", role: "assistant", content: [{ type: "text", text: "second" }] },
+    ]
+    const backend = scripted([
+      { ok: true, fold: { token: "tok_dup", sources: ["u2"], prompt: "PLEASE SUMMARISE" } },
+      {
+        ok: true,
+        verb: "commit",
+        applied: true,
+        projection: [
+          { kind: "message", id: "a1" },
+          { kind: "message", id: "a2" },
+        ],
+      },
+      { ok: true, state: "within", tokens: 40, target_tokens: 1_000 },
+    ])
+    const ev = { ...event(), messages: hostRows }
+    await handleContext(deps(backend, () => Promise.resolve({ text: "dup" })), ev)
+    const verbs = verbsOf(backend)
+    check("D3: a commit projection that introduces a structural violation re-syncs", verbs === "sync,commit,sync", verbs)
+    check(
+      "D3: and the structurally invalid array is not dispatched",
+      JSON.stringify(ev.messages) === JSON.stringify(hostRows),
+      `${verbs} dispatched ${JSON.stringify(ev.messages)}`,
+    )
+  }
+}
+
+// (D5) A commit moves the history under the loop, so the post-commit re-sync clears
+// `previousSignature` (plugin/index.ts:1789-1793): the guard catches a daemon that
+// repeats an answer to the same history, and a commit is a new history. This leg
+// holds the reset and what it buys: after two commits the daemon repeats its answer
+// and the turn ends on the repeat refusal, by name, well inside `maxMoves`. The
+// backstop itself is covered by S10 in checks/convergence.ts.
+{
+  const bulk = "x".repeat(4_000)
+  const rows = [
+    { id: "msg_big_a", role: "user", content: [{ type: "text", text: bulk }] },
+    { id: "msg_big_b", role: "assistant", content: [{ type: "text", text: "y".repeat(1_000) }] },
+  ]
+  const over = { ok: true, state: "over", tokens: 20_000, target_tokens: 32 }
+  const backend = scripted([
+    { ...over, fold: { token: "tok_r1", sources: ["msg_big_a"], prompt: "ONE" } },
+    { ok: true, verb: "commit", applied: true },
+    { ...over, fold: { token: "tok_r2", sources: ["msg_big_b"], prompt: "TWO" } },
+    { ok: true, verb: "commit", applied: true },
+    over,
+    over,
+  ])
+  const ev = { ...event(), messages: rows }
+  let refused: unknown = null
+  try {
+    await handleContext({ ...deps(backend, () => Promise.resolve({ text: "unused" })), options: { contextLimit: 500 } }, ev)
+  } catch (error) {
+    refused = error
+  }
+  const code = refused instanceof Refusal ? refused.code : null
+  const said = refused instanceof Error ? refused.message : String(refused)
+  const verbs = backend.calls.map((call) => call.request?.verb).join(",")
+  const commits = backend.calls.filter((call) => call.request?.verb === "commit").length
+  check("D5: two commits then a repeated answer still end the turn", refused !== null, `${verbs} produced ${JSON.stringify(said)}`)
+  check(
+    "D5: the terminal reason is the repeated-answer refusal",
+    code === "over_budget" && /repeated the same answer/.test(said),
+    `code ${JSON.stringify(code)}: ${said}`,
+  )
+  check(
+    "D5: the turn stops inside maxMoves rather than spinning",
+    backend.calls.length < settings.max_folds_per_turn + rows.length + 8,
+    `${backend.calls.length} daemon call(s): ${verbs}`,
+  )
+  check("D5: both folds were committed before the guard stopped the turn", commits === 2, verbs)
+  check("D5: nothing was dispatched", JSON.stringify(ev.messages) === JSON.stringify(rows), JSON.stringify(ev.messages).slice(0, 120))
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

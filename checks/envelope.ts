@@ -65,6 +65,27 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) failures++
 }
 
+/** The name of the digest-refusal mirror's source-verbatim leg, declared once so
+ * the allowlist below and the call site cannot drift apart. */
+const DIGEST_MIRROR_CHECK = "control: the refusal strings still match project/src/digest.rs"
+/** The only checks allowed to report PEND, by name.
+ *
+ * One name on purpose: that leg reads `project/src/digest.rs`, and the Rust tree
+ * is not always staged where this check runs (see the note at §5). The behaviour
+ * it guards is mirrored and asserted unconditionally beside it, so its absence is
+ * a stated limit, not a defect. Any other name that pends is a FAIL, so a line
+ * that never runs cannot look green — the shape `checks/settings.ts` and
+ * `checks/admission.ts` use for the same reason. */
+const PENDING_ALLOWED = new Set<string>([DIGEST_MIRROR_CHECK])
+function pending(name: string, why: string) {
+  if (PENDING_ALLOWED.has(name)) {
+    console.log(`PEND ${name} ${why}`)
+    return
+  }
+  console.log(`FAIL ${name} (pended but is not an allowed pending check: ${why})`)
+  failures++
+}
+
 const FIXTURES = new URL("./fixtures/envelope/", import.meta.url).pathname
 const REPO = new URL("../", import.meta.url).pathname
 const CAPTURE = process.argv.includes("--capture")
@@ -559,7 +580,7 @@ const foreignFrame = checkpointEnvelope("blk:9", ROLLUP_BODY)
 check(
   "handle: a complete frame for another handle is not an envelope",
   !hasCheckpointEnvelope(foreignFrame, ROLLUP_HANDLE),
-  hasCheckpointEnvelope(foreignFrame, ROLLUP_HANDLE) ? "a frame for blk:9 was accepted as blk:7f3a2c's" : "",
+  hasCheckpointEnvelope(foreignFrame, ROLLUP_HANDLE) ? `a frame for blk:9 was accepted as ${ROLLUP_HANDLE}'s` : "",
 )
 check(
   "handle: the same frame is an envelope for its own handle",
@@ -729,14 +750,24 @@ function digestRefusal(row: { kind: string; settled: boolean }): string | null {
   check("control: an unsettled row is refused too", digestRefusal(running) === UNSETTLED_REFUSAL)
   check("control: a settled assistant row is digestible", digestRefusal({ kind: "assistant", settled: true }) === null)
 
+  // The mirror is asserted by the four checks above whether or not the Rust tree
+  // is staged here. This leg is the stronger one: it verifies the wording against
+  // the source, and when the source is absent it names that limit instead of
+  // failing on the environment (see the note at §5).
   const source = `${REPO}project/src/digest.rs`
-  const present = existsSync(source)
-  const text = present ? readFileSync(source, "utf8") : ""
-  check(
-    "control: the refusal strings still match project/src/digest.rs",
-    present && text.includes(OPAQUE_REFUSAL) && text.includes(UNSETTLED_REFUSAL),
-    present ? "" : `missing ${source}`,
-  )
+  if (!existsSync(source)) {
+    pending(DIGEST_MIRROR_CHECK, `no ${source}: the mirror is asserted, the Rust wording is not`)
+  } else {
+    const text = readFileSync(source, "utf8")
+    check(
+      DIGEST_MIRROR_CHECK,
+      text.includes(OPAQUE_REFUSAL) && text.includes(UNSETTLED_REFUSAL),
+      [OPAQUE_REFUSAL, UNSETTLED_REFUSAL]
+        .filter((wording) => !text.includes(wording))
+        .map((wording) => `absent from the source: ${wording}`)
+        .join("; "),
+    )
+  }
 }
 
 // ------------------------------------------------------------- the manifest

@@ -159,10 +159,6 @@ export interface CommitReply {
    *  from outside the shim: the accepting arm uses it only when it is an array,
    *  and treats every other shape as absent. */
   readonly projection?: unknown
-  /** The accept outcome the daemon states beside a fresh commit
-   *  (`project/src/main.rs:3924`, e.g. `"committed"`). The shim does not read
-   *  it; it is declared so this type describes the reply the daemon sends. */
-  readonly accept?: string
 }
 
 export type Reply = SyncReply | CommitReply | Record<string, unknown>
@@ -179,6 +175,7 @@ export type Reply = SyncReply | CommitReply | Record<string, unknown>
 export class Refusal extends Error {
   constructor(
     readonly code:
+      | "fold_malformed"
       | "host_invalid"
       | "projection_invalid"
       | "projection_invalid_over_budget"
@@ -667,21 +664,37 @@ function modelKey(model: any): string {
   return `${String(model?.providerID ?? "")}/${String(model?.id ?? "")}`
 }
 
-/** Identity of the rows a projection can name: how many carry a string id and a hash
- * of those ids in the order they appear. `measure` counts characters, so two lists
- * whose ids changed but whose lengths match — or whose id-less body grew by exactly
- * what the ids lost — carry the same `chars`, `overhead` and `idless`. This is the
- * one thing a stored `Measurement` needs to be told apart from a description of a
- * different array. Computed from the same array `measure` walks, and without a
- * serializer: a list it cannot read simply carries no ids. */
-function idIdentity(messages: ReadonlyArray<unknown>): string {
-  const ids: string[] = []
-  for (const message of messages) {
-    if (message === null || typeof message !== "object") continue
-    const id = (message as { id?: unknown }).id
-    if (typeof id === "string" && id.length > 0) ids.push(id)
+/** The request body as the wire sends it, or `null` when the array cannot be
+ * serialised. Computed once per turn: the freshness identity and the retry key both
+ * describe this exact serialisation. */
+function serialiseBody(messages: ReadonlyArray<Message>): string | null {
+  try {
+    return JSON.stringify(messages) ?? ""
+  } catch {
+    return null
   }
-  return `${ids.length}\u0000${Bun.hash(ids.join("\u0000")).toString(16)}`
+}
+
+/** A monotonic token for arrays no serialiser can read. See `contentIdentity`. */
+let unreadable = 0
+
+/** Identity of the array a `Measurement` describes: its row count, its serialised
+ * length and a 64-bit hash of that serialisation. `measure` counts characters, so
+ * two arrays behave alike when their ids changed but their lengths match — and so
+ * does one whose text changed under the same id, with its id-less body and overhead
+ * held constant. Only the content tells them apart, and the content is what the
+ * field must describe: the triple is sent, so it must describe the array it is sent
+ * with (`checks/hook.ts`, D1). Built from the same serialisation `preparedKey`
+ * keys the retry on, so the turn stringifies exactly once. */
+function contentIdentity(messages: ReadonlyArray<unknown>, body: string | null): string {
+  if (body === null) {
+    // A body that cannot be serialised cannot be described either, so this turn
+    // gets a token that matches nothing stored — including another unreadable
+    // array — and nothing is ever served stale for it.
+    unreadable += 1
+    return `unreadable\u0000${messages.length}\u0000${unreadable}`
+  }
+  return `${messages.length}\u0000${body.length}\u0000${Bun.hash(body).toString(16)}`
 }
 
 /** Characters carried by messages the projection cannot name — a checkpoint, a
@@ -707,14 +720,11 @@ function carriedChars(messages: ReadonlyArray<Message>): number {
  * shim must not take a second move for it. Session, body length and a 64-bit hash
  * of the body — a collision would have to repeat the session and the exact length
  * as well, which a retry cannot do and a different request will not. */
-function preparedKey(sessionID: string, messages: ReadonlyArray<Message>): string {
-  let body = ""
-  try {
-    body = JSON.stringify(messages) ?? ""
-  } catch {
-    body = ""
-  }
-  return `${sessionID}\u0000${body.length}\u0000${Bun.hash(body).toString(16)}`
+function preparedKey(sessionID: string, body: string | null): string {
+  // A body that cannot be serialised has no bytes to key on; the retry arm gets
+  // the empty body's key, exactly as it did when the serialiser wrote `""`.
+  const text = body ?? ""
+  return `${sessionID}\u0000${text.length}\u0000${Bun.hash(text).toString(16)}`
 }
 
 /** Wrap any summary that arrives without the envelope. The daemon adds it in
@@ -781,22 +791,35 @@ export interface FoldOutcome {
 
 /** What a fold actually covers, read from the reply in one place.
  *
- * `sources` is the ordered list of covered row ids — the thing a commit covers.
- * `span` is a two-id descriptor `[first, last]`; a daemon that sent only a span
- * (or only two ids) still yields a usable key, but the covered count is only known
- * when `sources` is present, so `count` is `undefined` rather than a guess. */
+ * R50: a fold's identity is the `sources` it names — the ordered row ids a commit
+ * consumes. The daemon always sends them (`project/src/main.rs:3612-3625` builds
+ * `"sources": shown.clone()`; `span` is derived from them and is "never
+ * authoritative"), so an absent or empty `sources` is a malformed proposal, not a
+ * span-keyed one. It is refused by name rather than given an identity the daemon
+ * never stated: the old span fallback let two source-less folds over one span share
+ * a key and reported the second as a repeated span.
+ *
+ * `span` stays what the wire says it is — a two-id descriptor `[first, last]` for
+ * evidence and display, never a key. */
 export function foldCoverage(fold: NonNullable<SyncReply["fold"]>): {
   readonly sources: ReadonlyArray<string>
   readonly span: ReadonlyArray<string> | null
   readonly key: string
-  readonly count: number | undefined
+  readonly count: number
 } {
   const sources = (fold.sources ?? []).map(String).filter((id) => id.length > 0)
   const rawSpan = (fold.span ?? []).map(String).filter((id) => id.length > 0)
   const span = rawSpan.length > 0 ? rawSpan : null
-  const key = (sources.length > 0 ? sources : (span ?? [])).join(",")
-  const count = sources.length > 0 ? sources.length : undefined
-  return { sources, span, key, count }
+  if (sources.length === 0) {
+    throw new Refusal(
+      "fold_malformed",
+      `the daemon proposed fold ${String(fold.token)} with no usable sources; a fold's identity is the ordered row ids ` +
+        `it consumes and this proposal names none, so it is refused rather than given a key from ` +
+        `${span === null ? "an empty span either" : `its ${span.length}-row span (${span.join(",")}), which is a descriptor and not an identity`}`,
+      { fold_token: fold.token, sources: fold.sources ?? null, span: span ?? null, prompt: fold.prompt ?? null },
+    )
+  }
+  return { sources, span, key: sources.join(","), count: sources.length }
 }
 
 /** One model fold: ask the model, commit the text, or take the proposal back.
@@ -1049,7 +1072,12 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       model: key,
     })
     const sized = sizes()
-    deps.measured?.set(sessionID, { ...sized.counted, overhead: sized.overhead, idless: sized.idless })
+    deps.measured?.set(sessionID, {
+      ...sized.counted,
+      overhead: sized.overhead,
+      idless: sized.idless,
+      ids: contentIdentity(messages, serialiseBody(messages)),
+    })
     // ... and the turn itself, because it is dispatched. No gate ran here, so the
     // record says `tier: null` and leaves the bound and the budget null rather
     // than inventing numbers for a window nobody knows: what it must still carry is
@@ -1203,10 +1231,15 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   // entry is offered only while every part the triple does not cover is unchanged
   // — a changed tool set, a grown id-less row or different id-bearing rows is
   // re-measured, never served from a number that described a different request.
+  // The identity is the host array's, the same side `overhead` and `idless` come
+  // from: freshness asks whether the entry describes the rows in front of this
+  // turn, and only the host array is the next turn's host array. `measure(sent)`
+  // stays what it is — a description of the request actually dispatched.
   // The daemon currently discards `measured` (`project/src/main.rs:1700-1704`), so
   // this is about the field staying true to the array it travels with, not about a
   // size the daemon acts on today.
-  const identity = idIdentity(messages)
+  const body = serialiseBody(messages)
+  const identity = contentIdentity(messages, body)
   const served = deps.measured?.get(sessionID)
   const serveFresh =
     served !== undefined && served.overhead === overhead.chars && served.idless === carried && served.ids === identity
@@ -1214,7 +1247,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   const record = (sent: ReadonlyArray<Message>): void => {
     if (deps.measured === undefined) return
     try {
-      deps.measured.set(sessionID, { ...measure(sent), overhead: overhead.chars, idless: carried, ids: idIdentity(sent) })
+      deps.measured.set(sessionID, { ...measure(sent), overhead: overhead.chars, idless: carried, ids: identity })
     } catch {
       // An array the measurement cannot walk is not a measurement; leaving the
       // previous entry would be worse than having none.
@@ -1237,7 +1270,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   // An unconfirmed commit disables the memo: the remembered array was admitted on a
   // projection whose daemon state is now unknown, so replaying it would rest on the
   // one thing this attempt may not trust.
-  const requestKey = preparedKey(sessionID, messages)
+  const requestKey = preparedKey(sessionID, body)
   const remembered = pending === undefined ? deps.requests?.get(requestKey) : undefined
   if (remembered !== undefined) {
     const replayCount = count(remembered)
@@ -1364,7 +1397,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
     const coverage = foldCoverage(fold)
     const span = coverage.sources
     folds++
-    if (coverage.key.length > 0) tried.add(coverage.key)
+    tried.add(coverage.key)
     const outcome = await foldOnce(deps, sessionID, fold, event?.model, settings.summariser_timeout_ms)
     if (outcome.result === "unresolved") {
       // C5 (c): the commit may be durable and may not be. The record is what makes
@@ -1378,7 +1411,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         fold_token: fold.token,
         span: span.length > 0 ? span : null,
         span_descriptor: coverage.span,
-        count: coverage.count ?? null,
+        count: coverage.count,
         detail: outcome.detail ?? null,
       })
       log(refusal.message)
@@ -1714,9 +1747,9 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           const coverage = foldCoverage(reply.fold)
           const span = coverage.sources
           const spanKey = coverage.key
-          if (spanKey.length === 0 || !tried.has(spanKey)) {
+          if (!tried.has(spanKey)) {
             folds++
-            if (spanKey.length > 0) tried.add(spanKey)
+            tried.add(spanKey)
             const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms)
             if (outcome.result === "unresolved") {
               lost.set(sessionID, {
@@ -1733,7 +1766,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
                   fold_token: reply.fold.token,
                   span: span.length > 0 ? span : null,
                   span_descriptor: coverage.span,
-                  count: coverage.count ?? null,
+                  count: coverage.count,
                   detail: outcome.detail ?? null,
                 },
               )
@@ -1755,6 +1788,8 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
                 // still owed is the distance between the array this attempt measured and
                 // the fold target, which is the number the next sync is sent with.
                 deficit = Math.max(0, verdict.est - target)
+                // The commit changed the history under the loop, so the same-signature
+                // guard is cleared: the next reply answers a different history.
                 previousSignature = undefined
                 continue
               }
@@ -1779,6 +1814,8 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
               ) {
                 log("the commit reply's projection cannot be dispatched here; re-syncing against the history it wrote")
                 deficit = Math.max(0, verdict.est - target)
+                // Same reason as the absent-projection arm: the commit moved the
+                // history, so the guard must not carry its signature across it.
                 previousSignature = undefined
                 continue
               }
@@ -1792,6 +1829,12 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         event.messages = final
         record(final)
         deps.calibration?.set(key, calibration)
+        // `dispatch` names the operation that produced the array actually sent. This
+        // arm is also reached with no projection applied — no fold, the fold budget
+        // spent, the span already tried, the fold abandoned — where `final` is still
+        // the host's own array, and a turn that dispatched that array must not claim
+        // a projection.
+        const dispatched = final === (messages as unknown) ? "host" : "projection"
         deps.events?.append("admission", sessionID, {
           tier: accepted.tier,
           est: accepted.est,
@@ -1800,7 +1843,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           model: key,
           messages: final.length,
           removed: messages.length - final.length,
-          dispatch: "projection",
+          dispatch: dispatched,
         })
         // The bound the next request will be measured against: the same characters
         // charged at the ratio this admission used, plus any media cost.
@@ -1890,7 +1933,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       }
       if (reply.fold !== null && reply.fold !== undefined) {
         const coverage = foldCoverage(reply.fold)
-        if (coverage.key.length > 0 && tried.has(coverage.key)) {
+        if (tried.has(coverage.key)) {
           // C5 (a): the same span, bought and spent once already. Taking it again
           // would produce the same failure and buy nothing.
           const refusal = new Refusal(
@@ -1939,7 +1982,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       const coverage = foldCoverage(reply.fold)
       const span = coverage.sources
       const spanKey = coverage.key
-      if (spanKey.length > 0 && tried.has(spanKey)) {
+      if (tried.has(spanKey)) {
         // C5 (a): the turn must not quietly retry a span the summariser already
         // failed on. Retrying it would produce the same failure and spend the turn.
         const refusal = new Refusal(
