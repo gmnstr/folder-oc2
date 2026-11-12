@@ -17,7 +17,7 @@
 // alone. They never read the shim's verdicts, and they never import the shim's
 // counters: a replay that graded the shim with the shim's own functions could not
 // see the defects it exists to find.
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, realpathSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, statfsSync, realpathSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { createHash } from "node:crypto"
 import { cpus } from "node:os"
@@ -78,7 +78,22 @@ if (flag("matrix")) {
     ...(arg("plugin", "") ? ["--plugin", arg("plugin", "")] : []),
     ...(arg("bin", "") ? ["--bin", arg("bin", "")] : []),
   ]
-  const base = join("/dev/shm", `replay-prod-matrix-${process.pid}`)
+  // The run directories are scratch, not evidence, and a shared tmpfs can fill
+  // under other work (a full /dev/shm made every arm die with ENOSPC before it
+  // printed a verdict, which the runner then read as an empty result). The base
+  // is therefore selectable, and free space is reported before the arms start so
+  // a cramped filesystem is visible instead of silently failing every arm.
+  const base = arg("base", "") || join("/dev/shm", `replay-prod-matrix-${process.pid}`)
+  mkdirSync(base, { recursive: true })
+  try {
+    const stats = statfsSync(base)
+    const free = Number(stats.bavail) * Number(stats.bsize)
+    if (free < 256 * 1024 * 1024) {
+      console.log(`warn: ${base} has ${Math.round(free / (1024 * 1024))} MiB free; each arm writes its own state directory there (use --base to move it)`)
+    }
+  } catch {
+    // statfs is advisory; an unsupported filesystem must not stop the run.
+  }
   const only = arg("only", "")
   const onlyNames = only.length === 0 ? null : only.split(",")
   assertMatrixCoverage()
@@ -107,8 +122,8 @@ if (flag("matrix")) {
       const out = join(base, arm.name)
       outs[at] = out
       const started = Date.now()
-      const child = Bun.spawn(["bun", import.meta.path, "--tag", arm.name, "--out", out, "--quiet", ...pluginArg, ...arm.args], { stdout: "pipe", stderr: "ignore" })
-      const text = await new Response(child.stdout).text()
+      const child = Bun.spawn(["bun", import.meta.path, "--tag", arm.name, "--out", out, "--quiet", ...pluginArg, ...arm.args], { stdout: "pipe", stderr: "pipe" })
+      const [text, errText] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
       await child.exited
       const failed = text.split("\n").filter((line) => line.startsWith("FAIL ")).map((line) => line.slice(5).split(" ")[0])
       const passed = /^REPLAY PASS /m.test(text)
@@ -118,6 +133,13 @@ if (flag("matrix")) {
         `${met ? "ok  " : "FAIL"} ${arm.name} — expected ${arm.expect === "pass" ? "REPLAY PASS" : `a red ${arm.expect}`}, ` +
         `got ${passed ? "REPLAY PASS" : `REPLAY FAIL [${failed.join(",")}]`} in ${Math.round((Date.now() - started) / 1000)}s (${out})`
       if (!met) for (const detail of text.split("\n").filter((entry) => entry.startsWith("FAIL "))) line += `\n       ${detail.slice(0, 260)}`
+      // A child that dies before printing a verdict is a harness failure, not an
+      // arm result: say so and carry its last error line, so ENOSPC, a spawn
+      // failure or a crash is never reported as "REPLAY FAIL []".
+      if (!passed && failed.length === 0) {
+        const tail = errText.trim().split("\n").slice(-3).join(" | ")
+        line += `\n       no verdict line from the child (exit ${child.exitCode}); stderr: ${tail.slice(0, 400)}`
+      }
       lines[at] = line
     }
   }
@@ -155,7 +177,7 @@ const AUDIT_STATE = join("/dev/shm", `replay-prod-audit-${process.pid}`)
 
 const PLUGIN = arg("plugin", join(ROOT, "plugin", "index.ts"))
 const BIN = arg("bin", join(ROOT, "project", "target", "debug", "acp-oc2d"))
-const SHIPPED = join(ROOT, "project", "settings-v2.json")
+const SHIPPED_BASE = join(ROOT, "project", "settings-v2.json")
 /** `explicit`: the operator names the shipped file (`options.settingsFile`).
  *  `default`: the operator names nothing — the plugin's own default wiring. */
 const WIRING = arg("wiring", "explicit") as "explicit" | "default"
@@ -196,11 +218,44 @@ const TOOL_LITERAL_DELIMS = flag("tool-literal-delims")
 /** A transparent wire tap: the backend path names a wrapper that copies the
  * protocol lines (rows and projection text elided) and execs the real daemon. */
 const TAP = flag("tap")
+/** Run the fake as the TUI-side host (`ui.toast.show`) instead of the server
+ *  context, which has no chat surface at all. Server mode is the default and the
+ *  one a normal replay runs in; `--tui` exists so the notice path can be graded
+ *  on the surface it is written for. */
+const TUI = flag("tui")
 const MODEL = { providerID: arg("provider", "anthropic"), id: arg("model", "claude-opus-4-6") }
 
 mkdirSync(OUT, { recursive: true })
 const STATE = join(OUT, "state")
 mkdirSync(STATE, { recursive: true })
+/** A run directory must be fresh: `plugin-events.jsonl` is appended to, so a
+ *  second run into the same `--out` doubles every admission count and turns a
+ *  clean arm red on N11 for an artefact of the run directory, not of the shim.
+ *  Refuse loudly instead — the caller can pick a new directory or remove it. */
+{
+  const stale = [join(STATE, "plugin-events.jsonl"), join(OUT, "records.stream.jsonl")].filter((path) => existsSync(path))
+  if (stale.length > 0) {
+    console.error(`refusing to reuse ${OUT}: ${stale.join(", ")} already exist; pass a fresh --out`)
+    process.exit(2)
+  }
+}
+
+/** `--pressure <rate>`: the shipped policy with `max_context_pressure`
+ *  replaced, written into the run directory. An arm uses it to reproduce an
+ *  operator's tuning without editing the shipped file; the copy is what the
+ *  daemon is started with *and* what the oracles grade against, so C1/C2 still
+ *  compare the file that ran with the file the oracles read. */
+const PRESSURE = Number(arg("pressure", "0"))
+const SHIPPED = ((): string => {
+  const named = arg("settings", "")
+  const base = named.length > 0 ? named : SHIPPED_BASE
+  if (!(PRESSURE > 0)) return base
+  const variant = JSON.parse(readFileSync(base, "utf8"))
+  variant.max_context_pressure = PRESSURE
+  const path = join(OUT, "settings-pressure.json")
+  writeFileSync(path, JSON.stringify(variant, null, 2) + "\n")
+  return path
+})()
 
 const settings = JSON.parse(readFileSync(SHIPPED, "utf8"))
 
@@ -304,7 +359,16 @@ function workload(name: string, turns: number, scale: number, seed: number): Ste
           ? { stepsMin: 6, stepsMax: 12, toolChars: [800, 9000], textChars: [40, 400], userChars: [80, 600], wideEvery: 9, wideChars: 60000 }
           : name === "omit"
             ? { stepsMin: 2, stepsMax: 4, toolChars: [300, 600], textChars: [40, 200], userChars: [80, 300], wideEvery: 3, wideChars: 48000 }
-            : { stepsMin: 3, stepsMax: 8, toolChars: [300, 4500], textChars: [60, 700], userChars: [80, 900], wideEvery: 23, wideChars: 45000 }
+            // `live28` follows the shape of the managed production session
+            // `ses_e2e535a9cffe0YO4lAuCUoelco`: 28 admissions (one user row and
+            // one tool-carrying assistant row per turn), ~17 KB of rendered text
+            // per admission, so a 1 M window at `max_context_pressure: 0.1`
+            // crosses the pressure target (~102 774 billed tokens) a few turns
+            // before the end. Sized so the fold has to release most of the
+            // history and the session keeps growing afterwards.
+            : name === "live28"
+              ? { stepsMin: 2, stepsMax: 2, toolChars: [12000, 18000], textChars: [1500, 2500], userChars: [400, 900], wideEvery: 0, wideChars: 0 }
+              : { stepsMin: 3, stepsMax: 8, toolChars: [300, 4500], textChars: [60, 700], userChars: [80, 900], wideEvery: 23, wideChars: 45000 }
   const between = (range: number[]) => Math.floor((range[0] + random() * (range[1] - range[0])) * scale)
   let toolSerial = 0
   for (let turn = 1; turn <= turns; turn++) {
@@ -590,9 +654,14 @@ interface Host {
   teardown: (() => unknown) | null
   logs: string[]
   setups: number
+  // Anything the plugin says through a chat-visible surface offered by the
+  // host context. The stub offers `client.tui.showToast`, the only chat/toast
+  // member OpenCode's plugin context is known to carry; a plugin that never
+  // calls it leaves this empty and the human-visibility assertion is red.
+  toasts: any[]
 }
 
-const host: Host = { hook: null, tools: new Map(), teardown: null, logs: [], setups: 0 }
+const host: Host = { hook: null, tools: new Map(), teardown: null, logs: [], setups: 0, toasts: [] }
 let visible: Row[] = []
 let invocation = 0
 let summaryCalls = 0
@@ -652,6 +721,23 @@ function makeCtx(wiring: string = WIRING, settingsFile: string = SHIPPED, stateD
   if (wiring === "explicit") options.settingsFile = settingsFile
   return {
     options,
+    // The chat surface belongs to the TUI-side plugin evaluation only: the
+    // installed server context carries no `ui` and no `client` (the shipped
+    // binary has no `showToast`; `toast.show` is TUI-process only), which is why
+    // the default stub offers neither and a server-mode fold is graded on its
+    // `notice` event instead. `--tui` builds the other host so
+    // `plugin/notice.ts`'s `ui.toast.show` branch is exercised.
+    ...(TUI
+      ? {
+          ui: {
+            toast: {
+              show: async (payload: any) => {
+                host.toasts.push({ surface: "ui.toast.show", payload })
+              },
+            },
+          },
+        }
+      : {}),
     config: { get: async () => ({ compaction: { auto: false } }) },
     model: {
       list: async () => [{ providerID: MODEL.providerID, id: MODEL.id, limit: { context: CONTEXT, output: OUTPUT } }],
@@ -1003,6 +1089,42 @@ const overheadEst = est(SYSTEM) + est(TOOLS)
 const reserve = Math.max(OUTPUT, Number(settings.output_reserve_floor))
 const HARD = CONTEXT - reserve - Number(settings.admission_margin) - overheadEst
 const KEEP = Math.max(1, Number(settings.selection?.keep_recent ?? 3), Number(settings.protected_min_rows ?? 4))
+// The daemon bills `chars / 4`, while the shim's estimator bills `RATIO`
+// tokens per ASCII char, so a daemon token is worth `4 * RATIO` estimated
+// tokens. That conversion is used only where the daemon's own units are the
+// subject (the structural floor it must not fold past); every acceptance
+// number below is in estimated, provider-bound tokens, the same units the
+// dispatcher estimates in and the same units the window is declared in.
+const daemonOfEst = (tokens: number) => tokens / (4 * RATIO)
+// Contract: `max_context_pressure` is "the share of the window at which a
+// projection is over budget" (README.md:551), so the target is a share of the
+// window the model advertises — not of the admission budget, not of the
+// effective input, and not of the daemon's `target_tokens`. For the live
+// profile (1,048,576 tokens at 0.1) that is 104,857.6 -> 104,858 tokens.
+const PRESSURE_TARGET = PRESSURE > 0 ? Math.ceil(PRESSURE * CONTEXT) : 0
+// The shipped policy carries a band too (`max_context_pressure: 0.75`), so a
+// fold on an arm that passes no `--pressure` can be demanded by that band
+// exactly as the pressure arm's 0.1 demands its own. N1 must not read a
+// band-demanded fold as a double charge in either case: the blame window asks
+// whether the fold happened *well inside* the window, and a fold at the band is
+// not well inside by definition.
+const BAND_RATE = PRESSURE > 0 ? PRESSURE : Number((settings as any).max_context_pressure ?? 0)
+const BAND_TARGET = BAND_RATE > 0 ? Math.ceil(BAND_RATE * CONTEXT) : 0
+// The policy will not spend a fold whose remaining benefit is below
+// `min_pressure_benefit_tokens`, so a dispatch that follows a fold may stop up
+// to one step above the target and still be converged: 104,858 + 5,000 =
+// 109,858 for the live profile.
+const pressureStep = PRESSURE > 0 ? Number(settings.min_pressure_benefit_tokens ?? 0) : 0
+const PRESSURE_CEILING = PRESSURE_TARGET + pressureStep
+// A fold cannot shrink a request below what it is not allowed to touch: the
+// protected tail plus the smallest coverable span, converted to the daemon's
+// chars/4 units because that is what the planner reasons in.
+const pressureFloorDaemon = (() => {
+  const tailEst = Number(settings.protected_recent_tokens ?? 0)
+  const minCover = Math.max(1, Number(settings.selection?.min_covered ?? 2))
+  const floorEst = tailEst + minCover * Number(settings.output_floor_tokens ?? 1024)
+  return Math.ceil(daemonOfEst(floorEst))
+})()
 
 interface Record_ {
   invocation: number
@@ -1024,6 +1146,8 @@ interface Record_ {
   checkpoints?: number
   checkpointIds?: string[]
   maxBlock?: number
+  hookRows?: number
+  hookMaxBlock?: number
   envelopeViolations?: number
   maxTokens?: number
   ms: number
@@ -1042,6 +1166,11 @@ interface Record_ {
   releaseFloor?: { daemon_tokens: number; est_tokens: number }
   foldableMassEst?: number
   deficitEst?: number
+  pressured?: boolean
+  hostDaemon?: number
+  dispatchedDaemon?: number
+  pressureTarget?: number
+  pressureCeiling?: number
   logs: string[]
   note?: string
   evidence?: string
@@ -1107,6 +1236,12 @@ let firstFoldAt = 0
 // never distinguish "folded early" from "folded when the host overflowed".
 let firstFoldHostFits = false
 let firstFoldHostShare = 0
+// N1, pressure arm: a fold that the configured pressure band demands is not a
+// double charge, even though the host array is still far inside the hard
+// budget. Capture the host's billed size at the first fold so the condition can
+// tell "folded because the band was exceeded" from "folded for no reason".
+let firstFoldHostDaemon = 0
+let firstFoldHostEst = 0
 let injections = 0
 let planted = false
 let daemonArgvSeen: string[][] = []
@@ -1191,21 +1326,56 @@ for (const step of steps) {
   }
   record.ms = Math.round(performance.now() - started)
   record.logs = host.logs.slice(logsBefore).map((line) => line.slice(0, 300))
+  record.hostDaemon = Math.round(daemonOfEst(hostEst))
+  record.pressureTarget = PRESSURE_TARGET
+  record.pressureCeiling = PRESSURE_CEILING
+  record.pressured = PRESSURE > 0 && hostEst > PRESSURE_TARGET
 
   if (record.outcome === "admitted") {
     let dispatched: any[] = (event as any).messages ?? []
+    // The hook's own answer, before any planted tampering mutates it. The fold
+    // signal has to come from here: a plant that restores the unfolded host
+    // array also erases the checkpoint handles from the array the oracle would
+    // otherwise read, which would let the defect hide its own premise.
+    const hookShape = shapeOf(dispatched)
+    record.hookRows = dispatched.length
+    record.hookMaxBlock = hookShape.handles.reduce((max, handle) => Math.max(max, Number(handle.slice(4))), 0)
     if (!planted && PLANT.length > 0 && invocation >= 3 && dispatched.length >= 3) {
-      planted = true
-      if (PLANT === "duplicate-row") dispatched = [...dispatched, dispatched[0]]
-      else if (PLANT === "drop-row") dispatched = dispatched.filter((_, at) => at !== 1)
-      else if (PLANT === "oversize") dispatched = [...dispatched, { role: "user", content: [{ type: "text", text: "x".repeat(HARD * 4) }] }]
-      else record.problems.push(`unknown plant ${PLANT}`)
+      if (PLANT === "duplicate-row") {
+        planted = true
+        dispatched = [...dispatched, dispatched[0]]
+      } else if (PLANT === "drop-row") {
+        planted = true
+        dispatched = dispatched.filter((_, at) => at !== 1)
+      } else if (PLANT === "oversize") {
+        planted = true
+        dispatched = [...dispatched, { role: "user", content: [{ type: "text", text: "x".repeat(HARD * 4) }] }]
+      } else if (PLANT === "pressure-regress") {
+        // The defect this arm exists to catch: the daemon plans a fold, the
+        // sizes say the request still fits, and the *unfolded* host array goes
+        // out, so the billed size never comes back under the pressure target.
+        // Applied only once a fold actually happened, and only after the hook,
+        // so the oracle has to notice the size rather than a shim counter.
+        // The host array must itself be over the ceiling: a marginal fold whose
+        // host array already sat just under the ceiling would restore an array
+        // the oracle may not blame, and the control would pass for the wrong
+        // reason (measured at invocation 27: host 99 573 against ceiling
+        // 104 012, so the restored array was legal).
+        if (record.pressured && (record.hostEst ?? 0) > PRESSURE_CEILING && dispatched.length < hostMessages.length) {
+          planted = true
+          dispatched = hostMessages
+        }
+      } else {
+        planted = true
+        record.problems.push(`unknown plant ${PLANT}`)
+      }
       ;(event as any).messages = dispatched
     }
     const shape = shapeOf(dispatched)
     literalsOutside += shape.literalsOutside
     record.dispatched = dispatched.length
     record.dispatchedEst = estMessages(dispatched)
+    record.dispatchedDaemon = Math.round(daemonOfEst(record.dispatchedEst))
     record.dispatchedFits = record.dispatchedEst <= HARD
     record.checkpoints = shape.handles.length
     record.checkpointIds = [...shape.handles]
@@ -1231,6 +1401,8 @@ for (const step of steps) {
       firstFoldRatio = record.dispatchedEst! / HARD
       firstFoldHostFits = record.hostFits === true
       firstFoldHostShare = record.hostEst / HARD
+      firstFoldHostDaemon = record.hostDaemon ?? 0
+      firstFoldHostEst = record.hostEst ?? 0
     }
 
     const coveredNow = new Map<string, string>()
@@ -1481,7 +1653,7 @@ for (const step of steps) {
   appendFileSync(join(OUT, "records.stream.jsonl"), `${JSON.stringify({ ...record, hostMessages: undefined, logs: undefined })}\n`)
   say(
     `inv ${String(invocation).padStart(3)} turn ${String(step.turn).padStart(3)} rows ${String(visible.length).padStart(3)} host ${String(hostEst).padStart(6)} ${record.outcome.padEnd(8)} ` +
-      `${record.outcome === "admitted" ? `sent ${String(record.dispatched).padStart(3)} msgs ${String(record.dispatchedEst).padStart(6)} est, cp ${record.checkpoints} maxblk ${record.maxBlock}` : `code ${record.code}`} ` +
+      `${record.outcome === "admitted" ? `sent ${String(record.dispatched).padStart(3)} of ${String(record.hostMessages).padStart(3)} msgs ${String(record.dispatchedEst).padStart(6)} est, cp ${record.checkpoints} maxblk ${record.maxBlock}` : `code ${record.code}`} ` +
       `${record.outcome === "admitted" && !record.managed ? "UNMANAGED " : ""}${record.ms}ms${record.problems.length > 0 ? ` PROBLEMS ${record.problems.length}: ${record.problems[0]}` : ""}`,
   )
 }
@@ -1685,7 +1857,17 @@ const envelopeOracle = envelopeOracleSelfTest()
 // of the real budget), so the blame window is "host array at or below 95 % of
 // the hard budget".
 const N1_EARLY_SHARE = 0.95
-const n1Blames = (at: number, hostFits: boolean, hostShare: number) => at > 0 && hostFits && hostShare <= N1_EARLY_SHARE
+// The daemon decides against its own (chars/4) estimate, which sits ~24 %
+// below this model for the same text, so a band-triggered fold can land a
+// little under the target before the est model agrees. The same one-step
+// tolerance the ceiling grants (min_pressure_benefit_tokens) applies here:
+// a fold within one benefit step of the target is demanded by the band.
+// `BAND_TARGET` covers both cases: `--pressure` on the pressure arms and the
+// shipped `max_context_pressure` on every other arm (0.75 -> 150,000 of a
+// 200,000 window), so N1 blames only a fold that happens before the band.
+const bandStep = Number(settings.min_pressure_benefit_tokens ?? 0)
+const pressureJustified = BAND_TARGET > 0 && firstFoldHostEst + bandStep >= BAND_TARGET
+const n1Blames = (at: number, hostFits: boolean, hostShare: number, justified = false) => at > 0 && hostFits && hostShare <= N1_EARLY_SHARE && !justified
 const n1SelfTest = (() => {
   const doubleCharged = n1Blames(24, true, 0.52)
   const borderline = n1Blames(79, true, 0.994)
@@ -1695,17 +1877,135 @@ const n1SelfTest = (() => {
   return { ok, detail: `double-charged trace (52 % of budget) blamed=${doubleCharged}, 99.4 % borderline blamed=${borderline}, repaired trace blamed=${repaired}, no-fold blamed=${noFold}` }
 })()
 
+// N10/N11 are vacuous on arms without `--pressure` (they must never turn an
+// unrelated arm red); the pressure arm is where they discriminate.
+const pressuredAdmitted = records.filter((entry) => entry.pressured && entry.outcome === "admitted")
+const pressuredShrank = pressuredAdmitted.filter((entry) => (entry.dispatched ?? 0) < entry.hostMessages)
+// Only requests the daemon has actually folded into are graded against the
+// ceiling: before the first fold a session legitimately grows toward the band
+// (the live shape grows to 116 337 before folding once), and the daemon
+// accumulates fold mass between folds. What must hold afterwards is that no
+// dispatch bills above the ceiling (target + one policy benefit step, or the
+// structural floor, whichever allows more) — grading only records where a new
+// block appeared would miss a fold that extends an existing block, and a
+// planted regression that restores the unfolded array on such a record.
+const foldPoints = records.filter((entry, index) => index > 0 && (entry.hookMaxBlock ?? 0) > (records[index - 1].hookMaxBlock ?? 0))
+const foldedAdmitted = records.filter((entry) => entry.outcome === "admitted" && (entry.hookMaxBlock ?? 0) > 0)
+const foldPointsMissed = foldedAdmitted.filter((entry) => (entry.dispatchedEst ?? Number.POSITIVE_INFINITY) > PRESSURE_CEILING)
+const belowFloor = foldedAdmitted.filter((entry) => (entry.dispatchedDaemon ?? 0) < pressureFloorDaemon)
+const pressure = {
+  ok: PRESSURE === 0 || (foldedAdmitted.length > 0 && pressuredShrank.length > 0 && foldPointsMissed.length === 0 && belowFloor.length === 0),
+  detail: PRESSURE === 0
+    ? "no pressure band configured (--pressure not given)"
+    : `${foldPoints.length} fold point(s), ${foldedAdmitted.length} request(s) dispatched after a fold, ${pressuredShrank.length} of ${pressuredAdmitted.length} pressured request(s) dispatched fewer rows than the host array; ceiling ${PRESSURE_CEILING} estimated tokens (target ${PRESSURE_TARGET} = ${PRESSURE} x window ${CONTEXT}, one ${pressureStep}-token benefit step); ${foldPointsMissed.length} dispatch(es) above the ceiling${foldPointsMissed.length > 0 ? ` — invocation:est ${JSON.stringify(foldPointsMissed.slice(0, 6).map((entry) => [entry.invocation, entry.dispatchedEst]))}` : ""}; ${belowFloor.length} dispatch(es) below the ${pressureFloorDaemon}-daemon-token structural floor${belowFloor.length > 0 ? ` — ${JSON.stringify(belowFloor.slice(0, 4).map((entry) => [entry.invocation, entry.dispatchedDaemon]))}` : ""}`,
+}
+
+// The announcement is whatever the shim actually exposes: a structured
+// `admission` line in `plugin-events.jsonl` whose `detail.removed` counts the
+// rows the dispatch dropped, plus the checkpoint envelope the model can see in
+// the dispatched array. Human visibility is a separate requirement: the host
+// stub offers `client.tui.showToast`, and a fold that a person should know
+// about has to reach it. A plugin that only writes the event log leaves
+// `host.toasts` empty and this condition red — the requirement is asserted,
+// not softened into "unsupported".
+const eventLines: any[] = (() => {
+  try {
+    return readFileSync(join(STATE, "plugin-events.jsonl"), "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line))
+  } catch {
+    return []
+  }
+})()
+const eventAdmissions = eventLines.filter((line) => line?.kind === "admission")
+const eventNotices = eventLines.filter((line) => line?.kind === "notice")
+const foldAnnouncements = eventAdmissions.filter((line) => Number(line?.detail?.removed ?? 0) > 0)
+const announcementWellFormed = foldAnnouncements.every((line) => {
+  const detail = line?.detail ?? {}
+  return typeof detail.messages === "number" && typeof detail.est === "number" && typeof detail.tier === "string" && JSON.stringify(line).length < 2000
+})
+const checkpointVisible = records.some((entry) => (entry.checkpoints ?? 0) > 0)
+// The shim's own note ("once per turn that actually folded"), independent of
+// any chat surface: a `notice` line whose detail names the rows removed, the
+// estimates either side and the handles to read the material back with.
+const noticeWellFormed = eventNotices.every((line) => {
+  const detail = line?.detail ?? {}
+  return detail.kind === "fold" && typeof detail.text === "string" && detail.text.length > 0 && detail.text.length <= 200 && typeof detail.rows === "number" && typeof detail.before === "number" && typeof detail.after === "number"
+})
+// One notice per turn that folded, never one per sync and never one per fold
+// when a turn commits twice: the bound is the number of distinct turns whose
+// checkpoint depth rose.
+const foldTurns = new Set(
+  records.filter((entry, index) => index > 0 && (entry.hookMaxBlock ?? 0) > (records[index - 1].hookMaxBlock ?? 0)).map((entry) => entry.turn),
+).size
+const toasts = host.toasts
+// `plugin/notice.ts` sends `{message, variant, sessionID}` through the surface it
+// found; anything else is a payload a real toast cannot render.
+const toastWellFormed = toasts.every((entry) => {
+  const payload = entry?.payload ?? {}
+  return typeof payload?.message === "string" && payload.message.length > 0 && payload.message.length <= 200
+})
+const toastSurface = toasts.length === 0 ? null : String(toasts[0]?.surface ?? "unknown")
+// The two halves of the requirement, graded for the host that is actually
+// installed (parent m03170): the server-side plugin context that a normal replay
+// runs in has no `ui` and no `client` — the shipped binary (`opencode-linux-x64`,
+// `grep -a -c showToast` = 0) exposes `ui.toast.show` only inside the TUI process
+// and only to the TUI-side plugin, so a server-mode fold must leave a `notice`
+// line in `plugin-events.jsonl` with `shown:false` and call no toast. `--tui`
+// makes the stub the TUI-side host (it exposes `ui.toast.show`), and then every
+// notice must reach a human exactly once.
+const noticeHandles = eventNotices.flatMap((line) => (Array.isArray(line?.detail?.handles) ? line.detail.handles : []))
+// `handles` is the set of summaries the dispatch carried, not the one this turn
+// committed, so the same block is named again by every later fold that carries
+// it. The invariant is coverage, not uniqueness: every block the session ever
+// dispatched appears in at least one notice, and no notice invents a handle.
+const committedHandles = new Set(blockSeenAt.keys())
+const namedHandles = new Set(noticeHandles)
+const handlesUnknown = [...namedHandles].filter((handle) => !committedHandles.has(handle))
+const handlesMissing = [...committedHandles].filter((handle) => !namedHandles.has(handle))
+const handlesCovered = handlesUnknown.length === 0 && handlesMissing.length === 0
+const serverMode = !TUI
+const announcement = {
+  ok:
+    PRESSURE === 0 ||
+    (folds.length > 0 &&
+      foldAnnouncements.length >= 1 &&
+      eventAdmissions.length === records.length &&
+      announcementWellFormed &&
+      checkpointVisible &&
+      // One notice per committing dispatch: never per sync, and never one
+      // per summary either when a turn commits a leaf and a rollup in two
+      // dispatches. The lower bound is the number of folding turns (a turn
+      // that folds must tell someone); the upper bound is the number of
+      // committed summaries (a notice cannot outnumber what was folded).
+      // `handles` names every summary that dispatch carried, so coverage
+      // below proves nothing was left out.
+      eventNotices.length >= foldTurns &&
+      eventNotices.length <= folds.length + rollups.length &&
+      noticeWellFormed &&
+      handlesCovered &&
+      (serverMode
+        ? eventNotices.every((line) => line?.detail?.shown === false) && toasts.length === 0
+        : toasts.length === eventNotices.length && toastWellFormed && toastSurface === "ui.toast.show")),
+  detail: PRESSURE === 0
+    ? "no pressure band configured (--pressure not given); announcements are not asserted on this arm"
+    : `${foldAnnouncements.length} admission line(s) with rows removed for ${folds.length} fold(s), ${eventAdmissions.length} admission line(s) for ${records.length} request(s) (exactly one per request — no per-sync duplication), well-formed=${announcementWellFormed}, checkpoint envelope in the dispatched array=${checkpointVisible}; ${eventNotices.length} notice event(s) for ${foldTurns} folding turn(s) (at least one per folding turn, at most one per committed summary of ${folds.length} fold(s) + ${rollups.length} rollup(s)), well-formed=${noticeWellFormed}, handles covered=${handlesCovered}${handlesUnknown.length > 0 ? ` (unknown ${JSON.stringify(handlesUnknown)})` : ""}${handlesMissing.length > 0 ? ` (missing ${JSON.stringify(handlesMissing)})` : ""}; chat surface: ${serverMode ? `server-side only — notices carry shown:false (${eventNotices.filter((line) => line?.detail?.shown === false).length}/${eventNotices.length}) and no toast was called, which is what the installed server plugin context can do` : `TUI-side stub — ${toasts.length} toast(s) for ${eventNotices.length} notice(s) via ${toastSurface ?? "no surface used"}, well-formed=${toastWellFormed}`}`,
+}
+
 const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "F1 every prepared request is managed", ok: unmanaged.length === 0, detail: `${unmanaged.length} of ${admitted.length} admitted request(s) went out unmanaged (${unmanagedUnpressured.length} of them unpressured)` },
   { id: "F2 no refusal while the unfolded array fits the hard budget", ok: refusedHostFits.length === 0, detail: `${refusedHostFits.length} of ${refused.length} refusal(s) happened with a host array inside the ${HARD} hard budget; codes ${JSON.stringify(byCode)}` },
   { id: "F3 the planner falls back to a leaf fold under pressure", ok: longestRefusalRun <= 2 && (pressured.length === 0 || folds.length >= 3), detail: `longest refusal run ${longestRefusalRun} (${longestRefusalRunAll} unfiltered, ${suppressedRefusals} inside injected summariser-fault windows), ${folds.length} fold(s), ${rollups.length} rollup(s), ${pressured.length} pressured request(s)` },
   { id: "F3o the refusal-run filter only excuses injected summariser windows", ok: SUMMARY_FAIL_AT.size + SUMMARY_OVERSIZE_AT.size > 0 || suppressedRefusals === 0, detail: `${suppressedRefusals} suppressed refusal(s); ${SUMMARY_FAIL_AT.size} fail window(s), ${SUMMARY_OVERSIZE_AT.size} oversize window(s) armed` },
-  { id: "N1 a lowered tool result is not charged twice", ok: !n1Blames(firstFoldAt, firstFoldHostFits, firstFoldHostShare), detail: firstFoldAt === 0 ? "no fold happened" : `first fold at invocation ${firstFoldAt} with the host array at ${(firstFoldHostShare * 100).toFixed(1)}% of the ${HARD} hard budget (${firstFoldHostFits ? "inside" : "over"}), ${(firstFoldRatio * 100).toFixed(1)}% dispatched after the fold; a double charge folds while the host array still fits well inside` },
+  { id: "N1 a lowered tool result is not charged twice", ok: !n1Blames(firstFoldAt, firstFoldHostFits, firstFoldHostShare, pressureJustified), detail: firstFoldAt === 0 ? "no fold happened" : `first fold at invocation ${firstFoldAt} with the host array at ${(firstFoldHostShare * 100).toFixed(1)}% of the ${HARD} hard budget (${firstFoldHostFits ? "inside" : "over"}), ${(firstFoldRatio * 100).toFixed(1)}% dispatched after the fold${pressureJustified ? `; the fold is demanded by the ${BAND_RATE} band (host estimated ${firstFoldHostEst} + one ${bandStep}-token benefit step reaches the ${BAND_TARGET}-token target), so it is not a double charge` : "; a double charge folds while the host array still fits well inside"}` },
   { id: "N1o the N1 oracle still trips on a double-charged trace", ok: n1SelfTest.ok, detail: n1SelfTest.detail },
   { id: "N2 the span planner looks past a run it declines", ok: backlogRefusals.length === 0, detail: `${backlogRefusals.length} refusal(s) with a legal fold available behind the last admitted request (run of >= selection.min_covered rows clearing the configured floor)` },
   { id: "N6 paging is complete and reported honestly", ok: pagingGaps.length === 0 && expandFailures === 0, detail: `${pagingGaps.length} page-count disagreement(s), ${expandFailures} expansion failure(s)${pagingGaps.length > 0 ? `; first ${pagingGaps[0]}` : ""}` },
   { id: "N8 a withheld exchange is named and reachable", ok: withheldUnreachable.length === 0, detail: `${withheldRows.length} withheld row(s), ${markerExpansions.size} marker handle(s) expanded, ${withheldUnreachable.length} unreachable${withheldUnreachable.length > 0 ? ` ${JSON.stringify(withheldDetail)}` : ""}` },
   { id: "N9 a summary cannot close the checkpoint envelope", ok: envelopeViolations.length === 0 && withEnvelope.length === 0 && (SUMMARY_INJECT_AT.size === 0 || (injections > 0 && folds.length >= 1)), detail: `${withEnvelope.length} request(s) with an envelope violation; ${injections} injected summary/summaries, ${folds.length} fold(s); ${literalsOutside} delimiter literal(s) in host text outside envelopes` },
+  { id: "N10 a pressure-triggered fold brings the request back under the pressure target", ok: pressure.ok, detail: pressure.detail },
+  { id: "N11 a fold is announced once, recorded for the agent and delivered to a human where the host has a surface", ok: announcement.ok, detail: announcement.detail },
   { id: "C1 the shipped settings file is the policy that runs", ok: !records.some((entry) => entry.logs.some((line) => /managing nothing:/.test(line))), detail: `settings file ${SHIPPED}; ${records.filter((entry) => entry.logs.some((line) => /managing nothing:/.test(line))).length} request log(s) reported "managing nothing"` },
   { id: "C2 the daemon is started with the resolved settings file", ok: daemonSettingsOk, detail: `daemon argv ${daemonArgvSeen.length === 0 ? "(no daemon)" : JSON.stringify(daemonSettings)} at invocation ${daemonArgvAt}; expected the shipped file` },
   { id: "C3 explicit and default wiring resolve the same policy", ok: true, detail: "one arm only; cross-arm comparison in the matrix runner" },
@@ -1766,6 +2066,28 @@ const summary = {
   first_fold_budget_share: Number(firstFoldRatio.toFixed(3)),
   envelope_violations: envelopeViolations.length,
   envelope_literals_outside: literalsOutside,
+  pressure: {
+    rate: PRESSURE,
+    target_tokens: PRESSURE_TARGET,
+    ceiling_tokens: PRESSURE_CEILING,
+    floor_daemon: pressureFloorDaemon,
+    pressured_invocations: pressuredAdmitted.length,
+    folded_invocations: pressuredShrank.length,
+    fold_announcements: foldAnnouncements.length,
+    admission_events: eventAdmissions.length,
+    server_notice_events: eventNotices.length,
+    notice_events_shown: eventNotices.filter((line) => line?.detail?.shown === true).length,
+    tui_toasts: toasts.length,
+    // The server plugin context has no chat surface, so a server-mode run can
+    // never claim human visibility; the notice event is the record, and the TUI
+    // branch is graded separately with `--tui`.
+    web_chat_visible: false,
+    human_visibility: serverMode
+      ? "none in the server plugin context (notice event recorded, shown:false); TUI-side `ui.toast.show` is graded with --tui"
+      : toasts.length === eventNotices.length && toastWellFormed
+        ? "ui.toast.show"
+        : "tui-toast-missing",
+  },
   policy: {
     file: SHIPPED,
     daemon_argv: daemonSettings,

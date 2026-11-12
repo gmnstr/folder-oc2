@@ -141,6 +141,18 @@ export const MATRIX: ArmSpec[] = [
     expect: "R3",
     note: "oracle control: a request over the hard budget must be caught as a structural violation",
   },
+  {
+    name: "pressure-1m",
+    args: ["--workload", "live28", "--turns", "28", "--context", "1048576", "--output", "32000", "--pressure", "0.1"],
+    expect: "pass",
+    note: "live shape: 28 admissions of ~17 KB each against a 1 M window at max_context_pressure 0.1; README.md:551 makes the target the share of the window, 0.1 x 1048576 = 104858 estimated tokens (ceiling 109858 with one 5000-token benefit step); a pressured fold must bring the dispatched request back under it, no dispatch may fall below the 16799-daemon-token structural floor, and the fold must leave one notice for a human and one admission line per request",
+  },
+  {
+    name: "control-pressure-nofold",
+    args: ["--workload", "live28", "--turns", "28", "--context", "1048576", "--output", "32000", "--pressure", "0.1", "--plant", "pressure-regress"],
+    expect: "N10",
+    note: "oracle control: restoring the unfolded host array after a pressure-triggered fold must be caught as a convergence failure (N10; R3 also flags the restored rows as double-charged). It must not be red on N11, which grades the announcement, not the size",
+  },
 ]
 
 /** The required categories (main's gate brief) and the arms that cover each one.
@@ -157,7 +169,8 @@ export const CATEGORIES: Record<string, string[]> = {
   "envelope safety with >=1 fold": ["envelope-breakout-128k"],
   "envelope literal text outside an envelope (zero folds)": ["control-envelope-literal-128k"],
   "configuration consistency": ["config-audit", "config-invalid-settings", "config-daemon-no-settings", "default-wiring-200k"],
-  "planted negative controls": ["control-duplicate-row", "control-drop-row", "control-oversize"],
+  "pressure convergence and fold announcement (live 28-admission shape)": ["pressure-1m"],
+  "planted negative controls": ["control-duplicate-row", "control-drop-row", "control-oversize", "control-pressure-nofold"],
 }
 
 /**
@@ -192,6 +205,8 @@ export const CHECK_GROUPS: Record<"a" | "b", string[]> = {
     "control-duplicate-row",
     "control-drop-row",
     "control-oversize",
+    "pressure-1m",
+    "control-pressure-nofold",
   ],
 }
 
