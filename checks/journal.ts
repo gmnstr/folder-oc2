@@ -170,9 +170,9 @@ async function retire(child: any): Promise<void> {
     `retire: gave up after ${Date.now() - began} pid=${child.pid} ` +
       `(the child did not exit; the rest of the check continues)`,
   )
-  // The exit is not awaited here any more, so its rejection cannot be either: a sink
-  // keeps a child that dies by a signal from surfacing as an unhandled rejection.
-  void child.exited.catch(() => undefined)
+  // Nothing is awaited on `child.exited` here any more: the wait is bounded above, and the
+  // promise itself was already sunk where it was stored, so a child that dies by a signal
+  // cannot surface as an unhandled rejection later.
 }
 
 async function start(at = dir, extraEnv: Record<string, string> = {}): Promise<void> {
@@ -183,7 +183,15 @@ async function start(at = dir, extraEnv: Record<string, string> = {}): Promise<v
     stderr: "inherit",
     env: { ...process.env, ...extraEnv },
   })
-  death = child.exited
+  // Stored already sunk. `child.exited` can reject — a child killed by a signal reports
+  // that way — and the only reader of `death` asks one thing of it, "the wait ended", which
+  // is the same answer either way. Sinking at storage is what keeps a death nobody is
+  // racing at that moment (this check's own kill of the previous child, or a child that
+  // dies between two call sites) from surfacing as an unhandled rejection later.
+  death = child.exited.then(
+    () => true,
+    () => true,
+  )
   buffer = ""
   generation += 1
   const mine = generation

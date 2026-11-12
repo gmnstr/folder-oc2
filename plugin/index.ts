@@ -601,6 +601,11 @@ export class Backend {
     }
     return this.exitWithin(child, KILL_GRACE_MS).then(async (exited) => {
       if (exited) return
+      // The window closing is not the same fact as the child still being there: it can die
+      // in the instants between the deadline and this line. `checks/journal.ts` re-checks
+      // `gone()` before recording an escalation for exactly this reason — a kill recorded
+      // for a child that left by itself is a false event in a log scan's history.
+      if (this.gone(child)) return
       try {
         child.kill("SIGKILL")
       } catch {
@@ -619,14 +624,26 @@ export class Backend {
     })
   }
 
-  /** Resolves `true` when the child exits inside the window, `false` when it outlives it. */
+  /** Resolves `true` when the child exits inside the window, `false` when it outlives it.
+   *
+   * The exit can arrive as a rejection — a child killed by a signal reports that way — and
+   * the question this answers is the same either way: has it left? A rejected wait is
+   * decided from the child itself, the way `gone` decides it everywhere else, because a
+   * rejection left unattached would surface as an unhandled rejection in whatever hosts the
+   * shim, on the one path whose whole workload is signal-killed children. */
   private exitWithin(child: Child, ms: number): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => resolve(false), ms)
-      void child.exited.then(() => {
-        clearTimeout(timer)
-        resolve(true)
-      })
+      child.exited.then(
+        () => {
+          clearTimeout(timer)
+          resolve(true)
+        },
+        () => {
+          clearTimeout(timer)
+          resolve(this.gone(child))
+        },
+      )
     })
   }
 
@@ -698,10 +715,22 @@ export class Backend {
     const process = spawnBackend(argv)
     this.process = process
     this.buffer = ""
-    void this.pump(process)
-    void process.exited.then((code) => {
-      this.fail(process, new Error(`the backend exited with code ${code}`))
-    })
+    // Both of these run for as long as the child does, and both end in `fail`, which is
+    // also the sink for the rejection each can leave behind: no promise here is dropped
+    // into the host's unhandled-rejection report.
+    void this.pump(process).catch((error) => this.fail(process, asError(error)))
+    void process.exited.then(
+      (code) => this.fail(process, new Error(`the backend exited with code ${code}`)),
+      () =>
+        this.fail(
+          process,
+          new Error(
+            this.gone(process)
+              ? `the backend was ended by signal ${process.signalCode ?? "unknown"}`
+              : "the backend's exit could not be observed",
+          ),
+        ),
+    )
   }
 
   private async pump(process: Child): Promise<void> {
