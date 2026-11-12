@@ -2592,12 +2592,14 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
 
 /** The host's effective config, or the reason it cannot be read.
  *
- * OpenCode 2.2.5 hands a plugin `{ app, location, options, … }` and no top-level
- * `config`: the reader is `ctx.app.config.get()` (the App service, alongside
- * `app.config.path`). `ctx.config.get()` is a pre-2.2 surface kept first-class
- * only so a host that still exposes it, and a check that stubs the old shape,
- * keep working — the real context never has it, and reading it alone is what left
- * every live session unmanaged with `compaction.auto is undefined`. */
+ * The 2.2.5 server plugin context has no config surface at all: `app` is only
+ * `{ name, version, channel }`, and the 25-key context has no `config` (captured
+ * live; see `evidence/row-shape-and-host-config-2026-11-12`). A CLI-shaped host
+ * can still expose `app.config.get()` (the App service, alongside
+ * `app.config.path`), and `ctx.config.get()` is a pre-2.2 surface kept for a host
+ * that still exposes it. Those readers are the fallback. Because the server
+ * cannot attest, the supported server path is the explicit `nativeCompaction:
+ * "off"` plugin option below; absence of both is a visible refusal. */
 async function effectiveConfig(ctx: any): Promise<{ ok: true; config: any } | { ok: false; detail: string }> {
   const readers: Array<[string, () => unknown]> = [
     ["app.config.get", () => ctx?.app?.config?.get?.()],
@@ -2631,12 +2633,27 @@ async function effectiveConfig(ctx: any): Promise<{ ok: true; config: any } | { 
   return { ok: false, detail: `the host exposes no effective config reader (${tried.join("; ")})` }
 }
 
-/** Whether native compaction is off, read from the effective config.
+/** Whether native compaction is off.
  *
  * The adapter and OC2's own compaction would both rewrite the history, and the
  * adapter cannot tell which of them shrank a request. Absent, unreadable or `true`
- * all mean "cannot verify" — and C9 says that is not a state to manage in. */
+ * all mean "cannot verify" — and C9 says that is not a state to manage in.
+ *
+ * The server context exposes no config reader, so the server path is an explicit
+ * attestation in the same plugin entry: `nativeCompaction: "off"` (or `false`).
+ * An explicit `on`, `true` or any other value overrides a readable config and
+ * refuses. The readers remain for CLI-shaped hosts and for compatibility. */
 async function compactionOff(ctx: any): Promise<{ ok: boolean; detail: string }> {
+  const attested = ctx?.options?.nativeCompaction
+  if (attested !== undefined) {
+    if (attested === "off" || attested === false) {
+      return { ok: true, detail: "nativeCompaction is off in the plugin options" }
+    }
+    return {
+      ok: false,
+      detail: `nativeCompaction is ${JSON.stringify(attested)}; native compaction must be off before this adapter manages a session`,
+    }
+  }
   try {
     const read = await effectiveConfig(ctx)
     if (!read.ok) return { ok: false, detail: read.detail }

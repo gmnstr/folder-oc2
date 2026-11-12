@@ -1,21 +1,20 @@
-// The effective config is read from the host surface that exists (F14/A).
+// Native-compaction attestation across the host shapes that exist (F14/A).
 //
 // Run: bun checks/host-config.ts
 //
-// OpenCode 2.2.5 builds a plugin context of `{app, location, options, agent, aisdk,
-// command, credential, event, experimental, generate, model, provider, integration,
-// mcp, permission, plugin, reference, rpc, skill, storage, tool, worktree, session,
-// shell}` — there is no top-level `config`. Reading `ctx?.config?.get?.()` therefore
-// answered `undefined` on every live host, `compaction.auto` was `undefined`, and the
-// shim logged `managing nothing: compaction.auto is undefined; native compaction must
-// be off before this adapter manages a session` for every session: the adapter was
-// unmanaged while the profile said `"compaction": {"auto": false}`.
+// OpenCode 2.2.5 builds a server plugin context of `{app, location, options, agent,
+// aisdk, command, credential, event, experimental, generate, model, provider,
+// integration, mcp, permission, plugin, reference, rpc, skill, storage, tool, vcs,
+// websearch, worktree, session, shell}` — there is no top-level `config` and `app`
+// is only `{name, version, channel}`. Reading `ctx?.config?.get?.()` or
+// `ctx?.app?.config?.get?.()` therefore answered `undefined` on the server, and the
+// shim logged `managing nothing: …` for every session while the profile said
+// `"compaction": {"auto": false}`.
 //
-// The reader is the App service's `config.get()`, which is what the context's `app`
-// member is (`{app, server, args, config:{path, get, update}, updater, packages,
-// environment, terminalHandoff, log}`). The cases below are shaped like that context:
-// a real host has `app.config.get` and no `config`, and each refusal path is checked
-// to still refuse.
+// The server path is the explicit `nativeCompaction: "off"` plugin option (the same
+// config entry). A CLI-shaped host can still expose `app.config.get` or the legacy
+// `config.get`; those readers remain the fallback, and every refusal path is checked
+// to still refuse. An explicit on/true/unknown value overrides a readable config.
 //
 // No daemon is needed: the stub backend records its argv and answers one reply, so a
 // spawned child is the observable "this session is managed".
@@ -100,11 +99,11 @@ interface Opened {
 }
 
 /** Set the plugin up over one host surface, make the child spawn, report what happened. */
-async function open(surface: Record<string, unknown>): Promise<Opened> {
+async function open(surface: Record<string, unknown>, options: Record<string, unknown> = {}): Promise<Opened> {
   const recorded = stub()
   const stateDir = mkdtempSync(join(dir, "state-"))
   const { ctx, added } = context(surface)
-  ctx.options = { backend: recorded.bin, settingsFile: SHIPPED, stateDir }
+  ctx.options = { backend: recorded.bin, settingsFile: SHIPPED, stateDir, ...options }
 
   // `managing nothing` is printed, not thrown: capture what the shim said, then put
   // console back before `check` uses it.
@@ -191,6 +190,36 @@ const off = { compaction: { auto: false } }
     check(`native compaction on through ${label} is not managed`, !opened.registered, JSON.stringify(opened.printed))
     const said = opened.printed.join("\n")
     check(`and the refusal names compaction.auto true (${label})`, said.includes("compaction.auto is true"), said)
+  }
+}
+
+// 7. The real server context has no config reader: the plugin option attests off.
+{
+  const opened = await open({}, { nativeCompaction: "off" })
+  check("a server host that attests nativeCompaction off is managed", opened.registered, JSON.stringify(opened.printed))
+  check("and its session reaches a daemon", opened.argv.length === 3, JSON.stringify(opened.argv))
+  check(
+    "and nothing says the session went unmanaged",
+    !opened.printed.some((line) => line.includes("managing nothing")),
+    JSON.stringify(opened.printed),
+  )
+}
+
+// 8. An explicit on/true/unknown attestation overrides a readable config and refuses.
+{
+  for (const [label, value] of [
+    ["on", "on"],
+    ["true", true],
+    ["unknown", "maybe"],
+  ] as const) {
+    const opened = await open({ app: { config: { get: async () => off } } }, { nativeCompaction: value })
+    check(`nativeCompaction ${label} is not managed`, !opened.registered, JSON.stringify(opened.printed))
+    const said = opened.printed.join("\n")
+    check(
+      `and the refusal names nativeCompaction ${JSON.stringify(value)}`,
+      said.includes(`nativeCompaction is ${JSON.stringify(value)}`),
+      said,
+    )
   }
 }
 
