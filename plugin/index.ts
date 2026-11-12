@@ -1790,7 +1790,10 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
     log("an identical request was remembered but no longer admits; asking the daemon again")
   }
 
-  const rows = rowsOf(contextOf(await ctx.session.context({ sessionID })))
+  // The daemon must plan over the exact array the projection is applied to.
+  // ctx.session.context() can omit or re-id rows the host request still carries,
+  // which leaves a summary anchor unplaceable and refuses the whole projection.
+  const rows = rowsOf(messages)
   if (rows.length === 0) {
     // C5: an empty history gives the daemon nothing to fold, so no sync is sent —
     // but the host's own array can still be larger than the window, and no other

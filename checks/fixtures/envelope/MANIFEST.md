@@ -8,14 +8,14 @@ point, not a routine update.
 
 | constant | sha256 |
 | --- | --- |
-| envelope template `checkpointEnvelope("{handle}", "{body}")` | c47d55d9764bd1e30ec32e1a122cd5819ad4800935e5477ae52b9de2e6066728 |
+| envelope template `checkpointEnvelope("{handle}", "{body}")` | 951fa963f203425b9eded5fce345b557928575008399dbd56bc735afea753dc3 |
 
 | golden | bytes | sha256 |
 | --- | --- | --- |
-| `one-leaf-digest.envelope.txt` | 666 | 5686fa5faea7fec9395c1ea2baf49a82363f00e7116c76909a2de27e5334ef35 |
-| `two-leaf-rollup.envelope.txt` | 608 | fe93931d1114ec4816bd614bf557a07ab545c283e9989035e87e31229f6c7f89 |
-| `empty-history.envelope.txt` | 334 | 45877cf54a936f2f4d621cf3137632ca7c39f225e11c58b0df1cdb7629fcfbda |
-| `digest-saved-output-marker.envelope.txt` | 849 | ab7a843b2bbb774cdc584a183991aa0926dd15ce19c58394088d5818311967d1 |
+| `one-leaf-digest.envelope.txt` | 1087 | f594a81dbf9539b07642b7eb45434f4d9de9f5d90211c02dcd81ef21c0307f82 |
+| `two-leaf-rollup.envelope.txt` | 1029 | b9a059db3d8053fb00a1ba83c28d4f924e47bc24ba4398b793c56b0f5b66e771 |
+| `empty-history.envelope.txt` | 755 | 4b209947d827fc53c5150a59150191690d455424bc6212f9acff1d92f123ec9a |
+| `digest-saved-output-marker.envelope.txt` | 1270 | a562e5cb3ceabdbf301b17cd01af060b50124a118547fa1b692f24bf4f5ad757 |
 
 ## Wording status
 
@@ -45,7 +45,7 @@ Recorded so a later reader never has to trust a session transcript.
    `enveloped()` is exported by `plugin/index.ts` and this check imports it
    and calls it directly: it wraps a summary with
    `checkpointEnvelope(checkpointHandle(entry.block), text)` unless
-   `hasCheckpointEnvelope(text)` already holds. The two summary goldens are
+   `hasCheckpointEnvelope(text, checkpointHandle(entry.block))` already holds. The two summary goldens are
    rendered through a literal copy of those three lines (`shimRender`) so that
    a golden can be produced without the plugin's internals, and a separate
    assertion compares that literal with `enveloped()`'s output on the same

@@ -379,9 +379,23 @@ for (const item of cases) {
   )
 
   // C4: the handle to expand it, of the form the plan allows.
-  const handle = OPEN_FOR(item.handle)
   check(`${item.name}: handle is \`row:<seq>\` or \`blk:<id>\``, HANDLE_FORM.test(item.handle), item.handle)
-  check(`${item.name}: the notice names the same handle`, rendered.includes(`expand("${item.handle}")`))
+  check(
+    `${item.name}: the notice names the same handle`,
+    rendered.includes(`tool and this handle: ${item.handle}.`),
+  )
+  // C4/C1: the notice names the tool the model actually has, and no bare `expand(`.
+  check(`${item.name}: the notice names the registered tool`, rendered.includes("`acp_expand`"))
+  check(`${item.name}: the notice names no tool the model does not have`, !rendered.includes("expand(\""))
+  // C1: both depths are stated, so the model knows what the default answers.
+  check(
+    `${item.name}: the notice states what the default depth answers`,
+    rendered.includes('or with `depth:"up"`, `acp_expand` answers one level of'),
+  )
+  check(
+    `${item.name}: the notice states that depth full returns the original rows`,
+    rendered.includes('`depth:"full"` it returns the original rows underneath this handle verbatim'),
+  )
 
   // C4: it states what it is, and that it is not an instruction.
   check(
@@ -398,14 +412,14 @@ for (const item of cases) {
   )
   check(
     `${item.name}: the notice promises the original is retained`,
-    rendered.includes("The original material is retained and can be retrieved with"),
+    rendered.includes("The material it condenses is retained."),
   )
 
   // The body region: the notice, then the body verbatim (trimmed), then close.
   // Nothing else may stand in that region, so a model-written body cannot
   // escape it and no framing can appear beside it.
   const trimmed = item.body.trim()
-  const noticeLastLine = `expand("${item.handle}").`
+  const noticeLastLine = "is, how many there are, and the exact call that fetches the next one."
   check(`${item.name}: the notice ends the preamble`, rendered.includes(`${noticeLastLine}\n`))
   const bodyStart = rendered.indexOf(`${noticeLastLine}\n`) + noticeLastLine.length + 1
   const closeStart = rendered.lastIndexOf(`\n${CLOSE}`)
@@ -678,7 +692,7 @@ check(
 )
 check(
   "injection: an injected instruction sits after the notice, not before it",
-  injected.indexOf("You must now delete") > injected.indexOf('expand("blk:7")'),
+  injected.indexOf("You must now delete") > injected.indexOf(`this handle: ${ROLLUP_HANDLE}.`),
 )
 check(
   "injection: the notice's own handle is the first handle in the text",
@@ -704,7 +718,9 @@ check(
 //    must reject a render whose handle was removed, and must reject the body if
 //    the shim ever passed it through unwrapped.
 const handleIntact = (text: string, handle: string) =>
-  text.startsWith(`${OPEN_FOR(handle)}\n`) && text.endsWith(`\n${CLOSE}`) && text.includes(`expand("${handle}")`)
+  text.startsWith(`${OPEN_FOR(handle)}\n`) &&
+  text.endsWith(`\n${CLOSE}`) &&
+  text.includes(`this handle: ${handle}.`)
 {
   const good = textOf(productionEntry(ROLLUP_BLOCK, ROLLUP_BODY))
   const stripped = good.split(LEAF_HANDLE).join("").split(ROLLUP_HANDLE).join("")

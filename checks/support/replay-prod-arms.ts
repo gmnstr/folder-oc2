@@ -160,9 +160,63 @@ export const CATEGORIES: Record<string, string[]> = {
   "planted negative controls": ["control-duplicate-row", "control-drop-row", "control-oversize"],
 }
 
+/**
+ * The two discovered gate checks, over disjoint arm groups.
+ *
+ * A single check cannot carry the whole matrix on the DEBUG daemon the gate
+ * builds (measured 1040 s at jobs 4, over verify.sh's 900 s budget), and the
+ * budget may not be raised nor arms dropped. The split is scheduling only:
+ * `checks/replay-prod.ts` runs group "a", `checks/replay-prod-b.ts` runs group
+ * "b", both through the same engine with the same assertions.
+ *
+ * Measured debug wall time per arm (CT104, jobs 4) that set the partition:
+ * tools-60k 698 s, toolheavy-200k 808 s, tools-200k-seed2 381 s, tools-200k
+ * 333 s, faults-200k 336 s, default-wiring-200k 325 s, omit-60k 232 s,
+ * faults-commit-200k 125 s, prose-128k 59 s, envelope-breakout-128k 58 s,
+ * everything else under 6 s.
+ */
+export const CHECK_GROUPS: Record<"a" | "b", string[]> = {
+  a: ["tools-60k", "tools-200k", "tools-200k-seed2", "toolheavy-200k"],
+  b: [
+    "control-small",
+    "omit-60k",
+    "prose-128k",
+    "faults-200k",
+    "faults-commit-200k",
+    "default-wiring-200k",
+    "envelope-breakout-128k",
+    "control-envelope-literal-128k",
+    "config-audit",
+    "config-invalid-settings",
+    "config-daemon-no-settings",
+    "control-duplicate-row",
+    "control-drop-row",
+    "control-oversize",
+  ],
+}
+
+/** Throws unless the groups are a partition of the matrix: no unknown arm, no
+ *  duplicate across or inside groups, and no arm left outside every group. */
+export function assertCheckGroups(): void {
+  const names = MATRIX.map((arm) => arm.name)
+  const assigned: string[] = []
+  for (const [group, arms] of Object.entries(CHECK_GROUPS)) {
+    if (arms.length === 0) throw new Error(`check group ${group} is empty`)
+    for (const name of arms) {
+      if (!names.includes(name)) throw new Error(`check group ${group} names arm ${name}, which is not in the matrix`)
+      assigned.push(name)
+    }
+  }
+  const seen = new Set<string>()
+  const duplicated = assigned.filter((name) => (seen.has(name) ? true : (seen.add(name), false)))
+  if (duplicated.length > 0) throw new Error(`arm(s) in more than one check group: ${[...new Set(duplicated)].join(", ")}`)
+  const missing = names.filter((name) => !seen.has(name))
+  if (missing.length > 0) throw new Error(`arm(s) in no check group: ${missing.join(", ")}`)
+  if (assigned.length !== names.length) throw new Error(`check groups cover ${assigned.length} of ${names.length} arm(s)`)
+}
+
 /** Throws when the matrix and the category map disagree: an arm in no category,
- *  a category naming an arm that does not exist, or a duplicate arm name. */
-export function assertMatrixCoverage(): void {
+ *  a category naming an arm that does not exist, or a duplicate arm name. */export function assertMatrixCoverage(): void {
   const names = MATRIX.map((arm) => arm.name)
   if (new Set(names).size !== names.length) throw new Error(`matrix names are not unique: ${names.join(", ")}`)
   const covered = new Set<string>()

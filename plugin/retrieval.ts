@@ -15,13 +15,22 @@
 export const EXPAND_TOOL = "acp_expand"
 export const SEARCH_TOOL = "acp_search"
 
-/** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved. */
+/** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved.
+ *
+ * Amended once, with the operator's approval (C1/C4): the old sentence said only
+ * that `depth` "defaults to the next level of detail", which left the model unable
+ * to tell a summary rung from the original text, and named no handle form. The
+ * change below names the registered tool, both depths and both handle forms; it
+ * adds no behavioural claim the daemon does not make. */
 export const EXPAND_DESCRIPTION =
-  "Return the original material that a condensed conversation record replaced. `handle` is the identifier shown in the condensed record. `depth` defaults to the next level of detail; `full` returns the original text byte-for-byte. Output is paged by a token budget; pass `page` to continue. Read-only: it does not change conversation state."
+  'Read back what a condensed conversation record replaced. `handle` is the identifier shown in the record: `blk:<n>` for a checkpoint, `row:<n>` for a withheld-exchange marker. Without `depth`, or with `depth:"up"`, the answer is one level of detail up — the next summary rung, not the original text. With `depth:"full"` it is the original rows underneath that handle, verbatim and however deeply the record is stacked, cut into pages by a token budget; each answer names the page it served, the number of pages, and the call that fetches the next one. Read-only: it does not change conversation state.'
 
-/** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved. */
+/** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved.
+ *
+ * Amended once, with the operator's approval (C4): the description pointed at
+ * `expand`, which is not a tool the model has; the registered name is `acp_expand`. */
 export const SEARCH_DESCRIPTION =
-  "Find where earlier material was condensed. Returns handles and a short location line; use `expand` to read them. Read-only."
+  "Find where earlier material was condensed. Returns handles and a short location line; use `acp_expand` to read them. Read-only."
 
 /** A preview is a location line, never the payload. */
 export const PREVIEW_CHARS = 200
@@ -125,12 +134,40 @@ function itemsOf(reply: Record<string, unknown>): ExpandItem[] {
   return items
 }
 
-/** `expand(session, handle, depth?, page?)` — the original material behind a
- * handle, one tier up by default and byte-for-byte under `depth:"full"`.
+/** A boundary line for one item of a multi-item answer: what it is and which handle
+ * reads it again. A single item gets none — its body is the answer. */
+function itemLabel(item: ExpandItem): string {
+  const kind = item.kind ?? (item.tier === undefined ? "item" : "block")
+  const tier = item.tier === undefined ? "" : `, tier ${item.tier}`
+  return `— ${item.handle} (${kind}${tier})`
+}
+
+/** The last line of a paged answer: where this page sits in the record and the exact
+ * call that continues it. Empty when there is nothing to continue. */
+function pageNote(
+  handle: string,
+  depth: "up" | "full" | undefined,
+  page: number,
+  pages: number,
+  items: number,
+): string {
+  if (pages <= 1) return ""
+  const count = items === 1 ? "1 item" : `${items} items`
+  const call = `{ handle: "${handle}"${depth === undefined ? "" : `, depth: "${depth}"`}`
+  const next =
+    page < pages
+      ? `Next page: call ${EXPAND_TOOL} with ${call}, page: ${page + 1} }.`
+      : `This is the last page; page ${pages} again returns the same rows.`
+  return `\n\n— page ${page} of ${pages}, ${count}. ${next}`
+}
+
+/** `expand(session, handle, depth?, page?)` — what stands behind a handle: one level
+ * of detail up by default, the original rows byte-for-byte under `depth:"full"`.
  *
- * The text is returned untouched: the body is what `depth:"full"` promises to
- * reproduce, so no footer, no page marker, nothing appended. Paging is reported
- * beside it in `page`/`pages`, and a caller that wants the next page asks for it. */
+ * Each item's text is returned untouched; the only additions are boundaries a reader
+ * needs — a `— handle (kind, tier)` line ahead of each item when there is more than
+ * one, and a trailing page line naming the page, the total and the call that fetches
+ * the next one. A one-item, one-page answer is the body alone. */
 export async function expand(
   target: RetrievalTarget,
   handle: string,
@@ -180,9 +217,18 @@ export async function expand(
     typeof reply.page === "number" ? reply.page : typeof first.page === "number" ? first.page : 1
   const pageCount =
     typeof reply.pages === "number" ? reply.pages : typeof first.pages === "number" ? first.pages : 1
+  // C2/C3: the model reads `content`, so the page position, the continuation and
+  // each item's identity are part of the text — a caller must not have to inspect
+  // `structured` to learn that three more pages exist or which handle a row belongs
+  // to. A one-item, one-page answer stays the untouched body: that is what
+  // `depth:"full"` promises to reproduce, and it is the common case.
+  const body =
+    filled.length <= 1
+      ? (filled[0]?.text ?? "")
+      : filled.map((item) => `${itemLabel(item)}\n${item.text}`).join("\n\n")
   return {
     ok: true,
-    text: filled.map((item) => item.text).join("\n\n"),
+    text: `${body}${pageNote(handle, depth, pageNumber, pageCount, filled.length)}`,
     items: filled,
     page: pageNumber,
     pages: pageCount,

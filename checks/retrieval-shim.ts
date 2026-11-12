@@ -28,10 +28,14 @@ const { EXPAND_TOOL, PREVIEW_CHARS, SEARCH_TOOL, expand: expandCall, search: sea
 // DECISIONS.md D6, verbatim, held here as a literal on purpose: comparing the
 // registered description against the module's own constant would pass even if
 // that constant were reworded. The operator owns this text.
+//
+// Amended once with operator approval (C1/C4, m01865): the registered tool is
+// named, both depths are separated by what they answer, and both handle forms are
+// stated. The amendment is a name and a distinction, not a re-description.
 const D6_EXPAND =
-  "Return the original material that a condensed conversation record replaced. `handle` is the identifier shown in the condensed record. `depth` defaults to the next level of detail; `full` returns the original text byte-for-byte. Output is paged by a token budget; pass `page` to continue. Read-only: it does not change conversation state."
+  'Read back what a condensed conversation record replaced. `handle` is the identifier shown in the record: `blk:<n>` for a checkpoint, `row:<n>` for a withheld-exchange marker. Without `depth`, or with `depth:"up"`, the answer is one level of detail up — the next summary rung, not the original text. With `depth:"full"` it is the original rows underneath that handle, verbatim and however deeply the record is stacked, cut into pages by a token budget; each answer names the page it served, the number of pages, and the call that fetches the next one. Read-only: it does not change conversation state.'
 const D6_SEARCH =
-  "Find where earlier material was condensed. Returns handles and a short location line; use `expand` to read them. Read-only."
+  "Find where earlier material was condensed. Returns handles and a short location line; use `acp_expand` to read them. Read-only."
 
 const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
 const SESSION = "ses_retrieval"

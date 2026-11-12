@@ -829,29 +829,57 @@ const event = () => ({
   }
 
   // No rows to fold: the request fits, and it is dispatched exactly as it arrived.
+  //
+  // The rows the daemon plans over are the host's own array (plugin/index.ts:1795),
+  // so an empty history is an empty `event.messages` — and that array is refused as
+  // structurally invalid before the row source is consulted, so the "no rows to fold"
+  // dispatch cannot be reached from the host's side at all. This arm used to empty
+  // `session.context` instead and leave two host rows in place: the old row source
+  // read the context, saw nothing and dispatched unfolded. The next arm asserts what
+  // the same request does now.
   {
     const other = mkdtempSync(join(tmpdir(), "acp-hook-l3-empty-"))
     const log = EventLog.open(other)
     const backend = scripted([{ ok: true, fold: null, projection: null }])
+    const base = deps(backend, () => Promise.resolve({ text: "" }))
+    const ev: any = { ...event(), messages: [] }
+    let refused: Error | null = null
+    try {
+      await handleContext({ ...base, events: log } as any, ev)
+    } catch (error) {
+      refused = error as Error
+    }
+    const written = lines(log.status().path)
+    check("L3: an empty host array is refused before anything is dispatched", refused instanceof Error, String(refused))
+    check(
+      "L3: and the refusal names the structural cause",
+      Boolean(refused && /empty_messages/.test(refused.message)),
+      refused?.message ?? "",
+    )
+    check("L3: no sync is sent for an empty history", backend.calls.length === 0, String(backend.calls.length))
+    check(
+      "L3: and no admission is recorded for it",
+      written.every((line) => line.kind !== "admission"),
+      JSON.stringify(written.map((line) => line.kind)),
+    )
+    rmSync(other, { recursive: true, force: true })
+  }
+
+  // The row source does not decide that path: an empty session context beside a
+  // non-empty host array is an ordinary turn, and the rows it sends are the host's.
+  {
+    const other = mkdtempSync(join(tmpdir(), "acp-hook-l3-context-"))
+    const log = EventLog.open(other)
+    const backend = scripted([{ ok: true, state: "within", tokens: 50, target_tokens: 5_000, fold: null, projection: null }])
     const base = deps(backend, () => Promise.resolve({ text: "" }))
     const ev: any = { ...event(), messages: untouched() }
     await handleContext(
       { ...base, ctx: { ...base.ctx, session: { context: async () => [] } }, events: log } as any,
       ev,
     )
-    const admissions = lines(log.status().path).filter((line) => line.kind === "admission")
-    check("L3: the empty-history path records an admission", admissions.length === 1, JSON.stringify(lines(log.status().path).map((line) => line.kind)))
-    check(
-      "L3: the empty-history admission names the path it took",
-      admissions[0]?.detail?.reason === "no rows to fold",
-      JSON.stringify(admissions[0]?.detail ?? {}),
-    )
-    check(
-      "L3: the empty-history admission carries the gate's verdict",
-      typeof admissions[0]?.detail?.est === "number" && typeof admissions[0]?.detail?.upper === "number" && typeof admissions[0]?.detail?.budget === "number",
-      JSON.stringify(admissions[0]?.detail ?? {}),
-    )
-    check("L3: the empty-history request is left as the host built it", ev.messages.length === 2 && ev.messages[1].id === "msg_b", String(ev.messages.length))
+    check("L3: an empty session context beside a non-empty host array still asks the daemon", backend.calls.length === 1, String(backend.calls.length))
+    const sent = (backend.calls[0]?.request?.rows ?? []).map((row: any) => row.id)
+    check("L3: and the rows it sends are the host's array", JSON.stringify(sent) === JSON.stringify(["msg_a", "msg_b"]), JSON.stringify(sent))
     rmSync(other, { recursive: true, force: true })
   }
   rmSync(dir, { recursive: true, force: true })

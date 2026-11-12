@@ -1133,6 +1133,12 @@ struct Policy {
     /// is cut to it: the rows go to the model verbatim, so a fold larger than the
     /// budget is a request the summariser cannot be handed.
     prompt_chars: u64,
+    /// Characters one row may contribute to that prompt. A single lowered tool
+    /// result can be larger than the whole budget (a 500 000-character answer
+    /// against a 120 000-character prompt); each row is clipped to this many
+    /// characters before it is sent, so the span is measured by what the prompt
+    /// will actually carry instead of by the size of the row behind it.
+    row_chars: u64,
 }
 
 struct Session {
@@ -1672,6 +1678,7 @@ impl Session {
             rollup_divisor: settings.rollup_bound_divisor,
             frontier_cap: settings.frontier_cap,
             prompt_chars: prompt_chars_of(settings),
+            row_chars: self.summary_row_chars(),
         }
     }
 
@@ -2568,15 +2575,27 @@ impl Session {
     /// what makes the answer about *this* token: the committed state's applied map
     /// is keyed by it, and a re-minted id is refused by the range check in
     /// `reconciled`.
-    fn remember_proposal(&self, token: &str, span: &[MsgId], proposal: u64) -> Result<(), Failure> {
+    fn remember_proposal(
+        &self,
+        token: &str,
+        span: &[MsgId],
+        children: &[BlockId],
+        proposal: u64,
+    ) -> Result<(), Failure> {
         let span: Vec<serde_json::Value> = span.iter().map(|id| serde_json::Value::from(id.0)).collect();
+        // A rollup folds blocks, not a row range: the ids it names are the children
+        // the journal entry will carry, and the span is the rows those children
+        // stand for. Both are recorded so the replay can match the op that the
+        // commit actually wrote (`Op::Fold` over children, `Op::FoldRange` over a
+        // span) without guessing from coverage.
+        let children: Vec<serde_json::Value> = children.iter().map(|id| serde_json::Value::from(id.0)).collect();
         // A list, not a slot: a sync that mints a new proposal must not erase the
         // record of the one whose reply the shim lost, because the reconciliation
         // answer for that token is looked up afterwards. Capped like `.applied`,
         // for the same reason: a token older than the last sixty-four proposals
         // cannot still be in flight.
         let mut kept = self.remembered_proposals();
-        kept.push(serde_json::json!({ "token": token, "span": span, "proposal": proposal }));
+        kept.push(serde_json::json!({ "token": token, "span": span, "children": children, "proposal": proposal }));
         if kept.len() > 64 {
             let excess = kept.len() - 64;
             kept.drain(..excess);
@@ -2600,13 +2619,15 @@ impl Session {
         }
     }
 
-    /// The span a remembered proposal stated, with the id its commit will carry,
-    /// if this session minted that token.
+    /// The span a remembered proposal stated, the children it named (empty for a
+    /// leaf fold), with the id its commit will carry, if this session minted that
+    /// token.
     ///
     /// A record written by an earlier build names only the token and the span, so
     /// it cannot prove that this token's own proposal is the one in the journal;
-    /// it answers `None` rather than guessing from coverage.
-    fn remembered_proposal(&self, token: &str) -> Option<(Vec<MsgId>, u64)> {
+    /// it answers `None` rather than guessing from coverage. The same legacy record
+    /// reads as a leaf fold, which is what that build could mint.
+    fn remembered_proposal(&self, token: &str) -> Option<(Vec<MsgId>, Vec<BlockId>, u64)> {
         let entries = self.remembered_proposals();
         let entry = entries.iter().find(|entry| entry.get("token").and_then(|v| v.as_str()) == Some(token))?;
         let span = entry
@@ -2615,8 +2636,13 @@ impl Session {
             .iter()
             .filter_map(|id| id.as_u64().map(MsgId))
             .collect::<Vec<MsgId>>();
+        let children = entry
+            .get("children")
+            .and_then(|value| value.as_array())
+            .map(|ids| ids.iter().filter_map(|id| id.as_u64().map(BlockId)).collect::<Vec<BlockId>>())
+            .unwrap_or_default();
         let proposal = entry.get("proposal")?.as_u64()?;
-        (!span.is_empty()).then_some((span, proposal))
+        (!span.is_empty()).then_some((span, children, proposal))
     }
 
     /// Whether the committed state says `token` was applied, and at which
@@ -2639,15 +2665,22 @@ impl Session {
         if let Some((_, rev)) = self.applied().iter().find(|(seen, _)| seen == token) {
             return Some(*rev);
         }
-        let (span, proposal) = self.remembered_proposal(token)?;
+        let (span, children, proposal) = self.remembered_proposal(token)?;
         let host = self.host.as_ref()?;
         let applied = host.kernel.state().applied.get(&ProposalId(proposal))?;
         let (start, end) = (span.first()?, span.last()?);
+        // Two shapes reach the journal and each names its own material: a leaf fold
+        // is `Op::FoldRange` whose endpoints are the remembered span, and a rollup is
+        // `Op::Fold` whose `children` are the remembered blocks. Matching the wrong
+        // one is not a near miss — a merge's commit would answer `no_fold` on the
+        // replay, and the shim's only reading of `no_fold` is that its fold never
+        // landed.
         let folds_this_span = applied.proposal.ops.iter().any(|op| match op {
             Op::FoldRange { range, .. } => match (&range.start, &range.end) {
                 (RangePoint::Msg(first), RangePoint::Msg(last)) => first.id == *start && last.id == *end,
                 _ => false,
             },
+            Op::Fold { children: folded, .. } => !children.is_empty() && folded == &children,
             _ => false,
         });
         folds_this_span.then_some(applied.commit_rev.0)
@@ -3474,7 +3507,15 @@ impl Session {
                     }
                     let mut ids: Vec<String> = Vec::with_capacity(covers.len());
                     for msg in covers.iter() {
-                        ids.push(self.oc2_id(host, *msg)?);
+                        // A row with no host id — a lowered tool result standing
+                        // inside the span — cannot be a projection entry name. The
+                        // block still covers it, so it is left out of `covers`
+                        // rather than named by an empty string the shim would
+                        // reject as a foreign id.
+                        let name = self.oc2_id(host, *msg)?;
+                        if !name.is_empty() {
+                            ids.push(name);
+                        }
                     }
                     // The kernel names the slot it renders the summary at: the order
                     // token of the earliest row the block covers. That token becomes
@@ -3491,6 +3532,12 @@ impl Session {
                         ));
                     };
                     let place = self.oc2_id(host, slot)?;
+                    // The kernel states the earliest row the block covers, and that
+                    // row may be one with no host id (the lowered half of an
+                    // exchange). Such a row is carried by every projection anyway,
+                    // so the summary is placed at the first row it covers that does
+                    // have a name — and that row must be the first of `covers`.
+                    let place = if place.is_empty() { ids.first().cloned().unwrap_or_default() } else { place };
                     if ids.first() != Some(&place) {
                         return Err(Failure::new(
                             "projection",
@@ -3950,19 +3997,17 @@ impl Session {
     /// the model for text those ops never carry would be a transaction the kernel
     /// cannot check.
     fn maybe_propose(&mut self) -> Result<Option<serde_json::Value>, Failure> {
-        // `F3`: a refusal must not be repeated while a structurally eligible run
-        // exists. The floor that keeps a fold worth its model call is a headroom
-        // rule; on the turn after a refusal it would spend the turn refusing again
-        // for the same reason, so the second visit takes the best run the structure
-        // allows and lets the caller see progress instead of the same silence.
-        // Any state but "we were idle or we are waiting on a proposal" means the
-        // previous turn ended without a fold: it either declined one (`Declined`)
-        // or found nothing it could take whole (`NoSpan`). Both are refusals the
-        // caller saw, and both are what the last resort answers.
-        let last_refused = matches!(
-            self.fold_state,
-            FoldState::Declined(_) | FoldState::NoSpan
-        );
+        // `limits.ts`: what this turn answers is decided by this turn's projection.
+        //
+        // A planning rule read from the previous turn's `fold_state` made the
+        // daemon alternate between `irreducible` and a proposal for byte-identical
+        // requests: the refusal enabled a last-resort pass that only ran the turn
+        // after, and offering from it left the state that skipped it again. Two
+        // answers to one question is a contract break of its own, and the proposal
+        // it produced contradicted the certificate that had just called those rows
+        // the protected tail. Planning is therefore a pure function of the history
+        // and the policy: every pass below runs or does not run for reasons this
+        // turn can see.
         self.fold_state = FoldState::Idle;
         let policy = self.policy();
         let limit = policy.ceiling;
@@ -4048,11 +4093,7 @@ impl Session {
         // was told to accept. `release_floor` states the number once; the search
         // skips runs below it and remembers the first one anyway, so a turn with
         // nothing better says "too little" rather than "nothing".
-        let floor = if pressured && last_refused {
-            policy.min_release
-        } else {
-            self.release_floor(&policy, pressured)
-        };
+        let floor = self.release_floor(&policy, pressured);
         // The planner cuts the rows a span covers to `prompt_chars`, but the prompt
         // is the instruction header plus those rows, so a span that used the whole
         // budget was handed to the summariser over it: `PROTOCOL-V2.md:53` bounds the
@@ -4072,32 +4113,20 @@ impl Session {
         let mut chosen: Option<(Plan, u64, u64, Vec<String>, String, u64)> = None;
         let mut deferred: Option<&'static str> = None;
         let mut declined: Option<&'static str> = None;
-        // The third visit is the last resort `F3` asks for: after a refusal, a
-        // single foldable row is still progress and a second identical refusal is
-        // not. It keeps `min_covered` for planning that has not yet refused, so the
-        // whole-group rule that keeps a call with its result is untouched on every
-        // ordinary turn; it only lets a lone row — the one left when its neighbours
-        // were folded on earlier turns — be taken rather than refused.
-        for (merging, covered_floor) in [
-            (true, policy.min_covered),
-            (false, policy.min_covered),
-            (false, 1),
-        ] {
-            if covered_floor < policy.min_covered && !last_refused {
-                continue;
-            }
-            let pass_floor = if covered_floor < policy.min_covered {
-                policy.min_release
-            } else {
-                floor
-            };
+        // Two visits, because a merge and a leaf fold are asked different
+        // questions — and no third one: `selection.min_covered` is the caller's
+        // policy for what a fold may cover, so a pass that reduced it to one row
+        // was the daemon substituting its own rule for the file's, and it took the
+        // rows whose own certificate called them protected. A single row left
+        // between blocks stays what it is: a history with no move left, reported as
+        // `irreducible` with the counts that prove it.
+        for merging in [true, false] {
             // With merging deferred the frontier cap cannot select a merge at all.
             // Raising it rather than threading a second flag keeps `plan_for`'s
             // rule single: a merge is offered exactly when the frontier stands at
             // its cap.
             let reach = Policy {
                 frontier_cap: if merging { policy.frontier_cap } else { usize::MAX },
-                min_covered: covered_floor,
                 ..policy
             };
             let mut budget = policy.prompt_chars;
@@ -4106,7 +4135,7 @@ impl Session {
                 let narrowed = Policy { prompt_chars: budget, ..reach };
                 let Some(candidate) = plan_for(
                     host, &view, keep, &self.suppressed, &self.ids, &withheld, &narrowed, merging,
-                    pass_floor,
+                    floor,
                 ) else {
                     break;
                 };
@@ -4138,7 +4167,7 @@ impl Session {
                 continue;
             }
             let (plan, replaced, ..) = &candidate;
-            match self.plan_decline(&policy, plan, *replaced, pass_floor) {
+            match self.plan_decline(&policy, plan, *replaced, floor) {
                 None => {
                     chosen = Some(candidate);
                     break;
@@ -4184,8 +4213,19 @@ impl Session {
         // so it has no span to record.
         let proposal = self.next_proposal;
         self.next_proposal += 1;
-        if let Plan::Fold { span } = &plan {
-            self.remember_proposal(&token, &span.covered, proposal)?;
+        // Both shapes are recorded. A rollup covers rows through the children it
+        // merges, so its record names those children instead of a span: the rows
+        // are still what the block stands for, but the journal entry a lost reply
+        // has to be matched against is `Op::Fold` over block ids, not a row range.
+        // Leaving rollups out made every interrupted merge answer `no_fold` on the
+        // replay, which is the one answer a shim cannot act on.
+        match &plan {
+            Plan::Fold { span } => {
+                self.remember_proposal(&token, &span.covered, &[], proposal)?;
+            }
+            Plan::Rollup { rollup } => {
+                self.remember_proposal(&token, &rollup.covered, &rollup.children, proposal)?;
+            }
         }
         // The prompt was assembled and measured in the pass that chose this plan, so
         // it is inside the budget `PROTOCOL-V2.md:53` names or this turn would not
@@ -4371,15 +4411,24 @@ impl Session {
                             &format!("the host has no id for history position {position}"),
                         ));
                     };
-                    if oc2.is_empty() {
-                        return Err(Failure::new(
-                            "id_gap",
-                            &format!("history position {position} carries no host id, so the fold cannot be attributed"),
-                        ));
-                    }
+                    let letter = host.history.items()[position].seq.0;
+                    // A row with no host id is still a row this fold stands for —
+                    // the lowered tool result whose call is a named row in the same
+                    // span. It is named the way `expand` already names it, so the
+                    // reply states a handle the caller can resolve, and its text
+                    // goes into the summary body with the rest.
+                    let oc2 = if oc2.is_empty() { format!("row:{letter}") } else { oc2.clone() };
                     shown.push(oc2.clone());
                     let content = &host.history.items()[position].content;
                     let rendered = render_content(content);
+                    // A single lowered tool result can be larger than the whole prompt
+                    // budget (a 500 000-character answer against a 120 000-character
+                    // prompt). The prompt has to stay inside the budget or the fold is
+                    // never offered, so each row contributes at most the same number of
+                    // characters a digest may read; the row itself is untouched and the
+                    // summary says it stands for the whole answer.
+                    let limit = self.summary_row_chars();
+                    let rendered = clip_chars(&rendered, limit);
                     body.push_str(&format!("\n### {} ({})\n{}\n", oc2, kind_of(content), rendered));
                 }
             }
@@ -5232,13 +5281,21 @@ fn fit_span(
     mut covered: Vec<MsgId>,
     budget: u64,
     min_covered: usize,
+    row_chars: u64,
 ) -> Option<Vec<MsgId>> {
     let mut used = 0u64;
     let mut fits = 0usize;
     for id in &covered {
         let Some(message) = host.history.get(*id) else { break };
-        // The section heading and separators the prompt adds around a row.
-        let cost = render_content(&message.content).chars().count() as u64 + 64;
+        // The section heading and separators the prompt adds around a row, and
+        // what the row can contribute at most: `excerpt` clips each row to
+        // `row_chars`, so a row larger than that is measured by the clip, not by
+        // its own size. Without this a single oversized answer made every span
+        // that covered it look larger than the prompt budget, the exchange was
+        // popped off the end, and the fold left behind was too small to clear the
+        // floor — the `benefit_below_floor` wall a 500 000-character tool result
+        // produced at a 1M window.
+        let cost = (render_content(&message.content).chars().count() as u64).min(row_chars) + 64;
         if used.saturating_add(cost) > budget {
             break;
         }
@@ -5264,6 +5321,7 @@ fn next_span(
     min_covered: usize,
     prompt_chars: u64,
     floor: u64,
+    row_chars: u64,
 ) -> Option<Span> {
     // The run below the floor is kept, not forgotten: if no run clears it, the
     // caller has to say *why* this turn made no fold. "No span" would name a
@@ -5305,7 +5363,7 @@ fn next_span(
                 // The policy's own minimum is two rows; a settings file may ask for
                 // more, and a span below the floor is left for a later turn rather
                 // than summarised for nothing.
-                if let Some(covered) = fit_span(host, candidate.covered, prompt_chars, min_covered) {
+                if let Some(covered) = fit_span(host, candidate.covered, prompt_chars, min_covered, row_chars) {
                     if span_release(view, &covered) >= floor {
                         return Some(Span { covered });
                     }
@@ -5318,7 +5376,7 @@ fn next_span(
     // accumulate as bounded leaves instead of every fold swallowing the one
     // before it. Merging them is the rollup's job, and it costs one summary of
     // summaries rather than a second read of the rows.
-    run_span(host, view, keep, names, withheld, min_covered, prompt_chars, floor).or(under)
+    run_span(host, view, keep, names, withheld, min_covered, prompt_chars, floor, row_chars).or(under)
 }
 
 /// What a span would release if it were folded: the gross projection tokens its
@@ -5413,6 +5471,7 @@ fn run_span(
     min_covered: usize,
     prompt_chars: u64,
     floor: u64,
+    row_chars: u64,
 ) -> Option<Span> {
     let end_index = view.slots.len().checked_sub(keep)?;
     let mut index = 0usize;
@@ -5437,7 +5496,15 @@ fn run_span(
         let start = index;
         while index < end_index {
             let RenderSlot::Message { msg } = &view.slots[index] else { break };
-            if !named(names, host, msg.id) || withheld.contains(&msg.id) || row_wall(host, msg.id) {
+            // A row with no host id may sit *inside* a run — a lowered tool result
+            // arrives on its own message with no id of its own, and it is the bulk
+            // of what such an exchange costs. It may not *start* one: the summary
+            // is attributed by the rows it names, so a run begins and ends on a
+            // named row and carries the unnamed rows it passes through.
+            if withheld.contains(&msg.id) || row_wall(host, msg.id) {
+                break;
+            }
+            if !named(names, host, msg.id) && index == start {
                 break;
             }
             index += 1;
@@ -5465,7 +5532,7 @@ fn run_span(
         // A run longer than the summariser prompt is cut to its oldest rows: a
         // fold that cannot be handed over is not a fold, and a shorter one still
         // releases the head of the conversation.
-        if let Some(covered) = fit_span(host, covered, prompt_chars, min_covered) {
+        if let Some(covered) = fit_span(host, covered, prompt_chars, min_covered, row_chars) {
             let release = span_release(view, &covered);
             if release >= floor {
                 return Some(Span { covered });
@@ -5663,6 +5730,27 @@ fn parse_raw(raw: &str) -> Option<serde_json::Value> {
 /// for a content string the history holds. The rendering itself is the row model's
 /// (`rows::render`), so a reader and a decision cannot disagree about a row.
 /// A bounded window around the first match, with ellipses where text was cut.
+/// Clips rendered row text to a character budget, keeping the head and the tail so a
+/// summary of an oversized answer still sees both what it opened with and how it
+/// ended. Nothing is lost: the row stays in the history and `expand(row:<seq>)`
+/// returns it verbatim — the clip only bounds what the summariser is asked to read.
+fn clip_chars(text: &str, limit: u64) -> String {
+    let limit = limit.max(1) as usize;
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_string();
+    }
+    let head = (limit * 3) / 4;
+    let tail = limit.saturating_sub(head).saturating_sub(1);
+    let mut out: String = text.chars().take(head).collect();
+    out.push('…');
+    if tail > 0 {
+        let skip = count.saturating_sub(tail);
+        out.extend(text.chars().skip(skip));
+    }
+    out
+}
+
 fn excerpt(text: &str, needle: &str) -> String {
     const AROUND: usize = 60;
     let lower = text.to_lowercase();
@@ -7371,7 +7459,7 @@ fn plan_for(
         }
     }
     if let Some(span) =
-        next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars, floor)
+        next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars, floor, policy.row_chars)
     {
         // A leaf fold is not filtered through the suppression record. What an
         // over-bound refusal rejects is the summary the caller wrote, not the
@@ -7470,10 +7558,16 @@ fn adjacent_same_tier(host: &DurableHost, allowed: &dyn Fn(&[MsgId]) -> bool) ->
                     .then_some((pair, covered))
             })
     };
-    // A pair of one generation is the shape a rollup is meant to make, so it is
-    // taken first whenever one exists, and the mixed pair is the fallback that
-    // keeps a frontier from standing still when generations have interleaved.
-    let (pair, covered) = attempt(true).or_else(|| attempt(false))?;
+    // A pair of one generation is the shape a rollup is meant to make, and it is
+    // the only one taken. A mixed pair — a t1 block beside a t2 — would have to sit
+    // above both children, so its tier would be `deeper(max(children))` while one
+    // child stands two generations below it. That is not a shape the algebra allows
+    // (`checks/tiers.ts`: "every parent sits exactly one tier above its children"),
+    // and it compounds: each mixed merge along one lineage adds a tier, so 416 leaves
+    // reached a 255-deep chain against a counter that allows 10. Waiting for an
+    // equal-tier neighbour is correct even when it means a turn merges nothing: the
+    // next leaf fold produces the partner.
+    let (pair, covered) = attempt(true)?;
     Some(Rollup {
         children: vec![pair[0].2, pair[1].2],
         covered,
@@ -10833,6 +10927,51 @@ mod rollup_identity_tests {
         }
     }
 
+    /// `m02178`'s C7: a merge whose reply was lost has to be recognised on the
+    /// replay. The journal records a merge as `Op::Fold` over block ids, and the
+    /// proposal record used to be written for leaf folds only — so a replay of an
+    /// interrupted merge answered `no_fold`, which is the one answer a shim cannot
+    /// act on: it reads as "your fold never landed" while the store holds it. The
+    /// regression commits a merge through the session (which is exactly the state a
+    /// crash between the journal write and the reply leaves) and asks the session to
+    /// reconcile the same token, as the replay path does.
+    #[test]
+    fn a_lost_merge_reply_is_reconciled_from_the_block_it_consumed() {
+        let dir = scratch("merge-replay");
+        let mut session = plain_session(dir, "ses_merge_replay", 400).configured(merging());
+        let mut lost = None;
+        for n in 14..=26 {
+            let rows = material(n);
+            let reply = session.sync(&rows, None, None).expect("sync");
+            let fold = &reply["fold"];
+            if fold.is_null() {
+                continue;
+            }
+            let sources: Vec<String> = fold["sources"]
+                .as_array()
+                .expect("sources")
+                .iter()
+                .map(|handle| handle.as_str().expect("a handle").to_string())
+                .collect();
+            let token = fold["token"].as_str().expect("a token").to_string();
+            let merge = sources.iter().any(|handle| handle.starts_with('b'));
+            let committed =
+                session.commit("the blocks in order", &token).expect("the fold commits");
+            if merge {
+                let rev = committed["commit_rev"].as_u64().expect("a revision");
+                lost = Some((token, rev));
+                break;
+            }
+        }
+        let (token, rev) = lost.expect("a rollup is offered once two blocks stand");
+        assert_eq!(
+            session.reconciled(&token),
+            Some(rev),
+            "a replay of the merge that committed at revision {rev} is recognised from the block \
+             it consumed; answering `no_fold` would tell the caller its merge never landed"
+        );
+    }
+
     /// The same fixture, except that what a merge would release is below the
     /// benefit floor: the only decline a caller can reach through the wire.
     fn benefit_floor() -> crate::config::Config {
@@ -11664,5 +11803,198 @@ mod withheld_tests {
                 }),
             "no summary covers a withheld row: {reply}"
         );
+    }
+}
+
+/// A lowered tool result arrives on its own message with no host id of its own.
+/// It is exactly the shape the shim's `rowsOf(messages)` sends, and it is the half
+/// of an exchange that costs the tokens — so a fold that names the call and stands
+/// over the answer has to be offered, not declined as unprofitable.
+#[cfg(test)]
+mod idless_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-idless-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    fn row(id: &str, raw: serde_json::Value) -> Row {
+        Row { id: id.into(), raw }
+    }
+
+    /// The shipped gates with no growth or tier deferral, so the benefit floor is
+    /// the only thing that can decline the fold under test.
+    fn policy() -> config::Config {
+        let mut file = shipped_policy();
+        file.frontier_cap = 64;
+        file.settings.nudge_growth_tokens = 0;
+        file.settings.min_growth_floor = 0;
+        file.settings.min_growth_ratio = settings::Ratio::ZERO;
+        file.settings.tier_nudge_tokens = settings::TierThresholds { t1: 0, t2: 0, t3: 0 };
+        file
+    }
+
+    /// The separate-tool-row shape: an assistant row that states the call, then an
+    /// id-less tool row that carries 40 000 characters of output.
+    fn rows() -> Vec<Row> {
+        let mut rows = Vec::new();
+        for at in 0..6 {
+            rows.push(row(
+                &format!("msg_{at:03}"),
+                serde_json::json!({
+                    "type": "user",
+                    "text": format!("round {at} ") + &"lorem ipsum dolor sit amet ".repeat(12),
+                }),
+            ));
+        }
+        rows.push(row(
+            "msg_006",
+            serde_json::json!({
+                "type": "assistant",
+                "content": [{ "type": "tool-call", "id": "call_1", "name": "read" }],
+            }),
+        ));
+        rows.push(row(
+            "",
+            serde_json::json!({
+                "type": "tool",
+                "content": [{
+                    "type": "tool-result",
+                    "id": "call_1",
+                    "result": { "output": "the isthmus was checked against ".repeat(1300) },
+                }],
+            }),
+        ));
+        for at in 7..10 {
+            rows.push(row(
+                &format!("msg_{at:03}"),
+                serde_json::json!({
+                    "type": "user",
+                    "text": format!("after {at} ") + &"lorem ipsum dolor sit amet ".repeat(12),
+                }),
+            ));
+        }
+        rows
+    }
+
+    /// The separate-tool-row shape must offer a fold that stands for the id-less
+    /// answer. Before the repair the id-less row was a wall, so the only candidate
+    /// was a couple of small rows and the gates declined with `benefit_below_floor`
+    /// on every turn while 40 000 characters of tool output stayed in the request.
+    #[test]
+    fn a_fold_stands_over_a_lowered_tool_result_that_carries_no_host_id() {
+        let dir = scratch("fold");
+        let mut session = plain_session(dir, "ses_idless", 3_000).configured(policy());
+        let first = session.sync(&rows(), None, None).expect("the first sync answers");
+
+        let fold = first.get("fold").cloned().unwrap_or(serde_json::Value::Null);
+        assert!(
+            fold.is_object(),
+            "the id-less answer is most of the request, so a fold over it has to be offered: {first}"
+        );
+        let sources = fold["sources"].as_array().cloned().unwrap_or_default();
+        let named: Vec<String> = sources.iter().filter_map(|s| s.as_str()).map(str::to_string).collect();
+        assert!(
+            named.iter().any(|source| source == "msg_006"),
+            "the fold names the row that stated the call: {named:?}"
+        );
+        assert!(
+            named.iter().any(|source| source.starts_with("row:")),
+            "the id-less answer is named by the handle `expand` resolves: {named:?}"
+        );
+        assert_eq!(first["terminal"], serde_json::Value::Null, "a proposal is not a terminal: {first}");
+
+        let token = fold["token"].as_str().expect("a fold carries its token").to_string();
+        let before = first["tokens"].as_u64().expect("the reply states the projection size");
+        let committed = session.commit("the exchange and the rounds around it", &token).expect("the fold commits");
+        let after = committed["tokens"].as_u64().expect("the committed reply states the size");
+        assert!(
+            after < before.saturating_sub(9_000),
+            "the 10 000-token answer left the projection: {before} -> {after}"
+        );
+    }
+
+    /// A horizon whose band sits far below the target still has work to do: with a
+    /// 1M window at a tenth of the target the projection is inside `target_tokens`
+    /// (`state: "within"`) and over the band, and the reply used to be a terminal
+    /// with no proposal at all. A within state is not a statement that nothing is
+    /// foldable.
+    fn horizon_policy() -> config::Config {
+        let mut file = policy();
+        file.settings.max_context_pressure = settings::Ratio::new(1, 10);
+        file.settings.min_pressure_benefit_ratio = settings::Ratio::ZERO;
+        file
+    }
+
+    /// The live horizon shape: a handful of small rounds, then one assistant row that
+    /// states a tool call and an id-less tool row carrying the answer, then a few small
+    /// rounds. The exchange cannot be withheld (an id-less member is not nameable) and
+    /// cannot be digested (its call is still open), so a span is the only move, and
+    /// before the repair that span was not allowed to cross the id-less row.
+    fn horizon_rows() -> Vec<Row> {
+        let mut rows = Vec::new();
+        for at in 0..6 {
+            rows.push(row(
+                &format!("msg_{at:03}"),
+                serde_json::json!({
+                    "type": "user",
+                    "text": format!("reading {at} ") + &"lorem ipsum dolor sit amet ".repeat(12),
+                }),
+            ));
+        }
+        rows.push(row(
+            "msg_006",
+            serde_json::json!({
+                "type": "assistant",
+                "content": [{ "type": "tool-call", "id": "call_h", "name": "read" }],
+            }),
+        ));
+        rows.push(row(
+            "",
+            serde_json::json!({
+                "type": "tool",
+                "content": [{
+                    "type": "tool-result",
+                    "id": "call_h",
+                    "result": { "output": "the horizon was measured against ".repeat(16_000) },
+                }],
+            }),
+        ));
+        for at in 7..11 {
+            rows.push(row(
+                &format!("msg_{at:03}"),
+                serde_json::json!({
+                    "type": "user",
+                    "text": format!("after {at} ") + &"lorem ipsum dolor sit amet ".repeat(12),
+                }),
+            ));
+        }
+        rows
+    }
+
+    #[test]
+    fn a_within_horizon_over_the_band_still_offers_a_fold() {
+        let dir = scratch("horizon");
+        let mut session = plain_session(dir, "ses_horizon", 1_048_576).configured(horizon_policy());
+        let reply = session.sync(&horizon_rows(), None, None).expect("the first sync answers");
+
+        let tokens = reply["tokens"].as_u64().expect("the reply states the projection size");
+        assert_eq!(
+            reply["state"], "within",
+            "the projection is inside the caller's target, which is what this regression is about: {reply}"
+        );
+        assert!(
+            tokens > session.ceiling_tokens(),
+            "the projection is over the tenth-of-target band, so there is work: {tokens} vs ceiling {}",
+            session.ceiling_tokens()
+        );
+        assert!(
+            reply["fold"].is_object(),
+            "a within state over the band still offers the fold it can make: {reply}"
+        );
+        assert_eq!(reply["terminal"], serde_json::Value::Null, "a proposal is not a terminal: {reply}");
     }
 }

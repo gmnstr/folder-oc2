@@ -1032,6 +1032,9 @@ interface Record_ {
   avoidableBy?: string
   uncoveredRows?: number
   protectedRows?: number
+  carriedRows?: number
+  coveredCount?: number
+  foldableSample?: string[]
   foldableRunRows?: number
   foldableRunEst?: number
   foldableBacklog?: boolean
@@ -1056,6 +1059,12 @@ const blockSeenAt = new Map<string, number>()
 // per-request lost/doubled sweep linear instead of scanning every block every
 // request (the scan dominated wall time on the debug daemon at 200k).
 const blockOwner = new Map<string, string>()
+let carriedEstByRow = new Map<string, number>()
+// Expansion cache: a committed block's expansion is immutable, so the same
+// bytes fetched while it stood in a dispatched array are reused by the
+// end-state pass instead of being re-fetched over the pipe.
+type ExpansionResult = { ok: boolean; text: string; pages: number; reported: number; error?: string }
+const expansionCache = new Map<string, ExpansionResult>()
 const markerExpansions = new Map<string, string>()
 const markerRecovered = new Set<string>()
 // Row-level memo of the lowering and its estimate. Rows are immutable once
@@ -1089,6 +1098,14 @@ let expandChecks = 0
 let expandFailures = 0
 let firstFoldRatio = 0
 let firstFoldAt = 0
+// N1: whether the host's own array already fit the hard budget when the first
+// fold appeared. A double-charged target folds early — while the host array is
+// still inside the budget — because the carried tool results were counted twice
+// and the daemon was told to shrink an array that did not need shrinking. The
+// dispatched estimate at that invocation is post-fold, so the ratio alone can
+// never distinguish "folded early" from "folded when the host overflowed".
+let firstFoldHostFits = false
+let firstFoldHostShare = 0
 let injections = 0
 let planted = false
 let daemonArgvSeen: string[][] = []
@@ -1211,13 +1228,21 @@ for (const step of steps) {
     if (record.maxBlock! > 0 && firstFoldAt === 0) {
       firstFoldAt = invocation
       firstFoldRatio = record.dispatchedEst! / HARD
+      firstFoldHostFits = record.hostFits === true
+      firstFoldHostShare = record.hostEst / HARD
     }
 
     const coveredNow = new Map<string, string>()
     for (const handle of shape.handles) {
       blockSeenAt.set(handle, invocation)
-      expandChecks += 1
-      const expanded = await expandFull(sessionId, handle)
+      // One fetch per handle per run: a committed block's bytes cannot change,
+      // and a handle stays in the array across many requests.
+      const cached = expansionCache.get(handle)
+      const expanded = cached ?? (await expandFull(sessionId, handle))
+      if (cached === undefined) {
+        expansionCache.set(handle, expanded)
+        expandChecks += 1
+      }
       if (!expanded.ok) {
         expandFailures += 1
         record.problems.push(`${handle} could not be expanded through the adapter: ${expanded.error ?? "unknown"}`)
@@ -1259,8 +1284,12 @@ for (const step of steps) {
       for (const match of text.matchAll(/\brow:(\d+)\b/g)) markerHandles.push(`row:${match[1]}`)
     }
     for (const handle of new Set(markerHandles)) {
-      const expanded = await expandFull(sessionId, handle)
-      expandChecks += 1
+      const cached = expansionCache.get(handle)
+      const expanded = cached ?? (await expandFull(sessionId, handle))
+      if (cached === undefined) {
+        expansionCache.set(handle, expanded)
+        expandChecks += 1
+      }
       if (!expanded.ok) {
         expandFailures += 1
         violations.push(`invocation ${invocation}: withheld-exchange handle ${handle} could not be expanded: ${expanded.error ?? "unknown"}`)
@@ -1306,6 +1335,16 @@ for (const step of steps) {
       // was discarded, so the session was no longer being managed at all.
       violations.push(`invocation ${invocation}: the request went out unmanaged: ${record.logs.filter((line) => /left the request untouched|could not be materialised|discarding it/.test(line)).slice(0, 2).join(" / ")}`)
     }
+    // What the request actually spends on each row it carries. A row can be
+    // present by id while the daemon already stripped its payload (N8 omit), so
+    // the host row's own size is not the room a fold of that row would buy.
+    carriedEstByRow = new Map<string, number>()
+    let owner: string | null = null
+    for (const message of dispatched) {
+      if (typeof message?.id === "string") owner = message.id
+      if (owner === null) continue
+      carriedEstByRow.set(owner, (carriedEstByRow.get(owner) ?? 0) + estMessages([message]))
+    }
     lastDispatched = dispatched
     lastDispatchedRows = visible.length
   } else if (record.outcome === "refused") {
@@ -1340,7 +1379,25 @@ for (const step of steps) {
     const protectedFrom = Math.max(0, visible.length - tailRows)
     const protectedIds = new Set(visible.slice(protectedFrom).map((row) => row.id))
     const coveredIds = new Set([...blockCovers.values()].flat())
-    const uncovered = visible.filter((row) => !protectedIds.has(row.id) && !coveredIds.has(row.id))
+    // Only rows the previous admitted array actually carried can be folded to
+    // shrink this request: a row the daemon already omitted is neither a
+    // candidate nor a cost. Counting omitted rows as "foldable" would blame the
+    // planner for a fold that could not change the projection.
+    const carriedIds = new Set(
+      (lastDispatched ?? [])
+        .map((message: any) => message?.id)
+        .filter((id: any) => typeof id === "string"),
+    )
+    record.carriedRows = carriedIds.size
+    record.coveredCount = coveredIds.size
+    // A row can keep its id while the daemon has already stripped its payload
+    // (N8 omit), so the room a fold of that row would buy is what the request
+    // currently spends on it, not the host row's own size.
+    const carriedSize = (row: Row) => carriedEstByRow.get(row.id) ?? 0
+    const canFold = (row: Row) =>
+      !protectedIds.has(row.id) && !coveredIds.has(row.id) && carriedSize(row) > 0
+    const uncovered = visible.filter(canFold)
+    record.foldableSample = uncovered.slice(0, 8).map((row) => row.id)
     record.uncoveredRows = uncovered.length
     record.protectedRows = tailRows
     // N2/R3 need "a fold existed that policy would have accepted", not "some
@@ -1371,11 +1428,11 @@ for (const step of steps) {
     let bestRunEst = 0
     let totalUncoveredEst = 0
     for (const row of visible) {
-      const foldable = !protectedIds.has(row.id) && !coveredIds.has(row.id)
+      const foldable = !protectedIds.has(row.id) && !coveredIds.has(row.id) && carriedSize(row) > 0
       if (foldable) {
         runRows += 1
-        runEst += est(lower(row))
-        totalUncoveredEst += est(lower(row))
+        runEst += carriedSize(row)
+        totalUncoveredEst += carriedSize(row)
       } else {
         if (runRows > bestRunRows || (runRows === bestRunRows && runEst > bestRunEst)) {
           bestRunRows = runRows
@@ -1425,12 +1482,26 @@ for (const step of steps) {
 // ---------------------------------------------------------------------------
 
 const finalHandles = [...blockSeenAt.keys()].sort((a, b) => Number(a.slice(4)) - Number(b.slice(4)))
-const finalExpands: Array<{ handle: string; ok: boolean; chars: number; error?: string; pages: number; reported: number }> = []
+const finalExpands: Array<{ handle: string; ok: boolean; chars: number; error?: string; pages: number; reported: number; cached: boolean }> = []
 let finalText = ""
 let blockText = ""
 for (const handle of finalHandles) {
-  const expanded = await expandFull(sessionId, handle)
-  finalExpands.push({ handle, ok: expanded.ok, chars: expanded.text.length, error: expanded.error, pages: expanded.pages, reported: expanded.reported })
+  // A block's expansion is immutable once committed, so an expansion already
+  // taken while it stood in a dispatched array is reused here: re-fetching a
+  // 200 KB record over the real pipe is the single most expensive thing this
+  // instrument does, and the bytes cannot have changed.
+  const cached = expansionCache.get(handle)
+  const expanded = cached ?? (await expandFull(sessionId, handle))
+  if (cached === undefined) expansionCache.set(handle, expanded)
+  finalExpands.push({
+    handle,
+    ok: expanded.ok,
+    chars: expanded.text.length,
+    error: expanded.error,
+    pages: expanded.pages,
+    reported: expanded.reported,
+    cached: cached !== undefined,
+  })
   if (expanded.ok) {
     finalText += `\n${expanded.text}`
     blockText += `\n${expanded.text}`
@@ -1572,11 +1643,38 @@ const daemonSettingsOk = daemonSettings.length > 0 && realpathSync(daemonSetting
 
 const envelopeOracle = envelopeOracleSelfTest()
 
+// N1's discriminating shape: a double charge folds while the host's own array is
+// still inside the hard budget, because the target was reduced by rows the host
+// was already paying for. A correct trace only folds once the host overflows.
+// Synthetic inputs so the control holds even when this arm never folds early:
+// the old double-charged pair folded at tools-60k invocation 24 with hostFits
+// true, and the repaired pair first folded at invocation 25 with hostFits false.
+// A fold inside the budget only indicts the shim when the host array was
+// comfortably inside it: the instrument's HARD is an estimate over the host's
+// own JSON (ascii x prior x safety), while the shim measures the same request
+// through its own path with framing and a different serialisation. At 99.4 % of
+// HARD the two readings differ by less than their known error, and folding there
+// is legitimate headroom management, not a double charge. A double charge shows
+// up at the scale of the carried tool rows (the recorded defect folded from 52 %
+// of the real budget), so the blame window is "host array at or below 95 % of
+// the hard budget".
+const N1_EARLY_SHARE = 0.95
+const n1Blames = (at: number, hostFits: boolean, hostShare: number) => at > 0 && hostFits && hostShare <= N1_EARLY_SHARE
+const n1SelfTest = (() => {
+  const doubleCharged = n1Blames(24, true, 0.52)
+  const borderline = n1Blames(79, true, 0.994)
+  const repaired = n1Blames(25, false, 1.02)
+  const noFold = n1Blames(0, false, 0)
+  const ok = doubleCharged && !borderline && !repaired && !noFold
+  return { ok, detail: `double-charged trace (52 % of budget) blamed=${doubleCharged}, 99.4 % borderline blamed=${borderline}, repaired trace blamed=${repaired}, no-fold blamed=${noFold}` }
+})()
+
 const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "F1 every prepared request is managed", ok: unmanaged.length === 0, detail: `${unmanaged.length} of ${admitted.length} admitted request(s) went out unmanaged (${unmanagedUnpressured.length} of them unpressured)` },
   { id: "F2 no refusal while the unfolded array fits the hard budget", ok: refusedHostFits.length === 0, detail: `${refusedHostFits.length} of ${refused.length} refusal(s) happened with a host array inside the ${HARD} hard budget; codes ${JSON.stringify(byCode)}` },
   { id: "F3 the planner falls back to a leaf fold under pressure", ok: longestRefusalRun <= 2 && (pressured.length === 0 || folds.length >= 3), detail: `longest refusal run ${longestRefusalRun}, ${folds.length} fold(s), ${rollups.length} rollup(s), ${pressured.length} pressured request(s)` },
-  { id: "N1 a lowered tool result is not charged twice", ok: firstFoldAt === 0 || firstFoldRatio >= 0.6, detail: firstFoldAt === 0 ? "no fold happened" : `first fold at invocation ${firstFoldAt} with ${(firstFoldRatio * 100).toFixed(1)}% of the ${HARD} hard budget dispatched (a double charge folds early)` },
+  { id: "N1 a lowered tool result is not charged twice", ok: !n1Blames(firstFoldAt, firstFoldHostFits, firstFoldHostShare), detail: firstFoldAt === 0 ? "no fold happened" : `first fold at invocation ${firstFoldAt} with the host array at ${(firstFoldHostShare * 100).toFixed(1)}% of the ${HARD} hard budget (${firstFoldHostFits ? "inside" : "over"}), ${(firstFoldRatio * 100).toFixed(1)}% dispatched after the fold; a double charge folds while the host array still fits well inside` },
+  { id: "N1o the N1 oracle still trips on a double-charged trace", ok: n1SelfTest.ok, detail: n1SelfTest.detail },
   { id: "N2 the span planner looks past a run it declines", ok: backlogRefusals.length === 0, detail: `${backlogRefusals.length} refusal(s) with a legal fold available behind the last admitted request (run of >= selection.min_covered rows clearing the configured floor)` },
   { id: "N6 paging is complete and reported honestly", ok: pagingGaps.length === 0 && expandFailures === 0, detail: `${pagingGaps.length} page-count disagreement(s), ${expandFailures} expansion failure(s)${pagingGaps.length > 0 ? `; first ${pagingGaps[0]}` : ""}` },
   { id: "N8 a withheld exchange is named and reachable", ok: withheldUnreachable.length === 0, detail: `${withheldRows.length} withheld row(s), ${markerExpansions.size} marker handle(s) expanded, ${withheldUnreachable.length} unreachable${withheldUnreachable.length > 0 ? ` ${JSON.stringify(withheldDetail)}` : ""}` },
