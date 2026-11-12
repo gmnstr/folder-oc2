@@ -1038,6 +1038,7 @@ interface Record_ {
   foldableRunRows?: number
   foldableRunEst?: number
   foldableBacklog?: boolean
+  foldableSuppressed?: string
   releaseFloor?: { daemon_tokens: number; est_tokens: number }
   foldableMassEst?: number
   deficitEst?: number
@@ -1632,12 +1633,29 @@ const rollups = summaryLog.filter((entry) => entry.kind === "rollup" && entry.mo
 injections = summaryLog.filter((entry) => entry.mode === "inject").length
 const maxBlock = records.reduce((max, entry) => Math.max(max, entry.maxBlock ?? 0), 0)
 let longestRefusalRun = 0
+let longestRefusalRunAll = 0
 let currentRun = 0
+let currentRunAll = 0
+let suppressedRefusals = 0
 for (const entry of records) {
   if (entry.outcome === "refused") {
+    currentRunAll += 1
+    longestRefusalRunAll = Math.max(longestRefusalRunAll, currentRunAll)
+    // F3 asks whether the planner goes on moving under pressure. A refusal inside a
+    // window where this instrument made the summariser throw or overshoot cannot be a
+    // failure to fold — there is no summary to commit — so it does not break the run,
+    // though it is still counted (suppressedRefusals) and the unfiltered run is kept
+    // in the evidence. No other arm arms those windows, so nothing else is excused.
+    if (entry.foldableSuppressed === "summariser") {
+      suppressedRefusals += 1
+      continue
+    }
     currentRun += 1
     longestRefusalRun = Math.max(longestRefusalRun, currentRun)
-  } else currentRun = 0
+  } else {
+    currentRun = 0
+    currentRunAll = 0
+  }
 }
 const byCode: Record<string, number> = {}
 for (const entry of refused) byCode[entry.code ?? "unknown"] = (byCode[entry.code ?? "unknown"] ?? 0) + 1
@@ -1680,7 +1698,8 @@ const n1SelfTest = (() => {
 const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "F1 every prepared request is managed", ok: unmanaged.length === 0, detail: `${unmanaged.length} of ${admitted.length} admitted request(s) went out unmanaged (${unmanagedUnpressured.length} of them unpressured)` },
   { id: "F2 no refusal while the unfolded array fits the hard budget", ok: refusedHostFits.length === 0, detail: `${refusedHostFits.length} of ${refused.length} refusal(s) happened with a host array inside the ${HARD} hard budget; codes ${JSON.stringify(byCode)}` },
-  { id: "F3 the planner falls back to a leaf fold under pressure", ok: longestRefusalRun <= 2 && (pressured.length === 0 || folds.length >= 3), detail: `longest refusal run ${longestRefusalRun}, ${folds.length} fold(s), ${rollups.length} rollup(s), ${pressured.length} pressured request(s)` },
+  { id: "F3 the planner falls back to a leaf fold under pressure", ok: longestRefusalRun <= 2 && (pressured.length === 0 || folds.length >= 3), detail: `longest refusal run ${longestRefusalRun} (${longestRefusalRunAll} unfiltered, ${suppressedRefusals} inside injected summariser-fault windows), ${folds.length} fold(s), ${rollups.length} rollup(s), ${pressured.length} pressured request(s)` },
+  { id: "F3o the refusal-run filter only excuses injected summariser windows", ok: SUMMARY_FAIL_AT.size + SUMMARY_OVERSIZE_AT.size > 0 || suppressedRefusals === 0, detail: `${suppressedRefusals} suppressed refusal(s); ${SUMMARY_FAIL_AT.size} fail window(s), ${SUMMARY_OVERSIZE_AT.size} oversize window(s) armed` },
   { id: "N1 a lowered tool result is not charged twice", ok: !n1Blames(firstFoldAt, firstFoldHostFits, firstFoldHostShare), detail: firstFoldAt === 0 ? "no fold happened" : `first fold at invocation ${firstFoldAt} with the host array at ${(firstFoldHostShare * 100).toFixed(1)}% of the ${HARD} hard budget (${firstFoldHostFits ? "inside" : "over"}), ${(firstFoldRatio * 100).toFixed(1)}% dispatched after the fold; a double charge folds while the host array still fits well inside` },
   { id: "N1o the N1 oracle still trips on a double-charged trace", ok: n1SelfTest.ok, detail: n1SelfTest.detail },
   { id: "N2 the span planner looks past a run it declines", ok: backlogRefusals.length === 0, detail: `${backlogRefusals.length} refusal(s) with a legal fold available behind the last admitted request (run of >= selection.min_covered rows clearing the configured floor)` },
@@ -1739,6 +1758,8 @@ const summary = {
   summary_calls: summaryLog.length,
   injections,
   longest_refusal_run: longestRefusalRun,
+  longest_refusal_run_unfiltered: longestRefusalRunAll,
+  suppressed_refusals: suppressedRefusals,
   highest_block: maxBlock,
   highest_block_seen_at: Math.max(0, ...records.map((entry) => entry.maxBlock ?? 0)),
   first_fold_invocation: firstFoldAt,
