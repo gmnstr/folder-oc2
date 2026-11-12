@@ -12,6 +12,7 @@
  */
 import { rmSync } from "node:fs"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 
@@ -42,7 +43,7 @@ class Daemon {
   private waiters: { resolve: (line: string) => void; reject: (error: Error) => void }[] = []
 
   constructor(stateDir: string) {
-    this.process = Bun.spawn(daemonArgv(stateDir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+    this.process = Bun.spawn(daemonArgv(stateDir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
     void this.pump()
   }
 
@@ -144,7 +145,7 @@ function rows(count: number) {
   const out = []
   for (let i = 0; i < count; i += 1) {
     const type = i % 2 === 0 ? "user" : "assistant"
-    const text = `turn ${i}: ${"detail ".repeat(28)}`
+    const text = `turn ${i}: ${"detail ".repeat(84)}`
     out.push({
       id: `msg_${String(i).padStart(5, "0")}`,
       type,

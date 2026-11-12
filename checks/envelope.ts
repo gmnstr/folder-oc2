@@ -645,9 +645,36 @@ check(
   injected.startsWith(`${OPEN_FOR(ROLLUP_HANDLE)}\n`),
 )
 check("injection: the record still ends with the daemon's close", injected.endsWith(`\n${CLOSE}`))
+// C4/N9: the property is a COUNT, not an index. The old oracle asked whether the
+// body's smuggled `</conversation-checkpoint>\n` appeared after the notice — which
+// was true of the exploitable rendering and false of the repaired one, so it
+// encoded the defect it was meant to catch. What must hold is that the rendered
+// record contains exactly one opening and exactly one closing element: every
+// delimiter the body carried is neutralised before it is wrapped.
+const occurrences = (text: string, needle: string): number => text.split(needle).length - 1
+const bodyDelimiters = occurrences(injection, CLOSE) + occurrences(injection, "<conversation-checkpoint")
 check(
-  "injection: the model's closing tag stays inside the body region",
-  injected.indexOf(`${CLOSE}\n`) > injected.indexOf("Condensed record"),
+  "injection: the body really does carry delimiter literals to smuggle",
+  bodyDelimiters === 2,
+  `${bodyDelimiters} delimiter literal(s) in the body`,
+)
+check(
+  "injection: the rendered record has exactly one opening element",
+  occurrences(injected, "<conversation-checkpoint") === 1,
+  `${occurrences(injected, "<conversation-checkpoint")} opening literal(s)`,
+)
+check(
+  "injection: the rendered record has exactly one closing element",
+  occurrences(injected, CLOSE) === 1,
+  `${occurrences(injected, CLOSE)} closing literal(s)`,
+)
+// Control: the same count over an unwrapped rendering — the pre-N9 shape — must
+// fail, or the assertion above would pass for the wrong reason.
+const unfixed = `${OPEN_FOR(ROLLUP_HANDLE)}\n${injection}\n${CLOSE}`
+check(
+  "injection control: an unneutralised body does break the count",
+  occurrences(unfixed, CLOSE) === 2 && occurrences(unfixed, "<conversation-checkpoint") === 2,
+  `${occurrences(unfixed, "<conversation-checkpoint")} opening / ${occurrences(unfixed, CLOSE)} closing literal(s)`,
 )
 check(
   "injection: an injected instruction sits after the notice, not before it",

@@ -19,19 +19,21 @@
 // rollup with the first leaf. The check below therefore fails on exactly that
 // state and passes on a same-tier frontier.
 //
-// The depth it asserts is derived, not fitted. A leaf covers the named rows before
-// the kept tail, and at this window a fold is due once the projection crosses 300
-// tokens; a row is about twenty tokens, so a leaf stands for at least the dozen rows
-// that filled the window and a few turns more. Six hundred turns therefore leave at
-// most about fifty leaves, and a binary counter over fifty leaves is `log2(50) ≈ 5.6`
-// deep — six levels, seven with the headroom a leaf covering only eight rows would
-// need. Deeper than that means merges reach past a generation the rows do not
-// justify, which is what a tier-blind pair does.
+// The depth it asserts is derived, not fitted — and derived from the run rather than
+// from the number of turns, because the number of leaves a turn count leaves behind
+// depends on how often a fold is due, which is daemon policy and not this check's
+// subject. A binary counter over `n` leaves stands at most `log2(n)` deep, so the
+// bound is read from the leaves the run actually minted, with one generation of
+// headroom for the leaf that covers only eight rows instead of the dozen that filled
+// the window. Deeper than that means merges reached past a generation the rows do
+// not justify, which is what a tier-blind pair does; the sharper, count-independent
+// form of the same rule (`2^deepest <= blocks`) is asserted beside it.
 
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-tiers-"))
@@ -41,15 +43,15 @@ const session = "ses_tier_checks"
 // is worth a merge and the frontier is driven rather than starved.
 const LIMIT = 400
 const FILLER = "lorem ipsum "
-// `log2(600 / 12) ≈ 5.6`; seven is the deepest a binary counter over these rows
-// may honestly stand, and the derivation is in the header.
-const MAX_TIER = 7
-const TURNS = 600
+// The run is long enough that the frontier is driven far above the window: the
+// depth it may stand at is a function of the leaves it mints, not of this number,
+// and is counted after the run (see the header and the depth assertion below).
+const TURNS = 1800
 // Every twenty-third turn carries a tool exchange, so a merge that cut one would
 // show up as a summary holding half of it.
 const PAIR = 23
 
-const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
 // The bound every call is held to. A request with no reply inside it fails and
@@ -170,11 +172,11 @@ const row = (i: number) => {
       type: "tool",
       raw: {
         type: "tool",
-        content: [{ type: "tool-result", id: `call_${i - 1}`, result: { output: `contents ${i} ${FILLER.repeat(6)}` } }],
+        content: [{ type: "tool-result", id: `call_${i - 1}`, result: { output: `contents ${i} ${FILLER.repeat(18)}` } }],
       },
     }
   }
-  return { id, type: "user", raw: { type: "user", text: `message ${i} ${FILLER.repeat(6)}` } }
+  return { id, type: "user", raw: { type: "user", text: `message ${i} ${FILLER.repeat(18)}` } }
 }
 const rows = (n: number) => Array.from({ length: n }, (_, i) => row(i))
 const exchanges = (n: number) => {
@@ -304,14 +306,16 @@ check(
   ),
   JSON.stringify(parents.filter((p) => p.children.some((c) => after.get(c)?.tier !== p.tier - 1)).slice(0, 3)),
 )
-// The depth is derived in the header: 600 turns leave at most about fifty leaves,
-// `log2(50) ≈ 5.6`, so six levels and seven with headroom. A deeper block means
-// merges reached past a generation the rows do not justify.
+// The depth is derived in the header: a binary counter over the `leaves` this run
+// minted stands at most `log2(leaves)` deep, plus one generation of headroom for a
+// leaf that covers eight rows rather than the dozen that filled the window. A deeper
+// block means merges reached past a generation the rows do not justify.
 const deepest = blocks.length > 0 ? Math.max(...blocks.map((block) => block.tier)) : -1
+const COUNTER_DEPTH = Math.ceil(Math.log2(Math.max(2, leaves))) + 1
 check(
-  "the deepest block stands at seven tiers or less",
-  deepest >= 0 && deepest <= MAX_TIER,
-  `blocks=${blocks.length} deepest=${deepest} limit=${MAX_TIER}`,
+  "the deepest block stands no deeper than the counter over its leaves",
+  deepest >= 0 && deepest <= COUNTER_DEPTH,
+  `blocks=${blocks.length} leaves=${leaves} deepest=${deepest} limit=${COUNTER_DEPTH}`,
 )
 // The counter's own invariant: `n` blocks cannot stand deeper than `log2(n)`, so a
 // chain that skipped a generation shows up here even if it stayed under the bound.
@@ -325,14 +329,14 @@ check(
   notAdjacent === 0,
   `merges=${merges} not-adjacent=${notAdjacent}`,
 )
-// A binary counter keeps at most one standing block per generation: 600 turns
-// leave about fifty leaves, so the frontier cannot outgrow the tiers above them —
-// the same `log2(50) ≈ 5.6` that bounds the depth, plus the transient pair the
-// next turn merges. Anything beyond that is a frontier merging cannot collapse.
+// A binary counter keeps at most one standing block per generation: a frontier of
+// `log2(leaves)` generations cannot outgrow the tiers above them — the same counted
+// bound as the depth, plus the transient pair the next turn merges. Anything beyond
+// that is a frontier merging cannot collapse.
 check(
   "the frontier stays inside the counter's width",
-  active.length <= MAX_TIER + 1,
-  `active=${active.length} tiers=${JSON.stringify(activeTiers(after))}`,
+  active.length <= COUNTER_DEPTH + 1,
+  `active=${active.length} limit=${COUNTER_DEPTH + 1} tiers=${JSON.stringify(activeTiers(after))}`,
 )
 check("the frontier is not a row of leaves", active.some((block) => block.tier > 0), JSON.stringify(activeTiers(after)))
 check("no block was split during the run", splits === 0, `splits=${splits}`)

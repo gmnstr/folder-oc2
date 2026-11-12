@@ -16,12 +16,13 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const LIMIT = 40
 
 function daemon(dir: string) {
-  const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
   // The bound every call is held to. A request with no reply inside it fails and
   // names the verb and what was outstanding, so the report says what happened.
@@ -141,7 +142,7 @@ const row = (i: number, type: string, text: string): HostRow => ({
   raw: type === "assistant" ? { type, content: [{ type: "text", text }] } : { type, text },
 })
 const rows = (n: number): HostRow[] =>
-  Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `turn ${i}: ${"detail ".repeat(28)}`))
+  Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `turn ${i}: ${"detail ".repeat(84)}`))
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {

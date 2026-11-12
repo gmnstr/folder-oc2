@@ -15,6 +15,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-groups-"))
@@ -83,7 +84,7 @@ async function start(at: string) {
       // A killed child exits; its own failure is reported by its reader.
     }
   }
-  const child = Bun.spawn(daemonArgv(at), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const child = Bun.spawn(daemonArgv(at, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   children.set(at, child)
   generation += 1
   const mine = generation
@@ -195,7 +196,7 @@ const result = (id: string, callId: string, text: string) => ({
   raw: { type: "tool", content: [{ type: "tool-result", id: callId, result: { output: text } }] },
 })
 const rows = (n: number) =>
-  Array.from({ length: n }, (_, i) => user(`msg_${String(i).padStart(3, "0")}`, `message ${i} ${filler.repeat(12)}`))
+  Array.from({ length: n }, (_, i) => user(`msg_${String(i).padStart(3, "0")}`, `message ${i} ${filler.repeat(36)}`))
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
@@ -218,7 +219,7 @@ const ids = (reply: any): string[] =>
 
 // 1. A fold that reaches a tool exchange takes the call and its result.
 const exchange = [
-  user("msg_000", `message 0 ${filler.repeat(12)}`),
+  user("msg_000", `message 0 ${filler.repeat(36)}`),
   call_("msg_001", "call_a", "read the file"),
   result("msg_002", "call_a", "the file contents"),
   ...rows(12).slice(3),
@@ -293,7 +294,7 @@ check(
 // 3. An oversized exchange is excluded whole, in one transaction.
 const huge = "lorem ipsum dolor sit amet ".repeat(200)
 const oversized = [
-  user("msg_big_0", `opening ${filler.repeat(12)}`),
+  user("msg_big_0", `opening ${filler.repeat(36)}`),
   call_("msg_big_1", "call_big", huge),
   result("msg_big_2", "call_big", huge),
   ...rows(4).map((r, i) => ({ ...r, id: `msg_tail_${i}` })),
@@ -363,7 +364,7 @@ check("the daemon holds the rows it was given", status.messages === late.length,
 //    exchange: excluding half of it would hand the provider a result with no call.
 const mixedHuge = "lorem ipsum dolor sit amet ".repeat(200)
 const mixed = [
-  user("msg_mix_0", `opening ${filler.repeat(12)}`),
+  user("msg_mix_0", `opening ${filler.repeat(36)}`),
   {
     id: "msg_mix_1",
     role: "assistant",
@@ -402,10 +403,10 @@ check(
 //    until the projection fits or nothing legal is left, and says how many it took.
 const big = "lorem ipsum dolor sit amet ".repeat(120)
 const crowded = [
-  user("msg_pack_0", `opening ${filler.repeat(12)}`),
+  user("msg_pack_0", `opening ${filler.repeat(36)}`),
   call_("msg_pack_1", "call_pack_a", big),
   result("msg_pack_2", "call_pack_a", big),
-  user("msg_pack_3", `between ${filler.repeat(12)}`),
+  user("msg_pack_3", `between ${filler.repeat(36)}`),
   call_("msg_pack_4", "call_pack_b", big),
   result("msg_pack_5", "call_pack_b", big),
   ...rows(12).map((row) => ({ ...row, id: `msg_pack_${row.id}` })),
@@ -444,7 +445,7 @@ check(
 //    not claim exhaustion it did not reach.
 const exchangeIds = Array.from({ length: 6 }, (_, i) => [`msg_wide_${i * 2 + 1}`, `msg_wide_${i * 2 + 2}`]).flat()
 const many = [
-  user("msg_wide_0", `opening ${filler.repeat(12)}`),
+  user("msg_wide_0", `opening ${filler.repeat(36)}`),
   ...Array.from({ length: 6 }, (_, i) => [
     call_(`msg_wide_${i * 2 + 1}`, `call_wide_${i}`, big),
     result(`msg_wide_${i * 2 + 2}`, `call_wide_${i}`, big),
@@ -478,7 +479,7 @@ check(
   const keep = "ses_group_restart"
   let d = await start(restartDir)
   const exchange = [
-    user("msg_r0", `opening ${filler.repeat(12)}`),
+    user("msg_r0", `opening ${filler.repeat(36)}`),
     call_("msg_r1", "call_r", `read ${filler.repeat(4)}`),
     result("msg_r2", "call_r", `payload ${filler.repeat(120)}`),
     ...rows(10).map((row) => ({ ...row, id: row.id.replace("msg_", "msg_r") })),
@@ -490,7 +491,7 @@ check(
   // spawned on the directory the original still held refused to start, and the
   // call waiting for its line parked forever. That refusal is a fact this
   // section depends on, so it is asserted rather than absorbed.
-  const rival = Bun.spawn(daemonArgv(restartDir), { stdout: "pipe", stderr: "pipe" })
+  const rival = Bun.spawn(daemonArgv(restartDir, [], policyFile()), { stdout: "pipe", stderr: "pipe" })
   const rivalExit = await rival.exited
   const rivalSaid = (await new Response(rival.stderr).text()) + (await new Response(rival.stdout).text())
   check(
@@ -505,7 +506,7 @@ check(
   // new pair: excluding one half of it and leaving the other is what a replay
   // that lost the group would allow.
   const second = [
-    user("msg_s0", `second opening ${filler.repeat(12)}`),
+    user("msg_s0", `second opening ${filler.repeat(36)}`),
     call_("msg_s1", "call_s", `read ${filler.repeat(4)}`),
     result("msg_s2", "call_s", `payload ${filler.repeat(120)}`),
     ...rows(10).map((row) => ({ ...row, id: row.id.replace("msg_", "msg_s") })),
@@ -554,7 +555,7 @@ check(
   const bridge = "ses_group_bridge"
   const big = `payload ${filler.repeat(120)}`
   const message = [
-    user("msg_br_0", `start ${filler.repeat(12)}`),
+    user("msg_br_0", `start ${filler.repeat(36)}`),
     call_("msg_br_1", "call_a", big),
     call_("msg_br_2", "call_b", big),
     calls("msg_br_3", ["call_a", "call_b"], big),
@@ -640,7 +641,7 @@ check(
     },
   })
   const crowded = (extra: Record<string, unknown>) => [
-    user("msg_floor_0", `opening ${filler.repeat(12)}`),
+    user("msg_floor_0", `opening ${filler.repeat(36)}`),
     extra,
     ...rows(12).map((row) => ({ ...row, id: `msg_floor_s_${row.id}` })),
   ]

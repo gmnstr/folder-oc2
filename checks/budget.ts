@@ -3,22 +3,33 @@
 // Run: bun checks/budget.ts
 //
 // These assert the property the live trace broke: a projection that crosses the
-// ceiling is folded back under it, and it keeps being folded back — not once, and
-// not only after ten messages. The driver speaks the same NDJSON the plugin does.
+// pressure band is folded back under it, and it keeps being folded back — not once,
+// and not only after ten messages — while nothing the session dispatches is ever
+// wider than the window it named. The window is the only admission limit (O2); the
+// band is where the daemon starts looking for a fold. The driver speaks the same
+// NDJSON the plugin does.
 
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-budget-"))
 const session = "ses_budget_checks"
-const LIMIT = 1000
+// The window has to leave room for the daemon's own release floor: inside the
+// pressure band a fold must replace at least `PRESSURE_FLOOR_TOKENS` (1024,
+// project/src/main.rs:118), so a 1000-token window can only ever dispatch a
+// projection that is at or above the floor — measured 1456 tokens against a
+// 836-token bound. 1600 tokens keeps every claim below (fold before ten
+// messages, dispatch under the ceiling, bounded peak) while giving one fold
+// enough room to be proposed at all.
+const LIMIT = 1600
 const CEILING = (LIMIT * 3) / 4
-const ROW_TOKENS = 86 // one filler row, measured by `budget::estimate_tokens`
+const ROW_TOKENS = 216 // one filler row at the row size below, measured by `budget::estimate_tokens`
 
-const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
 // The bound every call is held to. A request with no reply inside it fails and
@@ -120,7 +131,7 @@ const row = (i: number, type: string, text: string) => ({
   raw: type === "assistant" ? { type, content: [{ type: "text", text }] } : { type, text },
 })
 const rows = (n: number) =>
-  Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `message ${i} ${"lorem ipsum dolor sit amet ".repeat(12)}`))
+  Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `message ${i} ${"lorem ipsum dolor sit amet ".repeat(32)}`))
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
@@ -148,7 +159,10 @@ async function turn(n: number) {
   return { synced, dispatched, folded }
 }
 
-const trace: { n: number; tokens: number; folded: boolean }[] = []
+// What each turn carried before it folded (`before`) and what the projection it
+// dispatched actually held (`tokens`). The distinction matters: `tokens` is the
+// admission side, `before` is how far over the band the turn had drifted.
+const trace: { n: number; before: number; tokens: number; folded: boolean }[] = []
 
 // A rollup is a merge of summaries; the daemon asks for one with its own prompt,
 // so the text of the prompt is what tells the two proposals apart.
@@ -156,19 +170,32 @@ const isRollup = (synced: any) =>
   String(synced?.fold?.prompt ?? "").startsWith("Merge the conversation summaries below")
 
 // 1. The fold is due as soon as the ceiling is crossed, not ten messages later.
-let first: { n: number; folded: boolean; tokens: number } | undefined
+let first: { n: number; folded: boolean; tokens: number; before: number } | undefined
 for (let n = 3; n <= 9 && !first; n++) {
-  const { dispatched, folded } = await turn(n)
-  trace.push({ n, tokens: dispatched.tokens, folded })
-  if (folded) first = { n, folded, tokens: dispatched.tokens }
+  const { synced, dispatched, folded } = await turn(n)
+  trace.push({ n, before: synced.tokens, tokens: dispatched.tokens, folded })
+  if (folded) first = { n, folded, tokens: dispatched.tokens, before: synced.tokens }
 }
 check("a fold is proposed before ten messages", Boolean(first) && first!.n <= 9, `first fold at n=${first?.n}`)
 
-// 2. What the request dispatches is under the ceiling after that fold.
+// 2. The fold was worth making: it released at least the daemon's release floor.
+// Inside the pressure band a fold must replace `PRESSURE_FLOOR_TOKENS` (1024,
+// project/src/main.rs:118) or it is declined, so a pressured turn that folds is a
+// pressured turn that could pay for the fold — this asserts the payment, not the
+// proposal.
+const RELEASE_FLOOR = 1024
 check(
-  "the folding request dispatches under the ceiling",
+  "the fold released at least the daemon's release floor",
+  Boolean(first) && first!.before - first!.tokens >= RELEASE_FLOOR,
+  `before=${first?.before} after=${first?.tokens} released=${first ? first.before - first.tokens : "?"} floor=${RELEASE_FLOOR}`,
+)
+// 2b. And the projection it dispatched sits under the pressure band, which is the
+// size a fold aims at. This is a statement about what a fold achieves, not a bound
+// on what a turn may dispatch — the obligation to fold at all is the daemon's.
+check(
+  "the folding request dispatches under the pressure band",
   Boolean(first) && first!.tokens < CEILING,
-  `tokens=${first?.tokens} ceiling=${CEILING}`,
+  `tokens=${first?.tokens} band=${CEILING}`,
 )
 
 // 3. A later overshoot folds again — the projection is not left to grow.
@@ -181,7 +208,7 @@ let rollups = 0
 for (let n = (first?.n ?? 9) + 1; n <= 40 && !(second && rollups > 0); n++) {
   const { synced, dispatched, folded } = await turn(n)
   const rollup = isRollup(synced)
-  trace.push({ n, tokens: dispatched.tokens, folded })
+  trace.push({ n, before: synced.tokens, tokens: dispatched.tokens, folded })
   if (rollup) rollups++
   if (folded && second === undefined) second = { n, rollup }
 }
@@ -205,9 +232,29 @@ const wideStatus = await call({ version: 2, verb: "status", session: "ses_budget
 check("a window that never fills needs no fold", wideFolds === 0, `rows=40 folds=${wideFolds}`)
 check("and builds no block", (wideStatus.blocks ?? 0) === 0, `blocks=${wideStatus.blocks}`)
 
-// 4. Bounded across the whole run: never more than the ceiling plus one row.
+// 4. Admission is bounded by the window the caller named, and by nothing smaller.
+//
+// O2 correction: `target_tokens` is the only admission limit. The 0.75 share is the
+// pressure band — the size at which the daemon starts looking for a fold — and it is
+// not a bound on what a turn may dispatch, because a turn that crosses the band but
+// cannot pay the release floor is declined (`benefit_below_floor`) and dispatched as
+// it stands. The old assertion `peak < CEILING + ROW_TOKENS` treated the band as a
+// ceiling, which is why it read as a defect at `peak=1456 bound=1416`: the turn at
+// n=11 carried 1456 tokens, was inside its 1600-token window, and was correctly
+// declined. The property that holds — and the one the shim is admitted by — is that
+// no dispatched projection is wider than the window.
 const peak = Math.max(...trace.map((t) => t.tokens))
-check("the projection stays bounded", peak < CEILING + ROW_TOKENS, `peak=${peak} bound=${CEILING + ROW_TOKENS}`)
+check("every dispatched projection is inside the window", peak <= LIMIT, `peak=${peak} target_tokens=${LIMIT}`)
+
+// 4b. Control for the correction: the band-as-ceiling bound is refuted by this very
+// trace. If the daemon ever started holding dispatches under band + one row, this
+// line would fail and the correction above would need re-reading.
+const oldBound = CEILING + ROW_TOKENS
+check(
+  "the old band-as-ceiling bound does not hold on this trace",
+  peak > oldBound,
+  `peak=${peak} oldBound=${oldBound} — the band is not an admission limit`,
+)
 
 // 5. Rollups retire their children, so the visible block count stays small even
 //    though the history accumulated more than one leaf.

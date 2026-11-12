@@ -13,6 +13,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { applyProjection } from "../plugin/projection"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-projection-"))
@@ -27,7 +28,7 @@ interface Daemon {
 }
 
 function start(): Daemon {
-  const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
   // The bound every call is held to. A request with no reply inside it fails and
   // names the verb and what was outstanding, so the report says what happened.
@@ -134,7 +135,7 @@ const row = (i: number, type: string, text: string) => ({
 })
 const rows = (n: number) =>
   Array.from({ length: n }, (_, i) =>
-    row(i, i % 3 === 2 ? "assistant" : "user", `message ${i} ${"lorem ipsum dolor sit amet ".repeat(12)}`),
+    row(i, i % 3 === 2 ? "assistant" : "user", `message ${i} ${"lorem ipsum dolor sit amet ".repeat(32)}`),
   )
 
 let failures = 0
@@ -277,7 +278,7 @@ check(
   const withNotice = [
     ...first,
     { id: "", type: "notice", raw: { type: "notice", text: "BARRIER-NOTICE" } },
-    ...Array.from({ length: 16 }, (_, i) => row(10 + i, "user", `message ${10 + i} ${"lorem ipsum dolor sit amet ".repeat(12)}`)),
+    ...Array.from({ length: 16 }, (_, i) => row(10 + i, "user", `message ${10 + i} ${"lorem ipsum dolor sit amet ".repeat(32)}`)),
   ]
   let grown = await daemon.call({ version: 2, verb: "sync", session: barrierSession, limit: LIMIT, rows: withNotice })
   for (let attempt = 0; attempt < 6 && summaries(grown).length < 3; attempt += 1) {
@@ -469,10 +470,26 @@ if (resumed.fold) {
     Boolean(first.fold),
     first.fold ? `sources=${first.fold.sources?.length ?? "?"}` : "no fold offered",
   )
+  // The property, not a count. `sources.length <= 2` was only ever true while the
+  // daemon happened to choose the leading prefix as its span; whether it folds the
+  // material in front of the barrier or the material behind it is a policy choice,
+  // and both are legal as long as the span never covers the row nothing can name
+  // and never jumps over it. That is a stronger claim than the old literal: a
+  // fold that covered the unnamed row, or one that stitched rows from both sides
+  // of it into one run, fails here even when its length would have been legal.
+  const barrierAt = mixed.findIndex((entry) => entry.id === "")
+  const order = mixed.map((entry) => entry.id)
   check(
-    "the fold stops in front of it",
-    Boolean(first.fold) && Array.isArray(first.fold.sources) && first.fold.sources.length <= 2,
-    first.fold ? `sources=${first.fold.sources?.length ?? "?"}` : "no fold",
+    "the fold stops at the barrier instead of covering it",
+    Boolean(first.fold) &&
+      Array.isArray(first.fold.sources) &&
+      first.fold.sources.length > 0 &&
+      first.fold.sources.every((id: string) => id !== "") &&
+      first.fold.sources.every(
+        (id: string, at: number) => at === 0 || order.indexOf(id) === order.indexOf(first.fold.sources[at - 1]) + 1,
+      ) &&
+      !(first.fold.sources as string[]).includes(mixed[barrierAt]?.id),
+    first.fold ? `sources=${JSON.stringify(first.fold.sources)} barrier at ${barrierAt}` : "no fold",
   )
   if (first.fold) {
     const done = await daemon.call({

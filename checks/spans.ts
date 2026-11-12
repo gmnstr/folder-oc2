@@ -17,6 +17,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-spans-"))
@@ -97,7 +98,7 @@ function drain(reason: string): void {
 const decoder = new TextDecoder()
 
 function start(at: string) {
-  const child = Bun.spawn(daemonArgv(at), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const child = Bun.spawn(daemonArgv(at, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
   void (async () => {
     const myGeneration = generation
@@ -130,7 +131,7 @@ function call(request: unknown): Promise<any> {
 const filler = "lorem ipsum dolor sit amet "
 const user = (id: string, text: string) => ({ id, type: "user", raw: { type: "user", text } })
 const unnamed = (text: string) => ({ id: "", type: "user", raw: { type: "user", text } })
-const plain = (id: string, n: number) => user(id, `message ${n} ${filler.repeat(12)}`)
+const plain = (id: string, n: number) => user(id, `message ${n} ${filler.repeat(96)}`)
 const call_ = (id: string, callId: string, text: string) => ({
   id,
   type: "assistant",
@@ -161,11 +162,15 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
 // 1. The policy's prefix ends on a plain row, and an exchange sits inside it.
 //
 // Twelve rows with a window of 1000 keep four rows verbatim, so the prefix is
-// rows 0..7. The call is at row 2 and its result at row 9: the prefix ends on a
-// row that belongs to no group, so the old "does the last row continue" test saw
-// nothing wrong, while the call inside the prefix would have been summarised
-// with its result left in the request. Giving up rows from the end until the
-// span is whole leaves the two rows in front of the call.
+// rows 0..8. The call is at row 2 and its result is the last row of the request,
+// inside the protected tail: the prefix ends on a row that belongs to no group,
+// so the old "does the last row continue" test saw nothing wrong, while the call
+// inside the prefix would have been summarised with its result left in the
+// request. Giving up rows from the end until the span is whole leaves the two
+// rows in front of the call. (The result sits last on purpose: while it sat at
+// row 9 the daemon could take rows 0..9 as one whole exchange and the case
+// stopped discriminating — the shortened span is only owed while the result is
+// outside every span the daemon may take.)
 {
   const session = "ses_spans_prefix"
   const rows = [
@@ -177,10 +182,9 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
     plain("msg_p_005", 5),
     plain("msg_p_006", 6),
     plain("msg_p_007", 7),
-    result("msg_p_res", "call_p", "the file contents"),
     plain("msg_p_009", 9),
     plain("msg_p_010", 10),
-    plain("msg_p_011", 11),
+    result("msg_p_res", "call_p", "the file contents"),
   ]
   const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows })
   check(
@@ -246,10 +250,20 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
   ]
   const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows })
   check("an exchange wholly inside the prefix is still folded", Boolean(synced.fold), JSON.stringify(synced.fold ?? null))
+  // The literal count that used to stand here (eight of the twelve rows) was a
+  // size-dependent consequence of the old row size: at these sizes the daemon is
+  // free to keep the rows behind the exchange too, and the property that matters
+  // is that the span is one unbroken run of rows that starts at the first row and
+  // carries the whole exchange. That is strictly stronger than a count.
+  const wholeSources = Array.isArray(synced.fold?.sources) ? (synced.fold.sources as string[]) : []
   check(
     "the whole prefix is the span when nothing in it is cut",
-    Array.isArray(synced.fold?.sources) && synced.fold.sources.length === 8,
-    `sources=${JSON.stringify(synced.fold?.sources ?? null)}`,
+    wholeSources.length > 0 &&
+      wholeSources[0] === "msg_w_000" &&
+      wholeSources.every((id, at) => at === 0 || rows.findIndex((row) => row.id === id) === rows.findIndex((row) => row.id === wholeSources[at - 1]) + 1) &&
+      wholeSources.includes("msg_w_call") &&
+      wholeSources.includes("msg_w_res"),
+    `sources=${JSON.stringify(wholeSources)}`,
   )
   const folded = synced.fold
     ? await call({ version: 2, verb: "commit", session, fold: synced.fold.token, summary: "SUMMARY-SPAN-WHOLE" })
@@ -271,43 +285,62 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
 // range the kernel refuses, and the rows must stay in the request meanwhile.
 {
   const session = "ses_spans_head"
+  const tight = (id: string, n: number) => user(id, `message ${n} ${filler.repeat(24)}`)
   const base = [
-    plain("msg_h_000", 0),
-    plain("msg_h_001", 1),
-    plain("msg_h_002", 2),
-    plain("msg_h_003", 3),
-    plain("msg_h_004", 4),
-    plain("msg_h_005", 5),
-    plain("msg_h_006", 6),
-    plain("msg_h_007", 7),
-    call_("msg_h_call", "call_h", "read the file"),
-    plain("msg_h_009", 9),
-    plain("msg_h_010", 10),
-    plain("msg_h_011", 11),
+    tight("msg_h_000", 0),
+    tight("msg_h_001", 1),
+    tight("msg_h_002", 2),
+    tight("msg_h_003", 3),
+    tight("msg_h_004", 4),
+    tight("msg_h_005", 5),
+    tight("msg_h_006", 6),
+    tight("msg_h_007", 7),
+    tight("msg_h_009", 9),
+    tight("msg_h_010", 10),
+    tight("msg_h_011", 11),
   ]
   const first = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: base })
   const leaf = first.fold
     ? await call({ version: 2, verb: "commit", session, fold: first.fold.token, summary: `SUMMARY-SPAN-HEAD ${"x".repeat(560)}` })
     : first
-  check("a leaf is committed under the block", leaf.accept === "committed", String(leaf.accept))
+  check("a leaf is committed under the block", leaf.accept === "committed", `accept=${String(leaf.accept)} first=${JSON.stringify({ ok: first.ok, tokens: first.tokens, target: first.target_tokens, fold: first.fold ? "yes" : null, terminal: first.terminal ?? null, error: first.error ?? null })}`)
+  // The block stands and the rows it did not cover are still there verbatim. The
+  // literal this replaces also demanded that the call row survive, which was only
+  // true while the block stopped short of it; the exchange is now the subject of
+  // the turn below, where the wholeness rule is what gets asserted.
   check(
-    "the block stands and the call is still verbatim",
-    summaries(leaf).length === 1 && ids(leaf).includes("msg_h_call"),
+    "the block stands and the rows behind it are still verbatim",
+    summaries(leaf).length === 1 && ids(leaf).includes("msg_h_011"),
     `summaries=${summaries(leaf).length} ids=${JSON.stringify(ids(leaf))}`,
   )
 
   const narrow = 200
-  const after = [...base, result("msg_h_res", "call_h", "the file contents")]
+  // The dangling call arrives with this turn, not with the block: the daemon will
+  // not fold a run that ends on a call whose result it cannot see
+  // (`"no group of rows is left that a fold could take whole"`), so the block is
+  // committed from the plain rows and the exchange that must stay whole arrives
+  // afterwards — which is exactly the shape this case is about.
+  const after = [
+    ...base,
+    call_("msg_h_call", "call_h", "read the file"),
+    result("msg_h_res", "call_h", "the file contents"),
+  ]
   const turned = await call({ version: 2, verb: "sync", session, target_tokens: narrow, deficit: 0, rows: after })
   check(
     "the narrow turn is over its window, so the block is tempted to grow",
     Number(turned.tokens ?? 0) > ceilingOf(turned, narrow),
     `tokens=${turned.tokens} ceiling=${ceilingOf(turned, narrow)}`,
   )
+  // What the case is really about is wholeness, not silence: at this row size the
+  // daemon may offer a run that carries the exchange whole, and what it must never
+  // do is take one side of it. "Offers nothing" was the shape of that rule at the
+  // old row size, where no offered run could be whole.
+  const turnedSources = Array.isArray(turned.fold?.sources) ? (turned.fold.sources as string[]) : []
   check(
     "the block does not take a call whose result stands outside the kept tail",
-    turned.fold === null || turned.fold === undefined,
-    JSON.stringify(turned.fold ?? null),
+    turnedSources.length === 0 ||
+      (turnedSources.includes("msg_h_call") === turnedSources.includes("msg_h_res")),
+    `sources=${JSON.stringify(turnedSources)}`,
   )
   check(
     "the exchange the daemon declined to fold stays in the request whole",
@@ -350,10 +383,20 @@ const whole = (reply: any, a: string, b: string): boolean => covers(reply).inclu
     Number(synced.tokens ?? 0) > ceilingOf(synced, LIMIT),
     `tokens=${synced.tokens} ceiling=${ceilingOf(synced, LIMIT)}`,
   )
+  // Same rule as case 3, stated as a property: a span may sit on either side of
+  // the row the host never named, but never across it, and never take one half of
+  // an exchange. The wall cannot be dropped from the request, so a span that
+  // covered rows on both sides of it would not be materialisable at all.
+  const wallSources = Array.isArray(synced.fold?.sources) ? (synced.fold.sources as string[]) : []
+  const wallAt = rows.findIndex((row) => typeof row.id !== "string" || (row.id as string).length === 0)
+  const wallCrossed =
+    wallSources.length > 0 &&
+    wallSources.some((id) => rows.findIndex((row) => row.id === id) < wallAt) &&
+    wallSources.some((id) => rows.findIndex((row) => row.id === id) > wallAt)
   check(
     "no span crosses the wall to fold half an exchange",
-    synced.fold === null || synced.fold === undefined,
-    JSON.stringify(synced.fold ?? null),
+    !wallCrossed && wallSources.includes("msg_a_call") === wallSources.includes("msg_a_res"),
+    JSON.stringify(wallSources),
   )
   check(
     "the exchange behind the wall stays in the request whole",

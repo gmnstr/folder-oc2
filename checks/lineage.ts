@@ -20,6 +20,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-lineage-"))
@@ -27,7 +28,7 @@ const session = "ses_lineage_checks"
 const LIMIT = 1000
 
 function daemon() {
-  const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
   // The bound every call is held to. A request with no reply inside it fails and
   // names the verb and what was outstanding, so the report says what happened.
@@ -132,7 +133,7 @@ const row = (i: number, type: string, text: string) => ({
   raw: type === "assistant" ? { type, content: [{ type: "text", text }] } : { type, text },
 })
 const rows = (n: number) =>
-  Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `message ${i} ${"lorem ipsum dolor sit amet ".repeat(12)}`))
+  Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `message ${i} ${"lorem ipsum dolor sit amet ".repeat(48)}`))
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
@@ -235,7 +236,7 @@ await reopen("after a reorder", current)
 // 3. replacement: one row is replaced by a message with a different id.
 live = daemon()
 current = current.map((item, index) =>
-  index === 4 ? row(40, "user", `replacement ${"lorem ipsum dolor sit amet ".repeat(12)}`) : item,
+  index === 4 ? row(40, "user", `replacement ${"lorem ipsum dolor sit amet ".repeat(48)}`) : item,
 )
 const replaced = await live.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: current })
 check(
@@ -256,7 +257,7 @@ check(
   deleted.error?.detail ?? `epoch=${deleted.rewrite?.epoch} changed=${deleted.rewrite?.changed}`,
 )
 const beforeAppend = await live.call({ version: 2, verb: "status", session })
-current = [...current, row(90, "user", `appended 90 ${"lorem ipsum dolor sit amet ".repeat(12)}`), row(91, "assistant", `appended 91 ${"lorem ipsum dolor sit amet ".repeat(12)}`)]
+current = [...current, row(90, "user", `appended 90 ${"lorem ipsum dolor sit amet ".repeat(48)}`), row(91, "assistant", `appended 91 ${"lorem ipsum dolor sit amet ".repeat(48)}`)]
 const appended = await live.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: current })
 const appendedStatus = await live.call({ version: 2, verb: "status", session })
 check(

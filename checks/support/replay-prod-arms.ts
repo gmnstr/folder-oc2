@@ -1,0 +1,192 @@
+// G9 arm matrix — the single list the replay engine and the gate check read.
+//
+// REPLAY-ACCEPTANCE.md §4 defines the matrix. `checks/replay-prod.ts` is the one
+// discovered gate check and runs every arm here; `--matrix --only <name>` in the
+// engine reproduces one arm. Keeping the list in one module means the gate, the
+// evidence run and the printed mapping cannot drift apart.
+//
+// Windows: 200k is the shipped model's window, 128k a production-sized window,
+// 60k the smallest window the operator decision O2 asks to evaluate.
+
+export interface ArmSpec {
+  /** Child tag, output directory name and the name recorded in evidence. */
+  name: string
+  /** Arguments for one arm run (the engine reads the same flags in single-arm mode). */
+  args: string[]
+  /**
+   * What the arm must do: "pass" means every acceptance condition holds; any
+   * other string names the condition id that must be RED (the negative controls).
+   */
+  expect: string
+  /** Why this arm exists, in one line, for the printed mapping. */
+  note: string
+}
+
+const W200 = ["--context", "200000", "--output", "32000"]
+const W128 = ["--context", "128000", "--output", "16000"]
+const W60 = ["--context", "60000", "--output", "8192"]
+
+export const MATRIX: ArmSpec[] = [
+  {
+    name: "control-small",
+    args: ["--workload", "small", "--turns", "12", ...W200],
+    expect: "pass",
+    note: "F1: 12 turns, never pressured — every prepared request must be managed and admitted",
+  },
+  {
+    name: "tools-60k",
+    args: ["--workload", "e6like", "--turns", "56", ...W60],
+    expect: "pass",
+    note: "O2 smallest window under real pressure: folds, no avoidable refusal, admitted end",
+  },
+  {
+    name: "omit-60k",
+    args: ["--workload", "omit", "--turns", "40", ...W60],
+    expect: "pass",
+    note: "N8: >40k-char tool results under 60k pressure force omit_payload — the withheld exchange must be marked and expand to its bytes",
+  },
+  {
+    name: "tools-200k",
+    args: ["--workload", "e6like", "--turns", "56", ...W200],
+    expect: "pass",
+    note: "the E6-REPLAY shape: 56 turns, ~350 rows, tool-heavy wide outputs (N1, N6)",
+  },
+  {
+    name: "tools-200k-seed2",
+    args: ["--workload", "e6like", "--turns", "56", "--seed", "2", ...W200],
+    expect: "pass",
+    note: "same shape, different seed: the verdict must not depend on one draw",
+  },
+  {
+    name: "toolheavy-200k",
+    args: ["--workload", "toolheavy", "--turns", "24", ...W200],
+    expect: "pass",
+    note: "6–12 tool steps per turn: folded-target accounting under the widest tool rows",
+  },
+  {
+    name: "prose-128k",
+    args: ["--workload", "prose", "--turns", "160", ...W128, "--expect-rollups", "1"],
+    expect: "pass",
+    note: "F3: no tools, 160 turns — a declining merge must fall back to a leaf fold, then roll blocks up",
+  },
+  {
+    name: "faults-200k",
+    args: [
+      "--workload", "e6like", "--turns", "56", ...W200,
+      "--kill-daemon-at", "9,120,200",
+      "--restart-plugin-at", "60,150,240",
+      "--summary-fail-at", "95-110,180-184",
+      "--summary-oversize-at", "130-140",
+    ],
+    expect: "pass",
+    note: "daemon SIGKILL x3, plugin restart x3, summariser failure and over-bound windows",
+  },
+  {
+    name: "faults-commit-200k",
+    args: ["--workload", "e6like", "--turns", "40", ...W200, "--daemon-fault", "compact"],
+    expect: "pass",
+    note: "interrupted commit: the daemon commits durably then exits before its reply; the next request must resynchronise without duplicating or losing a row",
+  },
+  {
+    name: "default-wiring-200k",
+    args: ["--wiring", "default", "--workload", "e6like", "--turns", "56", ...W200],
+    expect: "pass",
+    note: "no settingsFile: the plugin's own default must resolve the shipped policy (N5/O1)",
+  },
+  {
+    name: "envelope-breakout-128k",
+    args: ["--workload", "prose", "--turns", "160", ...W128, "--summary-inject-at", "1-400", "--expect-rollups", "1"],
+    expect: "pass",
+    note: "N9 with >=1 fold: summaries emit close/open elements; the envelope must stay well formed",
+  },
+  {
+    name: "control-envelope-literal-128k",
+    args: ["--workload", "small", "--turns", "24", ...W200, "--tool-literal-delims"],
+    expect: "pass",
+    note: "O7 zero-fold control: envelope literals in host tool text are not envelope violations (tool-bearing workload, so literals exist; under budget, so no fold)",
+  },
+  {
+    name: "config-audit",
+    args: ["--audit", "config"],
+    expect: "pass",
+    note: "shipped file accepted; explicit and default wiring agree; missing/version-1 files fail visibly",
+  },
+  {
+    name: "config-invalid-settings",
+    args: ["--audit", "invalid"],
+    expect: "pass",
+    note: "negative control: version-1 settings refused visibly, never silently replaced by defaults",
+  },
+  {
+    name: "config-daemon-no-settings",
+    args: ["--audit", "daemon-no-settings"],
+    expect: "pass",
+    note: "negative control: the daemon started without --settings must fail with a named error",
+  },
+  {
+    name: "control-duplicate-row",
+    args: ["--workload", "small", "--turns", "12", "--plant", "duplicate-row"],
+    expect: "R3",
+    note: "oracle control: a duplicated host row must be caught as a structural violation",
+  },
+  {
+    name: "control-drop-row",
+    args: ["--workload", "small", "--turns", "12", "--plant", "drop-row"],
+    expect: "R3",
+    note: "oracle control: a dropped host row must be caught as a structural violation",
+  },
+  {
+    name: "control-oversize",
+    args: ["--workload", "small", "--turns", "12", "--plant", "oversize"],
+    expect: "R3",
+    note: "oracle control: a request over the hard budget must be caught as a structural violation",
+  },
+]
+
+/** The required categories (main's gate brief) and the arms that cover each one.
+ *  `assertMatrixCoverage` proves every category is present and every arm is in
+ *  the matrix, so the gate cannot silently lose a category. */
+export const CATEGORIES: Record<string, string[]> = {
+  "incremental sync / F1": ["control-small"],
+  "60k window": ["tools-60k"],
+  "omit / N8 payload withholding": ["omit-60k"],
+  "tool-heavy + lowering + N1 + folds + retrieval paging": ["tools-200k", "tools-200k-seed2", "toolheavy-200k"],
+  "F3 leaf fallback + multiple generations": ["prose-128k"],
+  "recovery: daemon kill, plugin restart, summariser failure": ["faults-200k"],
+  "recovery: interrupted commit (durable write, reply lost)": ["faults-commit-200k"],
+  "envelope safety with >=1 fold": ["envelope-breakout-128k"],
+  "envelope literal text outside an envelope (zero folds)": ["control-envelope-literal-128k"],
+  "configuration consistency": ["config-audit", "config-invalid-settings", "config-daemon-no-settings", "default-wiring-200k"],
+  "planted negative controls": ["control-duplicate-row", "control-drop-row", "control-oversize"],
+}
+
+/** Throws when the matrix and the category map disagree: an arm in no category,
+ *  a category naming an arm that does not exist, or a duplicate arm name. */
+export function assertMatrixCoverage(): void {
+  const names = MATRIX.map((arm) => arm.name)
+  if (new Set(names).size !== names.length) throw new Error(`matrix names are not unique: ${names.join(", ")}`)
+  const covered = new Set<string>()
+  for (const [category, arms] of Object.entries(CATEGORIES)) {
+    if (arms.length === 0) throw new Error(`category ${category} names no arm`)
+    for (const name of arms) {
+      if (!names.includes(name)) throw new Error(`category ${category} names arm ${name}, which is not in the matrix`)
+      covered.add(name)
+    }
+  }
+  const uncovered = names.filter((name) => !covered.has(name))
+  if (uncovered.length > 0) throw new Error(`arm(s) in no category: ${uncovered.join(", ")}`)
+}
+
+/** The mapping, for evidence and for `--list`. */
+export function describeMapping(): string {
+  assertMatrixCoverage()
+  const lines: string[] = [`matrix: ${MATRIX.length} arm(s)`]
+  for (const [category, arms] of Object.entries(CATEGORIES)) {
+    lines.push(`${category}:`)
+    for (const name of arms) {
+      const arm = MATRIX.find((entry) => entry.name === name)!
+      lines.push(`  ${name} — expect ${arm.expect}: ${arm.note}`)
+    }
+  }
+  return lines.join("\n")
+}

@@ -11,16 +11,18 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 const { Backend, handleContext } = await import("../plugin/index.ts")
 const { readSettings } = await import("../plugin/settings.ts")
-// O1: the daemon has no compiled policy to fall back on, so the shim always names
-// the file it read. The shipped settings are on disk; the tests below only override
-// the handful of numbers a 480-token window cannot afford.
-const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
-// The shipped policy reserves 8,192 tokens for the answer and 2,048 as margin,
-// which no 480-token window can afford. These sessions are deliberately tiny, so
-// the reservation is dropped here; the shipped numbers are exercised in
-// checks/settings.ts and checks/admission.ts.
-const settings = {
-  ...(await readSettings(SHIPPED)),
+import { policyFile } from "./policy.ts"
+// O1/N5: one file, both sides. The numbers below are written to a policy file and
+// read back, so the shim's settings object and the daemon's `--settings` argv name
+// the same bytes and cannot drift apart again.
+//
+// The shipped policy reserves 8,192 tokens for the answer and 2,048 as margin, which
+// no 480-token window can afford; its growth and benefit gates are absolute counts
+// for real conversations, and twelve rows of ~1 100 characters cannot grow by 8 000
+// tokens, so the daemon would answer `benefit_below_floor` and the abandonment paths
+// this check exists for would never be reached. The gates are lowered here — in the
+// check's own file, not in the product (O2).
+const settingsPath = policyFile({
   output_reserve_floor: 0,
   admission_margin: 0,
   output_floor_tokens: 1,
@@ -30,7 +32,8 @@ const settings = {
   // F-B: the shim bounds every await with this setting, so a summary model that
   // never answers is abandoned in a millisecond instead of hanging the check.
   summariser_timeout_ms: 1,
-}
+})
+const settings = await readSettings(settingsPath)
 // R7: a check that spawns a daemon must bound every wait. If the whole check
 // outlives this bound it prints a named FAIL and exits non-zero, so a hung child
 // is a red check rather than a stalled sweep.
@@ -42,7 +45,7 @@ const watchdog = setTimeout(() => {
 watchdog.unref?.()
 
 const dir = mkdtempSync(join(tmpdir(), "acp-abandoned-"))
-const backend = new Backend(`${import.meta.dir}/../project/target/debug/acp-oc2d`, dir, SHIPPED)
+const backend = new Backend(`${import.meta.dir}/../project/target/debug/acp-oc2d`, dir, settingsPath)
 const rows = Array.from({ length: 12 }, (_, i) => ({
   id: `msg_${i}`, type: "user", text: `turn ${i}: ${"context ".repeat(120)}`,
 }))
@@ -162,7 +165,11 @@ try {
   // not a reason to dispatch the host's raw array: the store already holds a block
   // whose summary stands in for rows that are no longer sent, and the reply to the
   // sync describes exactly that request.
-  const sized = (i: number) => `turn ${i}: ${"context ".repeat(25)}`
+  // Window and rows enlarged together. A fold inside the pressure band must replace
+  // at least PRESSURE_FLOOR_TOKENS (1024, project/src/main.rs:118), which no 480-token
+  // window can ever release; 14 rows of ~275 tokens against a 1600-token target put
+  // the history over the band with a fold worth more than the floor.
+  const sized = (i: number) => `turn ${i}: ${"context ".repeat(120)}`
   const projectionRows = Array.from({ length: 14 }, (_, i) => ({
     id: `msg_${String(i).padStart(3, "0")}`,
     type: "user",
@@ -185,7 +192,7 @@ try {
     // which is never asked answered.
     const rows = projectionRows
     const wire = rows.map(row => ({ id: row.id, type: row.type, raw: row }))
-    const seeded = await backend.call({ version: 2, verb: "sync", session: sessionID, target_tokens: 480, deficit: 0, rows: wire }, 10000)
+    const seeded = await backend.call({ version: 2, verb: "sync", session: sessionID, target_tokens: 3000, deficit: 0, rows: wire }, 10000)
     check(`${mode}: a block is offered before the model is asked`, hasFold(seeded))
     const first = await backend.call({ version: 2, verb: "commit", session: sessionID, fold: foldToken(seeded), summary: "FIRST-BLOCK" }, 10000)
     check(`${mode}: and the first summary is committed`, wireField(first, "accept") === "committed")
@@ -198,7 +205,7 @@ try {
     const covers = coversOf(first)
     const event: any = { sessionID, model: {}, messages: asMessages(callRows) }
     if (mode === "success") {
-      const probe = await backend.call({ version: 2, verb: "sync", session: sessionID, target_tokens: 480, deficit: 0, rows: callWire }, 10000)
+      const probe = await backend.call({ version: 2, verb: "sync", session: sessionID, target_tokens: 3000, deficit: 0, rows: callWire }, 10000)
       check(
         "success: the daemon still offers a fold for the hook's turn",
         hasFold(probe),
@@ -206,7 +213,7 @@ try {
         // v2 reports the same fact as `state`, measured against the ceiling the
         // daemon derives from the target the request names — so the diagnostic
         // prints the state and the target it was judged against.
-        `tokens=${String(wireField(probe, "tokens"))} fold=${foldToken(probe) ?? "null"} state=${String(wireField(probe, "state"))} target=480`,
+        `tokens=${String(wireField(probe, "tokens"))} fold=${foldToken(probe) ?? "null"} state=${String(wireField(probe, "state"))} target=3000`,
       )
     }
     let threw: string | null = null
@@ -222,7 +229,7 @@ try {
                 : Promise.resolve({ text: "SECOND-BLOCK" }),
           },
         },
-        options: { contextLimit: 480, stateDir: dir },
+        options: { contextLimit: 3000, stateDir: dir },
         windows: new Map(),
         settings,
       }, event)
@@ -248,7 +255,16 @@ try {
         threw === null && sent.includes("SECOND-BLOCK"),
         `threw=${threw} first=${sent.includes("FIRST-BLOCK")} second=${sent.includes("SECOND-BLOCK")} notes=${notes.join(" | ")}`,
       )
-      check("and the summary it replaced is still in front of it", sent.includes("FIRST-BLOCK"))
+      // A second fold may take the first block into itself — the newer summary then
+      // stands alone — so what is asserted is the order, not the survival: whichever
+      // of the two summaries is present, the older one never stands after the newer.
+      const firstAt = sent.indexOf("FIRST-BLOCK")
+      const secondAt = sent.indexOf("SECOND-BLOCK")
+      check(
+        "and the summary it replaced is never behind it",
+        secondAt >= 0 && (firstAt < 0 || firstAt < secondAt),
+        `first=${firstAt} second=${secondAt}`,
+      )
     }
   }
 } finally {

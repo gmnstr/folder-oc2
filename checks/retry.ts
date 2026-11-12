@@ -18,6 +18,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-retry-"))
@@ -26,7 +27,7 @@ const session = "ses_retry_checks"
 function daemon(fault?: string) {
   const env = { ...process.env }
   if (fault) env.ACP_OC2_FAULT = fault
-  const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit", env })
+  const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit", env })
   let buffer = ""
   // The bound every call is held to. A request with no reply inside it fails and
   // names the verb and what was outstanding, so the report says what happened.
@@ -132,7 +133,7 @@ const row = (i: number, type: string, text: string) => ({
 })
 const rows = (n: number, mark = "") =>
   Array.from({ length: n }, (_, i) =>
-    row(i, i % 3 === 2 ? "assistant" : "user", `message ${i} ${mark}${"lorem ipsum dolor sit amet ".repeat(12)}`),
+    row(i, i % 3 === 2 ? "assistant" : "user", `message ${i} ${mark}${"lorem ipsum dolor sit amet ".repeat(48)}`),
   )
 
 let failures = 0
@@ -145,7 +146,7 @@ function check(name: string, ok: boolean, detail = "") {
 const LIMIT = 500_000
 const base = rows(12)
 const drifted = rows(12).map((item, index) =>
-  index === 3 ? row(3, "user", `message 3 REWRITTEN ${"lorem ipsum dolor sit amet ".repeat(12)}`) : item,
+  index === 3 ? row(3, "user", `message 3 REWRITTEN ${"lorem ipsum dolor sit amet ".repeat(48)}`) : item,
 )
 
 const reconcileDaemon = daemon("reconcile")
@@ -188,7 +189,7 @@ check("the fold commits", committed.ok === true && committed.verb === "commit", 
 // The rewrite drops the block that covered messages 0-8, which leaves those rows
 // unaccounted until a re-projection runs. That is the step the fault kills.
 const reprojectRows = foldRows.map((item, index) =>
-  index === 3 ? row(3, "user", `message 3 REWRITTEN ${"lorem ipsum dolor sit amet ".repeat(12)}`) : item,
+  index === 3 ? row(3, "user", `message 3 REWRITTEN ${"lorem ipsum dolor sit amet ".repeat(48)}`) : item,
 )
 const reprojectBroke = await reprojectDaemon.call({ version: 2, verb: "sync", session: reprojectSession, limit: 1000, rows: reprojectRows })
 check(

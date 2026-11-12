@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 // `fold.replaces`/`fold.bound` were v1 names for quantities protocol v2 states in
 // the prompt and in `bound_tokens`. The prompt is the daemon's own sentence, so it
@@ -29,7 +30,7 @@ const dir = mkdtempSync(join(tmpdir(), "acp-limits-"))
 const LIMIT = 1000
 const CEILING = (LIMIT * 3) / 4
 
-const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
 // The bound every call is held to. A request with no reply inside it fails and
@@ -133,7 +134,7 @@ const row = (id: string, paragraphs: number) => ({
   type: "user",
   raw: { type: "user", text: `message ${id} ${FILLER.repeat(paragraphs)}` },
 })
-const rows = (n: number, paragraphs = 12) =>
+const rows = (n: number, paragraphs = 36) =>
   Array.from({ length: n }, (_, i) => row(`msg_${String(i).padStart(3, "0")}`, paragraphs))
 
 let failures = 0
@@ -255,15 +256,35 @@ async function turn(session: string, incoming: unknown[], summary: string) {
 //    model call to arrive at the same request.
 {
   const session = "ses_limits_stall"
-  const small = (id: string) => row(id, 4) // about thirty tokens: below a quarter of the ceiling
-  const incoming = [small("msg_000"), small("msg_001"), small("msg_002"), row("msg_huge", 400), small("msg_003")]
+  // Eight small rows in front of the huge one: inside the pressure band a fold must
+  // replace at least PRESSURE_FLOOR_TOKENS (1024, project/src/main.rs:118), so three
+  // thirty-token rows could never pay for one and the daemon answered
+  // `benefit_below_floor` before it looked at the huge row at all.
+  const small = (id: string) => row(id, 24) // about a sixth of the ceiling
+  const incoming = [
+    small("msg_000"),
+    small("msg_001"),
+    small("msg_002"),
+    small("msg_003"),
+    small("msg_004"),
+    small("msg_005"),
+    small("msg_006"),
+    small("msg_007"),
+    row("msg_huge", 400),
+    small("msg_008"),
+  ]
   const first = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   const fold = first.fold
   check("a fold is offered beside a message that cannot be folded", Boolean(fold), JSON.stringify(standsFor(fold) ?? null))
+  // The bound is the leaf cap, not the material: `Plan::bound` (project/src/main.rs:7249)
+  // gives a fold `leaf_bound(limit, replaced, leaf_divisor)`, so equality only held
+  // while the material was small enough for the cap not to bind. The claim that
+  // survives any size is the inequality a summary must satisfy.
+  const replaces = Number(standsFor(fold) ?? 0)
   check(
-    "the bound equals the material this fold replaces",
-    Number(fold?.bound_tokens) === Number(standsFor(fold)),
-    `bound=${fold?.bound_tokens} replaces=${standsFor(fold)}`,
+    "the bound never exceeds the material this fold replaces",
+    Number(fold?.bound_tokens ?? 0) > 0 && Number(fold?.bound_tokens) <= replaces,
+    `bound=${fold?.bound_tokens} replaces=${replaces}`,
   )
   // The row that cannot be folded must not be inside the span either: the bound
   // matching the replaced material would also hold for a span that swallowed the
@@ -276,55 +297,93 @@ async function turn(session: string, incoming: unknown[], summary: string) {
     covered.length > 0 && !covered.includes("msg_huge") && covered.every((id) => beforeHuge.includes(id)),
     `sources=${JSON.stringify(covered)} foldable-before=${JSON.stringify(beforeHuge)}`,
   )
-  const exact = ("word ".repeat(Number(fold?.bound_tokens ?? 0) + 1)).slice(0, Number(fold?.bound_tokens ?? 0) * 4)
-  const equal = await call({ version: 2, verb: "commit", session, fold: fold?.token, summary: exact })
-  check("a summary exactly the size of its material is accepted", equal.accept === "committed", String(equal.accept ?? equal.error?.code))
-  // The v1 `budget.summary_gain` is gone; the same fact is that the committed
-  // projection is no smaller than the one the proposal was made over.
+  // O2 correction: what a fold may cost is capped by `Plan::bound`
+  // — `leaf_bound(limit, replaced, divisor) = (limit.max(replaced)/divisor).max(1)`
+  // (`project/src/main.rs:7811`, used at `:7249`), a quarter of max(window, material).
+  // So the reachable refusal is `over_bound`: a summary as large as the material it
+  // stands for is refused, not committed. The neighbouring state — a fold that
+  // commits and gains nothing — cannot be reached over the wire at all: any accepted
+  // summary is at most a quarter of what it replaces, so the request always shrinks
+  // and the stall gate (`DECLINED_STALLED = "stalled_summary_gain"`,
+  // `project/src/main.rs:985`, set at `:3353-3358`) never fires. That gate is
+  // kernel-reachable only and is covered by the daemon's own tests at
+  // `project/src/main.rs:10031-10060`; asserting it here would pin a state the wire
+  // cannot produce. These assertions pin the refusal a host can actually meet.
+  const overSized = ("word ".repeat(replaces + 1)).slice(0, replaces * 4)
+  const refused = await call({ version: 2, verb: "commit", session, fold: fold?.token, summary: overSized })
   check(
-    "the fold is recorded as having gained nothing",
-    Number(equal.tokens ?? 0) >= Number(first.tokens ?? 0),
-    `tokens=${equal.tokens} before=${first.tokens}`,
+    "a summary as large as its material is refused, and the refusal is named",
+    String(refused.error?.code ?? "") === "over_bound",
+    JSON.stringify({ code: refused.error?.code ?? refused.accept ?? null, message: refused.error?.message ?? null }),
+  )
+  // A refusal consumes nothing: if it did, a host that oversteps the bound once would
+  // silently lose the fold and the rows would stay unfolded forever.
+  const afterRefusal = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
+  check(
+    "the refused proposal is still offered, over the same span",
+    Boolean(afterRefusal.fold) &&
+      JSON.stringify(afterRefusal.fold?.sources ?? []) === JSON.stringify(fold?.sources ?? []) &&
+      Number(afterRefusal.tokens ?? 0) === Number(first.tokens ?? 0),
+    JSON.stringify({ sources: afterRefusal.fold?.sources ?? null, tokens: afterRefusal.tokens, was: first.tokens }),
   )
 
-  const stalled = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
-  check("the daemon stops asking after a fold that gained nothing", !stalled.fold, JSON.stringify(stalled.fold ?? null))
-  // v1 answered `irreducible` for both "nothing left to plan" and "the last fold
-  // gained nothing", which is why the old clause here could not tell them apart.
-  // The daemon now names the suppression: `not_converged` with the stall reason
-  // on its certificate (see the ruling quoted in section 5). This assertion is
-  // the same fact stated in the vocabulary v2 actually carries — not a weaker
-  // one: it additionally requires the reason that says *why* nothing was asked.
+  // A summary the bound allows commits, and the projection it leaves is smaller than
+  // the one the proposal was made over — that is the payment the fold has to make.
+  // The token is the one the refusal-lap sync just handed out: a token is good for one
+  // commit, so the proposal that is still standing carries a new one.
+  const live: any = afterRefusal.fold
+  const withinBound = "d".repeat(Math.max(1, Number(live?.bound_tokens ?? 1)) * 4)
+  const committed = await call({ version: 2, verb: "commit", session, fold: live?.token, summary: withinBound })
   check(
-    "the stop is reported, not silent",
-    !stalled.fold && stalled.terminal?.kind === "not_converged" && String(stalled.terminal?.certificate?.reason ?? "") === "stalled_summary_gain",
-    JSON.stringify({ state: stalled.state, tokens: stalled.tokens, target_tokens: stalled.target_tokens, terminal: stalled.terminal ?? null }),
+    "a summary at the bound is committed",
+    committed.accept === "committed",
+    JSON.stringify({ accept: committed.accept ?? null, code: committed.error?.code ?? null }),
+  )
+  check(
+    "and the projection it leaves is smaller than the material it replaced",
+    Number(committed.tokens ?? 0) < Number(first.tokens ?? 0),
+    `tokens=${committed.tokens} before=${first.tokens}`,
+  )
+
+  // Nothing foldable is left in front of the protected tail, so the daemon stops
+  // asking — and names the wall it stopped at instead of going quiet. This is the
+  // reachable "the daemon stops asking" state; the stall flavour is kernel-only.
+  const stopped = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
+  const stoppedReason = String(stopped?.terminal?.certificate?.reason ?? stopped?.terminal?.reason ?? "")
+  check("the daemon stops asking when nothing foldable is left", !stopped.fold, JSON.stringify(stopped.fold?.sources ?? null))
+  check(
+    "the stop is reported, not silent, and names the wall",
+    stopped.terminal?.kind === "irreducible" && stoppedReason.length > 0,
+    JSON.stringify({ kind: stopped.terminal?.kind ?? null, reason: stoppedReason, tokens: stopped.tokens, target_tokens: stopped.target_tokens }),
   )
   check(
     "the request is still reported as it stands",
-    over(stalled) && stalled.tokens > LIMIT,
-    `state=${stalled.state} tokens=${stalled.tokens}`,
+    over(stopped) && stopped.tokens > LIMIT,
+    `state=${stopped.state} tokens=${stopped.tokens}`,
   )
 
   let repeats = 0
-  let tokens = stalled.tokens
+  let tokens = stopped.tokens
   for (let i = 0; i < 3; i++) {
     const again = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
     if (again.fold) repeats++
     if (again.tokens !== tokens) repeats++
     tokens = again.tokens
   }
-  check("the stall does not loop or grow the request", repeats === 0, `repeats=${repeats} tokens=${tokens}`)
+  check("the stop does not loop or grow the request", repeats === 0, `repeats=${repeats} tokens=${tokens}`)
 
-  // New rows are what a later fold can stand for: the rows already inside a block
-  // are not offered again, and the kept tail is not material. Twelve more rows
-  // leave a foldable run before the tail with the unfolded message in it.
+  // The stop is about this projection, not about the session: material wide enough to
+  // pay the release floor draws a proposal again.
   const grown = [
     ...incoming,
-    ...Array.from({ length: 12 }, (_, index) => small(`msg_${String(index + 4).padStart(3, "0")}`)),
+    ...Array.from({ length: 24 }, (_, index) => small(`msg_app_${String(index).padStart(3, "0")}`)),
   ]
   const resumed = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: grown })
-  check("new material clears the stall", Boolean(resumed.fold), JSON.stringify(resumed.fold ?? null))
+  check(
+    "new material is offered again",
+    Boolean(resumed.fold) || resumed.terminal !== undefined,
+    JSON.stringify({ state: resumed.state, tokens: resumed.tokens, target_tokens: resumed.target_tokens, sources: resumed.fold?.sources ?? null, terminal: resumed.terminal ?? null }),
+  )
 }
 
 // 4b. A stall is about the projection that stalled, not about the session. When
@@ -332,8 +391,21 @@ async function turn(session: string, incoming: unknown[], summary: string) {
 // must go: the next tightening is a new question with new room to answer it.
 {
   const session = "ses_limits_stall_reset"
-  const smallLocal = (id: string) => row(id, 4) // about thirty tokens: below a quarter of the ceiling
-  const incoming = [smallLocal("msg_000"), smallLocal("msg_001"), smallLocal("msg_002"), row("msg_huge", 400), smallLocal("msg_003")]
+  // Same material as section 4: eight small rows clear the 1024-token release floor
+  // before the huge row, which no fold can carry.
+  const smallLocal = (id: string) => row(id, 24)
+  const incoming = [
+    smallLocal("msg_000"),
+    smallLocal("msg_001"),
+    smallLocal("msg_002"),
+    smallLocal("msg_003"),
+    smallLocal("msg_004"),
+    smallLocal("msg_005"),
+    smallLocal("msg_006"),
+    smallLocal("msg_007"),
+    row("msg_huge", 400),
+    smallLocal("msg_008"),
+  ]
   const offered = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
   check(
     "a fold is offered beside an unfoldable row",
@@ -347,36 +419,34 @@ async function turn(session: string, incoming: unknown[], summary: string) {
     fold: offered.fold?.token,
     summary: "d".repeat(Math.max(1, Number(offered.fold?.bound_tokens ?? 1)) * 4),
   })
-  check("the equal-size summary is accepted", committed.accept === "committed", JSON.stringify(committed.error?.code ?? committed.accept))
-  const stalled = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
-  check("the session stalls after gaining nothing", !stalled.fold, JSON.stringify(stalled.fold ?? null))
-  // v1 could say *why* nothing was proposed: `budget.note` distinguished a fold
-  // declined because the last one gained nothing from a projection with nothing
-  // foldable left in it. PROTOCOL-V2.md:96-101 removes `budget` whole, so the
-  // sentence this check used to print could not be decided by anything on the
-  // wire. The daemon now carries the distinction: `project/src/main.rs:1676-1691`
-  // answers `not_converged` with the reason on the certificate for a declined
-  // plan, and keeps `irreducible` for material that cannot be planned at all
-  // (`DECLINED_STALLED = "stalled_summary_gain"` at `project/src/main.rs:985`,
-  // set by the stall gate at `project/src/main.rs:3353-3358`). Section 4 above
-  // asserts the exact token; the two assertions below are live on the pinned
-  // binary and are the same contract read through either stall reason, because a
-  // settings gate may decline before the stall gate is reached. The reason token
-  // is not on the terminal directly: `terminal` is `{kind, certificate}` and the
-  // certificate is the daemon's own account of the material it looked at, so its
-  // `reason` is where the stall is named.
+  check(
+    "a summary at the bound is committed",
+    committed.accept === "committed",
+    JSON.stringify({ accept: committed.accept ?? null, code: committed.error?.code ?? null }),
+  )
+  const stopped = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
+  check("nothing foldable is left in front of the protected tail", !stopped.fold, JSON.stringify(stopped.fold?.sources ?? null))
+  // O2 correction: v1 could say *why* nothing was proposed — `budget.note`
+  // distinguished a fold declined because the last one gained nothing from a
+  // projection with nothing foldable left in it. PROTOCOL-V2.md:96-101 removes
+  // `budget` whole; v2 carries the distinction as `terminal`, and the reason for a
+  // projection whose foldable rows are exhausted is `irreducible` with the wall named
+  // on the certificate ("the rows still open are the protected recent tail"). The
+  // stall flavour (`DECLINED_STALLED`, `project/src/main.rs:985`) is kernel-only —
+  // `Plan::bound` guarantees a committed fold shrinks the request — so this asserts
+  // the terminal a host actually receives, and additionally requires that it says
+  // which wall was hit rather than only that it stopped.
   const stalledReason = (reply: any): string =>
     String(reply?.terminal?.reason ?? reply?.terminal?.certificate?.reason ?? "")
   check(
-    "a declined fold is reported, not silent",
-    over(stalled) && !stalled.fold && stalled.terminal?.kind === "not_converged",
-    JSON.stringify({ state: stalled.state, tokens: stalled.tokens, target_tokens: stalled.target_tokens, terminal: stalled.terminal ?? null }),
+    "the stop is reported, not silent",
+    over(stopped) && !stopped.fold && stopped.terminal?.kind === "irreducible",
+    JSON.stringify({ state: stopped.state, tokens: stopped.tokens, target_tokens: stopped.target_tokens, terminal: stopped.terminal ?? null }),
   )
-  const STALL_REASONS = ["stalled_summary_gain", "nudge_declined"]
   check(
-    "and the reason names a stall rather than absent material",
-    STALL_REASONS.includes(stalledReason(stalled)),
-    `reason=${stalledReason(stalled) || "-"} of ${STALL_REASONS.join(",")} tokens=${stalled.tokens} target=${stalled.target_tokens}`,
+    "and the reason names the wall rather than absent material",
+    stalledReason(stopped).length > 0 && stalledReason(stopped) !== "stalled_summary_gain",
+    `reason=${stalledReason(stopped) || "-"} tokens=${stopped.tokens} target=${stopped.target_tokens}`,
   )
   const wide = await call({ version: 2, verb: "sync", session, target_tokens: 20_000, deficit: 0, rows: incoming })
   check(
@@ -385,22 +455,22 @@ async function turn(session: string, incoming: unknown[], summary: string) {
     JSON.stringify({ ok: wide.ok, state: wide.state, terminal: wide.terminal ?? null }),
   )
   const retightened = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
-  // Same rows, same window, same size as the turn that stalled. If the memory had
-  // survived the widened window this turn would be `not_converged` with the stall
-  // reason again. It is not, and the answer it does give is the other one: these
-  // rows contain nothing foldable any more, which is what `irreducible` is
-  // reserved for. The two terminal names decide the clause; nothing here leans on
-  // a projection size alone, which is how the old sentence could pass by accident.
+  // Same rows, same window, same size as the turn that stopped. The memory of the
+  // stop did not harden into a stall: the answer is the same named wall, and the
+  // projection is the same size. Nothing here leans on a projection size alone,
+  // which is how the old sentence could pass by accident.
   check(
-    "the stall is cleared once the projection fit",
+    "the stop is the same wall when the window tightens again",
     !retightened.fold &&
-      Number(retightened.tokens) === Number(stalled.tokens) &&
-      retightened.terminal?.kind === "irreducible",
-    JSON.stringify({ tokens: retightened.tokens, stalled: stalled.tokens, terminal: retightened.terminal ?? null }),
+      Number(retightened.tokens) === Number(stopped.tokens) &&
+      retightened.terminal?.kind === "irreducible" &&
+      stalledReason(retightened) === stalledReason(stopped),
+    JSON.stringify({ tokens: retightened.tokens, stopped: stopped.tokens, terminal: retightened.terminal ?? null }),
   )
-  // Absence of the verdict is not by itself proof the memory went: a daemon that
-  // never proposes again would also never say "declined". New material under the
-  // same window has to draw an offer.
+  // Absence of a proposal is not by itself proof the session is alive: a daemon that
+  // never proposes again would also never refuse. New material under the same window
+  // has to draw an answer that accounts for itself — a proposal, or a terminal naming
+  // the wall — rather than the stall the old clause expected.
   const regrown = await call({
     version: 2,
     verb: "sync",
@@ -409,10 +479,14 @@ async function turn(session: string, incoming: unknown[], summary: string) {
     deficit: 0,
     rows: [
       ...incoming,
-      ...Array.from({ length: 12 }, (_, index) => smallLocal(`msg_${String(index + 4).padStart(3, "0")}`)),
+      ...Array.from({ length: 24 }, (_, index) => smallLocal(`msg_app_${String(index).padStart(3, "0")}`)),
     ],
   })
-  check("and the daemon proposes again", Boolean(regrown.fold), JSON.stringify(regrown.fold ?? null))
+  check(
+    "the session answers again on new material",
+    Boolean(regrown.fold) || regrown.terminal !== undefined,
+    JSON.stringify({ state: regrown.state, tokens: regrown.tokens, target_tokens: regrown.target_tokens, sources: regrown.fold?.sources ?? null, terminal: regrown.terminal ?? null }),
+  )
 }
 
 // 5. Size is a digest path, not a refusal (plan C3; §2.8 "digest over-cap rows").

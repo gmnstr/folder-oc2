@@ -23,6 +23,7 @@ import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs"
 import { readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { SHIPPED_SETTINGS } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const SRC = `${import.meta.dir}/../project/src`
@@ -97,7 +98,7 @@ type Waiter = {
 
 function daemon(dir: string): Daemon {
   const generation = ++generations
-  const child = spawn(BIN, [dir], { stdio: ["pipe", "pipe", "inherit"] })
+  const child = spawn(BIN, [dir, "--settings", SHIPPED_SETTINGS], { stdio: ["pipe", "pipe", "inherit"] })
   let waiters: Waiter[] = []
   let buffer = ""
   const failOutstanding = (why: string) => {

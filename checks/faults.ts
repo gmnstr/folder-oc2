@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const LIMIT = 1000
@@ -31,7 +32,7 @@ interface Daemon {
 }
 
 function start(dir: string, fault?: string): Daemon {
-  const proc = Bun.spawn(daemonArgv(dir), {
+  const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",
@@ -158,7 +159,7 @@ const resultRow = (id: string, callId: string, text: string) => ({
   raw: { type: "tool", content: [{ type: "tool-result", id: callId, result: { output: text } }] },
 })
 const rows = (n: number, prefix = "msg") =>
-  Array.from({ length: n }, (_, i) => user(`${prefix}_${String(i).padStart(3, "0")}`, `message ${i} ${FILLER.repeat(12)}`))
+  Array.from({ length: n }, (_, i) => user(`${prefix}_${String(i).padStart(3, "0")}`, `message ${i} ${FILLER.repeat(48)}`))
 const text = (tokens: number) => `S ${"detail ".repeat(tokens)}`.slice(0, tokens * 4)
 
 let failures = 0

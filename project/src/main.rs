@@ -1196,6 +1196,19 @@ struct Session {
     /// What the last checkpoint attempt did, for `status`. A failed attempt is
     /// recorded rather than thrown: it costs disk, not correctness.
     compaction: Option<serde_json::Value>,
+    /// Views issued for one commit and waiting to be released at the start of the
+    /// next one.
+    ///
+    /// `D15` drops a view as soon as its commit is durable, because a retained
+    /// view is serialised in full into every later payload. Dropping it *inside*
+    /// the commit that wrote that payload makes the in-memory state stop encoding
+    /// to what the journal holds, and `Store::compact` refuses a checkpoint whose
+    /// candidate differs from the committed bytes by so much as one byte — the
+    /// `TipMismatch` that stopped every checkpoint from landing. So the drop is
+    /// deferred by one turn: the payload and the state agree at the moment the
+    /// checkpoint is taken, and the view is gone before the next payload is
+    /// written. The set is bounded by the moves one turn may take.
+    retired_views: Vec<ViewId>,
     /// The validated settings file this session runs under. Copied from the daemon
     /// when the session is opened, so the policy cannot change under a store that
     /// was recovered against it. There is no `None`: `main` refuses to start without
@@ -1226,6 +1239,26 @@ struct Session {
     /// N12: accepted for the daemon's cost model and used in the pressure
     /// predicate only, exactly as `PROTOCOL-V2.md:142-147` describes.
     measured: Option<u64>,
+    /// The projection size this session last answered with. Two syncs that report
+    /// the same size while the caller adds bytes the daemon cannot see mean the
+    /// daemon has nothing new to work with and would answer identically — the state
+    /// the caller's repeat check turns into an `over_budget` refusal. Read only by
+    /// [`Session::pressure_reached`].
+    seen: Option<u64>,
+    /// The non-row bytes the caller states it adds on top of the rows
+    /// (`overhead.chars / 4`), kept apart from `measured` so the band question can
+    /// be asked of the whole request even on a turn whose row measurement the
+    /// caller did not restate.
+    ///
+    /// N12/O2: the daemon's projection is not the request. A request carries the
+    /// system prompt and tool schemas the shim adds (14 327 chars in the tools-60k
+    /// arm), and the daemon's own `chars/4` measure of its rows therefore sits
+    /// below the size the caller will actually dispatch. Counting the stated
+    /// overhead into the band closes that dead zone: without it the daemon reports
+    /// `pressured false` at 34 421 of a 34 634 ceiling while the caller is one
+    /// token over its 45 058 budget and has nothing to ask for, so the turn is
+    /// refused `over_budget` on a repeated answer.
+    overhead: u64,
     /// What the lineage file on disk already states. Read once when the session
     /// opens, then advanced by each append, so the ordinary sync path never reads
     /// the file it is about to extend. See [`LineageLog`].
@@ -1603,11 +1636,14 @@ impl Session {
             commits_since_compact: 0,
             move_cap: None,
             compaction: None,
+            retired_views: Vec::new(),
             views_issued: 0,
             settings,
             growth: None,
             deficit: 0,
             measured: None,
+            seen: None,
+            overhead: 0,
             lineage: RefCell::new(None),
         }
     }
@@ -1672,10 +1708,31 @@ impl Session {
         if self.deficit > 0 {
             return true;
         }
+        // A measurement over the target is the caller's strongest evidence and
+        // needs no repeat to be trusted: it counts bytes the daemon cannot see, so
+        // a projection under the band next to a request over the target is exactly
+        // the disagreement this field exists to settle.
         if let Some(measured) = self.measured {
             if measured > self.limit {
                 return true;
             }
+        }
+        // The request, not the projection: the caller's own count of the rows when
+        // it stated one, never less than the daemon's (the daemon cannot see the
+        // id-less rows a lowering carries), plus the non-row bytes the caller adds.
+        // Compared against the band — the same 0.75 x target the file states — so a
+        // request that is over budget while the projection sits just inside the
+        // band is still treated as pressured (N12/O2, PROTOCOL-V2.md:142-147).
+        let request = tokens
+            .max(self.measured.unwrap_or(0))
+            .saturating_add(self.overhead);
+        // Only on a repeat: the first time a large exchange lands the projection
+        // may sit a whole row's worth above the band and the daemon is still not the
+        // thing that has to move. What it must never do is answer the second sync
+        // with the same size and the same silence while the whole request is over
+        // the band — that is the answer the caller's repeat check refuses.
+        if request > self.ceiling_tokens() && self.seen == Some(tokens) {
+            return true;
         }
         self.settings.settings.pressure_reached(tokens, self.limit)
     }
@@ -1787,6 +1844,22 @@ impl Session {
         moves_allowed: bool,
     ) -> Result<serde_json::Value, Failure> {
         self.ensure_open(rows)?;
+        // `D15`: release the views the commits since the last sync issued. Each was
+        // kept through its own commit so that the state at that moment still encoded
+        // to the payload the journal holds — `Store::compact` compares the two byte
+        // for byte and refuses a checkpoint of anything else, which is the
+        // `TipMismatch { commit_rev }` that kept every checkpoint from landing. No
+        // payload is written before the next sync reaches a commit, so releasing them
+        // here cannot break that comparison, and the view is gone before the payload
+        // that would otherwise carry it again.
+        if !self.retired_views.is_empty() {
+            let retired = std::mem::take(&mut self.retired_views);
+            if let Some(host) = self.host.as_mut() {
+                for view in retired {
+                    host.kernel.drop_view(view);
+                }
+            }
+        }
         // Stamped before `reconcile`, which can commit a rewrite and move the
         // revision: a size measured against a history that was rewritten since is a
         // size of a request that no longer exists, and the revision stamp drops it.
@@ -1799,20 +1872,14 @@ impl Session {
         // the daemon reads in its own `chars/4` basis. Both are only consulted by
         // `pressure_reached`; neither restates `target_tokens`.
         self.deficit = deficit.and_then(|value| value.as_u64()).unwrap_or(0);
-        self.measured = match (measured, overhead) {
-            (None, None) => None,
-            (row_count, extra) => {
-                let rows_tokens = row_count
-                    .and_then(|value| value.get("tokens"))
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or(0);
-                let extra_chars = extra
-                    .and_then(|value| value.get("chars"))
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or(0);
-                Some(rows_tokens.saturating_add(extra_chars / 4))
-            }
-        };
+        self.measured = measured
+            .and_then(|value| value.get("tokens"))
+            .and_then(|value| value.as_u64());
+        self.overhead = overhead
+            .and_then(|value| value.get("chars"))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+            / 4;
         let rewrite = self.reconcile(rows)?;
         // Structural moves that need no text happen before the projection is read,
         // so the report describes the state the request will actually be built
@@ -1948,6 +2015,7 @@ impl Session {
                 );
             }
         }
+        self.seen = Some(tokens);
         // `N10`: the held-row log records what this sync left the daemon holding, so
         // an incremental claim can be judged after a restart. The write appends only
         // the rows that are new, restated or retired — a sync that changed nothing
@@ -3062,7 +3130,8 @@ impl Session {
                     "injected fault: the blocks are invalidated and the rows are unaccounted (ACP_OC2_FAULT=reproject)",
                 ));
             }
-            match Self::reproject(host, ProposalId(reproposal), self.floor.as_ref(), &mut floor_failure)? {
+            let retired = &mut self.retired_views;
+            match Self::reproject(host, ProposalId(reproposal), self.floor.as_ref(), &mut floor_failure, retired)? {
                 Some(rev) => {
                     self.next_proposal = reproposal + 1;
                     reprojection = Some(serde_json::json!({
@@ -3142,6 +3211,7 @@ impl Session {
         proposal: ProposalId,
         floor: Option<&FloorFile>,
         floor_failure: &mut Option<Failure>,
+        retired: &mut Vec<ViewId>,
     ) -> Result<Option<u64>, Failure> {
         let base = host
             .kernel
@@ -3160,7 +3230,10 @@ impl Session {
         // `D15`: the view was issued for this one commit and nothing else reads it.
         // A retained view is serialised in full on every later commit, so leaving it
         // behind makes each durable move carry another copy of the whole history.
-        host.kernel.drop_view(base);
+        // Released at the start of the next sync rather than here: dropping it now
+        // would leave the in-memory state encoding differently from the payload the
+        // commit just wrote, and the next checkpoint compares the two byte for byte.
+        retired.push(base);
         let committed = match outcome {
             AcceptOutcome::Committed { .. } => commit_rev.map(|rev| rev.0),
             AcceptOutcome::Duplicate { .. } | AcceptOutcome::NoOp => None,
@@ -3519,7 +3592,36 @@ impl Session {
             .strip_prefix("blk:")
             .or_else(|| handle.strip_prefix('b'))
             .and_then(|rest| rest.parse::<u64>().ok());
-        if let Some(number) = block_number {
+        if let Some(mut number) = block_number {
+            // A retirement is not a disappearance. When a rollup takes two blocks
+            // into one, the leaves stop being active, and every handle the model
+            // was shown for them — the checkpoint envelopes in its own history —
+            // would answer "retired" from then on. The rows are still here, held
+            // by the block that replaced them, so the handle is followed up the
+            // provenance chain to the nearest active block that still covers it.
+            // Bounded: each hop moves to a strictly later block, and the loop
+            // stops at the first active one.
+            for _ in 0..32 {
+                let active = state
+                    .blocks
+                    .get(&BlockId(number))
+                    .is_some_and(|block| block.is_active());
+                if active {
+                    break;
+                }
+                let parent = state
+                    .blocks
+                    .values()
+                    .find(|candidate| {
+                        candidate.is_active()
+                            && candidate.children.iter().any(|child| child.0 == number)
+                    })
+                    .map(|candidate| candidate.id.0);
+                match parent {
+                    Some(next) => number = next,
+                    None => break,
+                }
+            }
             match state.blocks.get(&BlockId(number)) {
                 None => why = Some(format!("block {number} is not in this projection")),
                 Some(block) if !block.is_active() => {
@@ -3776,7 +3878,15 @@ impl Session {
                 .min_pressure_benefit(self.limit)
                 .max(settings.tier_nudge_threshold(tiers::SUMMARY).unwrap_or(0))
         };
-        policy.min_release.max(floor)
+        // A floor the window cannot reach is not a floor but a wall: once the
+        // projection is inside the band, nothing left to fold can release more
+        // than the band itself holds, so a floor at or above half the band
+        // declines every run in a small window and the daemon can never mint a
+        // proposal at all (the 1000-token boundary checks: release 834 against a
+        // 1024 floor, ceiling 750). The cap changes nothing at 60k and above,
+        // where the pressure floor is 1024 and half the band is 22 500+.
+        let reachable = (policy.ceiling / 2).max(1);
+        policy.min_release.max(floor.min(reachable))
     }
 
     /// Why this plan should not be offered this turn, or `None` when it should.
@@ -3840,6 +3950,19 @@ impl Session {
     /// the model for text those ops never carry would be a transaction the kernel
     /// cannot check.
     fn maybe_propose(&mut self) -> Result<Option<serde_json::Value>, Failure> {
+        // `F3`: a refusal must not be repeated while a structurally eligible run
+        // exists. The floor that keeps a fold worth its model call is a headroom
+        // rule; on the turn after a refusal it would spend the turn refusing again
+        // for the same reason, so the second visit takes the best run the structure
+        // allows and lets the caller see progress instead of the same silence.
+        // Any state but "we were idle or we are waiting on a proposal" means the
+        // previous turn ended without a fold: it either declined one (`Declined`)
+        // or found nothing it could take whole (`NoSpan`). Both are refusals the
+        // caller saw, and both are what the last resort answers.
+        let last_refused = matches!(
+            self.fold_state,
+            FoldState::Declined(_) | FoldState::NoSpan
+        );
         self.fold_state = FoldState::Idle;
         let policy = self.policy();
         let limit = policy.ceiling;
@@ -3925,7 +4048,11 @@ impl Session {
         // was told to accept. `release_floor` states the number once; the search
         // skips runs below it and remembers the first one anyway, so a turn with
         // nothing better says "too little" rather than "nothing".
-        let floor = self.release_floor(&policy, pressured);
+        let floor = if pressured && last_refused {
+            policy.min_release
+        } else {
+            self.release_floor(&policy, pressured)
+        };
         // The planner cuts the rows a span covers to `prompt_chars`, but the prompt
         // is the instruction header plus those rows, so a span that used the whole
         // budget was handed to the summariser over it: `PROTOCOL-V2.md:53` bounds the
@@ -3945,13 +4072,32 @@ impl Session {
         let mut chosen: Option<(Plan, u64, u64, Vec<String>, String, u64)> = None;
         let mut deferred: Option<&'static str> = None;
         let mut declined: Option<&'static str> = None;
-        for merging in [true, false] {
+        // The third visit is the last resort `F3` asks for: after a refusal, a
+        // single foldable row is still progress and a second identical refusal is
+        // not. It keeps `min_covered` for planning that has not yet refused, so the
+        // whole-group rule that keeps a call with its result is untouched on every
+        // ordinary turn; it only lets a lone row — the one left when its neighbours
+        // were folded on earlier turns — be taken rather than refused.
+        for (merging, covered_floor) in [
+            (true, policy.min_covered),
+            (false, policy.min_covered),
+            (false, 1),
+        ] {
+            if covered_floor < policy.min_covered && !last_refused {
+                continue;
+            }
+            let pass_floor = if covered_floor < policy.min_covered {
+                policy.min_release
+            } else {
+                floor
+            };
             // With merging deferred the frontier cap cannot select a merge at all.
             // Raising it rather than threading a second flag keeps `plan_for`'s
             // rule single: a merge is offered exactly when the frontier stands at
             // its cap.
             let reach = Policy {
                 frontier_cap: if merging { policy.frontier_cap } else { usize::MAX },
+                min_covered: covered_floor,
                 ..policy
             };
             let mut budget = policy.prompt_chars;
@@ -3960,7 +4106,7 @@ impl Session {
                 let narrowed = Policy { prompt_chars: budget, ..reach };
                 let Some(candidate) = plan_for(
                     host, &view, keep, &self.suppressed, &self.ids, &withheld, &narrowed, merging,
-                    floor,
+                    pass_floor,
                 ) else {
                     break;
                 };
@@ -3982,7 +4128,9 @@ impl Session {
                 }
                 budget = policy.prompt_chars.saturating_sub(header.saturating_add(1));
             }
-            let Some(candidate) = attempt else { continue };
+            let Some(candidate) = attempt else {
+                continue;
+            };
             if candidate.5 > policy.prompt_chars {
                 // No span the planner can cut fits beside the header, so this pass
                 // has no fold it could hand over inside the budget: offering one
@@ -3990,7 +4138,7 @@ impl Session {
                 continue;
             }
             let (plan, replaced, ..) = &candidate;
-            match self.plan_decline(&policy, plan, *replaced, floor) {
+            match self.plan_decline(&policy, plan, *replaced, pass_floor) {
                 None => {
                     chosen = Some(candidate);
                     break;
@@ -4180,9 +4328,7 @@ impl Session {
         // `D15`: the view was issued for this one commit. A retained view is
         // serialised in full on every later commit, so each durable move would
         // otherwise carry another copy of the whole history.
-        if let Some(host) = self.host.as_mut() {
-            host.kernel.drop_view(base);
-        }
+        self.retired_views.push(base);
         // A digest replaces a row a pending prompt may have covered.
         self.pending = None;
         Ok(serde_json::json!({
@@ -4351,9 +4497,7 @@ impl Session {
         // `D15`: the view was issued for this one commit. A retained view is
         // serialised in full on every later commit, so each durable move would
         // otherwise carry another copy of the whole history.
-        if let Some(host) = self.host.as_mut() {
-            host.kernel.drop_view(base);
-        }
+        self.retired_views.push(base);
         // Drop the pending proposal before the floor is moved: the commit is
         // already durable, so the spent token must never be presented again, and a
         // floor that fails to advance must not resurrect it.
@@ -4603,6 +4747,28 @@ impl Session {
                     continue;
                 }
                 if render_content(&message.content).chars().count() as u64 <= cap {
+                    continue;
+                }
+                // A digest stands for exactly one row, so it must not land in the
+                // middle of an exchange: `rows::span_foldable` needs every call in a
+                // span to have its result in that same span, and once one half of a
+                // pair is condensed the surviving half can never be folded again —
+                // the history answers "no group of rows is left that a fold could
+                // take whole" for the rest of its life. A sibling that is still open
+                // is the planner's business (a span takes the whole group); a
+                // sibling that is already condensed leaves this row an orphan, and
+                // condensing it here is the only way to retire it.
+                let splits = message
+                    .group
+                    .map(|group| {
+                        host.history.members(group).iter().any(|member| {
+                            member.id != message.id
+                                && !covered.contains(&member.id)
+                                && !withheld.contains(&member.id)
+                        })
+                    })
+                    .unwrap_or(false);
+                if splits {
                     continue;
                 }
                 chosen = Some(at);
@@ -4873,9 +5039,7 @@ impl Session {
         // `D15`: the view was issued for this one commit. A retained view is
         // serialised in full on every later commit, so each durable move would
         // otherwise carry another copy of the whole history.
-        if let Some(host) = self.host.as_mut() {
-            host.kernel.drop_view(base);
-        }
+        self.retired_views.push(base);
         if let Some(rev) = commit_rev {
             self.advance(rev, &accept)?;
         }
@@ -5302,7 +5466,8 @@ fn run_span(
         // fold that cannot be handed over is not a fold, and a shorter one still
         // releases the head of the conversation.
         if let Some(covered) = fit_span(host, covered, prompt_chars, min_covered) {
-            if span_release(view, &covered) >= floor {
+            let release = span_release(view, &covered);
+            if release >= floor {
                 return Some(Span { covered });
             }
             // Too small to clear the gates' floor: the search goes on, because a
@@ -7282,21 +7447,38 @@ fn adjacent_same_tier(host: &DurableHost, allowed: &dyn Fn(&[MsgId]) -> bool) ->
     // provider half a call/result pair inside a single summary. Blocks are built
     // out of whole exchanges, so this only skips a frontier a split left in a
     // shape the fold rule would not have made.
-    let (pair, covered) = rows
-        .windows(2)
-        .filter(|pair| pair[1].0 == pair[0].1 + 1 && pair[1].3 == pair[0].3)
-        .find_map(|pair| {
-            let covered: Vec<MsgId> = items[pair[0].0..=pair[1].1]
-                .iter()
-                .map(|message| message.id)
-                .collect();
-            (whole_groups(&host.history, &covered) && allowed(&covered)).then_some((pair, covered))
-        })?;
+    //
+    // The two blocks need not share a tier. Requiring that made merges stop
+    // arriving exactly when a history needed them most: once a generation had
+    // landed beside leaves, every neighbour differed, the frontier grew by one
+    // block per fold with nothing to retire it, and the planner fell through to
+    // refusals while a perfectly legal pair stood next to each other. A rollup
+    // stands one level above the deeper of its children, which the kernel accepts
+    // for children of any tiers (`TierBelowChild` is the only constraint), so the
+    // pair rule is adjacency alone and the merged tier is the deeper child's,
+    // deepened once.
+    let attempt = |same_tier: bool| {
+        rows.windows(2)
+            .filter(|pair| pair[1].0 == pair[0].1 + 1)
+            .filter(|pair| !same_tier || pair[1].3 == pair[0].3)
+            .find_map(|pair| {
+                let covered: Vec<MsgId> = items[pair[0].0..=pair[1].1]
+                    .iter()
+                    .map(|message| message.id)
+                    .collect();
+                (whole_groups(&host.history, &covered) && allowed(&covered))
+                    .then_some((pair, covered))
+            })
+    };
+    // A pair of one generation is the shape a rollup is meant to make, so it is
+    // taken first whenever one exists, and the mixed pair is the fallback that
+    // keeps a frontier from standing still when generations have interleaved.
+    let (pair, covered) = attempt(true).or_else(|| attempt(false))?;
     Some(Rollup {
         children: vec![pair[0].2, pair[1].2],
         covered,
         versions: vec![pair[0].4, pair[1].4],
-        tier: tiers::deeper(pair[0].3),
+        tier: tiers::deeper(pair[0].3.max(pair[1].3)),
     })
 }
 
@@ -8389,6 +8571,101 @@ mod configured_tests {
                 }),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_checkpoint_lands_after_a_commit_that_retired_its_view() {
+        // `D15` drops a view once its commit is durable, but dropping it inside
+        // that commit leaves the in-memory state encoding differently from the
+        // payload the journal just wrote — and `Store::compact` compares the two
+        // byte for byte. A checkpoint then fails with `TipMismatch { commit_rev }`,
+        // none lands, and the journal grows without bound (`m01068`). The drop is
+        // deferred to the next sync so that, at the moment the checkpoint is taken,
+        // the state and the payload still agree.
+        let dir = scratch("checkpoint-view");
+        let mut session = plain_session(dir, "ses_checkpoint_view", 400);
+        let reply = session.sync(&material(14), None, None).expect("first sync");
+        let fold = reply
+            .get("fold")
+            .and_then(|fold| fold.get("token"))
+            .and_then(|token| token.as_str())
+            .unwrap_or_else(|| panic!("a fold is due over the ceiling: {reply}"))
+            .to_string();
+        session.commit("the rows in order", &fold).expect("the fold commits");
+        // This is the checkpoint `advance` takes at the end of that same commit:
+        // before the repair it answered `TipMismatch { commit_rev }` and wrote
+        // nothing, which is why the journal grew without bound.
+        let first = session
+            .host
+            .as_mut()
+            .expect("the session is open")
+            .compact()
+            .expect("a checkpoint lands on the state the commit just wrote");
+        assert!(first.bytes_after > 0, "the checkpoint wrote a journal");
+        assert!(
+            !session.retired_views.is_empty(),
+            "the commit retires its view instead of dropping it under its own payload"
+        );
+
+        // The next sync releases the view, before any payload can carry it again,
+        // and the commit after that still checkpoints.
+        let reply = session.sync(&material(16), None, None).expect("the next sync");
+        assert!(
+            session.retired_views.is_empty(),
+            "the retired view was released before another payload was written"
+        );
+        if let Some(fold) = reply.get("fold").and_then(|fold| fold.get("token")).and_then(|token| token.as_str()) {
+            let fold = fold.to_string();
+            session.commit("the rows in order", &fold).expect("the second fold commits");
+            session
+                .host
+                .as_mut()
+                .expect("the session is open")
+                .compact()
+                .expect("a second checkpoint lands after the view was released");
+            assert!(
+                !session.retired_views.is_empty(),
+                "the second commit retired its own view the same way"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_send_is_answered_and_a_duplicated_id_is_refused() {
+        // `m01612` (b): a caller that appends rows the daemon already holds asks for
+        // two different things depending on how it does it, and only one of them is a
+        // legal sync.
+        //
+        // Sending the same rows again under the same host ids — the caller repeating
+        // itself because a reply was lost — is idempotent: the history is unchanged,
+        // the token count is unchanged, and the pending proposal is offered again, so
+        // the caller is never left with an answer that is neither a proposal nor a
+        // terminal. That is the shape `checks/native-window.ts` N5a pins (a
+        // byte-identical re-send churns neither keep nor drop).
+        //
+        // Sending one host id twice inside a single batch is not the same request: two
+        // rows would answer to one name, the projection would name an id that maps to
+        // two messages, and no fold or terminal could be described without picking one.
+        // The daemon refuses it with `id_gap` and names the id, which is the diagnostic
+        // `report` already answers when the id map and the history disagree — a named
+        // refusal rather than a silent no-op.
+        let dir = scratch("repeated-send");
+        let mut session = plain_session(dir, "ses_repeat", 400);
+        let first = session.sync(&material(14), None, None).expect("first sync");
+        let tokens = first["tokens"].as_u64().expect("tokens");
+        assert!(first["fold"].is_object(), "over the ceiling, a fold is due: {first}");
+
+        let again = session.sync(&material(14), None, None).expect("a repeated send is answered");
+        assert_eq!(again["tokens"].as_u64(), Some(tokens), "the history is unchanged");
+        assert!(again["fold"].is_object(), "the same proposal is offered again: {again}");
+        assert!(again.get("terminal").is_none_or(|terminal| terminal.is_null()), "a proposal carries no terminal");
+
+        let mut doubled = material(14);
+        let last = doubled.last().expect("rows").clone();
+        doubled.push(last);
+        let refused = session.sync(&doubled, None, None).expect_err("one id twice is not a request the daemon can answer");
+        assert_eq!(refused.kind, "id_gap", "the ambiguity is named: {} {}", refused.kind, refused.detail);
+        assert!(refused.detail.contains("two rows answer to the host id"), "the detail names the id: {}", refused.detail);
     }
 
     fn history(n: usize) -> History {
@@ -10506,6 +10783,56 @@ mod rollup_identity_tests {
         );
     }
 
+    /// `m01023` (1): a rollup retires the blocks it consumes, and the model's own
+    /// history still carries their checkpoint handles. `expand(blk:<leaf>)` must
+    /// follow the provenance chain to the block that replaced it — the rows are
+    /// still held, so "retired" is a false answer to a question the system itself
+    /// put in the model's mouth. G9's `tools-60k` arm found 36 such handles dead in
+    /// the final admitted array.
+    #[test]
+    fn a_retired_block_handle_expands_to_what_replaced_it() {
+        let dir = scratch("retired");
+        let mut session = plain_session(dir, "ses_retired", 400).configured(merging());
+        let mut rollup = None;
+        for n in 14..=26 {
+            let rows = material(n);
+            let reply = session.sync(&rows, None, None).expect("sync");
+            let fold = &reply["fold"];
+            if fold.is_null() {
+                continue;
+            }
+            let sources: Vec<String> = fold["sources"]
+                .as_array()
+                .expect("sources")
+                .iter()
+                .map(|handle| handle.as_str().expect("a handle").to_string())
+                .collect();
+            let token = fold["token"].as_str().expect("a token").to_string();
+            if sources.iter().any(|handle| handle.starts_with('b')) {
+                rollup = Some(sources);
+                session.commit("the blocks in order", &token).expect("commit");
+                break;
+            }
+            session.commit("the rows in order", &token).expect("commit");
+        }
+        let sources = rollup.expect("a rollup is offered once two blocks stand");
+        for handle in &sources {
+            let page = session
+                .expand(&serde_json::json!({"handle": handle, "depth": "full"}))
+                .expect("expand answers");
+            let items = page["items"].as_array().expect("items");
+            assert!(
+                !items.is_empty(),
+                "`{handle}` was retired by the merge and still names the rows the \
+                 replacing block holds: {page}"
+            );
+            assert!(
+                page["reason"].is_null(),
+                "and no reason is given for a handle that resolves: {page}"
+            );
+        }
+    }
+
     /// The same fixture, except that what a merge would release is below the
     /// benefit floor: the only decline a caller can reach through the wire.
     fn benefit_floor() -> crate::config::Config {
@@ -10741,6 +11068,41 @@ mod rollup_identity_tests {
         let session =
             plain_session(PathBuf::from("unused"), "ses_narrow", 60_000).configured(shipped_policy());
         assert_eq!(session.release_floor(&session.policy(), false), 8_000);
+    }
+
+    /// `m01308`: a floor the window cannot reach is not a floor but a wall, and
+    /// the wall was the real cause of the three "pending fold" hardening
+    /// failures — the fold was never minted, so no session ever held a pending
+    /// proposal for eviction to skip, and the commit that followed its own
+    /// proposal arrived for a session that had been reclaimed.
+    #[test]
+    fn the_pressure_floor_never_exceeds_what_the_band_can_release() {
+        // The boundary checks run at this window: the band is three quarters of
+        // it and the only runnable span releases 834 of those 750 tokens.
+        let session =
+            plain_session(PathBuf::from("unused"), "ses_tight", 1_000).configured(shipped_policy());
+        let policy = session.policy();
+        assert_eq!(policy.ceiling, 750, "three quarters of a 1000-token window");
+        let floor = session.release_floor(&policy, true);
+        assert_eq!(floor, 375, "the floor is capped at half the band, not 1024");
+        assert_eq!(
+            session.plan_decline(&policy, &Plan::Fold { span: Span { covered: Vec::new() } }, 834, floor),
+            None,
+            "a run that releases 834 tokens clears a 375-token floor and is offered"
+        );
+        // A window the cap cannot touch keeps the constant the parent's rule
+        // states, so the supported windows are unchanged by the cap.
+        for target in [60_000u64, 128_000, 200_000] {
+            let session = plain_session(PathBuf::from("unused"), "ses_band", target)
+                .configured(shipped_policy());
+            let policy = session.policy();
+            assert!(
+                policy.ceiling / 2 > 1_024,
+                "half the band at {target} is {} tokens, well above the constant",
+                policy.ceiling / 2
+            );
+            assert_eq!(session.release_floor(&policy, true), 1_024);
+        }
     }
 
     #[test]

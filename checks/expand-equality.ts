@@ -29,6 +29,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { checkpointEnvelope, checkpointHandle } from "../plugin/projection"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-expand-"))
@@ -189,7 +190,7 @@ function drain(reason: string): void {
 
 const decoder = new TextDecoder()
 
-const child = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const child = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
 void (async () => {
   const myGeneration = generation
@@ -220,7 +221,7 @@ const filler = "lorem ipsum dolor sit amet "
 const user = (id: string, n: number) => ({
   id,
   type: "user",
-  raw: { type: "user", text: `message ${n} ${filler.repeat(12)}` },
+  raw: { type: "user", text: `message ${n} ${filler.repeat(48)}` },
 })
 
 // Twelve plain rows against a 1000-token window: the policy keeps a few verbatim

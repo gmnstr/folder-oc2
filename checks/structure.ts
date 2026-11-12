@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-structure-"))
@@ -34,7 +35,7 @@ const BIG = 1000
 const SMALL = 500
 const FILLER = "lorem ipsum dolor sit amet "
 
-const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
 // The bound every call is held to. A request with no reply inside it fails and
@@ -133,7 +134,7 @@ function call(request: unknown): Promise<any> {
 const row = (i: number) => ({
   id: `msg_${String(i).padStart(3, "0")}`,
   type: "user",
-  raw: { type: "user", text: `message ${i} ${FILLER.repeat(12)}` },
+  raw: { type: "user", text: `message ${i} ${FILLER.repeat(32)}` },
 })
 const rows = (n: number) => Array.from({ length: n }, (_, i) => row(i))
 
@@ -312,9 +313,12 @@ check(
 //    counter that never moves would pass the first on its own.
 {
   const quiet = "ses_structure_quiet"
-  const small = await call({ version: 2, verb: "sync", session: quiet, target_tokens: BIG, deficit: 0, rows: rows(6) })
+  // Two rows, not six: the case is about a turn with nothing to decide, and the
+  // shipped release floor (1024 tokens) means a six-row fixture at this row size is
+  // already over the ceiling — a pressured turn, which legitimately prepares a view.
+  const small = await call({ version: 2, verb: "sync", session: quiet, target_tokens: BIG, deficit: 0, rows: rows(2) })
   const before = Number(small.views ?? -1)
-  const again = await call({ version: 2, verb: "sync", session: quiet, target_tokens: BIG, deficit: 0, rows: rows(6) })
+  const again = await call({ version: 2, verb: "sync", session: quiet, target_tokens: BIG, deficit: 0, rows: rows(2) })
   check("the wire reports how many views the session has taken", before >= 0, String(small.views))
   check("a quiet turn issues no view", before >= 0 && Number(again.views) === before, `${before} -> ${again.views}`)
   check("and it offers nothing to commit", !again.fold, JSON.stringify(again.fold ?? null))

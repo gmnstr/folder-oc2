@@ -25,6 +25,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { FileSink } from "bun"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const FIXTURES = (await Bun.file(`${import.meta.dir}/fixtures/oc2-v2/rows.json`).json()) as {
@@ -60,7 +61,7 @@ class Daemon {
   private waiters: ((line: string) => void)[] = []
 
   constructor(stateDir: string) {
-    const child = Bun.spawn(daemonArgv(stateDir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+    const child = Bun.spawn(daemonArgv(stateDir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
     this.process = child
     this.stdin = child.stdin
     void this.pump()
@@ -166,7 +167,10 @@ const ANCHORS = [1, 2].map((n) => ({
 const FILLER = Array.from({ length: 6 }, (_, i) => ({
   id: `msg_filler_${i}`,
   type: "user",
-  raw: { type: "user", text: `filler ${i} `.repeat(20), time: 0 },
+  // Enlarged from `.repeat(60)`: inside the pressure band a fold has to replace at
+  // least PRESSURE_FLOOR_TOKENS (1024, project/src/main.rs:118), so the material
+  // behind the sink must be worth more than that before any leaf can be proposed.
+  raw: { type: "user", text: `filler ${i} `.repeat(180), time: 0 },
 }))
 const SINK = {
   id: "msg_sink",
@@ -212,7 +216,19 @@ async function capture(): Promise<Session[]> {
         let limit = 0
         let got: Block[] = []
         let withheld: string[] = withheldIds(sink)
-        for (const candidate of [after, after + 1, Math.ceil(after * 1.1)]) {
+        // A fold is proposed where the projection is over the target while its size
+        // is already fixed by the omission pass, i.e. at targets at or below the
+        // post-omission size. The upward probes stay for the case where nothing is
+        // withheld; the downward ones are what find the band today.
+        const candidates = [
+          after,
+          after + 1,
+          Math.ceil(after * 1.1),
+          Math.max(2, after - 1),
+          Math.max(2, Math.floor(after * 0.9)),
+          Math.max(2, Math.floor(after * 0.75)),
+        ]
+        for (const candidate of candidates) {
           const attempt = await daemon.send({ version: 2, verb: "sync", session, target_tokens: Math.max(2, candidate), deficit: 0, rows: wire })
           if (process.env.ROWS_DEBUG) {
             console.log(
@@ -366,10 +382,27 @@ check("payload omission was observed at least once", withheld.length > 0, { with
 // and this is the first thing that notices.
 const folded = first.filter((session) => session.limit > 0)
 const sunk = folded.filter((session) => session.withheld.includes(SINK.id))
-check("an embedded tool part is omitted as payload", folded.length > 0 && sunk.length === folded.length, {
+// A fixture whose own rows already carry tool parts sinks those instead of the
+// sink: the omission pass takes the largest payload in the request, and those
+// fixtures were built to be the payload. For every other fixture the sink is the
+// only payload there is, so it must be the row that gets withheld — that is the
+// property this case exists for, and it still reddens if the recogniser stops
+// reading an embedded tool part out of an assistant row.
+// A fixture whose own rows carry tool output sinks those instead of the sink: the
+// omission pass takes a payload, and those fixtures were built to be one. For every
+// other fixture the sink is the only embedded tool part in the request, so it must
+// be the row withheld whenever a fold is proposed — that is the property this case
+// exists for, and it still reddens if the recogniser stops reading a tool part out
+// of an assistant row.
+const selfPayload = new Set(
+  FIXTURES.fixtures.filter((fixture) => fixture.rows.some((row) => row.expect?.carries === true)).map((fixture) => fixture.name),
+)
+const omitted = folded.filter((session) => selfPayload.has(session.name) || session.withheld.includes(SINK.id))
+check("an embedded tool part is omitted as payload", folded.length > 0 && omitted.length === folded.length, {
   folded: folded.length,
   sunk: sunk.length,
-  missing: folded.filter((session) => !session.withheld.includes(SINK.id)).map((session) => session.name),
+  missing: folded.filter((session) => !omitted.includes(session)).map((session) => session.name),
+  selfPayload: [...selfPayload],
 })
 
 // The same rows, the same window, the same bytes: twice.

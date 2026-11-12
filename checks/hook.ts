@@ -1279,9 +1279,23 @@ const event = () => ({
     )
   }
 
-  // (iii) the projection is smaller than the host array and structurally invalid:
-  // keeping two assistant rows that the host history kept apart is a violation the
-  // host array did not have, so the projection is not something to dispatch.
+  // (iii) a projection that leaves two assistant rows adjacent is DISPATCHED.
+  //
+  // This case used to assert the opposite, because `validateStructure` refused
+  // consecutive assistant rows with a blanket `duplicate_assistant` rule. That rule
+  // is retired (O4/N7, plugin/admission.ts:474-490): the investigation found three
+  // reachable host shapes that lower into exactly this array — a provider-executed
+  // tool row followed by an assistant row, two text-only assistant rows, and a
+  // running tool part followed by a later assistant row — and no provider rejection
+  // was established. So the array below is a legal request, the settled-projection
+  // guard has nothing to object to, and the turn dispatches what the commit wrote.
+  //
+  // The guard itself is not untested: case (i) above still requires
+  // `sync,commit,sync` for a commit projection that cannot be materialised, and
+  // case (ii) for one that misses the size gate. What this case holds now is that a
+  // structurally legal settled projection is applied rather than silently replaced
+  // by the host's array — the shim must not "re-sync" its way out of a projection
+  // merely because it removes a row.
   {
     const hostRows = [
       { id: "u1", role: "user", content: [{ type: "text", text: "one" }] },
@@ -1305,11 +1319,20 @@ const event = () => ({
     const ev = { ...event(), messages: hostRows }
     await handleContext(deps(backend, () => Promise.resolve({ text: "dup" })), ev)
     const verbs = verbsOf(backend)
-    check("D3: a commit projection that introduces a structural violation re-syncs", verbs === "sync,commit,sync", verbs)
+    check("D3: a conversion of two assistant rows into adjacent rows is dispatched", verbs === "sync,commit", verbs)
     check(
-      "D3: and the structurally invalid array is not dispatched",
-      JSON.stringify(ev.messages) === JSON.stringify(hostRows),
+      "D3: the array dispatched is the projection, not the host's array",
+      JSON.stringify(ev.messages) ===
+        JSON.stringify([
+          { id: "a1", role: "assistant", content: [{ type: "text", text: "first" }] },
+          { id: "a2", role: "assistant", content: [{ type: "text", text: "second" }] },
+        ]),
       `${verbs} dispatched ${JSON.stringify(ev.messages)}`,
+    )
+    check(
+      "D3: the row the projection removed is the one that is gone",
+      !JSON.stringify(ev.messages).includes("u2") && !JSON.stringify(ev.messages).includes("two"),
+      JSON.stringify(ev.messages).slice(0, 120),
     )
   }
 }

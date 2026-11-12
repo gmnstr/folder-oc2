@@ -12,6 +12,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 // `fold.replaces`/`fold.bound` were v1 names for quantities protocol v2 states in
 // the prompt and in `bound_tokens`. The prompt is the daemon's own sentence, so it
@@ -118,7 +119,7 @@ function transport(child: Bun.Subprocess<"pipe", "pipe", "pipe" | "inherit">, ge
   return { call, failOutstanding, pump }
 }
 
-const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 const main = transport(proc, ++generations)
 
 function call(request: unknown, boundMs = BOUND_MS): Promise<any> {
@@ -131,7 +132,7 @@ const rows = (n: number) =>
   Array.from({ length: n }, (_, i) => ({
     id: `msg_${String(i).padStart(3, "0")}`,
     type: "user",
-    raw: { type: "user", text: `message ${i} ${FILLER.repeat(12)}` },
+    raw: { type: "user", text: `message ${i} ${FILLER.repeat(48)}` },
   }))
 const text = (tokens: number) => `S ${"detail ".repeat(tokens)}`.slice(0, tokens * 4)
 

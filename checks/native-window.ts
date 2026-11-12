@@ -21,6 +21,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const BOUND_MS = 60_000
@@ -62,7 +63,7 @@ watchdog.unref()
 /** A daemon held open on one state directory, over its JSONL wire. */
 function start(dir: string, extra: string[] = []) {
   mkdirSync(dir, { recursive: true })
-  const proc = Bun.spawn(daemonArgv(dir, extra), { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  const proc = Bun.spawn(daemonArgv(dir, extra, policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
   const queue: string[] = []
   const waiting: Array<(line: string) => void> = []
   const decoder = new TextDecoder()
@@ -114,7 +115,7 @@ function nativeRows(count: number): Row[] {
     return {
       id,
       type: "user",
-      raw: { type: "user", text: `native window row ${turn}: ${markerOf(id)} ${"context ".repeat(25)}` },
+      raw: { type: "user", text: `native window row ${turn}: ${markerOf(id)} ${"context ".repeat(75)}` },
     }
   })
 }
@@ -337,7 +338,7 @@ async function nativeWindow() {
   const extra: Row = {
     id: "msg_native_extra",
     type: "user",
-    raw: { type: "user", text: `native window row extra: ${markerOf("msg_native_extra")} ${"context ".repeat(25)}` },
+    raw: { type: "user", text: `native window row extra: ${markerOf("msg_native_extra")} ${"context ".repeat(75)}` },
   }
   const appended = await daemon.ask({ verb: "sync", session: SESSION, target_tokens: TARGET, deficit: 0, rows: [...tail, extra] })
   // Red when a pure append is misreported as a rewrite: an unchanged prefix

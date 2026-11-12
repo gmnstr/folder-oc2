@@ -13,6 +13,7 @@ import { cpSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
+import { policyFile } from "./policy.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const FIXTURE = `${import.meta.dir}/fixtures/v1`
@@ -21,7 +22,7 @@ cpSync(FIXTURE, dir, { recursive: true })
 const session = "ses_upgrade"
 const FILLER = "lorem ipsum dolor sit amet "
 
-const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
 // The bound every call is held to. A request with no reply inside it fails and
@@ -119,11 +120,23 @@ function call(request: unknown): Promise<any> {
   })
 }
 
+// Rows 0..11 are the ones the v1 journal already holds: they must be
+// byte-identical, because a different text is a *changed* row and the daemon
+// correctly refuses to stand the old block over material it no longer recognises.
+// The fixture is a binary journal written by the previous daemon, so those rows
+// cannot be widened here. Rows from RECOVERED on are the ones this check appends,
+// and they carry the fold's room: inside the pressure band a fold has to replace
+// at least `PRESSURE_FLOOR_TOKENS` (1024, project/src/main.rs:118), and the
+// unsummarised tail outside the protected rows had only ~170 tokens to give.
+const RECOVERED = 12
+const APPENDED = 12
+const APPENDED_FILLER = FILLER.repeat(96)
+
 function rows(n: number) {
   return Array.from({ length: n }, (_, i) => ({
     id: `msg_${String(i).padStart(3, "0")}`,
     type: "user",
-    raw: { type: "user", text: `message ${i} ${FILLER.repeat(12)}` },
+    raw: { type: "user", text: `message ${i} ${i < RECOVERED ? FILLER.repeat(12) : APPENDED_FILLER}` },
   }))
 }
 
@@ -154,29 +167,30 @@ check("the old state is intact", before.messages === 12 && before.blocks === 1 &
 
 // 2. New rows append onto the recovered store, exactly as they would have
 //    before the upgrade: no rewrite, no second copy of the history.
-const grown = await call({ verb: "sync", session, limit: 1_000_000, rows: rows(14) })
+const grown = await call({ verb: "sync", session, limit: 1_000_000, rows: rows(RECOVERED + APPENDED) })
 check("new rows append to the old store", grown.ok === true && grown.verb === "sync" && !grown.rewrite, JSON.stringify(grown.rewrite ?? null))
 check("the old summary survives the append", summaries(grown).some((e: any) => e.text === "SUMMARY-ONE-V1"), JSON.stringify(summaries(grown)))
-check("the new rows are the last two", JSON.stringify(ids(grown).slice(-2)) === JSON.stringify(["msg_012", "msg_013"]), JSON.stringify(ids(grown)))
+const appendedIds = Array.from({ length: APPENDED }, (_, i) => `msg_${String(RECOVERED + i).padStart(3, "0")}`)
+check("the new rows are the last ones, in order", JSON.stringify(ids(grown).slice(-APPENDED)) === JSON.stringify(appendedIds), JSON.stringify(ids(grown).slice(-APPENDED)))
 const afterAppend = await call({ verb: "status", session })
-check("the append added messages and no block", afterAppend.messages === 14 && afterAppend.blocks === 1, JSON.stringify(afterAppend))
+check("the append added messages and no block", afterAppend.messages === RECOVERED + APPENDED && afterAppend.blocks === 1, JSON.stringify(afterAppend))
 
 // 2b. The lineage this store was recovered from was written before groups were
 // recorded, so it carries no group field at all. Recovering it must reproduce the
 // rows exactly — a replay that invented or dropped a grouping would make the very
 // next sync compare unequal and rewrite a history nobody changed.
-const replayAgain = await call({ verb: "sync", session, limit: 1_000_000, rows: rows(14) })
+const replayAgain = await call({ verb: "sync", session, limit: 1_000_000, rows: rows(RECOVERED + APPENDED) })
 const afterReplay = await call({ verb: "status", session })
 check(
   "a lineage written before groups replays to the same rows",
-  replayAgain.ok === true && replayAgain.verb === "sync" && !replayAgain.rewrite && afterReplay.messages === 14,
+  replayAgain.ok === true && replayAgain.verb === "sync" && !replayAgain.rewrite && afterReplay.messages === RECOVERED + APPENDED,
   JSON.stringify({ rewrite: replayAgain.rewrite ?? null, messages: afterReplay.messages }),
 )
 
 // 3. A fold committed after the upgrade joins the summary that was already
 //    there instead of replacing it — the old projection is a starting point,
 //    not something to be rewritten away.
-const synced = await call({ verb: "sync", session, limit: 40, rows: rows(14) })
+const synced = await call({ verb: "sync", session, limit: 40, rows: rows(RECOVERED + APPENDED) })
 check("the recovered store still asks for folds", Boolean(synced.fold), JSON.stringify(synced.fold?.token ?? synced.error ?? "no fold offered"))
 if (synced.fold) {
   const committed = await call({ verb: "commit", session, fold: synced.fold.token, summary: "SUMMARY-TWO" })
