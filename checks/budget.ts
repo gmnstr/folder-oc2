@@ -18,13 +18,14 @@ import { policyFile } from "./policy.ts"
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-budget-"))
 const session = "ses_budget_checks"
-// The window has to leave room for the daemon's own release floor: inside the
-// pressure band a fold must replace at least `PRESSURE_FLOOR_TOKENS` (1024,
-// project/src/main.rs:118), so a 1000-token window can only ever dispatch a
-// projection that is at or above the floor — measured 1456 tokens against a
-// 836-token bound. 1600 tokens keeps every claim below (fold before ten
-// messages, dispatch under the ceiling, bounded peak) while giving one fold
-// enough room to be proposed at all.
+// The window has to leave room for the daemon's own release floor. Inside the
+// pressure band a fold must replace at least the floor, and the floor the daemon
+// applies is not the flat `PRESSURE_FLOOR_TOKENS` (1024, project/src/main.rs:118)
+// it reads from: it is capped by what the band can reach —
+// `min_release.max(floor.min((ceiling / 2).max(1)))` — so at this 1600-token window
+// the ceiling is 1200 and the effective floor is 600. 1600 tokens keeps every claim
+// below (fold before ten messages, dispatch under the band, bounded peak) while
+// giving one fold enough room to be proposed at all.
 const LIMIT = 1600
 const CEILING = (LIMIT * 3) / 4
 const ROW_TOKENS = 216 // one filler row at the row size below, measured by `budget::estimate_tokens`
@@ -142,6 +143,13 @@ function check(name: string, ok: boolean, detail = "") {
 // One turn: sync, commit any fold, and report what the request would have carried
 // (the plugin replaces its reply with the commit reply, so that is the projection
 // the model sees).
+//
+// `gross` is what the proposal says it replaces — the figure the daemon's release
+// floor is compared against, read off the renderer's own prompt ("this fold stands
+// for N tokens of history"). It is bigger than the net delta a dispatch shows,
+// because the summary that replaces the material is itself billed.
+const standsFor = (fold: any) => Number(/stands for (\d+) tokens/.exec(String(fold?.prompt ?? ""))?.[1] ?? 0)
+
 async function turn(n: number) {
   const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(n) })
   let dispatched = synced
@@ -156,7 +164,7 @@ async function turn(n: number) {
       summary: `summary after ${n} messages`,
     })
   }
-  return { synced, dispatched, folded }
+  return { synced, dispatched, folded, gross: standsFor(synced.fold) }
 }
 
 // What each turn carried before it folded (`before`) and what the projection it
@@ -170,24 +178,25 @@ const isRollup = (synced: any) =>
   String(synced?.fold?.prompt ?? "").startsWith("Merge the conversation summaries below")
 
 // 1. The fold is due as soon as the ceiling is crossed, not ten messages later.
-let first: { n: number; folded: boolean; tokens: number; before: number } | undefined
+let first: { n: number; folded: boolean; tokens: number; before: number; gross: number } | undefined
 for (let n = 3; n <= 9 && !first; n++) {
-  const { synced, dispatched, folded } = await turn(n)
+  const { synced, dispatched, folded, gross } = await turn(n)
   trace.push({ n, before: synced.tokens, tokens: dispatched.tokens, folded })
-  if (folded) first = { n, folded, tokens: dispatched.tokens, before: synced.tokens }
+  if (folded) first = { n, folded, tokens: dispatched.tokens, before: synced.tokens, gross }
 }
 check("a fold is proposed before ten messages", Boolean(first) && first!.n <= 9, `first fold at n=${first?.n}`)
 
-// 2. The fold was worth making: it released at least the daemon's release floor.
-// Inside the pressure band a fold must replace `PRESSURE_FLOOR_TOKENS` (1024,
-// project/src/main.rs:118) or it is declined, so a pressured turn that folds is a
-// pressured turn that could pay for the fold — this asserts the payment, not the
-// proposal.
-const RELEASE_FLOOR = 1024
+// 2. The fold was worth making: it released at least the daemon's effective release
+// floor. Two corrections are folded into this line and both are asserted below in 4b:
+// the floor is the reachable one, not the flat constant (at this window 600, not
+// 1024), and what it is compared against is the gross the daemon priced, not the net
+// delta a dispatch shows.
+const FLAT_FLOOR = 1024 // PRESSURE_FLOOR_TOKENS, project/src/main.rs:118 — the pre-repair reading
+const EFFECTIVE_FLOOR = Math.min(FLAT_FLOOR, Math.max(1, Math.floor(CEILING / 2)))
 check(
-  "the fold released at least the daemon's release floor",
-  Boolean(first) && first!.before - first!.tokens >= RELEASE_FLOOR,
-  `before=${first?.before} after=${first?.tokens} released=${first ? first.before - first.tokens : "?"} floor=${RELEASE_FLOOR}`,
+  "the fold released at least the daemon's effective release floor",
+  Boolean(first) && first!.gross >= EFFECTIVE_FLOOR,
+  `gross=${first?.gross} net=${first ? first.before - first.tokens : "?"} floor=${EFFECTIVE_FLOOR}`,
 )
 // 2b. And the projection it dispatched sits under the pressure band, which is the
 // size a fold aims at. This is a statement about what a fold achieves, not a bound
@@ -246,14 +255,33 @@ check("and builds no block", (wideStatus.blocks ?? 0) === 0, `blocks=${wideStatu
 const peak = Math.max(...trace.map((t) => t.tokens))
 check("every dispatched projection is inside the window", peak <= LIMIT, `peak=${peak} target_tokens=${LIMIT}`)
 
-// 4b. Control for the correction: the band-as-ceiling bound is refuted by this very
-// trace. If the daemon ever started holding dispatches under band + one row, this
-// line would fail and the correction above would need re-reading.
+// 4b. Controls for the two corrections in section 2, anchored on this trace's own
+// fold. The flat floor the check used to demand would have refused a fold the daemon
+// accepted (908 gross against 1024), which is the defect the flat figure encoded; and
+// the net delta a dispatch shows would have understated the same payment, because the
+// summary is billed. Both are asserted, not described, so a daemon that starts
+// releasing less than the reachable floor fails section 2 while a daemon that stops
+// paying for the summary fails here.
+check(
+  "the flat release floor would have refused this legal fold",
+  Boolean(first) && first!.gross >= EFFECTIVE_FLOOR && first!.gross < FLAT_FLOOR,
+  `gross=${first?.gross} flat=${FLAT_FLOOR} effective=${EFFECTIVE_FLOOR}`,
+)
+check(
+  "the net delta understates what the fold released",
+  Boolean(first) && first!.gross > first!.before - first!.tokens,
+  `gross=${first?.gross} net=${first ? first.before - first.tokens : "?"}`,
+)
+// The old band-as-ceiling bound is the other half of the same correction: it did not
+// hold on the pre-repair daemon (peak 1456 against 1416) and it does not discriminate
+// now, because the repaired daemon keeps every dispatch under the band. Asserting it
+// would-be-false is not possible; asserting it is now vacuous keeps the reading
+// honest and says so if the daemon ever changes shape again.
 const oldBound = CEILING + ROW_TOKENS
 check(
-  "the old band-as-ceiling bound does not hold on this trace",
-  peak > oldBound,
-  `peak=${peak} oldBound=${oldBound} — the band is not an admission limit`,
+  "the old band-as-ceiling bound would never fire on this trace",
+  peak <= oldBound,
+  `peak=${peak} oldBound=${oldBound} — the band is not an admission limit, so this bound is vacuous`,
 )
 
 // 5. Rollups retire their children, so the visible block count stays small even

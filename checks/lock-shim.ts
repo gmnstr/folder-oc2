@@ -5,9 +5,9 @@
 // state directory is refused with `state_dir_locked`. This file asserts what the
 // shim does with that refusal, in both shapes the hook can meet it in:
 //
-//   A. the host's request fits the window, so the shim fails open — the array is
-//      dispatched exactly as OC2 built it, and nothing about the lock is spent
-//      on the turn;
+//   A. the host's request fits the window, so the shim dispatches it untended — the
+//      array is dispatched exactly as OC2 built it, nothing about the lock is spent
+//      on the turn, and the turn is recorded as `unmanaged`, never as an `admission`;
 //   B. the request does not fit, so the shim has to refuse — and the refusal is
 //      the only place an operator can learn which directory is contended.
 //
@@ -86,7 +86,7 @@ function locked(): Locked {
   } as Locked
 }
 
-function deps(backend: Locked, contextLimit: number): ContextDeps {
+function deps(backend: Locked, contextLimit: number, recorded: Recorded[]): ContextDeps {
   return {
     backend,
     ctx: {
@@ -98,7 +98,22 @@ function deps(backend: Locked, contextLimit: number): ContextDeps {
     callTimeoutMs: 1_000,
     summaryTimeoutMs: 1_000,
     settings,
+    // The event log is where an operator learns what a turn became, so the stub
+    // records instead of discarding: a turn the daemon never saw must not appear
+    // there as an admission.
+    events: {
+      append(kind: string, session: string, detail: Record<string, unknown>) {
+        recorded.push({ kind, session, detail })
+      },
+    },
   } as unknown as ContextDeps
+}
+
+/** One line the shim would have written to its event log. */
+interface Recorded {
+  kind: string
+  session: string
+  detail: Record<string, unknown>
 }
 
 const event = (messages: Array<Record<string, unknown>>) => ({
@@ -111,6 +126,7 @@ const event = (messages: Array<Record<string, unknown>>) => ({
 /** Drive one turn against a locked daemon and collect what it printed and threw. */
 async function turn(contextLimit: number, messages: Array<Record<string, unknown>>) {
   const printed: string[] = []
+  const recorded: Recorded[] = []
   const realLog = console.log
   const realError = console.error
   console.log = (...parts: unknown[]) => void printed.push(parts.map(String).join(" "))
@@ -121,14 +137,14 @@ async function turn(contextLimit: number, messages: Array<Record<string, unknown
   const before = JSON.stringify(ev.messages)
   let thrown: any = undefined
   try {
-    await handleContext(deps(backend, contextLimit), ev as any)
+    await handleContext(deps(backend, contextLimit, recorded), ev as any)
   } catch (error) {
     thrown = error
   } finally {
     console.log = realLog
     console.error = realError
   }
-  return { printed, backend, ev, before, thrown }
+  return { printed, recorded, backend, ev, before, thrown }
 }
 
 // --- A. The request fits: the lock costs the turn nothing ----------------------
@@ -155,9 +171,45 @@ async function turn(contextLimit: number, messages: Array<Record<string, unknown
     `stops=${result.backend.stops}`,
   )
   check(
-    "failing open says so, and names the lock",
-    result.printed.some(line => line.includes("left the request untouched") && line.includes("state_dir_locked")),
+    "failing open says so, names the lock, and says the turn is unmanaged",
+    result.printed.some(
+      line =>
+        line.includes("left the request untouched") &&
+        line.includes("state_dir_locked") &&
+        line.includes("unmanaged"),
+    ),
     JSON.stringify(result.printed),
+  )
+  // Truthfulness of the record, which is the defect this check was extended for: a
+  // request the daemon never answered was recorded as `admission`, so the log claimed
+  // 22 managed turns for a session that folded nothing and measured nothing.
+  const kinds = result.recorded.map(entry => entry.kind)
+  check(
+    "the untouched turn is recorded as unmanaged, not as an admission",
+    kinds.length === 1 && kinds[0] === "unmanaged",
+    JSON.stringify(kinds),
+  )
+  check(
+    "no admission is recorded for a turn the daemon never answered",
+    result.recorded.every(entry => entry.kind !== "admission"),
+    JSON.stringify(result.recorded),
+  )
+  const record = result.recorded[0]?.detail ?? {}
+  check(
+    "the unmanaged record names the cause and the directory's session",
+    record.cause === "state_dir_locked" && result.recorded[0]?.session === "ses_lock_shim",
+    JSON.stringify(record),
+  )
+  check(
+    "the unmanaged record says the daemon could not be asked",
+    String(record.reason ?? "").includes("could not be asked") &&
+      String(record.reason ?? "").includes("state_dir_locked"),
+    String(record.reason ?? ""),
+  )
+  check(
+    "the record still says what the host dispatched, so the cost is visible",
+    record.dispatch === "host" && typeof record.est === "number" && typeof record.budget === "number",
+    JSON.stringify(record),
   )
 }
 

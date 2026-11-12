@@ -17,7 +17,12 @@
 import { appendFileSync, mkdirSync, openSync, closeSync, readSync, statSync, truncateSync } from "node:fs"
 import { join, resolve } from "node:path"
 
-export type EventKind = "admission" | "refusal" | "calibration" | "size_gate" | "resync"
+/** What a line records. `unmanaged` is the one outcome that is neither an admission
+ * nor a refusal: the daemon was never asked (it could not start, or it died), so the
+ * host array was dispatched untended and nothing about the turn was folded, measured
+ * or reconciled. Recording it as `admission` would put a turn the daemon never saw in
+ * the same column as the turns it decided. */
+export type EventKind = "admission" | "refusal" | "calibration" | "size_gate" | "resync" | "unmanaged"
 
 export interface EventStatus {
   /** Absolute path of the file this writer appends to. */

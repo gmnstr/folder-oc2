@@ -349,6 +349,31 @@ relative directory can tell which one is in use. `checks/lock.ts` drives a real 
 second daemon exits `3` with the reason, the holder keeps answering, and the directory is
 taken by a third daemon once the first exits.
 
+That lock is per directory, not per session, and the shim has to live with it: the host
+calls `setup` once per session, so a shim that built its backend inside `setup` asked one
+directory for one daemon per session — and from the second session on, every turn died on
+the shim's own lock (`state_dir_locked`, exit `3`, logged as `left the request untouched`).
+`plugin/index.ts` therefore keeps a registry keyed by (binary, absolute state directory,
+settings file): every session leases the same `Backend`, and the child is stopped when the
+last lease is released. A successor acquired while that stop is still in flight inherits
+the retirement promise and waits for the exit — the instant `flock` is released — before it
+spawns, so a quick session handover cannot race the lock. Two cases stay separate on
+purpose: a *different* settings file is a different daemon (policy is read once, at spawn),
+and a second *process* on the same directory is still refused (the control in
+`checks/session-sharing.ts`).
+
+The shim also names that refusal instead of reporting a crash. The daemon's exit `3` is the
+lock and nothing else (a settings file it cannot read exits `2`), so the transport raises
+`DaemonError("state_dir_locked", "the state directory … is held by another daemon, so this
+one refused to start")` and the turn records, in one line, which directory is contended.
+
+A request the daemon never answered is recorded as `unmanaged`, never as `admission`: no
+fold, no measurement and no reconciliation happened, so putting the turn in the admission
+column would overstate what the daemon decided. The record carries `cause`
+(`state_dir_locked` when the lock was named), `dispatch:"host"`, the estimate and the
+budget, so the cost of the untended turn stays visible; a request that does not fit the
+window is still refused, with the lock named in the refusal.
+
 ### The lineage sidecar
 
 Beside the journal the daemon keeps `<session>.lineage`:

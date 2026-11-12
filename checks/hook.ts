@@ -667,6 +667,33 @@ const event = () => ({
     small.target > 0 && small.target + 8_192 + 2_048 <= 100_000 && small.target >= 100_000 - 8_192 - 2_048 - 64,
     `target=${small.target} expected≈${100_000 - 8_192 - 2_048} catalogued=${catalogued.target}`,
   )
+
+  // F13: the answer limit for a model the catalogue does not describe.
+  //
+  // `outputLimit` reads `catalogOutputLimit: 0` as "the catalogue caps nothing", so
+  // handing it the window makes the cap the room and `holder.maxTokens` becomes the
+  // whole context: 1,048,576 against a 1M window, which a provider refuses outright
+  // ("Invalid max_tokens value, the valid range of max_tokens is [1, 393216]"). The
+  // fallback must be the number this hook already charges the answer at — the
+  // configured reserve floor — so both sides keep one policy. The shared fixture
+  // above runs `output_reserve_floor: 0` for its small windows, so this arm states a
+  // floor the way a real settings file does.
+  const safe = await run(null, true, { output_reserve_floor: 8_192 })
+  check(
+    "F13: a model with no stated output limit gets the reserve floor, not the window",
+    safe.maxTokens === 8_192 && safe.maxTokens < 100_000,
+    `maxTokens=${safe.maxTokens} floor=8192 window=100000`,
+  )
+  const stated = await run(32_000, true, { output_reserve_floor: 8_192 })
+  check(
+    "F13: a model that states an output limit still gets exactly it",
+    stated.maxTokens === 32_000,
+    `maxTokens=${stated.maxTokens}`,
+  )
+  // The pre-repair line passed the window as the catalogue cap; the first check
+  // above is the regression that discriminates it. The true red control is the
+  // two-tree run in the evidence transcript (git archive HEAD + this check); this
+  // function cannot observe which fallback its caller used.
 }
 
 // (m) L2: a replayed decision is recorded as an admission, not only as a log line.

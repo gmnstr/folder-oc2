@@ -492,6 +492,11 @@ export class Backend {
   private queue: Promise<unknown> = Promise.resolve()
   private buffer = ""
   private waiters: Waiter[] = []
+  /** A predecessor's retirement, awaited once before the first spawn. The exit is the
+   * instant the state-directory `flock` is released, so a successor that starts in the
+   * gap between one backend's `stop` and its child's exit would meet the same lock the
+   * old child still holds. */
+  private handover: Promise<void> | null = null
 
   constructor(
     private readonly bin: string,
@@ -505,6 +510,15 @@ export class Backend {
     const run = this.queue.then(() => this.send(request, timeoutMs))
     this.queue = run.catch(() => undefined)
     return run
+  }
+
+  /** Be told about a predecessor's retirement on the same state directory, and wait for
+   * it once before the first spawn. The exit is the instant the `flock` is released, so
+   * a successor that starts in the gap between one backend's `stop` and its child's
+   * exit would meet the lock the predecessor still holds. */
+  awaitHandover(ready: Promise<void>): void {
+    const prior = this.handover
+    this.handover = prior === null ? ready : Promise.all([prior, ready]).then(() => undefined)
   }
 
   /** Stop the child. Waiters are failed rather than left to hang on a reply that
@@ -774,6 +788,16 @@ export class Backend {
     // The retirement above is a wait, and `stop` can land inside it: the turn that was
     // already running when the shim was disposed may finish, but it must not spawn.
     this.refuseIfStopped()
+    // A predecessor for the same state directory may still be shutting down. Its exit
+    // is what releases the `flock`, so this child waits for it rather than racing it
+    // into `state_dir_locked`.
+    const handover = this.handover
+    if (handover !== null) {
+      this.handover = null
+      await handover.catch(() => undefined)
+      this.refuseIfStopped()
+      if (this.process) return
+    }
     // O1: `--settings` is unconditional. The daemon requires it and refuses to start
     // without one; the shim resolves the path before it gets here, so this child never
     // runs the daemon's compiled constants. The path is absolute, so the child's cwd
@@ -787,7 +811,21 @@ export class Backend {
     // into the host's unhandled-rejection report.
     void this.pump(process).catch((error) => this.fail(process, asError(error)))
     void process.exited.then(
-      (code) => this.fail(process, new Error(`the backend exited with code ${code}`)),
+      (code) =>
+        this.fail(
+          process,
+          // Exit 3 is the state-directory lock and nothing else: the daemon takes the
+          // lock before a session exists and exits 3 when it cannot (`project/src/main.rs`,
+          // the `state_dir_lock` arm; a settings file it cannot read exits 2 instead). The
+          // named error is what lets a caller say which directory is contended, and lets an
+          // operator tell a lock apart from a crash. Every other exit stays a plain one.
+          code === 3
+            ? new DaemonError(
+                "state_dir_locked",
+                `the state directory ${this.stateDir} is held by another daemon, so this one refused to start`,
+              )
+            : new Error(`the backend exited with code ${code}`),
+        ),
       () =>
         this.fail(
           process,
@@ -827,6 +865,79 @@ export class Backend {
       }
     }
   }
+}
+
+/** One daemon per state directory, shared by every session in this process.
+ *
+ * The daemon takes an exclusive advisory lock on `<state_dir>/.lock` for its whole
+ * life. The host calls `setup` once per session, so a `Backend` built inside `setup`
+ * is a daemon per session: the first session's child takes the lock, and every later
+ * session's child exits `3` with `state_dir_locked` before it answers a single
+ * request — for as long as both sessions live. That is not a lock worth fighting;
+ * it is the wrong number of daemons.
+ *
+ * One daemon serves many sessions by design: every request carries its `session` id
+ * and the daemon keys its journals by it, so two sessions on one child is the
+ * daemon's own shape (see `sessions: HashMap<String, Session>`). The plugin therefore
+ * keeps one backend per (binary, state directory, settings file) and counts the
+ * sessions leasing it. The last lease released stops the child, so a directory is
+ * never inherited half-used by a later session; a `stop` while another session still
+ * holds a lease is a no-op for that child.
+ *
+ * This does not widen admission: each turn still asks the daemon and is admitted,
+ * refused or reported unmanaged on that answer. It only stops the shim from asking
+ * a directory it has already locked itself. */
+const backends = new Map<string, { backend: Backend; leases: number }>()
+const leaseOf = new WeakMap<Backend, string>()
+/** The retirement of a retired backend, per key. A successor acquired in that window
+ * inherits it and waits for the exit — the instant the `flock` is released — before it
+ * spawns. Without this, releasing the last lease and immediately opening a session on
+ * the same directory is a race the daemon's lock wins. */
+const handovers = new Map<string, Promise<void>>()
+
+/** The key one daemon is shared under: the binary, the absolute state directory and
+ * the settings file are all part of the daemon's identity, so a change to any of
+ * them is a different child. */
+function leaseKey(bin: string, stateDir: string, settingsFile: string): string {
+  return [bin, stateDir, settingsFile].join("\u0000")
+}
+
+/** The backend for this state directory, shared with every session that resolved the
+ * same directory, binary and settings file. */
+export function acquireBackend(bin: string, stateDir: string, settingsFile: string): Backend {
+  const key = leaseKey(bin, stateDir, settingsFile)
+  const existing = backends.get(key)
+  if (existing !== undefined) {
+    existing.leases += 1
+    info(`sharing the daemon for ${stateDir} (${existing.leases} sessions)`)
+    return existing.backend
+  }
+  const backend = new Backend(bin, stateDir, settingsFile)
+  const handover = handovers.get(key)
+  if (handover !== undefined) backend.awaitHandover(handover)
+  backends.set(key, { backend, leases: 1 })
+  leaseOf.set(backend, key)
+  return backend
+}
+
+/** Give one lease back. The child is stopped only when no session holds it any more,
+ * and the entry goes with it so the next session spawns a fresh daemon. */
+export function releaseBackend(backend: Backend): void {
+  const key = leaseOf.get(backend)
+  if (key === undefined) return
+  const entry = backends.get(key)
+  if (entry === undefined || entry.backend !== backend) return
+  entry.leases -= 1
+  if (entry.leases > 0) return
+  backends.delete(key)
+  leaseOf.delete(backend)
+  const stopping = backend.stop()
+  handovers.set(key, stopping)
+  void stopping
+    .catch(() => undefined)
+    .then(() => {
+      if (handovers.get(key) === stopping) handovers.delete(key)
+    })
 }
 
 /** The host's session context is `unknown` at the boundary — `ContextDeps` says so, and
@@ -1500,7 +1611,14 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   const setOutputLimit = (admittedInput: number): { ok: true } | { ok: false; need: number; ceiling: number; room: number } => {
     const room = outputLimit({
       contextLimit: limit,
-      catalogOutputLimit: catalogOutputLimit > 0 ? catalogOutputLimit : limit,
+      // A model object the host did not describe must not hand the answer the whole
+      // window: `catalogOutputLimit === 0` means "the catalogue said nothing", and
+      // passing `limit` here made `maxTokens` the context size (1,048,576 against a
+      // 1M window), which a provider rejects outright ("Invalid max_tokens value, the
+      // valid range is [1, 393216]"). The configured reserve floor is the number this
+      // hook already charges the answer at (`reserve` above), so the fallback is the
+      // same policy on both sides instead of an accidental "give it everything".
+      catalogOutputLimit: catalogOutputLimit > 0 ? catalogOutputLimit : settings.output_reserve_floor,
       admittedInput,
       margin: settings.admission_margin,
       floor: settings.output_floor_tokens,
@@ -1906,7 +2024,13 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           log(refusal.message)
           throw refusal
         }
-        deps.events?.append("admission", sessionID, {
+        // The request is dispatched on the host's own admission and nothing about it
+        // is managed: no fold, no checkpoint, no measurement, no reconciliation. That
+        // is an unmanaged turn, so it is recorded as one — an `admission` line here
+        // would put a turn the daemon never saw in the same column as the turns it
+        // decided, which is exactly the reading O1/O2/O6 exist to prevent.
+        const cause = error instanceof DaemonError ? error.code : "unavailable"
+        deps.events?.append("unmanaged", sessionID, {
           tier: verdict.tier,
           est: verdict.est,
           upper: hostCount.upper,
@@ -1914,10 +2038,11 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           model: key,
           messages: messages.length,
           dispatch: "host",
-          cause: error instanceof DaemonError ? error.code : "unavailable",
+          cause,
+          reason: `the daemon could not be asked (${cause}); the array passed the gate on its own`,
         })
         record(messages)
-        log(`left the request untouched: ${detailOf(error)}`)
+        log(`left the request untouched, unmanaged: ${detailOf(error)}`)
         return
       }
       const code = error instanceof DaemonError ? error.code : "unavailable"
@@ -2524,7 +2649,10 @@ export const ACPOpenCode = Plugin.define({
     }
     // N13: resolved once, absolute, and handed to every consumer unchanged.
     const stateDir = resolveStateDir(options.stateDir, ctx)
-    const backend = new Backend(options.backend ?? DEFAULT_BACKEND, stateDir, settingsFile)
+    // One daemon per state directory, shared with the process's other sessions: the
+    // daemon locks the directory for its life, so a backend per session would hand the
+    // second session a child that exits `state_dir_locked` on every turn.
+    const backend = acquireBackend(options.backend ?? DEFAULT_BACKEND, stateDir, settingsFile)
     const windows = await windowsOf(ctx)
     // WP12: this shim's own log, written beside the daemon's state so the two
     // halves of one turn can be read together. Opening it never fails the setup —
@@ -2565,7 +2693,7 @@ export const ACPOpenCode = Plugin.define({
       log(`the retrieval tools were not registered: ${detailOf(error)}`)
     }
 
-    return () => backend.stop()
+    return () => releaseBackend(backend)
   },
 })
 

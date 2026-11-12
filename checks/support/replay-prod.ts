@@ -416,16 +416,47 @@ function lower(row: Row): Record<string, unknown>[] {
  * max(output, reserve_floor) - margin`, where `est` is the shipped static estimator
  * `ceil(ascii * min(1, prior * safety)) + nonAsciiBytes`. */
 const RATIO = Math.min(1, settings.estimator_prior_tokens_per_char * settings.estimator_safety_factor)
-function est(value: unknown): number {
-  const text = JSON.stringify(value) ?? ""
+function estText(text: string): number {
   let ascii = 0
   let other = 0
-  for (const ch of text) {
-    const code = ch.codePointAt(0)!
+  for (let at = 0; at < text.length; at += 1) {
+    const code = text.charCodeAt(at)
     if (code < 0x80) ascii += 1
-    else other += Buffer.byteLength(ch, "utf8")
+    else other += Buffer.byteLength(text[at], "utf8")
   }
   return Math.ceil(ascii * RATIO) + other
+}
+// `est` is called on every message of every request and of every dispatch; the
+// per-object memo keeps the static estimate from re-serialising a 45 000-char
+// tool body once per turn. Messages handed out by `lower` are reused across
+// turns, so the memo survives the whole run.
+const estCache = new WeakMap<object, number>()
+function est(value: unknown): number {
+  if (value !== null && typeof value === "object") {
+    const hit = estCache.get(value as object)
+    if (hit !== undefined) return hit
+    const total = estText(JSON.stringify(value) ?? "")
+    estCache.set(value as object, total)
+    return total
+  }
+  return estText(JSON.stringify(value) ?? "")
+}
+function estMessages(messages: any[]): number {
+  let total = 0
+  for (const message of messages) total += est(message)
+  return total
+}
+/** Cheap identity for prefix comparison: the id when the message has one, else
+ * the length and the two ends of its text. `prefixEst` is evidence, not an
+ * oracle, and comparing full serialisations of 350 messages per turn cost more
+ * wall time than the rest of the harness together. */
+function sameMessage(left: any, right: any): boolean {
+  if (left === right) return true
+  if (typeof left?.id === "string" || typeof right?.id === "string") return left?.id === right?.id
+  const text = (message: any) => (message.content ?? []).map((part: any) => String(part?.text ?? "")).join("\n")
+  const a = text(left)
+  const b = text(right)
+  return a.length === b.length && a.slice(0, 64) === b.slice(0, 64) && a.slice(-64) === b.slice(-64)
 }
 function chars(value: unknown): number {
   return Array.from(JSON.stringify(value) ?? "").length
@@ -1020,8 +1051,40 @@ let lastDispatched: any[] | null = null
 let lastDispatchedRows = 0
 const blockCovers = new Map<string, string[]>()
 const blockSeenAt = new Map<string, number>()
+// Reverse index row id -> first handle that reproduced it. The forward map is
+// kept because R6 names the block a row came from; the reverse map keeps the
+// per-request lost/doubled sweep linear instead of scanning every block every
+// request (the scan dominated wall time on the debug daemon at 200k).
+const blockOwner = new Map<string, string>()
 const markerExpansions = new Map<string, string>()
 const markerRecovered = new Set<string>()
+// Row-level memo of the lowering and its estimate. Rows are immutable once
+// produced by the workload, so a request pays only for the rows added since the
+// previous one; recomputing the whole array each turn was pure harness cost.
+interface RowInfo {
+  messages: any[]
+  est: number
+  idless: number
+  idlessCount: number
+  probe: string
+  widest: string
+}
+const rowInfoCache = new Map<string, RowInfo>()
+function rowInfo(row: Row): RowInfo {
+  const hit = rowInfoCache.get(row.id)
+  if (hit) return hit
+  const messages = lower(row)
+  const info: RowInfo = {
+    messages,
+    est: est(messages),
+    idless: est(messages.filter((message: any) => typeof message.id !== "string")),
+    idlessCount: messages.filter((message: any) => typeof message.id !== "string").length,
+    probe: probeOf(row),
+    widest: widestText(row),
+  }
+  rowInfoCache.set(row.id, info)
+  return info
+}
 let expandChecks = 0
 let expandFailures = 0
 let firstFoldRatio = 0
@@ -1058,9 +1121,16 @@ for (const step of steps) {
     await Bun.sleep(150)
   }
 
-  const hostMessages = visible.flatMap((row) => lower(row))
-  const hostEst = est(hostMessages)
-  const idlessMessages = hostMessages.filter((message: any) => typeof message.id !== "string").length
+  const hostMessages = visible.flatMap((row) => rowInfo(row).messages)
+  let hostEst = 0
+  let idlessEst = 0
+  let idlessMessages = 0
+  for (const row of visible) {
+    const info = rowInfo(row)
+    hostEst += info.est
+    idlessEst += info.idless
+    idlessMessages += info.idlessCount
+  }
   const event = {
     sessionID: sessionId,
     model: { ...MODEL, limit: { context: CONTEXT, output: OUTPUT } },
@@ -1078,7 +1148,7 @@ for (const step of steps) {
     rows: visible.length,
     hostMessages: hostMessages.length,
     hostEst,
-    idlessEst: est(hostMessages.filter((message: any) => typeof message.id !== "string")),
+    idlessEst,
     idlessMessages,
     hostFits: hostEst <= HARD,
     outcome: "admitted",
@@ -1117,7 +1187,7 @@ for (const step of steps) {
     const shape = shapeOf(dispatched)
     literalsOutside += shape.literalsOutside
     record.dispatched = dispatched.length
-    record.dispatchedEst = est(dispatched)
+    record.dispatchedEst = estMessages(dispatched)
     record.dispatchedFits = record.dispatchedEst <= HARD
     record.checkpoints = shape.handles.length
     record.checkpointIds = [...shape.handles]
@@ -1160,10 +1230,14 @@ for (const step of steps) {
       }
       const covered: string[] = []
       for (const row of visible) {
-        if (expanded.text.includes(probeOf(row))) {
-          covered.push(row.id)
-          coveredNow.set(row.id, handle)
-        }
+        // A row is reproduced by the first block whose expansion carries it;
+        // later blocks need not re-prove it, and scanning every visible row
+        // against every new expansion was the dominant cost at 200k.
+        if (blockOwner.has(row.id)) continue
+        if (!expanded.text.includes(rowInfo(row).probe)) continue
+        covered.push(row.id)
+        coveredNow.set(row.id, handle)
+        blockOwner.set(row.id, handle)
       }
       // Multi-page records are only fully recoverable when every row the block
       // replaced is reachable after paging: a tool that stops at page one loses
@@ -1202,10 +1276,11 @@ for (const step of steps) {
     let strangers = 0
     for (const row of visible) {
       const byDispatch = verbatim.has(row.id)
-      const byBlock = coveredNow.has(row.id) || [...blockCovers.entries()].some(([handle, covered]) => {
-        return blockSeenAt.get(handle)! < invocation && covered.includes(row.id)
-      })
-      const byMarker = [...markerExpansions.values()].some((text) => text.includes(probeOf(row)) || text.includes(widestText(row)))
+      const byBlock = coveredNow.has(row.id) || blockOwner.has(row.id)
+      const info = rowInfo(row)
+      const byMarker =
+        markerRecovered.has(row.id) ||
+        [...markerExpansions.values()].some((text) => text.includes(info.probe) || text.includes(info.widest))
       if (!byDispatch && !byBlock && !byMarker) lost += 1
       if (byMarker) markerRecovered.add(row.id)
       if (byDispatch && (byBlock || byMarker)) doubled += 1
@@ -1223,8 +1298,8 @@ for (const step of steps) {
     }
     if (lastDispatched) {
       let shared = 0
-      while (shared < lastDispatched.length && shared < dispatched.length && JSON.stringify(lastDispatched[shared]) === JSON.stringify(dispatched[shared])) shared += 1
-      record.prefixEst = est(dispatched.slice(0, shared))
+      while (shared < lastDispatched.length && shared < dispatched.length && sameMessage(lastDispatched[shared], dispatched[shared])) shared += 1
+      record.prefixEst = estMessages(dispatched.slice(0, shared))
     }
     if (!record.managed) {
       // R4/F1: a request that goes out as the host built it means the projection
@@ -1239,7 +1314,7 @@ for (const step of steps) {
     let candidateEst = -1
     if (!avoidable && lastDispatched) {
       const candidate = [...lastDispatched, ...visible.slice(lastDispatchedRows).flatMap((row) => lower(row))]
-      candidateEst = est(candidate)
+      candidateEst = estMessages(candidate)
       const candidateShape = shapeOf(candidate)
       if (candidateEst <= HARD && candidateShape.ok) {
         avoidable = true
