@@ -400,6 +400,13 @@ const KILL_GRACE_MS = 2_000
  * uninterruptible sleep lives on — and an unbounded wait there is the wedge itself. */
 const KILL_REAP_MS = 2_000
 
+/** How long the escalation record waits before it is written, to see whether the child it
+ * is about was there at all. `gone()` can answer "alive" for a child that has exited and
+ * not yet been collected — a zombie still answers `kill(pid, 0)` — and a record written
+ * for a child that left by itself is a false escalation in a log scan's history. This is
+ * the time a death takes to be noticed, not a second grace. */
+const ESCALATION_SETTLE_MS = 20
+
 /** One NDJSON child, one request in flight.
  *
  * The protocol carries no request id, so a reply belongs to the request that is
@@ -602,9 +609,12 @@ export class Backend {
     return this.exitWithin(child, KILL_GRACE_MS).then(async (exited) => {
       if (exited) return
       // The window closing is not the same fact as the child still being there: it can die
-      // in the instants between the deadline and this line. `checks/journal.ts` re-checks
-      // `gone()` before recording an escalation for exactly this reason — a kill recorded
-      // for a child that left by itself is a false event in a log scan's history.
+      // in the instants between the deadline and this line, and `gone()` can answer "alive"
+      // for a corpse nobody has collected yet, because a zombie still answers
+      // `kill(pid, 0)`. So the child gets one settle to be noticed gone, and only a child
+      // that is still there afterwards is recorded as escalated: a record written for a
+      // child that left by itself is a false event in a log scan's history.
+      if (await this.exitWithin(child, ESCALATION_SETTLE_MS)) return
       if (this.gone(child)) return
       try {
         child.kill("SIGKILL")

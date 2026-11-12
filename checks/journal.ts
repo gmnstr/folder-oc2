@@ -27,7 +27,7 @@
 // in a fresh process because a store that is small because it is incomplete is
 // not a saving.
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -122,6 +122,31 @@ const KILL_GRACE_MS = 2000
 // hang it exists to detect.
 const KILL_REAP_MS = 2000
 const RETIRE_BUDGET_MS = KILL_GRACE_MS + KILL_REAP_MS
+
+// Those two values are the adapter's, copied here because this check must not import the
+// plugin to read them. A copy drifts, and a drifted copy silently widens or weakens every
+// wait below without failing anything, so they are read back out of `plugin/index.ts` as
+// text and compared: the same cross-check checks/daemon-retire.ts makes, on the same pair.
+const ADAPTER = readFileSync(join(import.meta.dir, "../plugin/index.ts"), "utf8")
+
+/** The literal value of `const <name> = <n>` in the adapter, or null when it is absent. */
+function adapterConstant(name: string): number | null {
+  const match = new RegExp(`const ${name} = ([0-9_]+)`).exec(ADAPTER)
+  return match === null ? null : Number(match[1].replace(/_/g, ""))
+}
+
+const adapterGrace = adapterConstant("KILL_GRACE_MS")
+check(
+  "the check's grace matches the adapter's `KILL_GRACE_MS`",
+  adapterGrace === KILL_GRACE_MS,
+  `the check's grace does not match the adapter's: plugin/index.ts=${adapterGrace} check=${KILL_GRACE_MS}`,
+)
+const adapterReap = adapterConstant("KILL_REAP_MS")
+check(
+  "the check's reap matches the adapter's `KILL_REAP_MS`",
+  adapterReap === KILL_REAP_MS,
+  `the check's reap does not match the adapter's: plugin/index.ts=${adapterReap} check=${KILL_REAP_MS}`,
+)
 
 async function retire(child: any): Promise<void> {
   try {

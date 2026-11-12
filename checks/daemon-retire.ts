@@ -358,6 +358,35 @@ try {
       : `${late.error}; spawns=${spawnsAfterStop}; wedged=${wedged?.pid ?? "none"}`,
   )
 
+  // (h) The case the disposal flag exists for, and the one (f) cannot reach: a turn that was
+  // already queued when the shim was disposed, whose `ensure` runs only after the stop's own
+  // retirement has finished. (f) issues its turn after `stop` resolved, when the queue is
+  // empty; here the turn is in the queue before `stop` is called, which is the shape that
+  // used to spawn a successor holding a lock nothing would ever retire.
+  const queuedDir = mkdtempSync(join(tmpdir(), "acp-daemon-queued-"))
+  DIRS.push(queuedDir)
+  const queuedShim: Shim = new Backend(STUB, queuedDir)
+  const queuedHeld = attemptOn(queuedShim, 1, TURN_MS)
+  const queuedWedged = await spawnedWithin(1, queuedDir)
+  // Registered before `stop` is called: `call` appends to the shim's queue synchronously, so
+  // this turn is behind the wedged one and its `ensure` runs only once that turn has ended.
+  const queuedTurn = attemptOn(queuedShim, 2, RETIRE_BUDGET_MS)
+  const stopping = queuedShim.stop()
+  const [queuedHeldResult, queuedResult] = await Promise.all([queuedHeld, queuedTurn])
+  await stopping
+  const spawnsAfterQueuedStop = record(queuedDir).filter((line) => line.split(" ")[1] === "spawn").length
+  check(
+    "(h) a turn already queued when `stop` was called is refused by name, not started",
+    queuedWedged !== null &&
+      !queuedHeldResult.ok &&
+      queuedResult.ok === false &&
+      queuedResult.error === "the backend is stopped; no successor is spawned" &&
+      spawnsAfterQueuedStop === 1,
+    queuedResult.ok
+      ? `the queued turn ran on a new child: ${JSON.stringify(queuedResult.reply)}; spawns=${spawnsAfterQueuedStop}`
+      : `${queuedResult.error}; spawns=${spawnsAfterQueuedStop}; wedged=${queuedWedged?.pid ?? "none"}`,
+  )
+
   // (g) The grace and reap measured above are copies of the adapter's constants. A copy that
   // drifted would make the band measure the wrong thing and fail nothing, so the values are
   // read from the adapter's own source as text — this leg is about what the plugin says, and
