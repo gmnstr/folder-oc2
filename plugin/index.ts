@@ -420,6 +420,12 @@ export class Backend {
   /** The child `retiring` belongs to. A retirement that fails its reap bound describes a
    * wait that ended, not a child that is gone; the exit is what releases the lock. */
   private retiringChild: Child | null = null
+  /** Set the instant `stop` is entered. A turn that was queued when the shim was
+   * disposed runs its `ensure` after the retirement `stop` awaited has finished, and
+   * without this flag it would spawn a successor: the shim is gone, so nothing is left
+   * to retire that child, and it keeps the state-directory `flock` against the next
+   * session's daemon. Once set, no successor is spawned and the turn fails by name. */
+  private disposed = false
   private queue: Promise<unknown> = Promise.resolve()
   private buffer = ""
   private waiters: Waiter[] = []
@@ -441,8 +447,14 @@ export class Backend {
   /** Stop the child. Waiters are failed rather than left to hang on a reply that
    * cannot arrive, and the exit is awaited: the shim can be disposed while its child
    * is wedged, and a child that outlives the shim keeps the state-directory `flock`
-   * against the next session's daemon. The wait is `retire`'s, so it is bounded. */
+   * against the next session's daemon. The wait is `retire`'s, so it is bounded.
+   *
+   * The disposal is recorded first, before anything is awaited: a turn already in the
+   * queue reaches `ensure` after this returns, and `ensure` is where a successor would
+   * be spawned. A turn that was running when this was called is failed by the `fail`
+   * below; it may finish, but it may not start a child. */
   async stop(): Promise<void> {
+    this.disposed = true
     this.fail(this.process, new Error("the backend was stopped"))
     const retiring = this.retiring
     if (retiring !== null) {
@@ -457,6 +469,13 @@ export class Backend {
       this.retiring = null
       this.retiringChild = null
     }
+  }
+
+  /** The named refusal a turn gets once the shim is disposed. Checked in `ensure` and
+   * nowhere else: that is the only place a child is started, so it is the only place
+   * the rule can be broken. */
+  private refuseIfStopped(): void {
+    if (this.disposed) throw new Error("the backend is stopped; no successor is spawned")
   }
 
   private async send(request: unknown, timeoutMs: number): Promise<Reply> {
@@ -572,6 +591,9 @@ export class Backend {
    * forever. When the reap bound expires the retirement fails by name instead, so the
    * next spawn does not silently proceed over a lock that may still be held. */
   private retire(child: Child): Promise<void> {
+    // The escalation record below is dated from here, so the number it carries is the
+    // time the child was given, not the time a reader got around to the line.
+    const signalledAt = Date.now()
     try {
       child.kill()
     } catch {
@@ -584,6 +606,10 @@ export class Backend {
       } catch {
         // already gone
       }
+      // The same machine-checkable form checks/journal.ts emits, on the same stream
+      // (stderr, through `log`): an escalation is one event and a log scan must not have
+      // to parse two dialects of it — a sentence here and a record there.
+      log(`retire: escalated pid=${child.pid} after=${Date.now() - signalledAt}`)
       if (!(await this.exitWithin(child, KILL_REAP_MS))) {
         throw new Error(
           `the backend survived SIGKILL for ${KILL_REAP_MS}ms and cannot be retired; ` +
@@ -607,7 +633,14 @@ export class Backend {
   /** True when the child is gone, which is the instant its state-directory `flock` is
    * released. The lock belongs to the child, not to this object, so a retirement that
    * failed its reap bound is a reason to refuse a successor only while the child is
-   * still there: a child that dies afterwards has already given the lock back. */
+   * still there: a child that dies afterwards has already given the lock back.
+   *
+   * The test is transient, and deliberately left that way: a child that has exited but
+   * not yet been collected still answers `kill(pid, 0)`, and a recycled pid answers for
+   * a stranger, so this can read a dead child as alive. Nothing is corrupted by the
+   * wrong answer — the turn fails by the retirement's name once, and the next turn's
+   * `ensure` looks again and finds the exit that has by then landed. Recovery is the
+   * next turn, so the mechanism is not made to guess which truth is current. */
   private gone(child: Child | null): boolean {
     if (child === null) return true
     if (child.exitCode !== null || child.signalCode !== null) return true
@@ -632,6 +665,10 @@ export class Backend {
   }
 
   private async ensure(): Promise<void> {
+    // A turn queued behind another reaches this after `stop` resolved. Spawning here
+    // would start a child the disposed shim can never retire, holding the state
+    // directory's `flock` against the next session: the turn fails by name instead.
+    this.refuseIfStopped()
     if (this.process) return
     // A child that was dropped is not necessarily gone: it may be ignoring SIGTERM
     // while it still holds the state-directory lock. `retire` ends it and resolves on
@@ -651,6 +688,9 @@ export class Backend {
       this.retiringChild = null
     }
     if (this.process) return
+    // The retirement above is a wait, and `stop` can land inside it: the turn that was
+    // already running when the shim was disposed may finish, but it must not spawn.
+    this.refuseIfStopped()
     const argv = [this.bin, this.stateDir]
     // The daemon validates the file before it answers anything, so a bad one ends
     // the process with a message on stderr instead of running a policy nobody chose.

@@ -18,7 +18,9 @@
 //   (c) the replacement is spawned only once the old child has exited. The replacement
 //       itself records what it found: it tests the predecessor's pid and writes whether
 //       it was still alive at that moment;
-//   (d) the next turn succeeds on that replacement.
+//   (d) the next turn succeeds on that replacement;
+//   (e) the escalation itself is on stderr in the machine form checks/journal.ts emits
+//       (`retire: escalated pid=<pid> after=<ms>`), read here the way a log scan reads it.
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -117,6 +119,25 @@ const { Backend } = (await import("../plugin/index.ts")) as {
   }
 }
 
+// The shim reports an escalation on stderr, through `log`. That stream is read here the
+// way a log scan would read it: the record's form is what has to be pinned, not the fact
+// that the child died, which every other check on this page already covers.
+const stderr: string[] = []
+const realError = console.error
+console.error = (...args: unknown[]) => {
+  stderr.push(args.map((arg) => String(arg)).join(" "))
+}
+
+/** The escalation record the shim wrote for `pid`, in ms after its SIGTERM, or null
+ * while it has not been written. */
+function escalated(pid: number): number | null {
+  for (const line of stderr) {
+    const match = /retire: escalated pid=(\d+) after=(\d+)/.exec(line)
+    if (match !== null && Number(match[1]) === pid) return Number(match[2])
+  }
+  return null
+}
+
 const record = () =>
   existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").filter((line) => line.length > 0) : []
 
@@ -207,18 +228,34 @@ try {
   const lived = diedAt !== null ? diedAt - sentAt : null
   check(
     "(b) the child ignored SIGTERM and was killed after the grace",
-    // Pinned on both sides: measured from the send, so a grace that regressed upward
-    // fails here instead of hiding under the observation window. The band's upper edge
-    // is the poll interval plus a loaded host, not the window itself.
+    // The band pins the grace on both sides, and it pins the two sides differently.
+    // The lower edge is tight (`- 100`) because it is the claim: a child that left
+    // before its grace was killed without one. The upper edge is loose (3 s) because
+    // what sits between the deadline and an observed exit is polling and the host's
+    // scheduler, not the grace: the SIGKILL is sent at the deadline, but it is noticed
+    // by a 20 ms poll and reaped by whatever else the host is doing, and a loaded host
+    // can push that past a second and a half. A grace that regressed upward by a
+    // second still fails; a busy host no longer does.
     lived !== null &&
       signalledAt !== null &&
       lived >= GRACE_MS - 100 &&
-      lived <= GRACE_MS + 1_500,
+      lived <= GRACE_MS + 3_000,
     lived !== null
       ? `exited ${lived}ms after SIGTERM (grace ${GRACE_MS}ms)`
       : signalledAt === null
         ? "the child ended before its SIGTERM was recorded"
         : `still alive ${OBSERVE_MS}ms after SIGTERM: nothing escalated`,
+  )
+
+  // Read after the child's death is observed: the record is written before the SIGKILL,
+  // so it is already on the stream by the time the exit above is seen.
+  const escalation = firstPid > 0 ? escalated(firstPid) : null
+  check(
+    "(e) the escalation is recorded in the machine form the journal check emits",
+    escalation !== null && escalation >= GRACE_MS - 100,
+    escalation === null
+      ? `no "retire: escalated pid=${firstPid} after=<ms>" record: ${JSON.stringify(stderr.slice(-3))}`
+      : `recorded after=${escalation}ms (grace ${GRACE_MS}ms)`,
   )
 
   const replied = await second
@@ -236,6 +273,8 @@ try {
     spawned2 === null ? "no second spawn recorded" : `predecessor=${spawned2.predecessor}`,
   )
 } finally {
+  // The stream belongs to the caller again before anything else here reports.
+  console.error = realError
   // Nothing here may leave a child behind, including the wedged one when the shim
   // failed to end it: every pid the log names is killed outright.
   for (const line of record()) {

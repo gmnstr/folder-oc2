@@ -112,7 +112,16 @@ const decoder = new TextDecoder()
 // answering can also stop honouring SIGTERM, and a check that waits on it
 // forever reports nothing: the hang is printed by name and the process is
 // killed, so the rest of the check still runs and says what it saw.
-const RETIRE_MS = 2000
+//
+// `KILL_GRACE_MS` in plugin/index.ts: how long a signalled child is given.
+const KILL_GRACE_MS = 2000
+// `KILL_REAP_MS` in plugin/index.ts: how long the child is given to be reaped after
+// SIGKILL. The wait after the kill is bounded by the same pair as the whole
+// retirement, `KILL_GRACE_MS + KILL_REAP_MS`: a child in uninterruptible sleep survives
+// SIGKILL, and an unbounded `await child.exited` here would make this check the very
+// hang it exists to detect.
+const KILL_REAP_MS = 2000
+const RETIRE_BUDGET_MS = KILL_GRACE_MS + KILL_REAP_MS
 
 async function retire(child: any): Promise<void> {
   try {
@@ -125,7 +134,7 @@ async function retire(child: any): Promise<void> {
   // exit code alone never sees a SIGTERM death: the grace would run to its end and the
   // line below would call a departed child a hang. Both fields are death.
   const gone = (): boolean => child.exitCode !== null || child.signalCode !== null
-  while (Date.now() < began + RETIRE_MS) {
+  while (Date.now() < began + KILL_GRACE_MS) {
     if (gone()) return
     await Bun.sleep(20)
   }
@@ -138,17 +147,32 @@ async function retire(child: any): Promise<void> {
     try {
       child.kill("SIGKILL")
     } catch {
-      // Raced with the exit; the await below settles either way.
+      // Raced with the exit; the wait below settles either way.
     }
   }
   // The directory lock is released by the exit, not by the kill: spawning the
   // replacement before this settles makes it refuse to start with
-  // "state_dir_locked", and the first call written to it dies with EPIPE.
-  try {
-    await child.exited
-  } catch {
-    // A killed child exits; its own failure is reported by its reader.
+  // "state_dir_locked", and the first call written to it dies with EPIPE. The wait is
+  // bounded and never by the child: past the budget the child is named and left behind
+  // instead of awaited forever, and the assertions below still run, so the verdict stays
+  // theirs and is never the retirement's.
+  //
+  // The budget is one deadline dated from the start of the retirement,
+  // `began + KILL_GRACE_MS + KILL_REAP_MS`, which is the shape of plugin/index.ts's own
+  // bound: the grace before SIGKILL and the reap after it, so the leg after the kill gets
+  // the remaining `KILL_REAP_MS`. The `<ms>` in the give-up line below reads against that
+  // named sum, not against the kill.
+  while (Date.now() < began + RETIRE_BUDGET_MS) {
+    if (gone()) return
+    await Bun.sleep(20)
   }
+  console.error(
+    `retire: gave up after ${Date.now() - began} pid=${child.pid} ` +
+      `(the child did not exit; the rest of the check continues)`,
+  )
+  // The exit is not awaited here any more, so its rejection cannot be either: a sink
+  // keeps a child that dies by a signal from surfacing as an unhandled rejection.
+  void child.exited.catch(() => undefined)
 }
 
 async function start(at = dir, extraEnv: Record<string, string> = {}): Promise<void> {
