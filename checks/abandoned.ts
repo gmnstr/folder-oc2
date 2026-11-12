@@ -9,7 +9,7 @@ Bun.plugin({
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-const { Backend, handleContext } = await import("../plugin/index.ts")
+const { Backend, handleContext, rowsOf } = await import("../plugin/index.ts")
 const { readSettings } = await import("../plugin/settings.ts")
 import { policyFile } from "./policy.ts"
 // O1/N5: one file, both sides. The numbers below are written to a policy file and
@@ -191,7 +191,15 @@ try {
     // second fold could not be offered and the claim would assert that a model
     // which is never asked answered.
     const rows = projectionRows
-    const wire = rows.map(row => ({ id: row.id, type: row.type, raw: row }))
+    // The daemon keys a committed block to the row content it recorded at commit
+    // time: a later request that carries the same ids with a different `raw`
+    // representation is a changed history, so the block is not projected (measured
+    // in evidence/row-shape-and-host-config-2026-11-12/ with three commit/re-sync pairs —
+    // text rows re-sent as content parts are not projected, the same shape twice is).
+    // The host sends message objects, so the rows the hook puts on the wire for this
+    // history are `rowsOf(asMessages(...))`; the seeded fold must be committed over
+    // exactly that representation or the check would test a shape no host produces.
+    const wire = rowsOf(asMessages(rows))
     const seeded = await backend.call({ version: 2, verb: "sync", session: sessionID, target_tokens: 3000, deficit: 0, rows: wire }, 10000)
     check(`${mode}: a block is offered before the model is asked`, hasFold(seeded))
     const first = await backend.call({ version: 2, verb: "commit", session: sessionID, fold: foldToken(seeded), summary: "FIRST-BLOCK" }, 10000)
@@ -201,7 +209,7 @@ try {
       type: "user",
       text: sized(i + 14),
     }))]
-    const callWire = callRows.map(row => ({ id: row.id, type: row.type, raw: row }))
+    const callWire = rowsOf(asMessages(callRows))
     const covers = coversOf(first)
     const event: any = { sessionID, model: {}, messages: asMessages(callRows) }
     if (mode === "success") {

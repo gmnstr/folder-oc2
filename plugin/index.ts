@@ -979,7 +979,7 @@ function messagesOf(value: unknown): ReadonlyArray<Message> {
 }
 
 /** Plain row projection: the id and the row exactly as OC2 holds it. */
-function rowsOf(messages: ReadonlyArray<any>) {
+export function rowsOf(messages: ReadonlyArray<any>) {
   return messages.map((message) => ({
     id: String(message?.id ?? ""),
     type: String(message?.type ?? "unknown"),
@@ -2590,6 +2590,47 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   }
 }
 
+/** The host's effective config, or the reason it cannot be read.
+ *
+ * OpenCode 2.2.5 hands a plugin `{ app, location, options, … }` and no top-level
+ * `config`: the reader is `ctx.app.config.get()` (the App service, alongside
+ * `app.config.path`). `ctx.config.get()` is a pre-2.2 surface kept first-class
+ * only so a host that still exposes it, and a check that stubs the old shape,
+ * keep working — the real context never has it, and reading it alone is what left
+ * every live session unmanaged with `compaction.auto is undefined`. */
+async function effectiveConfig(ctx: any): Promise<{ ok: true; config: any } | { ok: false; detail: string }> {
+  const readers: Array<[string, () => unknown]> = [
+    ["app.config.get", () => ctx?.app?.config?.get?.()],
+    ["config.get", () => ctx?.config?.get?.()],
+  ]
+  const tried: string[] = []
+  for (const [name, read] of readers) {
+    let value: unknown
+    try {
+      value = read()
+    } catch (error) {
+      return { ok: false, detail: `the effective config could not be read: ${detailOf(error)}` }
+    }
+    if (value === undefined) {
+      tried.push(`${name} is absent`)
+      continue
+    }
+    try {
+      const resolved: any = await value
+      // An SDK-shaped reader answers `{ data }`; the App service answers the config.
+      const config = resolved?.data !== undefined && resolved?.compaction === undefined ? resolved.data : resolved
+      if (config === undefined || config === null) {
+        tried.push(`${name} answered nothing`)
+        continue
+      }
+      return { ok: true, config }
+    } catch (error) {
+      return { ok: false, detail: `the effective config could not be read: ${detailOf(error)}` }
+    }
+  }
+  return { ok: false, detail: `the host exposes no effective config reader (${tried.join("; ")})` }
+}
+
 /** Whether native compaction is off, read from the effective config.
  *
  * The adapter and OC2's own compaction would both rewrite the history, and the
@@ -2597,8 +2638,9 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
  * all mean "cannot verify" — and C9 says that is not a state to manage in. */
 async function compactionOff(ctx: any): Promise<{ ok: boolean; detail: string }> {
   try {
-    const config = await ctx?.config?.get?.()
-    const auto = config?.compaction?.auto
+    const read = await effectiveConfig(ctx)
+    if (!read.ok) return { ok: false, detail: read.detail }
+    const auto = read.config?.compaction?.auto
     if (auto === false) return { ok: true, detail: "compaction.auto is false" }
     return {
       ok: false,
