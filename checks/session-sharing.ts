@@ -35,8 +35,11 @@ Bun.plugin({
 })
 
 type PluginModule = typeof import("../plugin/index.ts")
-const { Backend, acquireBackend, releaseBackend, DaemonError } =
-  (await import("../plugin/index.ts")) as PluginModule
+const firstModule = (await import("../plugin/index.ts")) as PluginModule
+// The expression keeps TypeScript from resolving the query as a module path; Bun
+// treats it as a distinct evaluation of the same entrypoint at runtime.
+const secondModule = (await import("../plugin/index.ts" + "?instance=2")) as PluginModule
+const { Backend, acquireBackend, releaseBackend, DaemonError } = firstModule
 
 const CALL_TIMEOUT_MS = 15_000
 const dir = mkdtempSync(join(tmpdir(), "acp-session-sharing-"))
@@ -182,6 +185,54 @@ try {
   check("the directory is free again once the last lease is released", revived.ok === true)
   check("the successor is a child of its own", spawns(counter) === 3, `spawns=${spawns(counter)}`)
   releaseBackend(successor)
+
+  // --- 5. Independent evaluations share one process registry --------------------
+  // The host loader can drop `require.cache` and re-import this entrypoint, so two
+  // module evaluations in one realm must still see one backend and one event writer.
+  // Before the global registry, each evaluation had private maps: a second backend
+  // would be created here, and two `EventLog` instances would write `seq` 1 twice.
+  const crossDir = join(dir, "cross-eval-state")
+  mkdirSync(crossDir, { recursive: true })
+  check("the test really evaluated the plugin twice", firstModule !== secondModule)
+  const acrossFirst = firstModule.acquireBackend(DAEMON, crossDir, SHIPPED_SETTINGS)
+  const acrossSecond = secondModule.acquireBackend(DAEMON, crossDir, SHIPPED_SETTINGS)
+  check("two independent evaluations share one backend", acrossFirst === acrossSecond)
+  firstModule.releaseBackend(acrossFirst)
+  secondModule.releaseBackend(acrossSecond)
+
+  // A module with no shared writer is the pre-fix shape: `setup` called `EventLog.open`
+  // from whichever evaluation ran it, so each evaluation kept its own `seq` counter over
+  // one file. The fallback reproduces exactly that, which is what makes the two seqs
+  // below the discriminator rather than an artefact of calling a symbol that is absent.
+  const writer = (module: PluginModule, stateDir: string) => {
+    const shared = (module as unknown as { sharedEventLog?: (path: string) => { append: (kind: string, session: string, detail: Record<string, unknown>) => void } }).sharedEventLog
+    return typeof shared === "function" ? shared(stateDir) : module.EventLog.open(stateDir)
+  }
+  const logA = writer(firstModule, crossDir)
+  const logB = writer(secondModule, crossDir)
+  check("two independent evaluations share one event writer", logA === logB)
+  logA.append("admission", "ses_cross_one", { probe: 1 })
+  logB.append("admission", "ses_cross_two", { probe: 2 })
+  const seqs = readFileSync(join(crossDir, "plugin-events.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map(line => (JSON.parse(line) as { seq: number }).seq)
+  check("the shared writer keeps one sequence across evaluations", seqs.join(",") === "1,2", `seqs=${seqs.join(",")}`)
+
+  // The shared backend was built by one evaluation and throws *that* evaluation's
+  // `DaemonError`, so `instanceof` is false in the copy that catches it. A shim that
+  // trusted `instanceof` alone would read the daemon's own code (`resync`,
+  // `state_dir_locked`) as a generic "unavailable" on every turn the shared child
+  // served, so the refusal is recognised structurally as well.
+  const recognises = (module: PluginModule, error: unknown): boolean => {
+    const predicate = (module as unknown as { isDaemonError?: (value: unknown) => boolean }).isDaemonError
+    return typeof predicate === "function" && predicate(error) === true
+  }
+  const foreign = new firstModule.DaemonError("resync", "the held pair moved")
+  check("each evaluation keeps its own DaemonError class", firstModule.DaemonError !== secondModule.DaemonError)
+  check("a refusal from the other evaluation fails the plain instanceof test", !(foreign instanceof secondModule.DaemonError))
+  check("and the shared-refusal predicate still recognises it", recognises(secondModule, foreign), `code=${String(foreign.code)}`)
+  check("so the daemon's own code survives the evaluation boundary", foreign.code === "resync" && recognises(secondModule, foreign))
 } finally {
   rmSync(dir, { recursive: true, force: true })
 }

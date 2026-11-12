@@ -265,6 +265,21 @@ export class DaemonError extends Error {
   }
 }
 
+/** Whether an error is a daemon refusal, including one thrown by another evaluation of
+ * this module.
+ *
+ * The registry below is shared across evaluations in one realm, so a `Backend` built by
+ * one evaluation answers requests for the other — and it throws the `DaemonError` class
+ * of the evaluation that built it. `instanceof` is false for that copy, which would turn
+ * the daemon's own code (`resync`, `state_dir_locked`, …) into a generic "unavailable"
+ * on every turn the shared child served. The name and the code are the class's own, so
+ * they are read structurally as well. */
+export function isDaemonError(error: unknown): error is DaemonError {
+  if (error instanceof DaemonError) return true
+  const candidate = error as { name?: unknown; code?: unknown } | null | undefined
+  return candidate?.name === "DaemonError" && typeof candidate?.code === "string"
+}
+
 /** The pair the daemon publishes about the rows it holds (C10/R11). */
 export interface HeldPair {
   readonly count: number
@@ -867,7 +882,8 @@ export class Backend {
   }
 }
 
-/** One daemon per state directory, shared by every session in this process.
+/** One daemon per state directory, shared by every session in this process — and by
+ * every evaluation of this module in it.
  *
  * The daemon takes an exclusive advisory lock on `<state_dir>/.lock` for its whole
  * life. The host calls `setup` once per session, so a `Backend` built inside `setup`
@@ -884,16 +900,51 @@ export class Backend {
  * never inherited half-used by a later session; a `stop` while another session still
  * holds a lease is a no-op for that child.
  *
+ * The host may evaluate this module more than once: OpenCode 2.2.5's plugin loader
+ * drops `require.cache` and re-imports the entrypoint when the same plugin is reached
+ * through a second location service. Module-local maps are therefore per evaluation,
+ * not per process — the first evaluation's child takes the lock, and the second
+ * evaluation's child cannot see that lease and exits `3` with `state_dir_locked`.
+ * The registry below is anchored on `globalThis` under a versioned `Symbol.for` key,
+ * which independently evaluated copies of this module share in one realm. A second
+ * module would not work: the loader recursively invalidates local imports. If a host
+ * ever evaluates plugins in separate workers, `globalThis` is not shared and a broker
+ * is required; the lock still fails closed rather than corrupting one directory.
+ *
  * This does not widen admission: each turn still asks the daemon and is admitted,
  * refused or reported unmanaged on that answer. It only stops the shim from asking
  * a directory it has already locked itself. */
-const backends = new Map<string, { backend: Backend; leases: number }>()
-const leaseOf = new WeakMap<Backend, string>()
+const REGISTRY_KEY = Symbol.for("acp-oc2.plugin-registry.v1")
+type BackendEntry = { backend: Backend; leases: number }
+type PluginRegistry = {
+  backends: Map<string, BackendEntry>
+  leaseOf: WeakMap<Backend, string>
+  handovers: Map<string, Promise<void>>
+  events: Map<string, EventLog>
+}
+
+function pluginRegistry(): PluginRegistry {
+  const host = globalThis as any
+  const existing = host[REGISTRY_KEY] as PluginRegistry | undefined
+  if (existing !== undefined) return existing
+  const created: PluginRegistry = {
+    backends: new Map(),
+    leaseOf: new WeakMap(),
+    handovers: new Map(),
+    events: new Map(),
+  }
+  host[REGISTRY_KEY] = created
+  return created
+}
+
+const registry = pluginRegistry()
+const backends = registry.backends
+const leaseOf = registry.leaseOf
 /** The retirement of a retired backend, per key. A successor acquired in that window
  * inherits it and waits for the exit — the instant the `flock` is released — before it
  * spawns. Without this, releasing the last lease and immediately opening a session on
  * the same directory is a race the daemon's lock wins. */
-const handovers = new Map<string, Promise<void>>()
+const handovers = registry.handovers
 
 /** The key one daemon is shared under: the binary, the absolute state directory and
  * the settings file are all part of the daemon's identity, so a change to any of
@@ -938,6 +989,21 @@ export function releaseBackend(backend: Backend): void {
     .then(() => {
       if (handovers.get(key) === stopping) handovers.delete(key)
     })
+}
+
+/** One event writer per resolved log path in this realm.
+ *
+ * `EventLog` keeps its next sequence number in the instance. Two module evaluations
+ * that each called `EventLog.open(stateDir)` would keep private counters over one
+ * file, so interleaved appends could duplicate or regress `seq`. The writer is cached
+ * beside the backend registry, which independently evaluated copies share. */
+export function sharedEventLog(stateDir: string): EventLog {
+  const path = join(resolve(stateDir), "plugin-events.jsonl")
+  const existing = registry.events.get(path)
+  if (existing !== undefined) return existing
+  const created = EventLog.open(stateDir)
+  registry.events.set(path, created)
+  return created
 }
 
 /** The host's session context is `unknown` at the boundary — `ContextDeps` says so, and
@@ -1282,7 +1348,7 @@ async function foldOnce(
       projection: Array.isArray(reply.projection) ? reply.projection : undefined,
     }
   } catch (error) {
-    if (error instanceof DaemonError) {
+    if (isDaemonError(error)) {
       if (error.code === "commit_unresolved") {
         return { result: "unresolved", detail: error.message }
       }
@@ -1966,7 +2032,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       try {
         reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
       } catch (error) {
-        if (!(error instanceof DaemonError) || error.code !== "resync") throw error
+        if (!isDaemonError(error) || error.code !== "resync") throw error
         // C10/R11: the daemon's prefix and the one this shim echoed disagree. That is
         // a reconciliation, not a fault, so the pair is dropped and every row goes
         // again in this same turn. A second resync is not something a retry can fix,
@@ -2003,7 +2069,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
             `too (${detailOf(error)}); whether that fold landed is still unknown, so nothing is admitted here and ` +
             `the record stays outstanding for the next attempt`,
           {
-            code: error instanceof DaemonError ? error.code : "unavailable",
+            code: isDaemonError(error) ? error.code : "unavailable",
             fold_token: pending.fold_token,
             span: pending.span ?? null,
             outstanding: true,
@@ -2022,7 +2088,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
             "daemon_unavailable_over_budget",
             `the daemon could not be asked (${detailOf(error)}) and the host's own request leaves the answer ` +
               `under its ${settings.output_floor_tokens}-token floor; this turn is refused here`,
-            { code: error instanceof DaemonError ? error.code : "unavailable", budget },
+            { code: isDaemonError(error) ? error.code : "unavailable", budget },
           )
           log(refusal.message)
           throw refusal
@@ -2032,7 +2098,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         // is an unmanaged turn, so it is recorded as one — an `admission` line here
         // would put a turn the daemon never saw in the same column as the turns it
         // decided, which is exactly the reading O1/O2/O6 exist to prevent.
-        const cause = error instanceof DaemonError ? error.code : "unavailable"
+        const cause = isDaemonError(error) ? error.code : "unavailable"
         deps.events?.append("unmanaged", sessionID, {
           tier: verdict.tier,
           est: verdict.est,
@@ -2048,7 +2114,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         log(`left the request untouched, unmanaged: ${detailOf(error)}`)
         return
       }
-      const code = error instanceof DaemonError ? error.code : "unavailable"
+      const code = isDaemonError(error) ? error.code : "unavailable"
       // The refusal states the same three numbers the gate used — the message
       // tokens, the prompt and tool-schema tokens, and the window they are
       // measured against — because an operator reading the log has nothing else
@@ -2063,7 +2129,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           `this hook cannot repair`,
         { code, budget, window: limit, est: verdict.ok ? null : verdict.evidence.est, upper: verdict.ok ? null : verdict.evidence.upper },
       )
-      if (error instanceof DaemonError && error.code === "state_dir_locked") {
+      if (isDaemonError(error) && error.code === "state_dir_locked") {
         log(`managing nothing: another daemon holds ${resolveStateDir(options.stateDir, deps.ctx)}`)
       }
       log(refusal.message)
@@ -2719,7 +2785,9 @@ export const ACPOpenCode = Plugin.define({
     // WP12: this shim's own log, written beside the daemon's state so the two
     // halves of one turn can be read together. Opening it never fails the setup —
     // an unwritable directory shows up as a failure count, not as a dead plugin.
-    const events = EventLog.open(stateDir)
+    // One writer per log path, shared across independently evaluated copies of this
+    // module, so `seq` cannot be duplicated by a second evaluation.
+    const events = sharedEventLog(stateDir)
     const deps: ContextDeps = {
       backend,
       ctx,
