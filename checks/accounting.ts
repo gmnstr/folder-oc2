@@ -205,12 +205,14 @@ if (!fresh.ok) console.log("skip  block (1): the daemon binary is older than pro
 
 /** One line-JSON daemon child, with the request/reply plumbing this file needs.
  *
- * `settingsPath` is not decoration: a daemon started without `--settings` uses
- * the compiled default `KEEP_RECENT = 8` (project/src/main.rs:83, :1467), which
- * protects a short history entirely. The shipped file states `keep_recent: 3`
- * (project/settings-v2.json:14, asserted at project/src/config.rs:804). */
-function openDaemon(dir: string, settingsPath?: string) {
-  const argv = settingsPath ? [BIN, "--settings", settingsPath, dir] : [BIN, dir]
+ * `settingsPath` is required, not decoration: the daemon keeps no compiled policy
+ * to fall back on (O1/N5 — a bare start is refused), so every spawn names the file
+ * whose numbers it runs. The shipped file states `keep_recent: 3`
+ * (project/settings-v2.json:14, asserted at project/src/config.rs:804); a policy
+ * divergence is exercised by pointing `--settings` at a different file, never by
+ * leaving the flag out. */
+function openDaemon(dir: string, settingsPath: string) {
+  const argv = [BIN, "--settings", settingsPath, dir]
   const child = Bun.spawn(argv, { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
   const decoder = new TextDecoder()
@@ -245,8 +247,8 @@ function openDaemon(dir: string, settingsPath?: string) {
 if (fresh.ok) {
   const SESSION = "ses_accounting"
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-oc2-accounting-"))
-  // R30: run the shipped policy. Without --settings the default keep_recent: 8
-  // protects eight tail rows — more than this fixture has — and no fold is proposed.
+  // R30: run the shipped policy. keep_recent: 3 lets the over-target turn offer a
+  // fold; the control below runs the same rows with keep_recent: 8 and stops instead.
   const { child, call } = openDaemon(dir, `${import.meta.dir}/../project/settings-v2.json`)
   const sync = (extra: Record<string, unknown> = {}) =>
     call({ version: 2, verb: "sync", session: SESSION, target_tokens: LIMIT, deficit: 0, rows, ...extra })
@@ -456,21 +458,29 @@ if (fresh.ok) {
   }
 }
 
-// --- the policy control: the same rows under the default settings -----------
+// --- the policy control: the same rows under a divergent settings file ------
 //
-// R30: the tail protection is a policy answer, not a missing fold. A daemon
-// started without `--settings` uses KEEP_RECENT = 8 (project/src/main.rs:83,
-// :1467) and stops on `open > 0 && open <= keep` (:1782-1788); with every row
-// open, all of them are the protected tail, so the over-target turn is a stop
-// whose certificate names the protection — while the shipped file, which states
-// keep_recent: 3, folds the run in front of the checkpoint.
+// R30: the tail protection is a policy answer, not a missing fold. The daemon has
+// no compiled policy to fall back on (O1), so the control states the divergence
+// the way an operator would: the shipped file copied into the scratch directory
+// with `selection.keep_recent` raised from 3 to 8. The binary stops on
+// `open > 0 && open <= keep` (project/src/main.rs:1782-1788), so with every row
+// open and keep at 8, all of them are the protected tail and the over-target turn
+// is a stop whose certificate names the protection — while the shipped file folds
+// the run in front of the checkpoint.
 if (fresh.ok) {
   const SESSION = "ses_accounting_default"
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-oc2-accounting-default-"))
-  // R30 control: no --settings on purpose. This is the configuration nobody
-  // ships; the default keep_recent: 8 protects eight tail rows, which is why the
-  // shipped-policy run above folds and this one is a policy stop.
-  const { child, call } = openDaemon(dir)
+  // R30 control: the shipped policy with one number changed, named explicitly.
+  // This is a file nobody ships, and it is reached through `--settings`; the
+  // difference from the run above is the knob, not the presence of a file.
+  const divergent = path.join(dir, "settings-keep-recent-8.json")
+  {
+    const shipped = JSON.parse(await fs.readFile(`${import.meta.dir}/../project/settings-v2.json`, "utf8"))
+    shipped.selection = { ...shipped.selection, keep_recent: 8 }
+    await fs.writeFile(divergent, `${JSON.stringify(shipped, null, 2)}\n`)
+  }
+  const { child, call } = openDaemon(dir, divergent)
   try {
     const plain = await call({ version: 2, verb: "sync", session: SESSION, target_tokens: 5, deficit: 0, rows: controlRows })
     check(
@@ -483,7 +493,7 @@ if (fresh.ok) {
         plain.terminal?.certificate?.keep_recent === 8 &&
         plain.terminal?.certificate?.open === controlRows.length,
       JSON.stringify({ state: plain.state, fold: plain.fold ?? null, terminal: plain.terminal }) +
-        `; reddens if project/src/main.rs:83/:1467 stops defaulting keep_recent to 8, or :1782-1788 stops answering with the protected tail`,
+        `; reddens if selection.keep_recent stops protecting the tail (the divergent file states 8), or project/src/main.rs:1782-1788 stops answering with the protected tail`,
     )
   } finally {
     child.kill()

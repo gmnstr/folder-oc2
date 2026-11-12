@@ -13,6 +13,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const LIMIT = 1000
@@ -30,7 +31,7 @@ interface Daemon {
 }
 
 function start(dir: string, fault?: string): Daemon {
-  const proc = Bun.spawn([BIN, dir], {
+  const proc = Bun.spawn(daemonArgv(dir), {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",

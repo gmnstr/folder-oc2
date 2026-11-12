@@ -28,6 +28,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { checkpointEnvelope, checkpointHandle } from "../plugin/projection"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-expand-"))
@@ -188,7 +189,7 @@ function drain(reason: string): void {
 
 const decoder = new TextDecoder()
 
-const child = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const child = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
 void (async () => {
   const myGeneration = generation

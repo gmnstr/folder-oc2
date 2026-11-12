@@ -11,6 +11,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 // `fold.replaces`/`fold.bound` were v1 names for quantities protocol v2 states in
 // the prompt and in `bound_tokens`. The prompt is the daemon's own sentence, so it
@@ -117,7 +118,7 @@ function transport(child: Bun.Subprocess<"pipe", "pipe", "pipe" | "inherit">, ge
   return { call, failOutstanding, pump }
 }
 
-const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 const main = transport(proc, ++generations)
 
 function call(request: unknown, boundMs = BOUND_MS): Promise<any> {

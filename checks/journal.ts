@@ -30,6 +30,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-journal-"))
@@ -202,7 +203,7 @@ async function retire(child: any): Promise<void> {
 
 async function start(at = dir, extraEnv: Record<string, string> = {}): Promise<void> {
   if (live !== null) await retire(live)
-  const child = Bun.spawn([BIN, at], {
+  const child = Bun.spawn(daemonArgv(at), {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",

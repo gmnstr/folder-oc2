@@ -24,6 +24,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { FileSink } from "bun"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const FIXTURES = (await Bun.file(`${import.meta.dir}/fixtures/oc2-v2/rows.json`).json()) as {
@@ -59,7 +60,7 @@ class Daemon {
   private waiters: ((line: string) => void)[] = []
 
   constructor(stateDir: string) {
-    const child = Bun.spawn([BIN, stateDir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+    const child = Bun.spawn(daemonArgv(stateDir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
     this.process = child
     this.stdin = child.stdin
     void this.pump()

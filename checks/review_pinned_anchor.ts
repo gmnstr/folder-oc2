@@ -19,6 +19,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { applyProjection } from "../plugin/projection"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-pinned-anchor-"))
@@ -108,7 +109,7 @@ function drain(reason: string): void {
 const decoder = new TextDecoder()
 
 function start(): void {
-  const child = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const child = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   buffer = ""
   drain("the daemon was replaced before this call was answered")
   generation += 1

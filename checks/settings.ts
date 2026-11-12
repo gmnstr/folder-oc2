@@ -5,11 +5,12 @@
 // Two separate promises are checked here.
 //
 //   - The path travels. `--settings` names a file the daemon reads once, before it
-//     accepts a request. The shim carries whatever path it was given, so an
-//     explicitly empty `settingsFile` has to reach the daemon and be refused by
-//     name there. Dropping it in the shim — or accepting it in the daemon — would
-//     run the shipped policy against an option that says otherwise, and nothing
-//     would ever say so.
+//     accepts a request, and the daemon has no compiled policy to fall back on, so
+//     every spawn must name one. The shim resolves the path it was given (or the
+//     shipped file) to an absolute real path, fails visibly when that path cannot
+//     be used, and always passes the resolved path on. Dropping it in the shim — or
+//     accepting a start without it in the daemon — would run a policy nobody chose,
+//     and nothing would ever say so.
 //   - Both loaders read the same policy. The plugin parses the file for the budget
 //     arithmetic and the shim's timeouts; the daemon parses it for the folding. A
 //     file one of them accepts and the other refuses is a policy that exists in one
@@ -28,7 +29,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseSettings, readSettings } from "../plugin/settings"
 
-const { Backend, handleContext } = await import("../plugin/index.ts")
+const { Backend, handleContext, resolveSettingsFile } = await import("../plugin/index.ts")
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
@@ -251,25 +252,63 @@ if (!daemonCurrent) {
   check("the refusal asks for a file path", stderr.includes("--settings needs a file path"), JSON.stringify(stderr.trim()))
 }
 
-// 3. The shim forwards an empty settingsFile instead of dropping it.
+// 3. An unusable path is refused by the shim, by name, instead of being dropped.
+//
+// The old contract let the shim pass `undefined` through and start the daemon on
+// its compiled constants; O1 closes that hole, so what is measured here is the
+// refusal itself. Both halves matter: a path that does not exist and a path that
+// exists but is not a file must each stop the shim before a child is spawned, and
+// the message must name the path it was told to read.
 {
-  const recorded = stub("empty")
-  const backend = new Backend(recorded.bin, join(dir, "state"), "")
-  const reply = (await backend.call({ verb: "status" }, 5_000)) as { ok?: boolean }
-  check("the shim answers with an empty settingsFile", reply.ok === true, JSON.stringify(reply))
+  const missing = join(dir, "no-such-settings.json")
+  let detail = ""
+  try {
+    resolveSettingsFile(missing)
+  } catch (error) {
+    detail = error instanceof Error ? error.message : String(error)
+  }
   check(
-    "an empty settingsFile is passed on rather than dropped",
-    recorded.argv().length === 3 && recorded.argv()[1] === "--settings" && recorded.argv()[2] === "",
-    JSON.stringify(recorded.argv()),
+    "a settings file that does not exist stops the shim",
+    detail.includes("cannot be found") && detail.includes(missing),
+    JSON.stringify(detail),
+  )
+
+  let directoryDetail = ""
+  try {
+    resolveSettingsFile(dir)
+  } catch (error) {
+    directoryDetail = error instanceof Error ? error.message : String(error)
+  }
+  check(
+    "a settings path that is not a file stops the shim",
+    directoryDetail.includes("is not usable") && directoryDetail.includes("not a regular file"),
+    JSON.stringify(directoryDetail),
   )
 }
 
-// 4. Without the option the shipped argv is untouched.
+// 4. The path the shim resolved is the path the daemon is started with — always.
+//
+// The daemon requires `--settings` and has no compiled policy to fall back on, so
+// every spawn must name the file: a spawn without the flag is the defect this
+// section exists to catch, and a spawn with a different path than the shim read
+// is the same defect wearing a flag.
 {
-  const recorded = stub("absent")
-  const backend = new Backend(recorded.bin, join(dir, "state"))
+  const recorded = stub("resolved")
+  const resolved = resolveSettingsFile(SHIPPED)
+  const backend = new Backend(recorded.bin, join(dir, "state"), resolved)
   await backend.call({ verb: "status" }, 5_000)
-  check("no option leaves the shipped argv untouched", recorded.argv().length === 1, JSON.stringify(recorded.argv()))
+  const argv = recorded.argv()
+  // `$@` excludes `$0`, so the record is [stateDir, "--settings", path]: the
+  // binary is the stub and is not part of what the shim chose.
+  check(
+    "the daemon is always started with --settings and the resolved path",
+    argv.length === 3 && argv[1] === "--settings" && argv[2] === resolved,
+    JSON.stringify(argv),
+  )
+  check("the resolved path is absolute", resolved.startsWith("/"), resolved)
+
+  const relative = resolveSettingsFile(`${import.meta.dir}/../project/settings-v2.json`)
+  check("a path with .. in it is still resolved absolutely", relative.startsWith("/") && relative === resolved, relative)
 }
 
 // ------------------------------------------------------- the loader's own file

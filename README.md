@@ -112,7 +112,25 @@ one summary per standing block, so a projection may carry several. `at` is the r
 kernel rendered the block at — the earliest row the block covers — and the daemon checks
 it against `covers[0]` before sending: the shim places the summary there and never has to
 assume that the first cover is the earliest emission position. A summary without `at`, or
-whose `at` row this request does not carry, is refused with the whole projection. `keep`
+whose `at` row this request does not carry, is refused with the whole projection.
+
+A third entry kind, `{"kind":"marker","at":…,"text":…,"covers":[…]}` (N8), names an exchange
+the daemon withheld rather than summarised: `text` is a plain statement of what was left out
+and the `expand(row:<seq>)` handle that retrieves it, rendered as an ordinary `user` message
+with no checkpoint envelope, and `covers` are the withheld rows. Unlike a summary's `at`, a
+marker's `at` is a *retained* row — the record is placed in front of the first row that
+survives the withheld run — while `covers` names rows that are absent from the projection by
+definition. Every cover must be an id this request carries and every entry must be
+well-formed, or the projection is refused whole.
+
+A summary body is untrusted text — a summariser reading tool output can be told to emit a
+closing `</conversation-checkpoint>` and end the record early. The envelope therefore
+neutralises every `<` that could begin an opening or closing delimiter (case- and
+spacing-insensitive) with a zero-width space before the body is wrapped, deterministically
+and idempotently, and an envelope that carries a second such delimiter is not treated as an
+envelope. Only the rendered, model-visible copy is transformed: the stored summary bytes are
+authoritative and `acp_expand` returns them unchanged. The daemon applies the same transform
+when it renders and bills a summary, so the two sides count the same characters. `keep`
 and `drop` are still reported for diagnostics, and name the same rows.
 
 The same reply reports what the decision cost and what it left out. `headroom` is the
@@ -443,8 +461,10 @@ otherwise both fold the same transcript and disagree about the result. The shim 
 be added to a shared config while other sessions are running — it takes over the
 context of every session it loads into.
 
-Add `"settingsFile": "/path/to/settings.json"` to the options to state the policy in a file
-instead of taking the shipped constants; see [Policy settings](#policy-settings).
+`"settingsFile": "/path/to/settings.json"` in the options replaces the shipped policy file
+with your own; the path is resolved to an absolute real path and passed to the daemon as
+`--settings`, and a path that cannot be read or is not a regular file stops the shim by
+name rather than starting anything. See [Policy settings](#policy-settings).
 
 The shim speaks one request at a time and calls are serialised, so replies can never be
 matched to the wrong request. A call that times out is fatal to the transport: every
@@ -458,11 +478,14 @@ behaviour as a daemon that is not installed.
 
 ## Policy settings
 
-The daemon's policy ships as constants. A versioned JSON file can state it instead: pass
-`settingsFile` in the plugin options and the daemon receives `--settings <path>`, reads the
-file once, and only then accepts a request. With no file nothing changes — the shipped
-constants are the policy, and a projection exactly at the ceiling still fits, as it always
-did.
+The daemon's policy is a versioned JSON file, and there is no compiled fallback: the daemon
+refuses to start without `--settings <path>` and reads the file once, before it accepts a
+request (N5/O1). The shim resolves that path — the plugin option `settingsFile`, or the
+shipped `project/settings-v2.json` — to an absolute real path, fails visibly if it is
+missing or is not a regular file, and passes the same path to the daemon, so both sides
+always run one policy. The daemon's state directory is likewise resolved once at setup to an
+absolute path under the host's project directory (`ctx.directory ?? process.cwd()` plus
+`.acp-oc2`), never a bare name the child would resolve against its own working directory.
 
 The file is version 2, flat, and states every field. There are no partial defaults and no
 named profile: a policy that leaves a number out is refused rather than completed from
@@ -471,8 +494,9 @@ terms — `version 1 is not supported; this build reads version 2` — rather th
 forty keys it does not carry. A missing field, an unknown field, a value of the wrong
 shape, a non-finite number, a zero divisor or cap, a share outside `(0, 1]`, and a
 `keep_recent` or `min_covered` below 2 all stop the daemon at startup with the field named
-on stderr. The plugin fails open on that, so the turn is forwarded without a projection
-instead of running a policy nobody chose.
+on stderr. The plugin logs `managing nothing: <detail>` at setup and leaves context
+management off for that session — it never falls back to a policy the operator did not
+choose.
 
 Two loaders read the same file: `plugin/settings.ts` for the shim's budget arithmetic and
 timeouts, and `project/src/config.rs` for the daemon's folding. `checks/settings.ts`
@@ -498,10 +522,10 @@ one of them required. Copy it and change the numbers.
 | field | decides |
 |---|---|
 | `leaf_bound_divisor`, `rollup_bound_divisor` | the share of a window a leaf fold, or a rollup of summaries, may spend on the material it replaces |
-| `frontier_cap` | how many frontier blocks the projection keeps in view |
+| `frontier_cap` | how many frontier blocks the projection keeps in view. This is a merge's whole eligibility rule: once that many blocks stand and two adjacent ones share a tier, the next proposal is a rollup of that pair, whatever the summaries and the leaf floor say |
 | `max_context_pressure` | the share of the window at which a projection is over budget. The band fires *at* the share, where the shipped ceiling fires strictly over three quarters |
 | `nudge_growth_tokens`, `min_growth_floor`, `min_growth_ratio` | how much the projection must have grown since the last accepted fold before another is worth proposing: the floor is `max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))` |
-| `tier_nudge_tokens`, `tier_mass_share` | the pending mass at a rung that justifies distilling it, and the share of the window it must also be. `null` leaves the share unset |
+| `tier_nudge_tokens`, `tier_mass_share` | the pending mass at a rung that justifies distilling it, and the share of the window it must also be. `null` leaves the share unset. `tier_mass_share` is retained for version 2 schema compatibility and no longer gates a rollup: a merge is eligible on the frontier alone (see below) |
 | `min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` | the mass a plan must release inside the band before the model call is spent |
 | `selection` | `keep_recent` tail slots never proposed, `min_covered` rows a span must replace, `min_release` gross tokens a span must release |
 | `protected_recent_tokens`, `protected_min_rows` | the tail the planner never proposes, counted in estimated tokens and in rows |

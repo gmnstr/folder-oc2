@@ -10,6 +10,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { daemonArgv } from "./daemon-args.ts"
 
 Bun.plugin({
   name: "stub-opencode-plugin",
@@ -60,7 +61,7 @@ watchdog.unref()
 /** A daemon held open on one state directory. */
 function start(dir: string, extra: string[] = []) {
   mkdirSync(dir, { recursive: true })
-  const proc = Bun.spawn([BIN, dir, ...extra], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  const proc = Bun.spawn(daemonArgv(dir, extra), { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
   const queue: string[] = []
   const waiting: Array<(line: string) => void> = []
   const decoder = new TextDecoder()

@@ -26,6 +26,7 @@ Bun.plugin({
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const LIMIT = 1000
@@ -58,7 +59,7 @@ type Waiter = {
 
 function daemon() {
   const generation = ++generations
-  const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
   let waiting: Waiter[] = []
   const decoder = new TextDecoder()

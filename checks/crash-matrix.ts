@@ -33,6 +33,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { daemonArgv } from "./daemon-args.ts"
 
 const ROOT = resolve(import.meta.dir, "..");
 const BIN = process.env.CM_BIN ?? `${ROOT}/project/target/debug/acp-oc2d`;
@@ -157,7 +158,7 @@ class Daemon {
 
   static start(dir: string, session: string, extraEnv: Record<string, string> = {}): Daemon {
     mkdirSync(dir, { recursive: true });
-    const proc = Bun.spawn([BIN, dir], {
+    const proc = Bun.spawn(daemonArgv(dir), {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",

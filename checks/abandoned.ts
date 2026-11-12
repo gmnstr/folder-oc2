@@ -11,12 +11,16 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 const { Backend, handleContext } = await import("../plugin/index.ts")
 const { readSettings } = await import("../plugin/settings.ts")
+// O1: the daemon has no compiled policy to fall back on, so the shim always names
+// the file it read. The shipped settings are on disk; the tests below only override
+// the handful of numbers a 480-token window cannot afford.
+const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
 // The shipped policy reserves 8,192 tokens for the answer and 2,048 as margin,
 // which no 480-token window can afford. These sessions are deliberately tiny, so
 // the reservation is dropped here; the shipped numbers are exercised in
 // checks/settings.ts and checks/admission.ts.
 const settings = {
-  ...(await readSettings(`${import.meta.dir}/../project/settings-v2.json`)),
+  ...(await readSettings(SHIPPED)),
   output_reserve_floor: 0,
   admission_margin: 0,
   output_floor_tokens: 1,
@@ -38,7 +42,7 @@ const watchdog = setTimeout(() => {
 watchdog.unref?.()
 
 const dir = mkdtempSync(join(tmpdir(), "acp-abandoned-"))
-const backend = new Backend(`${import.meta.dir}/../project/target/debug/acp-oc2d`, dir)
+const backend = new Backend(`${import.meta.dir}/../project/target/debug/acp-oc2d`, dir, SHIPPED)
 const rows = Array.from({ length: 12 }, (_, i) => ({
   id: `msg_${i}`, type: "user", text: `turn ${i}: ${"context ".repeat(120)}`,
 }))

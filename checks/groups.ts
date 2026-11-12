@@ -14,6 +14,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-groups-"))
@@ -82,7 +83,7 @@ async function start(at: string) {
       // A killed child exits; its own failure is reported by its reader.
     }
   }
-  const child = Bun.spawn([BIN, at], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const child = Bun.spawn(daemonArgv(at), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   children.set(at, child)
   generation += 1
   const mine = generation
@@ -489,7 +490,7 @@ check(
   // spawned on the directory the original still held refused to start, and the
   // call waiting for its line parked forever. That refusal is a fact this
   // section depends on, so it is asserted rather than absorbed.
-  const rival = Bun.spawn([BIN, restartDir], { stdout: "pipe", stderr: "pipe" })
+  const rival = Bun.spawn(daemonArgv(restartDir), { stdout: "pipe", stderr: "pipe" })
   const rivalExit = await rival.exited
   const rivalSaid = (await new Response(rival.stderr).text()) + (await new Response(rival.stdout).text())
   check(

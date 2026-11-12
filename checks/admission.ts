@@ -403,11 +403,22 @@ for (const test of structureCases) {
   check("structure: one message is not empty", one.ok, JSON.stringify(one))
 }
 {
+  // O4/N7: the investigation found this shape reachable through a
+  // provider-executed tool row and two text-only assistant rows, so the blanket
+  // refusal is retired. The negative control below proves the removal did not
+  // become a blanket permissive exception.
   const doubled = validateStructure([assistantText("m1", "first"), assistantText("m2", "second")])
-  const rules = doubled.ok ? [] : doubled.violations.map((violation) => violation.rule)
-  check("structure: two assistant turns in a row are refused", !doubled.ok && rules.includes("duplicate_assistant"), JSON.stringify(rules))
-  const detail = doubled.ok ? "" : doubled.violations[0]?.detail
-  check("structure: the duplicate carries the reserved sentence", detail === "duplicate assistant message", String(detail))
+  check("structure: two assistant turns in a row are admitted", doubled.ok, JSON.stringify(doubled))
+  const broken = validateStructure([
+    { id: "m1", role: "assistant", content: [call("call_1")] },
+    { id: "m2", role: "assistant", content: [result("call_9")] },
+  ])
+  const brokenRules = broken.ok ? [] : broken.violations.map((violation) => violation.rule)
+  check(
+    "structure: duplicated assistant turns still enforce call/result pairing",
+    !broken.ok && brokenRules.includes("result_without_call"),
+    JSON.stringify(brokenRules),
+  )
 
   // The legitimate sequence: a tool call answered before the next assistant turn.
   const answered = validateStructure([

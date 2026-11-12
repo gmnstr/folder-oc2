@@ -34,6 +34,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 // The binary under test. `ACP_OC2_BIN` lets a mutant or a second build be run
 // against this same check without editing it.
@@ -41,7 +42,7 @@ const BIN = process.env.ACP_OC2_BIN ?? `${import.meta.dir}/../project/target/deb
 const LIMIT = 1000
 
 function daemon(dir: string) {
-  const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   let buffer = ""
   // The bound every call is held to. A request with no reply inside it fails and
   // names the verb and what was outstanding, so the report says what happened.

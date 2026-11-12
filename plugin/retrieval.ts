@@ -171,11 +171,15 @@ export async function expand(
   // nor counted: a count the body cannot account for is one fact too many.
   const filled = items.filter((item) => item.text.length > 0)
   const first = items[0]
-  // The page the reply says it delivered. The page we asked for is our request,
-  // not an answer: echoing it back tells a caller who asked for page three that
-  // page three is what arrived.
-  const pageNumber = typeof first.page === "number" ? first.page : 1
-  const pageCount = typeof first.pages === "number" ? first.pages : 1
+  // N6: the page the reply says it delivered. The daemon states paging once on the
+  // reply — its expand reply is `{items, page, pages}` — not on each item; the
+  // item-level fields are still read when a reply carries them, so an older daemon
+  // keeps working. The page we asked for is our request, not an answer: echoing it
+  // back would tell a caller who asked for page three that page three arrived.
+  const pageNumber =
+    typeof reply.page === "number" ? reply.page : typeof first.page === "number" ? first.page : 1
+  const pageCount =
+    typeof reply.pages === "number" ? reply.pages : typeof first.pages === "number" ? first.pages : 1
   return {
     ok: true,
     text: filled.map((item) => item.text).join("\n\n"),

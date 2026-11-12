@@ -133,8 +133,12 @@ type Shim = {
   stop(): Promise<void>
 }
 
+// O1: the shim always starts the daemon with a settings file; the stub child ignores
+// its argv, so the shipped file is passed and only the spawn shape matters here.
+const SHIPPED = join(import.meta.dir, "../project/settings-v2.json")
+
 const { Backend } = (await import("../plugin/index.ts")) as {
-  Backend: new (bin: string, stateDir: string) => Shim
+  Backend: new (bin: string, stateDir: string, settingsFile: string) => Shim
 }
 
 // The shim reports an escalation on stderr, through `log`. That stream is read here the
@@ -218,7 +222,7 @@ const alive = (pid: number) => {
   }
 }
 
-const backend: Shim = new Backend(STUB, DIR)
+const backend: Shim = new Backend(STUB, DIR, SHIPPED)
 
 async function attemptOn(target: Shim, seq: number, timeoutMs: number) {
   try {
@@ -244,7 +248,7 @@ function inBand(lived: number | null): boolean {
 async function wedgeOnce(): Promise<number | null> {
   const at = mkdtempSync(join(tmpdir(), "acp-daemon-grace-"))
   DIRS.push(at)
-  const other: Shim = new Backend(STUB, at)
+  const other: Shim = new Backend(STUB, at, SHIPPED)
   await attemptOn(other, 1, TURN_MS)
   // `fail` signals the child before it rejects the waiter, so this instant is the SIGTERM's,
   // to within a microtask — the same clock the first sample is dated from.
@@ -339,7 +343,7 @@ try {
   // for, and the shape that used to leave a successor holding the state directory's lock.
   const stoppedDir = mkdtempSync(join(tmpdir(), "acp-daemon-stopped-"))
   DIRS.push(stoppedDir)
-  const doomed: Shim = new Backend(STUB, stoppedDir)
+  const doomed: Shim = new Backend(STUB, stoppedDir, SHIPPED)
   const held = attemptOn(doomed, 1, TURN_MS)
   const wedged = await spawnedWithin(1, stoppedDir)
   const heldResult = await held
@@ -365,7 +369,7 @@ try {
   // used to spawn a successor holding a lock nothing would ever retire.
   const queuedDir = mkdtempSync(join(tmpdir(), "acp-daemon-queued-"))
   DIRS.push(queuedDir)
-  const queuedShim: Shim = new Backend(STUB, queuedDir)
+  const queuedShim: Shim = new Backend(STUB, queuedDir, SHIPPED)
   const queuedHeld = attemptOn(queuedShim, 1, TURN_MS)
   const queuedWedged = await spawnedWithin(1, queuedDir)
   // Registered before `stop` is called: `call` appends to the shim's queue synchronously, so

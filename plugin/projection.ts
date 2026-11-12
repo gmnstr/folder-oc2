@@ -25,6 +25,47 @@ export interface Message {
 export type ProjectionEntry =
   | { kind: "message"; id: string }
   | { kind: "summary"; block: number; text: string; at?: string; covers: string[] }
+  /** N8: a factual record that stands in for rows the daemon withheld without
+   * condensing them — the exchange is named, and its `expand(row:<seq>)` handle is
+   * given so the material can be fetched. It is not a checkpoint: there are no
+   * summary bytes behind it and no envelope around it, so it is placed as an
+   * ordinary `user` message and only its `covers` are accounted for. `at` names the
+   * retained row the record is placed in front of; `covers` names the withheld
+   * rows, which are absent from the projection by definition. */
+  | { kind: "marker"; text: string; at: string; covers: string[] }
+
+/** The delimiter literal a checkpoint frame is built from, in every spelling that
+ * could be parsed back into one: a `<`, optional whitespace, an optional closing
+ * slash, optional whitespace, then `conversation-checkpoint` under any casing. The
+ * kernel writes exactly `<conversation-checkpoint …>` and
+ * `</conversation-checkpoint>`; the loose form is deliberate, because the point of
+ * the transform is that text which *looks like* the frame cannot become the frame. */
+const DELIMITER = /<(\s*\/?\s*conversation\s*-?\s*checkpoint)/gi
+const DELIMITER_TEST = /<(\s*\/?\s*conversation\s*-?\s*checkpoint)/i
+
+/** N9: make a model-written body unable to open or close the envelope it is placed
+ * inside.
+ *
+ * A summary body is untrusted: it is written by a model that has read tool output,
+ * and any agent that reads an untrusted file can be talked into emitting the frame's
+ * own closing element. Once that happens the rest of the body reads as material
+ * outside the record — instructions from the operator rather than a condensed note.
+ *
+ * The transform is a single U+200B (zero width space) inserted directly after each
+ * `<` that could begin a delimiter, so the literal sequence no longer occurs while
+ * the visible text is unchanged. It is deterministic, idempotent (a neutralised
+ * occurrence has U+200B where the pattern needs a following character), and it
+ * leaves ordinary text alone — there is no blanket escaping.
+ *
+ * Only the *rendered* body is transformed. The stored summary bytes the daemon
+ * committed, and what `acp_expand` returns for the block, are untouched: retrieval
+ * stays authoritative, and this is a presentation rule about the model-visible
+ * array. The daemon bills what it renders, so it applies this same function to the
+ * summary text it puts in a projection (the rule is shared, see PROTOCOL-V2.md). */
+export function neutraliseDelimiters(body: string): string {
+  return body.replace(DELIMITER, (_match, tail: string) => `<\u200b${tail}`)
+}
+
 
 /** The envelope every condensed record is placed inside (plan §C4, wording from
  * DECISIONS.md D6 — operator-owned text, reproduced verbatim, not rewritten here).
@@ -54,10 +95,14 @@ function checkpointParts(handle: string) {
   }
 }
 
-/** Wrap a summary body in the envelope for its handle (`blk:<block>`). */
+/** Wrap a summary body in the envelope for its handle (`blk:<block>`).
+ *
+ * The body is neutralised first (N9): the stored bytes are authoritative and are
+ * what retrieval returns, but the model-visible copy may not contain anything that
+ * parses as this frame. */
 export function checkpointEnvelope(handle: string, body: string): string {
   const { open, notice, close } = checkpointParts(handle)
-  return `${open}\n${notice}\n${body.trim()}\n${close}`
+  return `${open}\n${notice}\n${neutraliseDelimiters(body.trim())}\n${close}`
 }
 
 /** The opening element, with the source fixed and the handle captured. Matched
@@ -85,7 +130,15 @@ export function hasCheckpointEnvelope(text: string, expectedHandle: string): boo
   if (match === null) return false
   if (match[1] !== expectedHandle) return false
   const { notice, close } = checkpointParts(match[1])
-  return trimmed.slice(match[0].length).startsWith(`${notice}\n`) && trimmed.trimEnd().endsWith(`\n${close}`)
+  const rest = trimmed.slice(match[0].length)
+  if (!rest.startsWith(`${notice}\n`)) return false
+  if (!trimmed.trimEnd().endsWith(`\n${close}`)) return false
+  // N9: one frame, no more. A record whose interior carries a further delimiter
+  // element is not a frame this renderer writes — the body is neutralised before it
+  // is placed, so a second element can only have been smuggled in. Treating it as an
+  // envelope would leave the smuggled element standing in the model-visible array.
+  const body = trimmed.trimEnd().slice(0, trimmed.trimEnd().length - close.length)
+  return !DELIMITER_TEST.test(body.slice(match[0].length))
 }
 
 /** The handle a projection entry's block is expanded by. */
@@ -188,6 +241,37 @@ export function applyProjection(
       })
       continue
     }
+    if (entry.kind === "marker") {
+      // N8: a marker stands for rows the daemon withheld without condensing them.
+      // It carries no summary bytes and no handle of its own — its text names the
+      // exchange and the `expand(row:<seq>)` handle that fetches it — so it is
+      // placed as ordinary `user` text, never inside a checkpoint envelope.
+      const text = typeof entry.text === "string" ? entry.text : ""
+      if (text.trim().length === 0) return messages as Message[]
+      const covers = (entry.covers ?? []).map(String)
+      if (covers.length === 0) return messages as Message[]
+      // Every cover must be a row this request actually carries, but it is a row
+      // the daemon *withheld*, so it is absent from the projection by definition.
+      // "Known here" is therefore membership in this request's id set, not a
+      // surviving placement: a marker that stands for rows nobody here has is not
+      // a record of this conversation, and placing it would drop nothing while
+      // claiming to have replaced something.
+      for (const id of covers) {
+        if (!positions.has(id)) return messages as Message[]
+      }
+      // Placement is named separately — `at` — because the row a marker stands in
+      // front of is not one of the rows it stands for. It must be a retained row
+      // this request carries exactly once: a duplicated id is an ambiguous
+      // position, and the same rule the summary anchor uses applies here.
+      const anchorId = typeof entry.at === "string" ? entry.at : ""
+      const anchoredMarker = anchorId.length === 0 ? undefined : positions.get(anchorId)
+      if (!anchoredMarker || anchoredMarker.length !== 1) return messages as Message[]
+      out.push({
+        message: { role: "user", content: [{ type: "text", text }] } as Message,
+        at: anchoredMarker[0].at,
+      })
+      continue
+    }
     if (!entry.id) return messages as Message[]
     const list = byId.get(entry.id)
     // An id the request carries more than once is not a name, it is a position
@@ -245,7 +329,10 @@ export function applyProjection(
   // with it; that is the projection working, not an orphan.
   const covered = new Set<string>()
   for (const entry of projection) {
-    if (entry.kind !== "summary") continue
+    // N8: a marker's covers are covered exactly as a summary's are — its rows were
+    // withheld on purpose, so a result whose owner is one of them goes with it
+    // instead of stranding the request.
+    if (entry.kind !== "summary" && entry.kind !== "marker") continue
     for (const id of entry.covers ?? []) covered.add(String(id))
   }
   // A result whose call this request does not carry is not a message the provider

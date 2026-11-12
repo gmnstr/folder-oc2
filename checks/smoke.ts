@@ -11,6 +11,7 @@
  * Run: bun checks/smoke.ts
  */
 import { rmSync } from "node:fs"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 
@@ -41,7 +42,7 @@ class Daemon {
   private waiters: { resolve: (line: string) => void; reject: (error: Error) => void }[] = []
 
   constructor(stateDir: string) {
-    this.process = Bun.spawn([BIN, stateDir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+    this.process = Bun.spawn(daemonArgv(stateDir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
     void this.pump()
   }
 

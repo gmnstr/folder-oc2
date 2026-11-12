@@ -12,6 +12,7 @@
 import { cpSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const FIXTURE = `${import.meta.dir}/fixtures/v1`
@@ -20,7 +21,7 @@ cpSync(FIXTURE, dir, { recursive: true })
 const session = "ses_upgrade"
 const FILLER = "lorem ipsum dolor sit amet "
 
-const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
 // The bound every call is held to. A request with no reply inside it fails and

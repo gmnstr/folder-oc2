@@ -18,6 +18,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const BOUND_MS = 15_000
@@ -43,7 +44,7 @@ class Daemon {
   private exited: Promise<number>
 
   constructor(dir: string, extra: string[] = []) {
-    this.proc = Bun.spawn([BIN, dir, ...extra], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+    this.proc = Bun.spawn(daemonArgv(dir, extra), { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
     this.exited = this.proc.exited as Promise<number>
     ;(async () => {
       const decoder = new TextDecoder()

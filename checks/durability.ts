@@ -19,6 +19,7 @@
 import { copyFileSync, existsSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const session = "ses_durability_checks"
@@ -32,7 +33,7 @@ function check(name: string, ok: boolean, detail = "") {
 
 function daemon(env: Record<string, string> = {}) {
   return (dir: string) => {
-    const proc = Bun.spawn([BIN, dir], {
+    const proc = Bun.spawn(daemonArgv(dir), {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "inherit",

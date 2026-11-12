@@ -34,7 +34,8 @@
  *     the only bounds there are, and `turn_work_budget_ms` is read between moves.
  */
 import { Plugin } from "@opencode/plugin"
-import { join } from "node:path"
+import { realpathSync, statSync } from "node:fs"
+import { isAbsolute, join, resolve } from "node:path"
 import { applyProjection, checkpointEnvelope, checkpointHandle, hasCheckpointEnvelope } from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
 import { readSettings } from "./settings"
@@ -66,11 +67,64 @@ export type { EventKind, EventStatus } from "./events"
 const DEFAULT_BACKEND = "acp-oc2d"
 const DEFAULT_STATE_DIR = ".acp-oc2"
 
+/** N13/D12: one absolute state directory, resolved once at setup.
+ *
+ * `.acp-oc2` is a *name*, not a path: the daemon resolves it against its own
+ * working directory, so a shim that passed it raw would put the journal, the held
+ * prefix and the event log wherever the host happened to be when the child was
+ * spawned — two turns of one session could land in two directories. The host
+ * supplies its project directory on `ctx.directory` (with `project.directory` as
+ * the older spelling); when neither is available the process working directory is
+ * the only honest answer left, and it is made absolute here. An operator-supplied
+ * `options.stateDir` is absolutised the same way, so every call site downstream —
+ * the daemon argv, the event log, the lock message — names the same directory. */
+function resolveStateDir(named: string | undefined, ctx: any): string {
+  const wanted =
+    typeof named === "string" && named.length > 0
+      ? named
+      : (typeof ctx?.directory === "string" && ctx.directory.length > 0
+          ? join(ctx.directory, DEFAULT_STATE_DIR)
+          : (typeof ctx?.project?.directory === "string" && ctx.project.directory.length > 0
+              ? join(ctx.project.directory, DEFAULT_STATE_DIR)
+              : join(process.cwd(), DEFAULT_STATE_DIR)))
+  const absolute = resolve(wanted)
+  if (!isAbsolute(absolute)) {
+    throw new Error(`the state directory ${JSON.stringify(wanted)} does not resolve to an absolute path`)
+  }
+  return absolute
+}
+
 /** The daemon's policy file, when the operator named none. Both sides read the
  * same file; the plugin carries the path only, and reads it with the same strictness
  * the daemon does. */
 function defaultSettingsFile(): string {
   return join(import.meta.dir, "..", "project", "settings-v2.json")
+}
+
+/** O1: the one absolute path both sides read.
+ *
+ * `options.settingsFile` is the operator's override; otherwise the plugin's own
+ * shipped `project/settings-v2.json`. The path is resolved against the working
+ * directory, then through `realpath`, so the daemon is spawned with an absolute
+ * path that does not depend on the cwd it happens to inherit. `--settings` is
+ * mandatory on the daemon side (N5/O1), so a file that cannot be resolved is a
+ * refusal to manage the session, named with the path — never a silent fall back to
+ * the daemon's compiled constants, which is a policy nobody chose. */
+export function resolveSettingsFile(named?: string): string {
+  const candidate = named ?? defaultSettingsFile()
+  const absolute = resolve(candidate)
+  let real: string
+  try {
+    real = realpathSync(absolute)
+  } catch (error) {
+    throw new Error(`the settings file ${absolute} cannot be found: ${detailOf(error)}`)
+  }
+  try {
+    if (!statSync(real).isFile()) throw new Error("it is not a regular file")
+  } catch (error) {
+    throw new Error(`the settings file ${real} is not usable: ${detailOf(error)}`)
+  }
+  return real
 }
 
 /** A fold whose `commit` was sent and never answered.
@@ -103,7 +157,9 @@ interface Options {
   stateDir?: string
   /** Model context window, if it cannot be read from the model list. */
   contextLimit?: number
-  /** Versioned settings file. Absent means the shipped `project/settings-v2.json`. */
+  /** Versioned settings file. Absent means the shipped `project/settings-v2.json`;
+   * either way it is resolved to an absolute real path and passed to the daemon as
+   * `--settings`, which the daemon requires (O1). */
   settingsFile?: string
 }
 
@@ -440,7 +496,7 @@ export class Backend {
   constructor(
     private readonly bin: string,
     private readonly stateDir: string,
-    private readonly settingsFile?: string,
+    private readonly settingsFile: string,
   ) {}
 
   /** Serialized: the backend is a single writer per session, and a fold proposal
@@ -718,10 +774,11 @@ export class Backend {
     // The retirement above is a wait, and `stop` can land inside it: the turn that was
     // already running when the shim was disposed may finish, but it must not spawn.
     this.refuseIfStopped()
-    const argv = [this.bin, this.stateDir]
-    // The daemon validates the file before it answers anything, so a bad one ends
-    // the process with a message on stderr instead of running a policy nobody chose.
-    if (this.settingsFile !== undefined) argv.push("--settings", this.settingsFile)
+    // O1: `--settings` is unconditional. The daemon requires it and refuses to start
+    // without one; the shim resolves the path before it gets here, so this child never
+    // runs the daemon's compiled constants. The path is absolute, so the child's cwd
+    // cannot change which policy is read.
+    const argv = [this.bin, this.stateDir, "--settings", this.settingsFile]
     const process = spawnBackend(argv)
     this.process = process
     this.buffer = ""
@@ -896,6 +953,22 @@ function contentIdentity(messages: ReadonlyArray<unknown>, body: string | null):
  * system notice, anything the host appended after the rows were read. The daemon
  * cannot see them, so they are subtracted from the target it is given.
  *
+ * N1: not every id-less message is carried. When the host settles a tool call it
+ * lowers the result into its own `role:"tool"` message with no id, while the call
+ * itself lives on the id-bearing assistant row — and the daemon bills that result
+ * as the tool part of that row. Counting it here as well subtracted the same
+ * characters twice: over 20 turns of the production replay the target fell from
+ * 161249 to 1 while the array had barely grown, and every later turn was refused
+ * at a budget no fold could reach. A lowered result is therefore *not* carried
+ * when every result in it answers a call owned by an id-bearing message of this
+ * same array; anything genuinely unowned — a lone notice, a result whose call the
+ * host dropped — is still subtracted, because the daemon still cannot bill it.
+ *
+ * A message that mixes owned and unowned results is counted whole: the filter is
+ * per message, not per part. That errs toward subtracting too much rather than too
+ * little, so the target is never raised above what the daemon can bill — a mixed row
+ * costs budget headroom, never admission safety.
+ *
  * Throws `Unmeasurable` exactly as `measuredChars` does. This used to answer 0 for
  * anything that would not measure, which made the guard at the target unstateable:
  * a zero is a size, and standing in an unmeasurable remainder with one would raise
@@ -903,10 +976,30 @@ function contentIdentity(messages: ReadonlyArray<unknown>, body: string | null):
  * array is measured whole before this is called, so callers see one cause twice and
  * give one refusal. */
 function carriedChars(messages: ReadonlyArray<Message>): number {
-  const unbound = messages.filter((message) => typeof message?.id !== "string" || message.id.length === 0)
+  // Call ids the daemon can attribute: a tool call is billed with the message that
+  // carries it, and only an id-bearing message can be named in a projection.
+  const owned = new Set<string>()
+  for (const message of messages) {
+    if (typeof message?.id !== "string" || message.id.length === 0) continue
+    for (const part of message.content ?? []) {
+      if (part?.type === "tool-call" && typeof part.id === "string" && part.id.length > 0) owned.add(part.id)
+    }
+  }
+  const unbound = messages.filter((message) => {
+    if (typeof message?.id === "string" && message.id.length > 0) return false
+    const parts = message?.content ?? []
+    const lowered =
+      message?.role === "tool" &&
+      parts.length > 0 &&
+      parts.every(
+        (part) => part?.type === "tool-result" && typeof part.id === "string" && owned.has(part.id),
+      )
+    return !lowered
+  })
   // Measured the way the counters measure: a base64 image inside a carried
-  // message is one flat image, not a megabyte of prose.
-  return measuredChars(unbound)
+  // message is one flat image, not a megabyte of prose. Nothing carried measures
+  // nothing: measuring the empty array would bill its own brackets.
+  return unbound.length === 0 ? 0 : measuredChars(unbound)
 }
 
 /** Identity of one prepared request.
@@ -1104,10 +1197,29 @@ async function abandonFold(deps: ContextDeps, sessionID: string, token: string):
   }
 }
 
+/** What the daemon means when it declines to move.
+ *
+ * `PROTOCOL-V2.md:56` puts the machine name of the declined gate in
+ * `certificate.reason`. This table is the only place the shim interprets it: a
+ * `not_converged` terminal is not "the work budget was spent" — that sentence was
+ * false whenever a gate declined and no time was spent, which is the normal way
+ * this terminal arrives (`project/src/main.rs:1748-1786`). An unknown name is
+ * reported verbatim rather than replaced by a guess.
+ */
+const NON_CONVERGENCE_CAUSES: Record<string, string> = {
+  nudge_declined:
+    "`nudge_declined`: its growth, mass or tier gate is not yet due, so no fold was started",
+  benefit_below_floor:
+    "`benefit_below_floor`: it planned a fold, but the release it would buy is below its configured floor",
+  stalled_summary_gain:
+    "`stalled_summary_gain`: a summary is already recorded for that episode and did not shrink it",
+}
+
 function terminalRefusal(
   terminal: NonNullable<SyncReply["terminal"]>,
   lastFailure?: Failure,
   extra?: Record<string, unknown>,
+  gate?: string,
 ): Refusal {
   // The daemon's terminal block is reported as it arrived; this hook only adds
   // what it counted itself (C5: moves committed, deficit, the reason a digest was
@@ -1122,10 +1234,25 @@ function terminalRefusal(
     )
   }
   if (terminal.kind === "not_converged") {
+    // N11: the sentence names the gate the daemon actually declined on. It is not a
+    // work-budget report — the shim is the only side that can spend a work budget,
+    // and when it does, it says so itself (see the deadline arm of the loop).
+    const certificate = terminal.certificate
+    const named =
+      certificate !== null && typeof certificate === "object"
+        ? (certificate as Record<string, unknown>).reason
+        : undefined
+    const cause =
+      typeof named === "string" && named.length > 0
+        ? NON_CONVERGENCE_CAUSES[named] ?? `\`${named}\`: the daemon's own name for the gate that stayed shut`
+        : "no gate was named, which is a turn that declined without saying why"
     return new Refusal(
       "not_converged",
-      `the work budget was spent between moves while work remained; this attempt is resumable from its ` +
-        `committed state (${JSON.stringify(terminal.progress ?? {})}, remaining ${JSON.stringify(terminal.remaining ?? {})})`,
+      `the daemon made no move while the conversation was over target: ${cause}.` +
+        `${gate !== undefined ? ` ${gate}` : ""} ` +
+        `The committed state is durable and the next attempt resumes from it ` +
+        `(${JSON.stringify(terminal.progress ?? {})}, remaining ${JSON.stringify(terminal.remaining ?? {})}, ` +
+        `certificate ${JSON.stringify(certificate ?? {})})`,
       evidence,
     )
   }
@@ -1417,7 +1544,50 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       return unmeasurable(error.detail)
     }
   })()
-  const target = Math.max(1, budget - estimateChars(carried, calibration.ratio))
+  // N3 (PROTOCOL-V2 l.31): the wire's `target_tokens` is a budget in the daemon's
+  // own billing basis — characters over four — not in the shim's estimator. The two
+  // bases differ by the estimator's calibration (0.3125 × 1.05 = 0.328125 per char
+  // against the daemon's 0.25), so counting the carried remainder with the estimator
+  // and handing the number over made every carried character 1.31× as expensive in
+  // the budget as the daemon would ever bill it for; the shipped estimator would
+  // have done the same to the overhead. Both are therefore counted in chars/4 here,
+  // and the message budget keeps the composition the shim already gates on
+  // (`inputBudget`: window − answer reserve − admission margin − overhead). The
+  // shim's own gate (`decideSize`) stays in estimator units, where its safety factor
+  // belongs: this conversion is the wire's, not the gate's. */
+  const daemonBasis = (chars: number): number => Math.ceil(chars / 4)
+  const target = Math.max(
+    1,
+    inputBudget({
+      contextLimit: limit,
+      outputLimit: reserve,
+      outputReserveFloor: reserve,
+      admissionMargin: settings.admission_margin,
+      overheadTokens: daemonBasis(overhead.chars),
+    }) - daemonBasis(carried),
+  )
+  // PROTOCOL-V2 l.31: `deficit` is how far the previous measured request ran over
+  // `target_tokens`, and it travels in the same unit `target_tokens` does — the
+  // daemon's chars/4. An estimator figure cannot stand in for it: `verdict.est` and
+  // `verdict.deficit` bill 0.328125 tokens per character where the daemon bills
+  // 0.25, so subtracting the (chars/4) target from one of them overstates the
+  // overshoot by ~31 % and asks the daemon for room it does not need. Measure the
+  // array that went out instead — the daemon's own count of it (`reply.tokens`) when
+  // the reply carried one — and floor at zero: a request inside the budget owes
+  // nothing.
+  const deficitOf = (array: ReadonlyArray<Message>, measured?: number): number => {
+    const counted =
+      typeof measured === "number"
+        ? measured
+        : (() => {
+            try {
+              return measure(array).tokens
+            } catch {
+              return 0
+            }
+          })()
+    return Math.max(0, Math.floor(counted - target))
+  }
 
   // What the daemon is told about the wire. Only the shim sees the array it
   // actually dispatches, so the sizes cross the boundary as numbers: the message
@@ -1650,11 +1820,18 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
     }
 
     const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
-    // C10: the pair the daemon published for this session last turn, so it can skip
-    // transferring rows it already holds. Absent on a first turn, after a resync, and
-    // after a session change — which is exactly "send everything", today's behaviour.
+    // F1/O5: no held prefix is claimed, because this hook always sends the complete
+    // row list. The daemon reads a claimed prefix as rows it must *prepend* to the
+    // ones it is given (`project/src/main.rs:655-695`), so claiming one made every
+    // sync from the second turn on carry the whole history twice and the daemon
+    // answer `id_gap` — two rows answering to the same host id — which left the
+    // session unmanaged for the rest of its life. The pair the daemon publishes is
+    // still kept for diagnostics only; it is never echoed, because a claim is only
+    // meaningful alongside a suffix of rows and this shim has no prefix fingerprint
+    // to trust one to (O5). A suffix-only sync would have to prove which leading
+    // rows the daemon still holds; sending everything is the safe half of C10, and
+    // the daemon still verifies and journals it exactly as it does an incremental one.
     const heldPair = deps.held?.get(sessionID)
-    if (heldPair !== undefined) request.held = { count: heldPair.count, digest: heldPair.digest }
     if (pending !== undefined) request.fold_token = pending.fold_token
     if (serveFresh && served !== undefined) {
       request.measured = { chars: served.chars, tokens: served.tokens, messages: served.messages }
@@ -1759,7 +1936,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         { code, budget, window: limit, est: verdict.ok ? null : verdict.evidence.est, upper: verdict.ok ? null : verdict.evidence.upper },
       )
       if (error instanceof DaemonError && error.code === "state_dir_locked") {
-        log(`managing nothing: another daemon holds ${options.stateDir ?? DEFAULT_STATE_DIR}`)
+        log(`managing nothing: another daemon holds ${resolveStateDir(options.stateDir, deps.ctx)}`)
       }
       log(refusal.message)
       throw refusal
@@ -1800,13 +1977,24 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       }
     }
 
-    if (reply.terminal !== undefined && reply.terminal.kind !== "within") {
-      // C5 (b): a terminal reason is reported as it arrived, with this hook's own
-      // counts beside it. `within` is not a stop — the array still has to measure.
-      const refusal = terminalRefusal(reply.terminal, lastFailure, {
-        progress: { commits, folds, moves },
-        digests,
-      })
+    // F2: a terminal is a statement about the daemon's planning, not a verdict on the
+    // request. The daemon says `not_converged`/`irreducible` when it is over target
+    // and proposes nothing (`project/src/main.rs:1748-1786`), which does not mean the
+    // array the shim can dispatch is too large — with F1/N1 fixed the host's own array
+    // often already fits. So the terminal is carried past materialisation and the size
+    // gate, and only decides a refusal when the array this turn can actually dispatch
+    // does not fit. `within` is not a stop either: the array still has to measure.
+    const stop = reply.terminal !== undefined && reply.terminal.kind !== "within" ? reply.terminal : undefined
+    /** The terminal, plus the gate that also failed, when one did. Called only from an
+     * arm that has already measured the array and found it does not fit; without a
+     * terminal it is never reached, so the arms that call it keep their own refusal. */
+    const refuseTerminal = (gate: string): never => {
+      const refusal = terminalRefusal(
+        stop as NonNullable<SyncReply["terminal"]>,
+        lastFailure,
+        { progress: { commits, folds, moves }, digests },
+        gate,
+      )
       log(refusal.message)
       throw refusal
     }
@@ -1926,6 +2114,15 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
 
     let finalCount = count(final)
     const verdict = decideSize(budget, finalCount, settings.size_gate)
+    if (!verdict.ok && stop !== undefined) {
+      // F2: the terminal now has a measured array behind it, and that array does not
+      // fit — so the terminal's own reason is the cause, stated with the size that
+      // decided it rather than instead of it.
+      refuseTerminal(
+        `The array this turn could dispatch is ${verdict.evidence.deciding} tokens against a ` +
+          `${budget}-token message budget, so no reply the daemon could give would have been dispatched either.`,
+      )
+    }
     if (verdict.ok) {
       // The admission the turn ends on. It starts as the verdict for the array this
       // iteration materialised and is replaced only by the commit reply's own, below;
@@ -1980,9 +2177,10 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
               const carried = outcome.projection ?? []
               if (carried.length === 0) {
                 // This verdict is the accepting arm and carries no `deficit`; what is
-                // still owed is the distance between the array this attempt measured and
-                // the fold target, which is the number the next sync is sent with.
-                deficit = Math.max(0, verdict.est - target)
+                // still owed is the distance between the request the daemon just measured
+                // and the target the next sync is sent with — both in the daemon's
+                // chars/4 basis (PROTOCOL-V2 l.31), never an estimator figure.
+                deficit = deficitOf(messages, reply.tokens)
                 // The commit changed the history under the loop, so the same-signature
                 // guard is cleared: the next reply answers a different history.
                 previousSignature = undefined
@@ -2008,7 +2206,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
                 !settledRoom.ok
               ) {
                 log("the commit reply's projection cannot be dispatched here; re-syncing against the history it wrote")
-                deficit = Math.max(0, verdict.est - target)
+                deficit = deficitOf(messages, reply.tokens)
                 // Same reason as the absent-projection arm: the commit moved the
                 // history, so the guard must not carry its signature across it.
                 previousSignature = undefined
@@ -2085,6 +2283,15 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       // under the floor no move the daemon offers can converge — asking anyway
       // burns every move and turns a certain refusal into `not_converged`.
       if (answer.ceiling < settings.output_floor_tokens) {
+        // F2: with a terminal in hand, the cause is the terminal's — this gate is what
+        // makes the terminal actionable, not a separate diagnosis.
+        if (stop !== undefined) {
+          refuseTerminal(
+            `The answer could not leave its ${settings.output_floor_tokens}-token floor in this window either: ` +
+              `the catalogue caps it at ${answer.ceiling} tokens and ${limit} − ${settings.admission_margin} leaves ` +
+              `${answer.room} tokens of room, and no fold can raise a ceiling.`,
+          )
+        }
         const refusal = new Refusal(
           "over_budget",
           `the answer cannot leave its ${settings.output_floor_tokens}-token floor in this window: the catalogue ` +
@@ -2161,6 +2368,16 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
         previousSignature = ""
         continue
       }
+      if (stop !== undefined) {
+        // F2: this arm is reached only with no fold and no model-free move left, which
+        // is exactly the state the terminal describes — so it is the cause, and the
+        // floor is the gate that made it decide this turn.
+        refuseTerminal(
+          `The array fits the message budget at ${verdict.est} tokens but the answer is left ${need} tokens under ` +
+            `its ${settings.output_floor_tokens}-token floor (${limit} − ${verdict.est} − ${settings.admission_margin} ` +
+            `= ${answer.room} tokens of room), and no fold or model-free move can lower the input further.`,
+        )
+      }
       const refusal = new Refusal(
         "over_budget",
         `the request fits the ${budget}-token message budget at ${verdict.est} tokens, but the answer is left ${need} ` +
@@ -2215,7 +2432,9 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
             `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; no further move is taken, ` +
             `nothing is admitted on this projection, and the next attempt reconciles it with a sync first`,
         )
-        deficit = verdict.deficit
+        // The daemon measured this turn's array in its own basis; `verdict.deficit` is
+        // the shim's estimator-side excess and would inflate the number by ~31 %.
+        deficit = deficitOf(final, reply.tokens)
         previousSignature = ""
         continue
       }
@@ -2236,7 +2455,10 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       throw refusal
     }
     previousSignature = signature
-    deficit = verdict.deficit
+    // Same basis as every other wire deficit: the array this turn would dispatch,
+    // measured in chars/4 against a target in chars/4 (`verdict.deficit` is the
+    // estimator-side excess and would hand the daemon a number ~31 % high).
+    deficit = deficitOf(final, reply.tokens)
   }
 }
 
@@ -2283,9 +2505,13 @@ export const ACPOpenCode = Plugin.define({
   id: "acp-oc2",
   async setup(ctx: any) {
     const options = (ctx.options ?? {}) as Options
-    const settingsFile = options.settingsFile ?? defaultSettingsFile()
+    // O1: one absolute path, resolved and checked here, read here, and passed to the
+    // daemon verbatim. A file that cannot be resolved or parsed is a refusal to manage
+    // the session, named with the path — the daemon never starts on compiled constants.
+    let settingsFile: string
     let settings: Settings
     try {
+      settingsFile = resolveSettingsFile(options.settingsFile)
       settings = await readSettings(settingsFile)
     } catch (error) {
       log(`managing nothing: ${detailOf(error)}`)
@@ -2296,16 +2522,14 @@ export const ACPOpenCode = Plugin.define({
       log(`managing nothing: ${compaction.detail}`)
       return () => undefined
     }
-    const backend = new Backend(
-      options.backend ?? DEFAULT_BACKEND,
-      options.stateDir ?? DEFAULT_STATE_DIR,
-      options.settingsFile,
-    )
+    // N13: resolved once, absolute, and handed to every consumer unchanged.
+    const stateDir = resolveStateDir(options.stateDir, ctx)
+    const backend = new Backend(options.backend ?? DEFAULT_BACKEND, stateDir, settingsFile)
     const windows = await windowsOf(ctx)
     // WP12: this shim's own log, written beside the daemon's state so the two
     // halves of one turn can be read together. Opening it never fails the setup —
     // an unwritable directory shows up as a failure count, not as a dead plugin.
-    const events = EventLog.open(options.stateDir ?? DEFAULT_STATE_DIR)
+    const events = EventLog.open(stateDir)
     const deps: ContextDeps = {
       backend,
       ctx,

@@ -18,6 +18,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 // The last section feeds the daemon's own reply to the plugin's hook, so the
 // hook has to load with its host module stubbed.
@@ -74,7 +75,7 @@ function start(): Bun.Subprocess<"pipe", "pipe", "inherit"> {
   if (proc !== undefined) failOutstanding(generation, "the daemon was replaced before it answered")
   generation += 1
   const mine = generation
-  const child = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const child = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   children.set(mine, child)
   // The decoder buffer belongs to this child: a leftover partial line from a
   // replaced daemon must never be joined to the next child's first reply.

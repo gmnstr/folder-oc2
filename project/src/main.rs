@@ -104,7 +104,28 @@ const ROLLUP_DIVISOR: u64 = 3;
 /// retires one, and it reads summaries rather than rows. Two leaves are enough
 /// for the projection to be describing the conversation in more than one place.
 const FRONTIER_CAP: usize = 2;
-
+/// The smallest gross release a fold may promise once the projection is over its
+/// pressure band.
+///
+/// Inside the band the file's growth, tier and mass gates are bypassed — they
+/// answer "is it time for any fold?", and reaching the band has already answered
+/// that. What still has to be true is that the fold pays for itself: a model call
+/// and the cache turn its summary invalidates. 1 024 tokens is a summary's worth
+/// of text at the shipped 4 000-token ceiling; below it the reusable prefix is
+/// churned for a reduction no caller can measure. It is a floor on the *gross*
+/// release of the span, the same quantity the plan gates have always compared,
+/// so the search and the gate cannot disagree about what counts as progress.
+const PRESSURE_FLOOR_TOKENS: u64 = 1024;
+/// The window-relative half of the pressure floor: 0.2 % of the target.
+///
+/// Stated as a ratio so the rule travels with the window instead of being three
+/// hard-coded numbers. At the supported windows it does not bind — 0.2 % of
+/// 60 000 is 120, of 128 000 is 256, of 200 000 is 400, all below
+/// `PRESSURE_FLOOR_TOKENS` — so 1 024 is the floor there; it overtakes the
+/// constant above a 512 000-token target, which keeps a very large window from
+/// folding for a rounding error. Windows below 60 000 are not narrowed: the floor
+/// is the constant, exactly as it is at 60 000.
+const PRESSURE_FLOOR_SHARE: settings::Ratio = settings::Ratio::new(2, 1000);
 /// The tier a block made from plain rows stands at.
 ///
 /// Leaves sit below `tiers::SUMMARY`, so the first merge of two leaves lands on
@@ -182,12 +203,18 @@ fn settings_path(argument: &str) -> Result<PathBuf, String> {
 /// directory, because a mistyped flag would otherwise become a second state
 /// directory and the daemon would start empty while looking healthy.
 ///
-/// `--print-settings` is a diagnostic: with `--settings` it prints the policy that
-/// file states, every ratio as an exact pair, and exits before the state directory is
-/// touched. `checks/settings.ts` compares that printout against the policy the shim
-/// read from the same file, which is the only way to prove the two loaders agree on
-/// values and not only on verdicts.
-fn arguments() -> (PathBuf, Option<PathBuf>, bool) {
+/// `--settings` is required. There is no compiled policy a daemon can fall back to:
+/// every number this process decides by comes from the file, so a process that was
+/// given none is refused before a state directory is opened rather than run on
+/// constants nobody chose. The refusal names the flag and exits 2, the same shape
+/// `--settings needs a file path` already had for a missing value.
+///
+/// `--print-settings` is a diagnostic: it prints the policy the file states, every
+/// ratio as an exact pair, and exits before the state directory is touched.
+/// `checks/settings.ts` compares that printout against the policy the shim read from
+/// the same file, which is the only way to prove the two loaders agree on values and
+/// not only on verdicts.
+fn arguments() -> (PathBuf, PathBuf, bool) {
     let mut state_dir: Option<PathBuf> = None;
     let mut settings_file: Option<PathBuf> = None;
     let mut print_settings = false;
@@ -223,6 +250,17 @@ fn arguments() -> (PathBuf, Option<PathBuf>, bool) {
         }
         state_dir = Some(PathBuf::from(argument));
     }
+    let Some(settings_file) = settings_file else {
+        // Stated as two sentences because they are two mistakes: a diagnostic asked
+        // for without a file, and a daemon asked to run without a policy. Both are
+        // refused here, before anything is created, and both name the flag.
+        if print_settings {
+            eprintln!("[acp-oc2d] refusing to start: --print-settings needs --settings <path>");
+        } else {
+            eprintln!("[acp-oc2d] refusing to start: --settings needs a file path");
+        }
+        std::process::exit(2);
+    };
     (
         state_dir.unwrap_or_else(|| PathBuf::from(".acp-oc2")),
         settings_file,
@@ -268,27 +306,21 @@ fn main() {
     let (state_dir, settings_file, print_settings) = arguments();
     // Read before the loop, and before any session exists: a file this build
     // cannot read is not a policy to run with, and a daemon that started anyway
-    // would be answering requests under numbers nobody chose.
-    let policy_file = match settings_file {
-        None => None,
-        Some(path) => match config::load(&path) {
-            Ok(config) => Some(config),
-            Err(detail) => {
-                eprintln!("[acp-oc2d] refusing to start: {detail}");
-                std::process::exit(2);
-            }
-        },
+    // would be answering requests under numbers nobody chose. There is no `None`
+    // arm: `arguments()` refuses a start with no `--settings`, so every session
+    // this process creates carries a file, and no expression that reads a `Policy`
+    // can select a compiled constant.
+    let policy_file = match config::load(&settings_file) {
+        Ok(config) => config,
+        Err(detail) => {
+            eprintln!("[acp-oc2d] refusing to start: {detail}");
+            std::process::exit(2);
+        }
     };
     // A policy printed on request, and nothing else started: the diagnostic answers
     // with the numbers this build holds, then exits before a state directory exists.
     if print_settings {
-        match &policy_file {
-            Some(config) => println!("{}", config.to_json()),
-            None => {
-                eprintln!("[acp-oc2d] refusing to start: --print-settings needs --settings <path>");
-                std::process::exit(2);
-            }
-        }
+        println!("{}", policy_file.to_json());
         return;
     }
     // The state directory's lock, taken before the journal is opened and held for
@@ -330,11 +362,12 @@ struct Daemon {
     /// Monotonic access counter. Sessions are kept least-recently-used first, so a
     /// long-lived daemon does not accumulate a history for every id it has seen.
     tick: u64,
-    /// The settings file, already validated, or `None` for the shipped policy.
-    /// Held here rather than read per session: the file is the daemon's policy for
-    /// its whole life, and a session that started under one file must not silently
-    /// continue under another.
-    settings: Option<config::Config>,
+    /// The settings file, already validated. Held here rather than read per session:
+    /// the file is the daemon's policy for its whole life, and a session that
+    /// started under one file must not silently continue under another. There is no
+    /// `None`: `main` refuses to start without `--settings`, and the tests construct
+    /// a session from the shipped file explicitly.
+    settings: config::Config,
     /// The trace file the loop appends to, when `ACP_OC2_TRACE` asked for one, and
     /// how many entries have been written to it. `status` publishes both so a caller
     /// can line its own view up with the file without reading it.
@@ -348,7 +381,7 @@ struct Trace {
 }
 
 impl Daemon {
-    fn new(dir: PathBuf, settings: Option<config::Config>) -> Daemon {
+    fn new(dir: PathBuf, settings: config::Config) -> Daemon {
         let abs = std::fs::canonicalize(&dir).unwrap_or_else(|_| match std::env::current_dir() {
             Ok(here) if dir.is_relative() => here.join(&dir),
             _ => dir.clone(),
@@ -617,7 +650,7 @@ impl Daemon {
             let entry = self
                 .sessions
                 .entry(id.to_string())
-                .or_insert_with(|| Session::new(dir, id, limit).with_settings(settings));
+                .or_insert_with(|| Session::new(dir, id, limit, settings));
             entry.last_used = tick;
         }
         self.sessions
@@ -709,11 +742,22 @@ impl Daemon {
             // (PROTOCOL-V2.md:31, :69).
             session.sync_reconciling(&rows)?
         } else {
-            session.sync(&rows, req.get("measured"), req.get("overhead"))?
+            session.sync_with(
+                &rows,
+                req.get("measured"),
+                req.get("overhead"),
+                req.get("deficit"),
+            )?
         };
-        // The daemon's own statement of what it now holds, for the next C10a
-        // question and for a daemon that starts again on this directory.
-        session.remember_held()?;
+        // N10: the held record is not rewritten here. It used to be — every sync
+        // re-serialised the whole history and wrote it with an fsync, which made a
+        // turn's cost linear in the session and the session's cost quadratic (733 MB
+        // written over 56 turns of a 1.75 MB row set). Nothing needs it per step:
+        // the reply's `held` is computed from the history in memory, and a daemon
+        // that has to answer for rows it is not holding reads the journal, which is
+        // append-only and already carries the same rows. The record is still written
+        // when a fold commits, which is the only point the stored rows change
+        // without the history being in memory.
         // A sync that carries a token from a reply the shim lost must learn
         // whether that fold landed before any new move is planned. The record is
         // the daemon's own: a token it applied answers `applied: true` with the
@@ -1152,15 +1196,36 @@ struct Session {
     /// What the last checkpoint attempt did, for `status`. A failed attempt is
     /// recorded rather than thrown: it costs disk, not correctness.
     compaction: Option<serde_json::Value>,
-    /// The validated settings file this session runs under, or `None` for the
-    /// shipped policy. Copied from the daemon when the session is opened, so the
-    /// policy cannot change under a store that was recovered against it.
-    settings: Option<config::Config>,
+    /// The validated settings file this session runs under. Copied from the daemon
+    /// when the session is opened, so the policy cannot change under a store that
+    /// was recovered against it. There is no `None`: `main` refuses to start without
+    /// `--settings`, so the binary has no path to the compiled constants, and the
+    /// only way to build a `Session` is with a parsed file (the tests parse the
+    /// shipped one explicitly).
+    settings: config::Config,
     /// Projection size at the last committed fold — the baseline a configured
     /// growth gate counts from. `None` means no fold has been accepted yet, or the
     /// lineage predates the field, and the whole projection counts as growth: a
     /// recovered session must not wait for a threshold it has already passed.
     growth: Option<u64>,
+    /// The `deficit` the caller stated on this request: how far the request it
+    /// actually dispatched was over `target_tokens`, by the caller's own count.
+    /// `0` means the caller is inside or said nothing.
+    ///
+    /// N12: the daemon used to accept this field and discard it, so a shim that
+    /// looped "sync again with the measured deficit" got byte-identical answers
+    /// forever. It is evidence of pressure the daemon cannot see for itself — its
+    /// own estimate is of the projection, not of what the shim put on the wire —
+    /// and it is read only there (see [`Session::pressure_reached`]): it never
+    /// restates `target_tokens` and never changes what a fold must release.
+    deficit: u64,
+    /// The caller's own measurement of the request it dispatched on the previous
+    /// turn (`measured.tokens`) plus the non-row bytes it adds (`overhead.chars`
+    /// in the daemon's `chars/4` basis). `None` when the caller sent neither.
+    ///
+    /// N12: accepted for the daemon's cost model and used in the pressure
+    /// predicate only, exactly as `PROTOCOL-V2.md:142-147` describes.
+    measured: Option<u64>,
     /// What the lineage file on disk already states. Read once when the session
     /// opens, then advanced by each append, so the ordinary sync path never reads
     /// the file it is about to extend. See [`LineageLog`].
@@ -1209,6 +1274,16 @@ const COMPACT_EVERY: u32 = 8;
 /// Reading never rewrites: the snapshot is converted on the first write that has to
 /// change it, and that conversion is the last whole-file write of that shape.
 const LINEAGE_HEADER: &str = r#"{"format":"acp-oc2-lineage","version":2}"#;
+
+/// The first line of the held-row log.
+///
+/// The record used to be one JSON array rewritten in full on every sync, which made
+/// a session's writes quadratic in its length: 733 MB written over 56 turns of a
+/// 1.75 MB row set (N10). It is a log now. Each later line states one fact about
+/// the row list — a row to append or restate, rows to drop, or a reset — so a sync
+/// appends only what changed, and a fold appends the rows it retired instead of
+/// rewriting every row that survived.
+const HELD_HEADER: &str = r#"{"format":"acp-oc2-held","version":2}"#;
 
 /// The journal size below which a checkpoint is not worth its write.
 ///
@@ -1507,7 +1582,7 @@ impl Session {
         }
     }
 
-    fn new(dir: PathBuf, id: &str, limit: u64) -> Session {
+    fn new(dir: PathBuf, id: &str, limit: u64, settings: config::Config) -> Session {
         Session {
             dir,
             name: sanitize(id),
@@ -1529,48 +1604,38 @@ impl Session {
             move_cap: None,
             compaction: None,
             views_issued: 0,
-            settings: None,
+            settings,
             growth: None,
+            deficit: 0,
+            measured: None,
             lineage: RefCell::new(None),
         }
     }
 
-    /// Run this session under an already validated settings file. Kept apart from
-    /// [`Session::new`] so the shipped policy needs no argument: a caller that
-    /// states nothing gets exactly the numbers this adapter has always used.
-    fn with_settings(mut self, settings: Option<config::Config>) -> Session {
+    /// Replace the policy a test session was opened with. Test-only: the binary has
+    /// exactly one policy, the file named on the command line.
+    #[cfg(test)]
+    fn configured(mut self, settings: config::Config) -> Session {
         self.settings = settings;
         self
     }
 
     /// The numbers one proposal is decided by, resolved once per decision.
     ///
-    /// Shipped mode returns the constants above, so no expression that reads a
-    /// `Policy` can behave differently because a settings *file* was absent: the
-    /// only difference is where the numbers came from.
+    /// Every one of them comes from the file this session was opened with. There is
+    /// no second branch: a compiled constant is not reachable from a running
+    /// daemon, so a `Policy` cannot differ from the file because a file was absent.
     fn policy(&self) -> Policy {
-        let ceiling = self.ceiling_tokens();
-        match &self.settings {
-            None => Policy {
-                ceiling,
-                keep_recent: KEEP_RECENT,
-                min_covered: 2,
-                min_release: 0,
-                leaf_divisor: LEAF_DIVISOR,
-                rollup_divisor: ROLLUP_DIVISOR,
-                frontier_cap: FRONTIER_CAP,
-                prompt_chars: PROMPT_CHARS,
-            },
-            Some(settings) => Policy {
-                ceiling,
-                keep_recent: settings.settings.selection.keep_recent,
-                min_covered: settings.settings.selection.min_covered,
-                min_release: settings.settings.selection.min_release,
-                leaf_divisor: settings.leaf_bound_divisor,
-                rollup_divisor: settings.rollup_bound_divisor,
-                frontier_cap: settings.frontier_cap,
-                prompt_chars: prompt_chars_of(settings),
-            },
+        let settings = &self.settings;
+        Policy {
+            ceiling: self.ceiling_tokens(),
+            keep_recent: settings.settings.selection.keep_recent,
+            min_covered: settings.settings.selection.min_covered,
+            min_release: settings.settings.selection.min_release,
+            leaf_divisor: settings.leaf_bound_divisor,
+            rollup_divisor: settings.rollup_bound_divisor,
+            frontier_cap: settings.frontier_cap,
+            prompt_chars: prompt_chars_of(settings),
         }
     }
 
@@ -1580,29 +1645,39 @@ impl Session {
     /// shipped three quarters rather than capping it: a file that asks for half the
     /// window is not asking for the smaller of half and three quarters.
     fn ceiling_tokens(&self) -> u64 {
-        match &self.settings {
-            None => ceiling(self.limit),
-            Some(settings) => {
-                if self.limit == 0 {
-                    0
-                } else {
-                    settings.settings.max_context_pressure.scale_ceil(self.limit)
-                }
-            }
+        if self.limit == 0 {
+            0
+        } else {
+            self.settings.settings.max_context_pressure.scale_ceil(self.limit)
         }
     }
 
     /// Whether the projection has reached the budget it is held to.
     ///
-    /// The shipped policy compares with `>` because the band is a ceiling to stay
-    /// under; a configured band is a share with an at-least boundary, and the
-    /// predicate that states it is the one used, so the two do not drift apart by a
-    /// token.
+    /// The predicate the file states is the one used, so the band and the ceiling
+    /// cannot drift apart by a token — with one addition the file cannot state:
+    /// the caller's own evidence of pressure. `deficit` is how far the request the
+    /// shim actually dispatched was over `target_tokens`, and `measured` is the
+    /// shim's count of that request plus the non-row bytes it adds. Either says the
+    /// conversation is over its budget even when the daemon's estimate of the
+    /// projection is under the band, which is the case the shim used to loop on: it
+    /// asked again "with the measured deficit" and got the same answer, because the
+    /// daemon had accepted the fields and thrown them away (N12).
+    ///
+    /// This is the only use of them. They never restate `target_tokens`
+    /// (`PROTOCOL-V2.md:31`), never change what a fold must release, and never
+    /// change the reported `state`, which stays measured against the caller's own
+    /// target.
     fn pressure_reached(&self, tokens: u64) -> bool {
-        match &self.settings {
-            None => tokens > ceiling(self.limit),
-            Some(settings) => settings.settings.pressure_reached(tokens, self.limit),
+        if self.deficit > 0 {
+            return true;
         }
+        if let Some(measured) = self.measured {
+            if measured > self.limit {
+                return true;
+            }
+        }
+        self.settings.settings.pressure_reached(tokens, self.limit)
     }
 
     /// Whether the projection is inside the target the caller stated.
@@ -1668,7 +1743,24 @@ impl Session {
         measured: Option<&serde_json::Value>,
         overhead: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, Failure> {
-        self.sync_turn(rows, measured, overhead, true)
+        self.sync_turn(rows, measured, overhead, None, true)
+    }
+
+    /// A sync that also carries the caller's `deficit` — how far the request it
+    /// dispatched on the previous turn was over `target_tokens`.
+    ///
+    /// `deficit` is not a second budget: it is evidence of a pressure the daemon
+    /// cannot see, because the daemon measures the projection it holds while the
+    /// caller measures the bytes it puts on the wire (`PROTOCOL-V2.md:31`,
+    /// `:142-147`). It feeds [`Session::pressure_reached`] and nothing else.
+    fn sync_with(
+        &mut self,
+        rows: &[Row],
+        measured: Option<&serde_json::Value>,
+        overhead: Option<&serde_json::Value>,
+        deficit: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, Failure> {
+        self.sync_turn(rows, measured, overhead, deficit, true)
     }
 
     /// The sync a shim sends while it carries a `fold_token`: reconcile, report
@@ -1683,7 +1775,7 @@ impl Session {
     /// reply to a lost-commit question that also proposed or committed would be a
     /// move planned against a state the shim never saw.
     fn sync_reconciling(&mut self, rows: &[Row]) -> Result<serde_json::Value, Failure> {
-        self.sync_turn(rows, None, None, false)
+        self.sync_turn(rows, None, None, None, false)
     }
 
     fn sync_turn(
@@ -1691,17 +1783,36 @@ impl Session {
         rows: &[Row],
         measured: Option<&serde_json::Value>,
         overhead: Option<&serde_json::Value>,
+        deficit: Option<&serde_json::Value>,
         moves_allowed: bool,
     ) -> Result<serde_json::Value, Failure> {
         self.ensure_open(rows)?;
         // Stamped before `reconcile`, which can commit a rewrite and move the
         // revision: a size measured against a history that was rewritten since is a
         // size of a request that no longer exists, and the revision stamp drops it.
-        let _ = measured;
-        // Same-turn evidence, so it replaces the last report; a host that carries
-        // no prompt and no schema leaves it `None`, which the verdict reports as
-        // unknown rather than as zero bytes.
-        let _ = overhead;
+        //
+        // N12: these two fields used to be read into `let _ = …` and discarded,
+        // which is what made the shim's "sync again with the measured deficit"
+        // loop return the same answer for ever. They are kept now as the caller's
+        // own evidence about the request it dispatched: `measured.tokens` is its
+        // count of that request, `overhead.chars` the non-row bytes it adds, which
+        // the daemon reads in its own `chars/4` basis. Both are only consulted by
+        // `pressure_reached`; neither restates `target_tokens`.
+        self.deficit = deficit.and_then(|value| value.as_u64()).unwrap_or(0);
+        self.measured = match (measured, overhead) {
+            (None, None) => None,
+            (row_count, extra) => {
+                let rows_tokens = row_count
+                    .and_then(|value| value.get("tokens"))
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0);
+                let extra_chars = extra
+                    .and_then(|value| value.get("chars"))
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0);
+                Some(rows_tokens.saturating_add(extra_chars / 4))
+            }
+        };
         let rewrite = self.reconcile(rows)?;
         // Structural moves that need no text happen before the projection is read,
         // so the report describes the state the request will actually be built
@@ -1837,6 +1948,11 @@ impl Session {
                 );
             }
         }
+        // `N10`: the held-row log records what this sync left the daemon holding, so
+        // an incremental claim can be judged after a restart. The write appends only
+        // the rows that are new, restated or retired — a sync that changed nothing
+        // writes nothing.
+        self.remember_held()?;
         Ok(out)
     }
 
@@ -2484,57 +2600,6 @@ impl Session {
         (items.len(), digest::sha256(text.as_bytes()))
     }
 
-    /// The stored rows this session holds, id and stored content, in history order.
-    ///
-    /// While the session is live the host is asked. A daemon that has just started
-    /// has no host yet, so the journal answers instead: an incremental sync must be
-    /// judged against the rows the daemon actually holds, not against an empty
-    /// in-memory history.
-    fn held_items(&self) -> Vec<(String, String)> {
-        if let Some(host) = &self.host {
-            return host
-                .history
-                .items()
-                .iter()
-                .map(|item| (id_of(&item.content), item.content.clone()))
-                .collect();
-        }
-        if let Ok(text) = std::fs::read_to_string(self.held_path()) {
-            if let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(&text) {
-                return entries
-                    .into_iter()
-                    .filter_map(|entry| {
-                        Some((
-                            entry.get("id")?.as_str()?.to_string(),
-                            entry.get("content")?.as_str()?.to_string(),
-                        ))
-                    })
-                    .collect();
-            }
-        }
-        let journal = self.dir.join(format!("{}.journal", self.name));
-        let meta = self.dir.join(format!("{}.store", self.name));
-        let Some(store) = read_store(&meta) else {
-            return Vec::new();
-        };
-        let Ok(scan) = acp_txn::store::Journal::read_latest(&journal, store) else {
-            return Vec::new();
-        };
-        let Some(state) = scan.state else {
-            return Vec::new();
-        };
-        // The binding is the kernel's own statement of the rows it was bound to,
-        // and it carries their content, so it answers "what does this daemon hold"
-        // without rebuilding a history: `history_from_binding` refuses a binding
-        // still in its first epoch, which is exactly the state a single sync leaves.
-        state
-            .binding
-            .items
-            .iter()
-            .map(|message| (id_of(&message.content), message.content.clone()))
-            .collect()
-    }
-
     /// The rows behind `held.count`, rebuilt as the caller would have sent them,
     /// so an incremental sync plans over the same history a full sync would.
     ///
@@ -2561,8 +2626,134 @@ impl Session {
             .collect()
     }
 
+    /// The file that records the rows this session holds between runs.
     fn held_path(&self) -> PathBuf {
         self.dir.join(format!("{}.held", self.name))
+    }
+
+    /// The stored rows this session holds, id and stored content, in history order.
+    ///
+    /// While the session is live the host is asked. A daemon that has just started
+    /// has no host yet, so the held-row log answers instead: an incremental sync
+    /// must be judged against the rows the daemon actually holds, not against an
+    /// empty in-memory history. The log comes first because it is written on the
+    /// sync that made the rows current, while the journal only records the states
+    /// that came from a commit — a sync that is merely within budget commits
+    /// nothing, so its binding is still the bootstrap one (`history_from_binding`
+    /// refuses a binding in its first epoch, which is exactly that state). The
+    /// journal is the fallback for a directory whose log predates this shape.
+    fn held_items(&self) -> Vec<(String, String)> {
+        if let Some(host) = &self.host {
+            return host
+                .history
+                .items()
+                .iter()
+                .map(|item| (id_of(&item.content), item.content.clone()))
+                .collect();
+        }
+        let held = self.held_from_disk();
+        if !held.is_empty() {
+            return held;
+        }
+        let journal = self.dir.join(format!("{}.journal", self.name));
+        let meta = self.dir.join(format!("{}.store", self.name));
+        if let Some(store) = read_store(&meta) {
+            if let Ok(scan) = acp_txn::store::Journal::read_latest(&journal, store) {
+                if let Some(state) = scan.state {
+                    return state
+                        .binding
+                        .items
+                        .iter()
+                        .map(|message| (id_of(&message.content), message.content.clone()))
+                        .collect();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Replay a held-row file into the rows it stands for.
+    ///
+    /// Two formats share this path. A version 1 file is one JSON array of
+    /// `{id, content}`. A version 2 file is a log: the header line names it, an
+    /// `{id, content}` line appends a row or restates one already present (keeping
+    /// its place), a `{"drop":[…]}` line removes rows, and a `{"reset":true}` line
+    /// empties the list before the next snapshot. A line that does not parse is
+    /// skipped: writes append one line at a time, so a crash can leave a torn final
+    /// line, and a torn line can only understate what is held — a shorter count
+    /// makes the caller resend, which converges, where a wrong row would not.
+    fn held_replay(text: &str) -> Option<Vec<(String, String)>> {
+        let body = text.trim_start();
+        if body.starts_with('[') {
+            let serde_json::Value::Array(entries) = serde_json::from_str(body).ok()? else {
+                return None;
+            };
+            return Some(
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        Some((
+                            entry.get("id")?.as_str()?.to_string(),
+                            entry.get("content")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect(),
+            );
+        }
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for line in body.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(fact) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if fact.get("format").is_some() {
+                continue;
+            }
+            if fact.get("reset").and_then(|reset| reset.as_bool()).unwrap_or(false) {
+                rows.clear();
+                at.clear();
+                continue;
+            }
+            if let Some(drop) = fact.get("drop").and_then(|drop| drop.as_array()) {
+                let gone: HashSet<String> = drop
+                    .iter()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect();
+                rows.retain(|(id, _)| !gone.contains(id));
+                at = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (id, _))| (id.clone(), index))
+                    .collect();
+                continue;
+            }
+            let (Some(id), Some(content)) = (
+                fact.get("id").and_then(|id| id.as_str()),
+                fact.get("content").and_then(|content| content.as_str()),
+            ) else {
+                continue;
+            };
+            match at.get(id) {
+                Some(&index) => rows[index].1 = content.to_string(),
+                None => {
+                    at.insert(id.to_string(), rows.len());
+                    rows.push((id.to_string(), content.to_string()));
+                }
+            }
+        }
+        Some(rows)
+    }
+
+    /// The rows the held-row file on disk stands for, empty when it cannot be read.
+    fn held_from_disk(&self) -> Vec<(String, String)> {
+        std::fs::read_to_string(self.held_path())
+            .ok()
+            .and_then(|text| Session::held_replay(&text))
+            .unwrap_or_default()
     }
 
     /// Remember the rows this session holds, so a daemon that is asked what it
@@ -2570,26 +2761,77 @@ impl Session {
     ///
     /// The journal cannot answer this on its own: it records the states that came
     /// from a commit, and a sync that is merely within budget commits nothing, so
-    /// the rows after it are held but not journalled. The file is written only
-    /// when the rows changed, and holds exactly what the daemon holds: the stored
-    /// content, not a re-encoding of it.
+    /// the rows after it are held but not journalled.
+    ///
+    /// Only the difference is written (`N10`). This used to serialise the whole
+    /// history and rewrite it with an fsync on every sync, so a turn's write cost
+    /// grew with the session and the session's with its length — 733 MB written
+    /// over 56 turns of a 1.75 MB row set. The facts appended here are the rows
+    /// that arrived since the last write, the ids a fold retired, and — only when
+    /// the file is missing or is a version 1 array — one full first snapshot.
     fn remember_held(&self) -> Result<(), Failure> {
         let Some(host) = &self.host else {
             return Ok(());
         };
-        let body: Vec<serde_json::Value> = host
+        let now: Vec<(String, String)> = host
             .history
             .items()
             .iter()
-            .map(|item| serde_json::json!({"id": id_of(&item.content), "content": item.content}))
+            .map(|item| (id_of(&item.content), item.content.clone()))
             .collect();
-        let bytes = serde_json::Value::Array(body).to_string();
         let path = self.held_path();
-        if std::fs::read_to_string(&path).ok().as_deref() == Some(bytes.as_str()) {
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let is_log = existing.trim_start().starts_with('{');
+        let disk = Session::held_replay(&existing).unwrap_or_default();
+        if is_log && disk == now {
             return Ok(());
         }
-        write_atomic(&path, bytes.as_bytes())
-            .map_err(|error| Failure::new("held_record", &format!("the held-row record could not be written: {}", error.detail)))
+        let mut body = String::new();
+        if !is_log {
+            body.push_str(HELD_HEADER);
+            body.push('\n');
+        }
+        let kept: HashMap<&str, &str> = disk
+            .iter()
+            .map(|(id, content)| (id.as_str(), content.as_str()))
+            .collect();
+        let retired: Vec<&str> = disk
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| !now.iter().any(|(kept, _)| kept == id))
+            .collect();
+        if !retired.is_empty() {
+            body.push_str(&serde_json::json!({ "drop": retired }).to_string());
+            body.push('\n');
+        }
+        for (id, content) in &now {
+            if kept.get(id.as_str()) == Some(&content.as_str()) {
+                continue;
+            }
+            body.push_str(&serde_json::json!({"id": id, "content": content}).to_string());
+            body.push('\n');
+        }
+        if body.is_empty() {
+            return Ok(());
+        }
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| {
+                Failure::new(
+                    "held_record",
+                    &format!("the held-row log could not be opened: {error}"),
+                )
+            })?;
+        file.write_all(body.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|error| {
+                Failure::new(
+                    "held_record",
+                    &format!("the held-row log could not be written: {error}"),
+                )
+            })
     }
 
     /// Remember that `token` was applied at `rev`. The list is capped at sixty-four:
@@ -2915,6 +3157,10 @@ impl Session {
         let prepared = prepare(host, def)?;
         let (outcome, commit_rev) =
             host.accept(&prepared).map_err(|e| Failure::new("accept", &format!("{e:?}")))?;
+        // `D15`: the view was issued for this one commit and nothing else reads it.
+        // A retained view is serialised in full on every later commit, so leaving it
+        // behind makes each durable move carry another copy of the whole history.
+        host.kernel.drop_view(base);
         let committed = match outcome {
             AcceptOutcome::Committed { .. } => commit_rev.map(|rev| rev.0),
             AcceptOutcome::Duplicate { .. } | AcceptOutcome::NoOp => None,
@@ -3044,6 +3290,75 @@ impl Session {
         // state that would have to be unwound.
         let withheld = self.obligations.rows(&host.history);
         let mut kept: HashSet<MsgId> = HashSet::new();
+        // N8: a withheld row still owns the tool call whose result the host
+        // lowered into a row of its own, and the shim carries every id-less row
+        // verbatim — so a projection that simply omits the owner leaves that
+        // result stranded and the shim refuses the whole arrangement instead of
+        // shipping a request with a tool result nobody asked for. Each withheld
+        // set therefore gets one marker entry: it names the rows it stands for in
+        // `covers` (they are absent from the projection by design) and carries a
+        // handle that reads them back.
+        //
+        // The marker is anchored on a row that is still in the projection — the
+        // first retained row after the group, or the last retained row before it
+        // when the group runs to the end of the history — because a marker with
+        // no surviving neighbour has no place to stand that the shim could name.
+        // A covered row is not a candidate: its id arrives, but the projection
+        // places the summary there rather than the row itself.
+        let covered: HashSet<MsgId> = rendered
+            .iter()
+            .flat_map(|item| match item {
+                Rendered::Summary { covers, .. } => covers.as_slice(),
+                Rendered::Message { .. } => &[],
+            })
+            .copied()
+            .collect();
+        let mut markers: HashMap<MsgId, Vec<serde_json::Value>> = HashMap::new();
+        if self.obligations.same_history(&host.history) {
+            for (rows, _) in self.obligations.sets.iter() {
+                let Some(first) = rows.iter().next().copied() else { continue };
+                let last = rows.iter().next_back().copied().unwrap_or(first);
+                let standing = |index: usize| {
+                    let row = &host.history.items()[index];
+                    !withheld.contains(&row.id)
+                        && !covered.contains(&row.id)
+                        && self.ids.get(index).map(|name| !name.is_empty()).unwrap_or(false)
+                };
+                let after = host.history.position(last).map(|at| at + 1).unwrap_or(0);
+                let mut anchor = (after..host.history.items().len()).find(|index| standing(*index));
+                if anchor.is_none() {
+                    let before = host.history.position(first).unwrap_or(0).min(host.history.items().len());
+                    anchor = (0..before).rev().find(|index| standing(*index));
+                }
+                let Some(anchor) = anchor else { continue };
+                let at = host.history.items()[anchor].id;
+                let seq = host
+                    .history
+                    .position(first)
+                    .map(|index| host.history.items()[index].seq.0)
+                    .unwrap_or(0);
+                let label = self.oc2_id(host, first)?;
+                let label = if label.is_empty() {
+                    format!("the exchange at order {seq}")
+                } else {
+                    label
+                };
+                let mut covers = Vec::with_capacity(rows.len());
+                for row in rows.iter() {
+                    covers.push(self.oc2_id(host, *row)?);
+                }
+                markers.entry(at).or_default().push(serde_json::json!({
+                    "kind": "marker",
+                    "at": self.oc2_id(host, at)?,
+                    "covers": covers,
+                    "text": format!(
+                        "the daemon withheld this exchange ({label}) from the projection here: {} row{} kept, not discarded. This marker carries none of its text; expand(row:{seq}) reads the stored rows back verbatim.",
+                        rows.len(),
+                        if rows.len() == 1 { "" } else { "s" },
+                    ),
+                }));
+            }
+        }
         let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len());
         for item in &rendered {
             match item {
@@ -3061,6 +3376,11 @@ impl Session {
                     // an empty name is the one thing the shim must refuse.
                     if name.is_empty() {
                         continue;
+                    }
+                    // The markers that stand in front of this row, in the order
+                    // their groups were recorded.
+                    if let Some(list) = markers.remove(msg) {
+                        projection.extend(list);
                     }
                     projection.push(serde_json::json!({
                         "kind": "message",
@@ -3431,6 +3751,85 @@ impl Session {
         })
     }
 
+    /// The gross release a proposal must promise before it is worth a model call.
+    ///
+    /// `pressured` is the band question the kernel owns (`settings.rs:294-300`).
+    /// Inside the band the file's growth, tier and mass gates are bypassed — they
+    /// answer "is it time?", and reaching the band has already answered that — so
+    /// the floor is the smallest reduction that still pays for itself:
+    /// `max(1024, round(0.002 × target))`, and never below `selection.min_release`
+    /// when the caller stated one. The constant is the price of a model call and
+    /// the cache turn its summary invalidates; the share keeps the rule relative
+    /// to the window without narrowing any supported one (see
+    /// [`PRESSURE_FLOOR_SHARE`] for the arithmetic).
+    ///
+    /// Outside the band this daemon proposes nothing at all (`maybe_propose`
+    /// returns before the search), so the unpressured arm exists only so the two
+    /// floors are stated in one place from the file's own numbers; a future caller
+    /// that plans without pressure cannot silently inherit the band's floor.
+    fn release_floor(&self, policy: &Policy, pressured: bool) -> u64 {
+        let settings = &self.settings.settings;
+        let floor = if pressured {
+            PRESSURE_FLOOR_TOKENS.max(PRESSURE_FLOOR_SHARE.scale_round(self.limit))
+        } else {
+            settings
+                .min_pressure_benefit(self.limit)
+                .max(settings.tier_nudge_threshold(tiers::SUMMARY).unwrap_or(0))
+        };
+        policy.min_release.max(floor)
+    }
+
+    /// Why this plan should not be offered this turn, or `None` when it should.
+    ///
+    /// A merge and a leaf fold are asked different questions, and only the leaf
+    /// fold is asked about size. A merge exists to bound the checkpoint frontier:
+    /// two active blocks become one, and `bound` already promises a summary
+    /// smaller than the two it replaces. Asking it to also release a kilobyte of
+    /// history is asking it for something a merge cannot do — its `replaced` is
+    /// the summaries' own size, not rows — and that is exactly how merges became
+    /// unreachable (N4: zero across every arm with a settings file, because two
+    /// leaf summaries never sum to 35 % of the target or to 8 000 tokens). The
+    /// frontier cap in `plan_for` is the whole of a merge's eligibility.
+    ///
+    /// A leaf fold is asked the two floors: the caller's `selection.min_release`
+    /// and the band's `release_floor`. The gates that used to stand here — growth
+    /// (`nudge_due`), tier mass (`tier_nudge_due`) and the flat
+    /// `min_pressure_benefit` — answered "is it time for *any* fold?", a question
+    /// the pressure band has already answered for this daemon, and each
+    /// independently blocked a bounded, structurally eligible leaf: at a 60 000
+    /// token target the tier-1 threshold alone is 8 000, more than an ordinary turn
+    /// adds. Inside the band they are bypassed by the kernel's own words
+    /// (`settings.rs:294-300`). `release_floor` carries the one number that
+    /// survives, and it is the same number the span search used, so a plan is never
+    /// refused for a size the search was not asked to respect.
+    fn plan_decline(
+        &self,
+        policy: &Policy,
+        plan: &Plan,
+        replaced: u64,
+        floor: u64,
+    ) -> Option<&'static str> {
+        if matches!(plan, Plan::Rollup { .. }) {
+            // Bounding the frontier is its own justification; see the doc above.
+            return None;
+        }
+        if replaced < policy.min_release {
+            // The caller's own statement, not the daemon's opinion: a fold below
+            // `selection.min_release` is one the file said it does not want
+            // recorded. Kept so a divergent file can still reach the wire's
+            // `nudge_declined`, which the protocol keeps as a live kind even
+            // though the shipped file sets it to zero.
+            return Some(DECLINED_NUDGE);
+        }
+        if replaced < floor {
+            // A plan existed and what it would release is too little to be worth a
+            // model call. `benefit_below_floor` is named for exactly this and
+            // nothing else (PROTOCOL-V2.md:56).
+            return Some(DECLINED_BENEFIT);
+        }
+        None
+    }
+
     /// Ask the policy whether anything is due and, if it is, hand the plugin a
     /// prompt to run. The plugin's model call is transport; the decision and the
     /// text are here.
@@ -3454,7 +3853,13 @@ impl Session {
         // paid for it. The view below is only reached once there is something over
         // budget to act on.
         let (tokens, _) = self.rendered_sent()?;
-        if !self.pressure_reached(tokens) {
+        // The band question is asked once and reused: it decides whether this turn
+        // proposes at all, and (as `pressured`) which release floor the plan is
+        // held to. `settings::Settings::pressure_reached` is the file's own
+        // predicate — `max_context_pressure` against the stated target — so the
+        // band is the caller's number, not a second admission limit.
+        let pressured = self.pressure_reached(tokens);
+        if !pressured {
             self.pending = None;
             // A stall is about this episode, not forever: the size it recorded
             // described a projection that no longer exists, and keeping it would
@@ -3467,28 +3872,31 @@ impl Session {
             self.stalled_at = None;
             return Ok(None);
         }
-        // A settings file states when a fold is worth proposing, not only when it
-        // is safe: how much the projection must have grown since the last accepted
-        // fold, and how much mass must be pending. Both are read through the
-        // predicates that own those boundaries. Without a file this gate does not
-        // exist, which is what keeps the shipped behaviour unchanged — the ceiling
-        // alone has always been the trigger.
+        // A fold that released nothing is a loop, not a recovery: if the last
+        // accepted summary was no smaller than the rows it swallowed and the
+        // projection has not shrunk since, planning again asks the same question of
+        // the same material. New rows clear the memory, because the next fold sees
+        // material the failed one never saw.
         if self.summary_gain.map(|gain| gain <= 0).unwrap_or(false)
             && self.stalled_at.map(|size| tokens <= size).unwrap_or(false)
         {
             self.fold_state = FoldState::Declined(DECLINED_STALLED);
             return Ok(None);
         }
-        if let Some(configured) = &self.settings {
-            let growth = settings::growth(tokens, self.growth.unwrap_or(0));
-            // The sentence that described a decline travelled in the v1
-            // `budget.note`; v2 publishes no note, so the gate decides and
-            // nothing carries prose.
-            if !configured.settings.nudge_due(tokens, growth) {
-                self.fold_state = FoldState::Declined(DECLINED_NUDGE);
-                return Ok(None);
-            }
-        }
+        // The growth gate does not run on top of the pressure band.
+        //
+        // The kernel states the rule this adapter used to invert
+        // (`settings.rs:294-300`, `pressure_reached`): "Inside the band the
+        // ordinary growth gates are bypassed; this answers only the band
+        // question." A daemon that reaches this line has already answered the band
+        // question — the return above is the deferral, so below the band nothing
+        // is proposed at all — and the 8 000-token growth gate that used to run
+        // here then refused every fold a small window could offer: at a 60 000
+        // token target the whole projection grows by less than the gate between
+        // turns, so the daemon declined every turn while its projection climbed
+        // (O2). What is still asked of a plan is that it release something worth a
+        // model call and that the structural safeguards hold; those are the gates
+        // after the plan search, and they judge the plan rather than the clock.
         // A fold whose summary was exactly as large as the rows it swallowed
         // leaves the projection the same size. Folding more rows cannot help:
         // the next bound is that material's own share, so the next summary is
@@ -3508,6 +3916,16 @@ impl Session {
         // back under budget.
         let keep = fit_keep(&view, limit, policy.keep_recent);
         let withheld = self.obligations.rows(&host.history);
+        // One release floor, shared by the search and the gate.
+        //
+        // Keeping these two numbers together is the repair: the span search must
+        // not hand back a run the gate will refuse (that is how the daemon reached
+        // 85 consecutive declines — it planned the same too-small run every turn
+        // and never looked past it), and the gate must not refuse a run the search
+        // was told to accept. `release_floor` states the number once; the search
+        // skips runs below it and remembers the first one anyway, so a turn with
+        // nothing better says "too little" rather than "nothing".
+        let floor = self.release_floor(&policy, pressured);
         // The planner cuts the rows a span covers to `prompt_chars`, but the prompt
         // is the instruction header plus those rows, so a span that used the whole
         // budget was handed to the summariser over it: `PROTOCOL-V2.md:53` bounds the
@@ -3515,69 +3933,91 @@ impl Session {
         // prompt and re-plans with only the room the header left; the header is a few
         // hundred characters, so the second pass fits, and a plan that still cannot
         // fit is not offered rather than sent oversized.
-        let mut budget = policy.prompt_chars;
+        // Two passes, because a merge and a leaf fold are asked different
+        // questions. A merge exists to bound the checkpoint frontier; a leaf fold
+        // exists to release rows. If the turn's answer to the merge is "not this
+        // merge", the leaf fold that merge was standing in front of must still be
+        // planned — otherwise one refused merge ends planning for the turn and
+        // every later turn reaches the same pair again (F3: 27 consecutive
+        // refusals while the projection doubled). The merge's own refusal is kept
+        // and reported when the second pass finds nothing: the honest answer is
+        // "that merge was too little", not "nothing could be folded".
         let mut chosen: Option<(Plan, u64, u64, Vec<String>, String, u64)> = None;
-        for _ in 0..3 {
-            let narrowed = Policy { prompt_chars: budget, ..policy };
-            let Some(candidate) =
-                plan_for(host, &view, keep, &self.suppressed, &self.ids, &withheld, &narrowed)
-            else {
-                break;
+        let mut deferred: Option<&'static str> = None;
+        let mut declined: Option<&'static str> = None;
+        for merging in [true, false] {
+            // With merging deferred the frontier cap cannot select a merge at all.
+            // Raising it rather than threading a second flag keeps `plan_for`'s
+            // rule single: a merge is offered exactly when the frontier stands at
+            // its cap.
+            let reach = Policy {
+                frontier_cap: if merging { policy.frontier_cap } else { usize::MAX },
+                ..policy
             };
-            let replaced = candidate.replaces(&view, host);
-            let bound = candidate.bound(limit, replaced, &policy);
-            let (shown, body) = self.excerpt(host, &candidate)?;
-            let prompt = fold_prompt(&candidate, bound, replaced, &body);
-            let length = prompt.chars().count() as u64;
-            // The room the rows may use is the budget less this pass's header, so the
-            // next pass cuts rows rather than hoping the overflow happens to cross a
-            // boundary: rows are whole and a budget one character smaller can still
-            // select the same ones.
-            let header = fold_prompt(&candidate, bound, replaced, "").chars().count() as u64;
-            let fits = length <= policy.prompt_chars;
-            chosen = Some((candidate, replaced, bound, shown, prompt, length));
-            if fits {
-                break;
+            let mut budget = policy.prompt_chars;
+            let mut attempt: Option<(Plan, u64, u64, Vec<String>, String, u64)> = None;
+            for _ in 0..3 {
+                let narrowed = Policy { prompt_chars: budget, ..reach };
+                let Some(candidate) = plan_for(
+                    host, &view, keep, &self.suppressed, &self.ids, &withheld, &narrowed, merging,
+                    floor,
+                ) else {
+                    break;
+                };
+                let replaced = candidate.replaces(&view, host);
+                let bound = candidate.bound(limit, replaced, &policy);
+                let (shown, body) = self.excerpt(host, &candidate)?;
+                let prompt = fold_prompt(&candidate, bound, replaced, &body);
+                let length = prompt.chars().count() as u64;
+                // The room the rows may use is the budget less this pass's header, so
+                // the next pass cuts rows rather than hoping the overflow happens to
+                // cross a boundary: rows are whole and a budget one character smaller
+                // can still select the same ones.
+                let header =
+                    fold_prompt(&candidate, bound, replaced, "").chars().count() as u64;
+                let fits = length <= policy.prompt_chars;
+                attempt = Some((candidate, replaced, bound, shown, prompt, length));
+                if fits {
+                    break;
+                }
+                budget = policy.prompt_chars.saturating_sub(header.saturating_add(1));
             }
-            budget = policy.prompt_chars.saturating_sub(header.saturating_add(1));
+            let Some(candidate) = attempt else { continue };
+            if candidate.5 > policy.prompt_chars {
+                // No span the planner can cut fits beside the header, so this pass
+                // has no fold it could hand over inside the budget: offering one
+                // would send the summariser more than the budget says it may read.
+                continue;
+            }
+            let (plan, replaced, ..) = &candidate;
+            match self.plan_decline(&policy, plan, *replaced, floor) {
+                None => {
+                    chosen = Some(candidate);
+                    break;
+                }
+                Some(why) => {
+                    if merging && matches!(plan, Plan::Rollup { .. }) {
+                        // A merge declined for its own reason is not the end of the
+                        // turn: the second pass asks for a leaf fold instead.
+                        deferred = Some(why);
+                        continue;
+                    }
+                    declined = Some(why);
+                    break;
+                }
+            }
         }
-        let Some((plan, replaced, bound, shown, prompt, length)) = chosen else {
-            self.fold_state = FoldState::NoSpan;
+        let Some((plan, _replaced, bound, shown, prompt, _length)) = chosen else {
+            // No plan in either pass: nothing structurally foldable is left, and
+            // the history is as compressible as it can be. A plan that existed and
+            // was refused says which floor it missed instead, so a caller learns
+            // "too little" rather than "nothing".
+            self.fold_state = match declined.or(deferred) {
+                Some(reason) => FoldState::Declined(reason),
+                None => FoldState::NoSpan,
+            };
             return Ok(None);
         };
-        if length > policy.prompt_chars {
-            // No span the planner can cut fits beside the header, so this turn has no
-            // fold it could hand over inside the budget: offering one would send the
-            // summariser more than the budget says it may read.
-            self.fold_state = FoldState::NoSpan;
-            return Ok(None);
-        }
-        // Three gates about *this* plan rather than the turn: what it would
-        // release, and whether the tier it distils has reached the mass the file
-        // asks for. Each declines in its own terms so the status reply names the
-        // number that stood in the way instead of reporting a silent nothing.
-        if let Some(configured) = &self.settings {
-            if replaced < policy.min_release {
-                self.fold_state = FoldState::Declined(DECLINED_NUDGE);
-                return Ok(None);
-            }
-            if !configured.settings.pressure_benefit_sufficient(replaced, self.limit) {
-                // The one decline a caller can reach through the wire: a plan
-                // existed and what it would release is too little to be worth a
-                // model call. It is named for that and nothing else, because a
-                // caller reading `nudge_declined` would go looking for a nudge
-                // gate that did not decide this.
-                self.fold_state = FoldState::Declined(DECLINED_BENEFIT);
-                return Ok(None);
-            }
-            if !configured
-                .settings
-                .tier_nudge_due(Session::policy_rung(plan.tier(host)), replaced, self.limit)
-            {
-                self.fold_state = FoldState::Declined(DECLINED_NUDGE);
-                return Ok(None);
-            }
-        }
         // `bound`, `shown` and `prompt` were fixed by the pass that fitted the prompt
         // to the budget; the gates below judge the plan that pass chose, not the
         // wider one it started from.
@@ -3659,15 +4099,10 @@ impl Session {
     /// The digest ceiling this session's policy states, in characters.
     ///
     /// `digest_max_tokens` is a policy number, not a constant: a file that lowers it
-    /// shortens every digest this daemon writes, and a daemon started without a file
-    /// uses the shipped budget. A token is budgeted at four characters, the same
-    /// basis the rest of the daemon estimates in.
+    /// shortens every digest this daemon writes. A token is budgeted at four
+    /// characters, the same basis the rest of the daemon estimates in.
     fn digest_ceiling(&self) -> usize {
-        let tokens = match &self.settings {
-            Some(file) => file.limits.digest_max_tokens,
-            None => digest::DEFAULT_MAX_TOKENS,
-        };
-        digest::ceiling(tokens)
+        digest::ceiling(self.settings.limits.digest_max_tokens)
     }
 
     fn digest_row(&mut self, index: usize) -> Result<serde_json::Value, Failure> {
@@ -3675,8 +4110,8 @@ impl Session {
         // burns its id early: a reused id after a lagging floor is `TokenReused`.
         let proposal = self.next_proposal;
         self.next_proposal = proposal + 1;
-        // Read before the host is borrowed: the ceiling is policy, and a daemon
-        // started without a settings file falls back to the shipped budget.
+        // Read before the host is borrowed: the ceiling is policy, and this session
+        // cannot exist without a file that states it.
         let ceiling = self.digest_ceiling();
         let divisor = self.policy().leaf_divisor.max(1) as usize;
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
@@ -3742,6 +4177,12 @@ impl Session {
         // The record lives in the lineage file, so a release that is not written
         // is a release the next daemon never hears about.
         self.write_lineage()?;
+        // `D15`: the view was issued for this one commit. A retained view is
+        // serialised in full on every later commit, so each durable move would
+        // otherwise carry another copy of the whole history.
+        if let Some(host) = self.host.as_mut() {
+            host.kernel.drop_view(base);
+        }
         // A digest replaces a row a pending prompt may have covered.
         self.pending = None;
         Ok(serde_json::json!({
@@ -3907,6 +4348,12 @@ impl Session {
         };
         let prepared = prepare(host, def)?;
         let (accept, commit_rev) = apply(host, prepared)?;
+        // `D15`: the view was issued for this one commit. A retained view is
+        // serialised in full on every later commit, so each durable move would
+        // otherwise carry another copy of the whole history.
+        if let Some(host) = self.host.as_mut() {
+            host.kernel.drop_view(base);
+        }
         // Drop the pending proposal before the floor is moved: the commit is
         // already durable, so the spent token must never be presented again, and a
         // floor that fails to advance must not resurrect it.
@@ -4171,10 +4618,7 @@ impl Session {
 
     /// The row size past which a run is digested rather than offered to a model.
     fn summary_row_chars(&self) -> u64 {
-        match &self.settings {
-            Some(file) => file.limits.summary_row_chars,
-            None => SUMMARY_ROW_CHARS,
-        }
+        self.settings.limits.summary_row_chars
     }
 
     fn omit_payload(&mut self, limit: u64, policy: &Policy) -> Result<Option<serde_json::Value>, Failure> {
@@ -4426,6 +4870,12 @@ impl Session {
         };
         let prepared = prepare(host, def)?;
         let (accept, commit_rev) = apply(host, prepared)?;
+        // `D15`: the view was issued for this one commit. A retained view is
+        // serialised in full on every later commit, so each durable move would
+        // otherwise carry another copy of the whole history.
+        if let Some(host) = self.host.as_mut() {
+            host.kernel.drop_view(base);
+        }
         if let Some(rev) = commit_rev {
             self.advance(rev, &accept)?;
         }
@@ -4649,7 +5099,13 @@ fn next_span(
     withheld: &BTreeSet<MsgId>,
     min_covered: usize,
     prompt_chars: u64,
+    floor: u64,
 ) -> Option<Span> {
+    // The run below the floor is kept, not forgotten: if no run clears it, the
+    // caller has to say *why* this turn made no fold. "No span" would name a
+    // history with nothing foldable in it, and this one has rows to fold — the
+    // gates only refused their size.
+    let mut under = None;
     if let Some(candidate) = policy::next_fold(&host.history, view, keep) {
         // A row the host gave no id cannot be named in the projection, so the
         // shim cannot be told to drop it: covering it would leave its text
@@ -4686,7 +5142,10 @@ fn next_span(
                 // more, and a span below the floor is left for a later turn rather
                 // than summarised for nothing.
                 if let Some(covered) = fit_span(host, candidate.covered, prompt_chars, min_covered) {
-                    return Some(Span { covered });
+                    if span_release(view, &covered) >= floor {
+                        return Some(Span { covered });
+                    }
+                    under = Some(Span { covered });
                 }
             }
         }
@@ -4695,7 +5154,23 @@ fn next_span(
     // accumulate as bounded leaves instead of every fold swallowing the one
     // before it. Merging them is the rollup's job, and it costs one summary of
     // summaries rather than a second read of the rows.
-    run_span(host, view, keep, names, withheld, min_covered, prompt_chars)
+    run_span(host, view, keep, names, withheld, min_covered, prompt_chars, floor).or(under)
+}
+
+/// What a span would release if it were folded: the gross projection tokens its
+/// rows carry today.
+///
+/// This is the quantity the eligibility gates measure (`plan.replaces` sums the
+/// same slots for a fold), and the span search has to judge a run by it or the
+/// two disagree: a run that cannot clear the floor would be planned, priced and
+/// refused after a turn's work, and the next turn would plan the same run again.
+fn span_release(view: &RenderView, covered: &[MsgId]) -> u64 {
+    let covered: BTreeSet<MsgId> = covered.iter().copied().collect();
+    view.slots
+        .iter()
+        .filter(|slot| matches!(slot, RenderSlot::Message { msg } if covered.contains(&msg.id)))
+        .map(slot_tokens)
+        .sum()
 }
 
 /// Whether the projection can name this row.
@@ -4773,9 +5248,14 @@ fn run_span(
     withheld: &BTreeSet<MsgId>,
     min_covered: usize,
     prompt_chars: u64,
+    floor: u64,
 ) -> Option<Span> {
     let end_index = view.slots.len().checked_sub(keep)?;
     let mut index = 0usize;
+    // The first run that is eligible but too small. Kept rather than dropped so a
+    // history whose every run is small is reported as "under the floor" (the
+    // gates' own reason) instead of "nothing to fold", which is false.
+    let mut under: Option<Span> = None;
     while index < end_index {
         let RenderSlot::Message { msg } = &view.slots[index] else {
             index += 1;
@@ -4822,10 +5302,20 @@ fn run_span(
         // fold that cannot be handed over is not a fold, and a shorter one still
         // releases the head of the conversation.
         if let Some(covered) = fit_span(host, covered, prompt_chars, min_covered) {
-            return Some(Span { covered });
+            if span_release(view, &covered) >= floor {
+                return Some(Span { covered });
+            }
+            // Too small to clear the gates' floor: the search goes on, because a
+            // larger run further along the history is a fold this turn can still
+            // make. Returning this one now would spend the turn planning a
+            // refusal and then plan the same run again next turn — the loop the
+            // investigation measured at 85 consecutive declines.
+            if under.is_none() {
+                under = Some(Span { covered });
+            }
         }
     }
-    None
+    under
 }
 
 /// How much of a run can be folded without cutting a group.
@@ -6230,6 +6720,38 @@ impl Failure {
     }
 }
 
+// The shipped policy, parsed from the file the daemon itself is started with. Tests
+// that only need *a* policy read this one rather than restating numbers, and it is
+// `#[cfg(test)]` on purpose: no production path may reach a policy that was not
+// named on the command line.
+#[cfg(test)]
+fn shipped_policy() -> config::Config {
+    config::parse(include_str!("../settings-v2.json"))
+        .expect("the shipped settings file is a complete version-2 policy")
+}
+
+// A policy with the eligibility gates inert: the behaviour the daemon had when it
+// carried compiled constants and no settings file existed. Tests that are about
+// storage, reconciliation or structure — not about when a fold is *due* — state it
+// explicitly instead of relying on numbers the binary no longer has.
+#[cfg(test)]
+fn plain_policy() -> config::Config {
+    let mut file = shipped_policy();
+    file.settings.selection.keep_recent = KEEP_RECENT;
+    file.settings.nudge_growth_tokens = 0;
+    file.settings.min_growth_floor = 0;
+    file.settings.min_growth_ratio = settings::Ratio::ZERO;
+    file.settings.tier_nudge_tokens = settings::TierThresholds { t1: 0, t2: 0, t3: 0 };
+    file.settings.min_pressure_benefit_tokens = 0;
+    file.settings.min_pressure_benefit_ratio = settings::Ratio::ZERO;
+    file
+}
+
+#[cfg(test)]
+fn plain_session(dir: PathBuf, name: &str, limit: u64) -> Session {
+    Session::new(dir, name, limit, plain_policy())
+}
+
 #[cfg(test)]
 mod lease_tests {
     use super::*;
@@ -6252,10 +6774,10 @@ mod lease_tests {
 
     #[test]
     fn expired_proposal_releases_capacity_without_touching_live_proposals() {
-        let mut daemon = Daemon::new(PathBuf::from("unused"), None);
+        let mut daemon = Daemon::new(PathBuf::from("unused"), plain_policy());
         for i in 0..SESSION_CAP {
             let id = format!("ses_{i}");
-            let mut session = Session::new(PathBuf::from("unused"), &id, 1000);
+            let mut session = plain_session(PathBuf::from("unused"), &id, 1000);
             session.pending = Some(pending(&format!("token_{i}"), if i == 0 {
                 Instant::now() - FOLD_LEASE
             } else { Instant::now() }));
@@ -6271,12 +6793,12 @@ mod lease_tests {
 
     #[test]
     fn a_status_request_never_evicts_a_resident_session() {
-        let mut daemon = Daemon::new(PathBuf::from("unused"), None);
+        let mut daemon = Daemon::new(PathBuf::from("unused"), plain_policy());
         for i in 0..SESSION_CAP {
             let id = format!("ses_look_{i}");
             daemon.sessions.insert(
                 id.clone(),
-                Session::new(PathBuf::from("unused"), &id, 1000),
+                plain_session(PathBuf::from("unused"), &id, 1000),
             );
         }
         let peek = serde_json::json!({"session": "ses_look_absent"});
@@ -6295,12 +6817,12 @@ mod lease_tests {
 
     #[test]
     fn a_commit_for_a_reclaimed_session_is_a_bad_request() {
-        let mut daemon = Daemon::new(PathBuf::from("unused"), None);
+        let mut daemon = Daemon::new(PathBuf::from("unused"), plain_policy());
         for i in 0..SESSION_CAP {
             let id = format!("ses_gone_{i}");
             daemon
                 .sessions
-                .insert(id.clone(), Session::new(PathBuf::from("unused"), &id, 1000));
+                .insert(id.clone(), plain_session(PathBuf::from("unused"), &id, 1000));
         }
         let late = serde_json::json!({
             "session": "ses_reclaimed",
@@ -6321,7 +6843,7 @@ mod lease_tests {
 
     #[test]
     fn expired_and_wrong_tokens_cannot_commit() {
-        let mut session = Session::new(PathBuf::from("unused"), "ses_test", 1000);
+        let mut session = plain_session(PathBuf::from("unused"), "ses_test", 1000);
         session.pending = Some(pending("new", Instant::now()));
         assert_eq!(session.commit("summary", "old").unwrap_err().kind, "stale_fold");
         assert!(session.pending.is_some());
@@ -6532,9 +7054,21 @@ impl Plan {
     fn bound(&self, limit: u64, replaced: u64, policy: &Policy) -> u64 {
         let share = match self {
             Plan::Fold { .. } => leaf_bound(limit, replaced, policy.leaf_divisor),
+            // A rollup is not a way to release history — the leaves it retires
+            // already did that — it is the way the checkpoint frontier stops
+            // growing. Two blocks become one, which is the whole of the saving, so
+            // the summary is capped at what it replaces and never given room to
+            // grow: a merge that filled more than its children would cost a model
+            // call and leave the request larger than it was.
+            //
+            // Equality is allowed on purpose. `split_rollup` only takes a block
+            // apart when its children cost no more than the block does, so a block
+            // that fills exactly `replaced` is still splittable in a window that
+            // shrank, while a bound one token under would make every fully written
+            // merge unsplittable and freeze the children's cost into the history.
             Plan::Rollup { .. } => rollup_bound(limit, policy.rollup_divisor),
         };
-        share.min(replaced).min(limit)
+        share.min(replaced.max(1)).min(limit)
     }
 
     /// The tier of the material this plan distils, as this store writes it: rows
@@ -6627,12 +7161,19 @@ fn plan_for(
     names: &[String],
     withheld: &BTreeSet<MsgId>,
     policy: &Policy,
+    merging: bool,
+    floor: u64,
 ) -> Option<Plan> {
     // A full record offers no merge at all. The alternative — offering one whose
     // refusal could not be remembered — would repeat forever, and evicting an
     // earlier suppression would put back a block the rule still protects. No merge
     // is a decision the daemon can keep; a refused one it forgets is not.
-    let merged = if suppressed.full(&host.history) {
+    //
+    // `merging` is the caller's second pass (`Self::maybe_propose`): a merge has
+    // already been judged and declined this turn, so this pass plans the leaf fold
+    // that merge was standing in front of. The pair is not even derived — a merge
+    // this pass could offer would be the same pair the first pass refused.
+    let merged = if !merging || suppressed.full(&host.history) {
         None
     } else {
         // The refusal is part of the search, not a filter over its first answer.
@@ -6655,12 +7196,18 @@ fn plan_for(
         .values()
         .filter(|block| block.is_active())
         .count();
+    // A merge is offered when the frontier is at its cap: that is the only thing
+    // it is for. Below the cap a leaf fold is preferred and a merge is only the
+    // last resort — and only when a pair exists, which a frontier of one block
+    // cannot supply.
     if standing >= policy.frontier_cap {
         if let Some(rollup) = merged {
             return Some(Plan::Rollup { rollup });
         }
     }
-    if let Some(span) = next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars) {
+    if let Some(span) =
+        next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars, floor)
+    {
         // A leaf fold is not filtered through the suppression record. What an
         // over-bound refusal rejects is the summary the caller wrote, not the
         // rows the proposal named, so the same span with a smaller answer is a
@@ -7087,7 +7634,7 @@ mod bound_tests {
 
     /// The policy a session runs under with no settings file: the constants.
     fn shipped() -> Policy {
-        Session::new(PathBuf::from("unused"), "ses_bound", 750).policy()
+        plain_session(PathBuf::from("unused"), "ses_bound", 750).policy()
     }
 
     #[test]
@@ -7106,7 +7653,10 @@ mod bound_tests {
     }
 
     /// Bounding the merge by the window share does not hand small material more
-    /// room than it stands for: `replaced` still caps it.
+    /// room than it stands for: `replaced` still caps it. Equality is allowed, and
+    /// deliberately: `split_rollup` only dismantles a block whose children cost no
+    /// more than the block does, so a merge written to its bound must remain
+    /// splittable when the window shrinks.
     #[test]
     fn a_merge_of_small_material_is_still_capped_by_what_it_replaces() {
         assert_eq!(merge().bound(750, 20, &shipped()), 20);
@@ -7805,8 +8355,8 @@ mod configured_tests {
     }
 
     fn configured(value: &serde_json::Value) -> Session {
-        Session::new(PathBuf::from("unused"), "ses_configured", 1000)
-            .with_settings(Some(parse(value)))
+        plain_session(PathBuf::from("unused"), "ses_configured", 1000)
+            .configured(parse(value))
     }
 
     fn merge() -> Plan {
@@ -7849,21 +8399,23 @@ mod configured_tests {
     }
 
     #[test]
-    fn without_a_settings_file_every_number_is_the_shipped_one() {
-        let session = Session::new(PathBuf::from("unused"), "ses_shipped", 1000);
+    fn every_number_the_session_decides_by_comes_from_its_file() {
+        let session = Session::new(PathBuf::from("unused"), "ses_shipped", 1000, shipped_policy());
         let policy = session.policy();
-        assert_eq!(policy.ceiling, ceiling(1000));
-        assert_eq!(policy.keep_recent, KEEP_RECENT);
+        // The shipped file, read through the same loader the binary uses: there is
+        // no second, compiled policy underneath it any more.
+        assert_eq!(policy.ceiling, ceiling(1000), "three quarters of the window");
+        assert_eq!(policy.keep_recent, 3, "the shipped file's tail");
         assert_eq!(policy.min_covered, 2);
         assert_eq!(policy.min_release, 0);
-        assert_eq!(policy.leaf_divisor, LEAF_DIVISOR);
-        assert_eq!(policy.rollup_divisor, ROLLUP_DIVISOR);
-        assert_eq!(policy.frontier_cap, FRONTIER_CAP);
-        // The shipped trigger is "over the ceiling", not "at it": the ceiling is
-        // three quarters of the window and a projection exactly there still fits.
-        assert!(!session.pressure_reached(policy.ceiling));
-        assert!(session.pressure_reached(policy.ceiling + 1));
-        assert_eq!(session.growth, None, "no file, no baseline to keep");
+        assert_eq!(policy.leaf_divisor, 4);
+        assert_eq!(policy.rollup_divisor, 3);
+        assert_eq!(policy.frontier_cap, 2);
+        // The trigger is "over the ceiling", not "at it": the ceiling is three
+        // quarters of the window and a projection exactly there still fits.
+        assert!(!session.pressure_reached(policy.ceiling - 1));
+        assert!(session.pressure_reached(policy.ceiling));
+        assert_eq!(session.growth, None, "no fold committed yet, no baseline");
     }
 
     #[test]
@@ -7919,13 +8471,13 @@ mod configured_tests {
         let dir = scratch("proposals");
         let rows = material(10);
 
-        let mut plain = Session::new(dir.join("shipped"), "ses_shipped", 1000);
+        let mut plain = plain_session(dir.join("shipped"), "ses_shipped", 1000);
         let reply = plain.sync(&rows, None, None).expect("sync");
         assert!(reply.get("fold").is_some(), "the constants propose a fold here: {reply}");
 
         // The same rows under the file: the whole ladder is reachable at this scale.
-        let mut exact = Session::new(dir.join("exact"), "ses_configured", 1000)
-            .with_settings(Some(parse(&explicit())));
+        let mut exact = plain_session(dir.join("exact"), "ses_configured", 1000)
+            .configured(parse(&explicit()));
         let reply = exact.sync(&rows, None, None).expect("sync");
         let fold = &reply["fold"];
         assert!(!fold.is_null(), "the file states a policy this window reaches: {reply}");
@@ -7938,11 +8490,17 @@ mod configured_tests {
             "and stays inside them: {fold}"
         );
 
-        // One tier threshold nobody reaches is enough to decline the same fold.
-        let mut tierless = explicit();
-        tierless["tier_nudge_tokens"]["t1"] = serde_json::json!(1_000_000);
-        let mut session = Session::new(dir.join("tier"), "ses_configured", 1000)
-            .with_settings(Some(parse(&tierless)));
+        // A floor the plan cannot clear is still a decline the wire can name. The
+        // tier and growth gates no longer decide anything inside the pressure band
+        // (O2: the band is the bypass the kernel's own docs describe,
+        // `settings.rs:294-300`), so `nudge_declined` is reached through the one
+        // gate that is the caller's own statement — `selection.min_release` — and
+        // stays reachable for a caller who sets it. The shipped file sets it to
+        // zero, which makes this kind rare rather than impossible.
+        let mut floored = explicit();
+        floored["selection"]["min_release"] = serde_json::json!(1_000_000);
+        let mut session = plain_session(dir.join("floor"), "ses_configured", 1000)
+            .configured(parse(&floored));
         let reply = session.sync(&rows, None, None).expect("sync");
         assert!(reply["fold"].is_null(), "no fold is proposed: {reply}");
         // v2 publishes no `budget` block (PROTOCOL-V2.md:89-92), so the fact this
@@ -7962,18 +8520,19 @@ mod configured_tests {
             "and the certificate says which gate: {reply}"
         );
 
-        // And so is a growth gate the projection has not reached.
-        let mut unreached = explicit();
-        unreached["nudge_growth_tokens"] = serde_json::json!(1_000_000);
-        let mut session = Session::new(dir.join("growth"), "ses_configured", 1000)
-            .with_settings(Some(parse(&unreached)));
-        let reply = session.sync(&rows, None, None).expect("sync");
-        assert!(reply["fold"].is_null(), "no fold is proposed: {reply}");
-        assert_eq!(
-            reply["terminal"]["kind"], "not_converged",
-            "and the growth gate declines rather than reporting nothing foldable: {reply}"
-        );
-        assert_eq!(reply["terminal"]["certificate"]["reason"], "nudge_declined", "{reply}");
+        // Below the pressure band the daemon does not propose at all: the band is
+        // the trigger, and a turn that has not reached it has nothing to recover
+        // from. This is the same rule the 8 000-token growth gate used to state for
+        // every window; the difference is that a small window now reaches the band
+        // instead of being asked to grow past a threshold larger than its target.
+        let mut roomy = explicit();
+        roomy["max_context_pressure"] = serde_json::json!(1.0);
+        let few = material(2);
+        let mut session = plain_session(dir.join("under"), "ses_configured", 2000)
+            .configured(parse(&roomy));
+        let reply = session.sync(&few, None, None).expect("sync");
+        assert!(reply["fold"].is_null(), "nothing is proposed below the band: {reply}");
+        assert_eq!(reply["terminal"]["kind"], "within", "and the turn is done: {reply}");
     }
 
     #[test]
@@ -8002,7 +8561,7 @@ mod configured_tests {
     fn a_committed_fold_records_the_baseline_which_reopens_and_clears_on_reset() {
         let dir = scratch("baseline");
         let rows = material(10);
-        let mut session = Session::new(dir.clone(), "ses_baseline", 1000);
+        let mut session = plain_session(dir.clone(), "ses_baseline", 1000);
         let first = session.sync(&rows, None, None).expect("first sync");
         let fold = first
             .get("fold")
@@ -8021,21 +8580,113 @@ mod configured_tests {
         // The store takes an exclusive writer for as long as a session holds it,
         // so a reopen has to come after the first handle is dropped.
         drop(session);
-        let mut reopened = Session::new(dir.clone(), "ses_baseline", 1000);
+        let mut reopened = plain_session(dir.clone(), "ses_baseline", 1000);
         reopened.sync(&rows, None, None).expect("reopen over the same rows");
         assert_eq!(reopened.growth, Some(baseline), "the baseline is the file's, not a fresh zero");
 
         reopened.reset(&rows).expect("reset");
         assert_eq!(reopened.growth, None);
         drop(reopened);
-        let mut cold = Session::new(dir.clone(), "ses_baseline", 1000);
+        let mut cold = plain_session(dir.clone(), "ses_baseline", 1000);
         cold.sync(&rows, None, None).expect("open after reset");
         assert_eq!(cold.growth, None, "the reset lineage carries no baseline");
     }
 
+    /// A policy whose band a 4000-token window can reach: half the window is the
+    /// ceiling, the unpressured floor is the file's 2000-token tier-1 threshold and
+    /// the pressured floor is the 1024-token constant, so this fixture separates
+    /// "the daemon's own projection is over the band" from "the caller says the
+    /// request it sent was over the target".
+    fn banded() -> serde_json::Value {
+        let mut value = explicit();
+        value["max_context_pressure"] = serde_json::json!(0.5);
+        value
+    }
+
+    /// Eleven rows of about 660 characters: roughly 1850 tokens, inside a 2000-token
+    /// band, of which the eight rows behind the three-row tail are worth about 1350
+    /// — over the pressured 1024-token floor and under the unpressured 2000-token one.
+    fn sizable(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(24)),
+                }),
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_stored_tier_keeps_its_number_and_maps_one_rung_above() {
-        assert_eq!(LEAF_TIER, 0, "persisted leaves keep the number they were written with");
+    fn a_deficit_the_caller_states_is_pressure_the_daemon_acts_on() {
+        let rows = sizable(11);
+
+        // Inside the band the daemon waits: the run behind the tail releases less
+        // than the floor this file asks for when nothing is pressing, and the
+        // daemon's own projection says there is no pressure to act on.
+        let mut calm = plain_session(scratch("deficit-calm"), "ses_calm", 4000)
+            .configured(parse(&banded()));
+        let calm_reply = calm.sync(&rows, None, None).expect("calm sync");
+        assert!(
+            calm_reply["fold"].is_null(),
+            "inside the band the daemon waits rather than folding: {calm_reply}",
+        );
+        assert_eq!(
+            calm_reply["terminal"]["kind"].as_str(),
+            Some("within"),
+            "and it reports that the projection is within the band: {calm_reply}",
+        );
+
+        // The same projection, with the caller saying the request it dispatched was
+        // over the target: that is pressure the daemon cannot see for itself, and it
+        // is now the argument that decides the turn.
+        let mut pressed = plain_session(scratch("deficit-pressed"), "ses_pressed", 4000)
+            .configured(parse(&banded()));
+        let pressed_reply = pressed
+            .sync_with(&rows, None, None, Some(&serde_json::json!(512)))
+            .expect("pressured sync");
+        assert!(
+            !pressed_reply["fold"].is_null(),
+            "a stated deficit is pressure the daemon acts on: {pressed_reply}",
+        );
+        assert_eq!(
+            pressed_reply["target_tokens"].as_u64(),
+            Some(4000),
+            "a deficit never restates the target: {pressed_reply}",
+        );
+        assert_eq!(
+            pressed_reply["state"].as_str(),
+            Some("within"),
+            "`state` stays measured against the caller's target: {pressed_reply}",
+        );
+
+        // `measured` is the caller's count of the request it dispatched on the last
+        // turn; over the target it is the same evidence, and it stays out of the
+        // target too.
+        let mut measured = plain_session(scratch("deficit-measured"), "ses_measured", 4000)
+            .configured(parse(&banded()));
+        let measured_reply = measured
+            .sync_with(
+                &rows,
+                Some(&serde_json::json!({"chars": 19000, "tokens": 4750, "messages": 12})),
+                Some(&serde_json::json!({"chars": 400, "system": 120, "tools": 280})),
+                None,
+            )
+            .expect("measured sync");
+        assert!(
+            !measured_reply["fold"].is_null(),
+            "a measured request over the target is pressure the daemon acts on: {measured_reply}",
+        );
+        assert_eq!(
+            measured_reply["target_tokens"].as_u64(),
+            Some(4000),
+            "the measurement is evidence, not a new target: {measured_reply}",
+        );
+    }
+
+    #[test]
+    fn a_stored_tier_keeps_its_number_and_maps_one_rung_above() {        assert_eq!(LEAF_TIER, 0, "persisted leaves keep the number they were written with");
         assert_eq!(Session::policy_rung(LEAF_TIER), tiers::SUMMARY);
         assert_eq!(Session::policy_rung(1), tiers::ROLLUP);
         assert_eq!(Session::policy_rung(2), tiers::ARCHIVE);
@@ -8161,7 +8812,7 @@ mod digest_leaf_tests {
     fn a_digest_leaf_commits_and_survives_a_restart() {
         let dir = scratch("leaf");
         let rows = rows_with_a_tool_output(3);
-        let mut session = Session::new(dir.clone(), "ses_digest", 1000);
+        let mut session = plain_session(dir.clone(), "ses_digest", 1000);
         session.sync(&rows, None, None).expect("first sync");
         let reply = session.digest_row(3).expect("row 3 is digestible");
         assert_eq!(reply["kind"], "digest", "the move says what it did");
@@ -8185,7 +8836,7 @@ mod digest_leaf_tests {
 
         // A second daemon opens the journal the first one wrote and renders what
         // it committed: the digest is durable state, not a plan.
-        let mut reopened = Session::new(dir, "ses_digest", 1000);
+        let mut reopened = plain_session(dir, "ses_digest", 1000);
         reopened.sync(&rows, None, None).expect("second sync");
         assert!(
             summary_texts(&reopened).iter().any(|shown| shown == &text),
@@ -8200,10 +8851,10 @@ mod digest_leaf_tests {
     #[test]
     fn two_kernel_instances_digest_the_same_row_to_the_same_bytes() {
         let rows = rows_with_a_tool_output(4);
-        let mut one = Session::new(scratch("same-one"), "ses_same", 1000);
+        let mut one = plain_session(scratch("same-one"), "ses_same", 1000);
         one.sync(&rows, None, None).expect("sync");
         let left = one.digest_row(4).expect("digestible");
-        let mut two = Session::new(scratch("same-two"), "ses_same", 1000);
+        let mut two = plain_session(scratch("same-two"), "ses_same", 1000);
         two.sync(&rows, None, None).expect("sync");
         let right = two.digest_row(4).expect("digestible");
 
@@ -8216,7 +8867,7 @@ mod digest_leaf_tests {
     #[test]
     fn a_leaf_folds_one_row_and_consumes_no_block() {
         let rows = material(4);
-        let mut session = Session::new(scratch("shape"), "ses_shape", 1000);
+        let mut session = plain_session(scratch("shape"), "ses_shape", 1000);
         session.sync(&rows, None, None).expect("sync");
         let host = session.host.as_mut().expect("host");
         let base = host.kernel.issue_view(&host.history).expect("view");
@@ -8270,7 +8921,7 @@ mod digest_leaf_tests {
     /// by hand.
     fn view_refs(tag: &str, n: usize) -> Vec<MsgRef> {
         let rows = material(n);
-        let mut session = Session::new(scratch(tag), "ses_refs", 1000);
+        let mut session = plain_session(scratch(tag), "ses_refs", 1000);
         session.sync(&rows, None, None).expect("sync");
         let host = session.host.as_mut().expect("host");
         let base = host.kernel.issue_view(&host.history).expect("view");
@@ -8329,7 +8980,7 @@ mod digest_leaf_tests {
     #[test]
     fn a_digest_leaf_sits_at_the_summary_rung() {
         let rows = rows_with_a_tool_output(2);
-        let mut session = Session::new(scratch("rung"), "ses_rung", 1000);
+        let mut session = plain_session(scratch("rung"), "ses_rung", 1000);
         session.sync(&rows, None, None).expect("sync");
         session.digest_row(2).expect("row 2 is digestible");
         let host = session.host.as_ref().expect("host");
@@ -8350,7 +9001,7 @@ mod digest_leaf_tests {
         for i in 0..6 {
             rows.push(tool_row(100 + i, 45_000));
         }
-        let mut session = Session::new(scratch("one-move"), "ses_one_move", 1_000);
+        let mut session = plain_session(scratch("one-move"), "ses_one_move", 1_000);
         session.move_cap = Some(1);
         let reply = session.sync(&rows, None, None).expect("sync terminates");
         let moves = reply["moves"].as_array().expect("a one-move turn still reports its plan");
@@ -8402,8 +9053,8 @@ mod digest_leaf_tests {
             config::parse(include_str!("../settings-v2.json")).expect("the shipped policy");
         tight.limits.summary_prompt_chars = 40_100;
         tight.settings.selection.min_covered = 1;
-        let mut session = Session::new(scratch("prompt-budget"), "ses_prompt_budget", 900)
-            .with_settings(Some(tight));
+        let mut session = plain_session(scratch("prompt-budget"), "ses_prompt_budget", 900)
+            .configured(tight);
         // No structural pass: the turn asks what the proposal would carry.
         session.move_cap = Some(0);
         let budget = session.policy().prompt_chars;
@@ -8430,7 +9081,7 @@ mod digest_leaf_tests {
     #[test]
     fn views_counts_the_views_the_kernel_issued() {
         let rows = material(12);
-        let mut session = Session::new(scratch("views"), "ses_views", 900);
+        let mut session = plain_session(scratch("views"), "ses_views", 900);
         let reply = session.sync(&rows, None, None).expect("sync");
         assert!(reply["fold"].is_object(), "the window is over, so a proposal is due: {reply}");
         assert!(
@@ -8445,7 +9096,7 @@ mod digest_leaf_tests {
         );
 
         // Nothing to issue against: the view is refused and nothing is counted.
-        let mut closed = Session::new(scratch("views-closed"), "ses_views_closed", 900);
+        let mut closed = plain_session(scratch("views-closed"), "ses_views_closed", 900);
         assert!(closed.view().is_err(), "there is no kernel to issue a view");
         assert_eq!(closed.views_issued, 0, "a view that was never issued is not counted");
     }
@@ -8455,7 +9106,7 @@ mod digest_leaf_tests {
         let rows = rows_with_a_tool_output(3);
         let mut tight = config::parse(include_str!("../settings-v2.json")).expect("the shipped policy");
         tight.limits.digest_max_tokens = 250;
-        let mut session = Session::new(scratch("tight"), "ses_tight", 1000).with_settings(Some(tight));
+        let mut session = plain_session(scratch("tight"), "ses_tight", 1000).configured(tight);
         session.sync(&rows, None, None).expect("sync");
         session.digest_row(3).expect("a smaller budget still digests");
         let tight_digest = summary_texts(&session).pop().expect("one summary");
@@ -8466,10 +9117,10 @@ mod digest_leaf_tests {
         );
 
         // No file: the shipped budget, which is the one the settings document states.
-        let unset = Session::new(scratch("unset"), "ses_unset", 1000);
+        let unset = plain_session(scratch("unset"), "ses_unset", 1000);
         assert_eq!(unset.digest_ceiling(), digest::ceiling(digest::DEFAULT_MAX_TOKENS));
 
-        let mut roomy = Session::new(scratch("roomy"), "ses_roomy", 1000);
+        let mut roomy = plain_session(scratch("roomy"), "ses_roomy", 1000);
         roomy.sync(&rows, None, None).expect("sync");
         roomy.digest_row(3).expect("digestible");
         let full_digest = summary_texts(&roomy).pop().expect("one summary");
@@ -8489,7 +9140,7 @@ mod digest_leaf_tests {
         // characters, so the shipped divisor of four allows about five thousand —
         // fewer than the eight thousand `digest_max_tokens` would allow unaccompanied.
         let rows = rows_with_a_tool_output(3);
-        let mut session = Session::new(scratch("share"), "ses_share", 1000);
+        let mut session = plain_session(scratch("share"), "ses_share", 1000);
         session.sync(&rows, None, None).expect("sync");
         let (replaced, divisor) = {
             let host = session.host.as_ref().expect("host");
@@ -8513,7 +9164,7 @@ mod digest_leaf_tests {
     #[test]
     fn releasing_a_withheld_row_clears_only_the_rows_a_leaf_covers() {
         let rows = rows_with_a_tool_output(3);
-        let mut session = Session::new(scratch("release"), "ses_release", 1000);
+        let mut session = plain_session(scratch("release"), "ses_release", 1000);
         session.sync(&rows, None, None).expect("sync");
         let history = session.host.as_ref().expect("host").history.clone();
         let digestible = history.items()[3].id;
@@ -8550,7 +9201,7 @@ mod digest_leaf_tests {
                 raw: serde_json::json!({"type": "mystery-kind", "text": "x"}),
             },
         ];
-        let mut session = Session::new(scratch("refuse"), "ses_refuse", 1000);
+        let mut session = plain_session(scratch("refuse"), "ses_refuse", 1000);
         session.sync(&rows, None, None).expect("sync");
 
         let compaction = session.digest_row(0).expect_err("a compaction row is not digestible");
@@ -8578,7 +9229,7 @@ mod digest_leaf_tests {
         for i in 0..6 {
             rows.push(tool_row(100 + i, 45_000));
         }
-        let mut session = Session::new(scratch("digest-six"), "ses_six", 1_000);
+        let mut session = plain_session(scratch("digest-six"), "ses_six", 1_000);
         session.sync(&rows, None, None).expect("sync");
         let digests = summary_texts(&session);
         assert_eq!(
@@ -8597,7 +9248,7 @@ mod digest_leaf_tests {
         for i in 0..6 {
             rows.push(tool_row(100 + i, 45_000));
         }
-        let mut session = Session::new(scratch("digest-bound"), "ses_bound", 1_000);
+        let mut session = plain_session(scratch("digest-bound"), "ses_bound", 1_000);
         session.move_cap = Some(1);
         let reply = session.sync(&rows, None, None).expect("sync terminates");
         assert_eq!(summary_texts(&session).len(), 1, "one move was allowed");
@@ -8621,7 +9272,7 @@ mod digest_leaf_tests {
                 raw: serde_json::json!({"type": "user", "text": "x".repeat(200_000)}),
             },
         );
-        let mut session = Session::new(scratch("cap"), "ses_cap", 40_000);
+        let mut session = plain_session(scratch("cap"), "ses_cap", 40_000);
         let reply = session.sync(&rows, None, None).expect("sync");
         let structural = reply["structural"].to_string();
         assert!(
@@ -8666,7 +9317,7 @@ mod digest_leaf_tests {
                 }),
             })
             .collect();
-        let mut session = Session::new(scratch("span-budget"), "ses_budget", 200_000);
+        let mut session = plain_session(scratch("span-budget"), "ses_budget", 200_000);
         let reply = session.sync(&rows, None, None).expect("sync");
         let prompt = reply["fold"]["prompt"]
             .as_str()
@@ -8763,7 +9414,7 @@ mod incremental_tests {
     /// daemon that measured its band would answer `over` here.
     #[test]
     fn the_state_is_measured_against_the_target_the_caller_stated() {
-        let mut session = Session::new(scratch("state-target"), "ses_state_target", 1_000);
+        let mut session = plain_session(scratch("state-target"), "ses_state_target", 1_000);
         let rows = material(6);
         let reply = session.sync(&rows, None, None).expect("sync");
         let tokens = reply["tokens"].as_u64().expect("the reply states its estimate");
@@ -8785,7 +9436,7 @@ mod incremental_tests {
     fn status_states_the_state_and_the_trace_sequence() {
         let dir = scratch("status-fields");
         let trace_path = dir.join("trace.log");
-        let mut daemon = Daemon::new(dir.clone(), None).traced(trace_path.clone());
+        let mut daemon = Daemon::new(dir.clone(), plain_policy()).traced(trace_path.clone());
         let rows = material(3);
         let line = serde_json::json!({
             "version": 2, "verb": "sync",
@@ -8824,7 +9475,7 @@ mod incremental_tests {
     /// abandoned answers false even though the span is now covered.
     #[test]
     fn a_token_whose_fold_never_landed_is_not_applied_because_another_fold_covers_its_span() {
-        let mut daemon = Daemon::new(scratch("reconcile-span"), None);
+        let mut daemon = Daemon::new(scratch("reconcile-span"), plain_policy());
         let rows = material(12);
         let request = |token: Option<&str>| {
             let mut body = serde_json::json!({
@@ -8893,7 +9544,7 @@ mod incremental_tests {
     #[test]
     fn a_handle_that_is_also_a_host_id_names_the_row_it_spells() {
         let dir = scratch("handle-collision");
-        let mut session = Session::new(dir, "ses_handle_collision", 400);
+        let mut session = plain_session(dir, "ses_handle_collision", 400);
         let rows: Vec<Row> = (0..10)
             .map(|i| {
                 let id = match i {
@@ -8955,7 +9606,7 @@ mod incremental_tests {
     #[test]
     fn a_leaf_fold_refused_as_over_bound_is_offered_again_with_a_smaller_answer() {
         let dir = scratch("over-bound-leaf");
-        let mut session = Session::new(dir, "ses_over_bound_leaf", 400);
+        let mut session = plain_session(dir, "ses_over_bound_leaf", 400);
         let rows = material(12);
         let reply = session.sync(&rows, None, None).expect("sync");
         let fold = &reply["fold"];
@@ -8986,7 +9637,7 @@ mod incremental_tests {
     #[test]
     fn an_unversioned_request_is_refused_and_the_daemon_stays_up() {
         let dir = scratch("no-version");
-        let mut daemon = Daemon::new(dir, None);
+        let mut daemon = Daemon::new(dir, plain_policy());
         let rows = wire(&material(3));
         let mut bare = serde_json::json!({
             "verb": "sync",
@@ -9030,7 +9681,7 @@ mod incremental_tests {
         // ids are the same and the journals are comparable byte for byte.
         let rows = material(10);
         let full_dir = scratch("c10a-full");
-        let mut full = Daemon::new(full_dir.clone(), None);
+        let mut full = Daemon::new(full_dir.clone(), plain_policy());
         for upto in 1..=rows.len() {
             let before = scratch(&format!("c10a-clone-{upto}"));
             copy_dir(&full_dir, &before);
@@ -9040,7 +9691,7 @@ mod incremental_tests {
                     "version": 2, "verb": "sync", "session": "ses_c10a", "limit": 400, "rows": wire(&rows[..upto]),
                 }),
             );
-            let mut part = Daemon::new(before.clone(), None);
+            let mut part = Daemon::new(before.clone(), plain_policy());
             let mut request = serde_json::json!({
                 "version": 2, "verb": "sync",
                 "session": "ses_c10a",
@@ -9075,7 +9726,7 @@ mod incremental_tests {
     fn a_prefix_that_does_not_match_asks_for_every_row_again() {
         let rows = material(6);
         let dir = scratch("c10a-resync");
-        let mut daemon = Daemon::new(dir.clone(), None);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
         let first = ask(
             &mut daemon,
             serde_json::json!({
@@ -9122,7 +9773,7 @@ mod incremental_tests {
     fn a_lost_reply_is_reconciled_and_no_new_proposal_is_minted() {
         let rows = material(12);
         let dir_path = scratch("reconcile-order");
-        let mut daemon = Daemon::new(dir_path.clone(), None);
+        let mut daemon = Daemon::new(dir_path.clone(), plain_policy());
         let first = ask(
             &mut daemon,
             serde_json::json!({
@@ -9198,7 +9849,7 @@ mod incremental_tests {
     fn an_unreadable_held_row_asks_for_every_row_again() {
         let rows = material(2);
         let dir_path = scratch("held-unreadable");
-        let mut daemon = Daemon::new(dir_path.clone(), None);
+        let mut daemon = Daemon::new(dir_path.clone(), plain_policy());
         let junk = "not a row";
         let stored = serde_json::json!([{ "id": "msg_000", "content": junk }]);
         std::fs::write(
@@ -9332,7 +9983,7 @@ mod decompose_tests {
     #[test]
     fn each_part_of_a_split_rollup_expands_to_its_own_rows() {
         let dir = scratch("parts");
-        let mut wide = Session::new(dir.clone(), "ses_split", 400).with_settings(Some(merging()));
+        let mut wide = plain_session(dir.clone(), "ses_split", 400).configured(merging());
         // Two leaves, then a rollup over them: only a block with children is
         // split, because a leaf has nothing to split into.
         let mut rolled = None;
@@ -9376,7 +10027,7 @@ mod decompose_tests {
         let rows_held = material(rolled.expect("a rollup is offered"), 1_000);
         drop(wide);
 
-        let mut tight = Session::new(dir, "ses_split", 40).with_settings(Some(merging()));
+        let mut tight = plain_session(dir, "ses_split", 40).configured(merging());
         let reply = tight.sync(&rows_held, None, None).expect("the split turn");
         assert_eq!(
             reply["structural"]["kind"], "decompose",
@@ -9436,7 +10087,7 @@ mod removed_verbs_tests {
         let dir = std::env::temp_dir().join(format!("acp-oc2-exclude-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch directory");
-        let mut daemon = Daemon::new(dir.clone(), None);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
         let (reply, close) = daemon.handle(
             r#"{"version":2,"verb":"exclude","session":"ses_gone","rows":["msg_000"]}"#,
         );
@@ -9463,7 +10114,7 @@ mod removed_verbs_tests {
         let dir = std::env::temp_dir().join(format!("acp-oc2-withdraw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch directory");
-        let mut daemon = Daemon::new(dir.clone(), None);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
         let rows: Vec<serde_json::Value> = (0..6)
             .map(|i| {
                 serde_json::json!({
@@ -9574,7 +10225,7 @@ mod lineage_log_tests {
     fn the_log_replays_to_the_history_it_records() {
         let dir = scratch("replay");
         let all = rows(12);
-        let mut session = Session::new(dir.clone(), "ses_log", 100_000);
+        let mut session = plain_session(dir.clone(), "ses_log", 100_000);
         let check = |session: &Session, tag: &str| {
             let log = replayed(session);
             let held = live(session);
@@ -9617,7 +10268,7 @@ mod lineage_log_tests {
     fn a_later_sync_leaves_every_earlier_byte_alone() {
         let dir = scratch("append-only");
         let all = rows(12);
-        let mut session = Session::new(dir.clone(), "ses_log", 100_000);
+        let mut session = plain_session(dir.clone(), "ses_log", 100_000);
         session.sync(&all[..4], None, None).expect("first");
         let path = session.lineage_path();
 
@@ -9644,7 +10295,7 @@ mod lineage_log_tests {
     fn a_torn_tail_replays_to_the_last_complete_record() {
         let dir = scratch("torn");
         let all = rows(12);
-        let mut session = Session::new(dir.clone(), "ses_log", 100_000);
+        let mut session = plain_session(dir.clone(), "ses_log", 100_000);
         session.sync(&all[..3], None, None).expect("first");
         session.sync(&all[..5], None, None).expect("second");
         session.sync(&all[..8], None, None).expect("third");
@@ -9686,7 +10337,7 @@ mod lineage_log_tests {
     fn a_version_1_snapshot_is_read_unchanged_and_converted_on_the_first_write() {
         let dir = scratch("legacy");
         let all = rows(6);
-        let mut session = Session::new(dir.clone(), "ses_log", 100_000);
+        let mut session = plain_session(dir.clone(), "ses_log", 100_000);
         session.sync(&all[..3], None, None).expect("first");
         let path = session.lineage_path();
 
@@ -9713,7 +10364,7 @@ mod lineage_log_tests {
         );
 
         drop(session);
-        let mut reopened = Session::new(dir.clone(), "ses_log", 100_000);
+        let mut reopened = plain_session(dir.clone(), "ses_log", 100_000);
         reopened.sync(&all[..5], None, None).expect("append after conversion");
         let text = fs::read_to_string(&path).expect("lineage");
         assert_eq!(
@@ -9805,7 +10456,7 @@ mod rollup_identity_tests {
     #[test]
     fn a_rollup_states_the_blocks_it_consumes() {
         let dir = scratch("blocks");
-        let mut session = Session::new(dir, "ses_rollup", 400).with_settings(Some(merging()));
+        let mut session = plain_session(dir, "ses_rollup", 400).configured(merging());
         // The history grows on every turn, because a stall memory is keyed to the
         // history it was measured on: a later sync over the same rows is a declined
         // turn, not a fresh attempt. The window is small enough that every turn is
@@ -9865,19 +10516,24 @@ mod rollup_identity_tests {
         file["nudge_growth_tokens"] = serde_json::json!(1);
         file["min_growth_floor"] = serde_json::json!(0);
         file["min_growth_ratio"] = serde_json::json!(0.0001);
-        // A merge between two blocks releases a few dozen tokens. Set the floor
-        // above that and below the material of a first fold, so the folds land and
-        // the merge is the plan that is declined.
+        // A merge between two blocks releases a few dozen tokens, and the shipped
+        // floor for a plan is 5 000. This fixture keeps that number so the merge
+        // has to be offered in spite of it.
         file["min_pressure_benefit_tokens"] = serde_json::json!(5_000);
         file["min_pressure_benefit_ratio"] = serde_json::json!(0);
         crate::config::parse(&file.to_string()).expect("the fixture is a complete policy")
     }
 
+    /// A merge is not judged by what it releases. Two active blocks become one
+    /// because the frontier is at its cap; the summaries it restates are a few
+    /// dozen tokens by construction, so any release floor would refuse every merge
+    /// ever. That is what N4 measured: zero merges across every arm that ran with a
+    /// settings file, a frontier that grew a block per fold, and WP15's "after one
+    /// rollup generation" unreachable. This is that regression in miniature.
     #[test]
-    fn a_merge_below_the_benefit_floor_is_declined_for_that_reason() {
+    fn a_merge_over_two_blocks_is_offered_though_its_release_is_small() {
         let dir = scratch("benefit");
-        let mut session =
-            Session::new(dir, "ses_benefit", 400).with_settings(Some(benefit_floor()));
+        let mut session = plain_session(dir, "ses_benefit", 400).configured(benefit_floor());
         let mut standing = 0;
         for n in 14..=40 {
             let rows = material(n);
@@ -9902,24 +10558,189 @@ mod rollup_identity_tests {
             if standing < 2 {
                 continue;
             }
-            // Two blocks stand, so the planner's next move over this window is the
-            // merge, and the merge is what the floor refuses. One row is added
-            // first: the growth gate counts from the last committed fold, and a
-            // turn over the same rows would be declined there instead — correctly,
-            // but that is a different fact from the one this fixture is about.
+            // Two blocks stand and the cap is one, so the next plan is the merge.
+            // `benefit_floor` sets `min_pressure_benefit_tokens` to 5 000, which is
+            // many times what the two summaries weigh; a merge that were still
+            // gated on release would be refused here.
             let again = session.sync(&material(n + 1), None, None).expect("sync");
+            let sources: Vec<String> = again["fold"]["sources"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect();
             assert!(
-                again["fold"].is_null(),
-                "the merge is declined, not proposed: {again}"
-            );
-            assert_eq!(again["terminal"]["kind"], "not_converged", "{again}");
-            assert_eq!(
-                again["terminal"]["certificate"]["reason"], "benefit_below_floor",
-                "the decline is named for what refused it: {again}"
+                sources.iter().any(|source| source.starts_with('b')),
+                "the merge is offered, not declined for a release it cannot make: {again}"
             );
             return;
         }
         panic!("two blocks never stood over a 400-token window");
+    }
+
+    /// N4 (parent decision (a)): `tier_mass_share` stays in the version 2 schema,
+    /// but a rollup is eligible on the frontier alone. This fixture states a share
+    /// no pair of summaries could ever reach — 99 % of the window — and the merge
+    /// is still offered, because merge planning never consults it.
+    #[test]
+    fn the_tier_mass_share_is_read_but_never_gates_a_merge() {
+        let mut file: serde_json::Value = serde_json::from_str(include_str!("../settings-v2.json"))
+            .expect("the shipped policy");
+        file["frontier_cap"] = serde_json::json!(1);
+        file["tier_nudge_tokens"] = serde_json::json!({"t1": 1, "t2": 1, "t3": 1});
+        file["nudge_growth_tokens"] = serde_json::json!(1);
+        file["min_growth_floor"] = serde_json::json!(0);
+        file["min_growth_ratio"] = serde_json::json!(0.0001);
+        file["min_pressure_benefit_tokens"] = serde_json::json!(5_000);
+        file["min_pressure_benefit_ratio"] = serde_json::json!(0);
+        file["tier_mass_share"] = serde_json::json!({"t2": 0.99, "t3": null});
+        let policy = crate::config::parse(&file.to_string()).expect("the fixture is a policy");
+        assert_eq!(
+            policy.settings.tier_mass_share.t2,
+            Some(crate::settings::Ratio::new(99, 100)),
+            "the share is accepted and held, not dropped on the floor"
+        );
+
+        let dir = scratch("mass-share");
+        let mut session = plain_session(dir, "ses_mass_share", 400).configured(policy);
+        let mut standing = 0;
+        for n in 14..=40 {
+            let reply = session.sync(&material(n), None, None).expect("sync");
+            let fold = &reply["fold"];
+            if !fold.is_null() {
+                let token = fold["token"].as_str().expect("a token");
+                session.commit("the rows in order", token).expect("commit");
+                standing = session
+                    .host
+                    .as_ref()
+                    .expect("open")
+                    .kernel
+                    .state()
+                    .blocks
+                    .iter()
+                    .filter(|(_, block)| {
+                        block.epoch == session.host.as_ref().expect("open").history.epoch()
+                    })
+                    .count();
+            }
+            if standing < 2 {
+                continue;
+            }
+            let again = session.sync(&material(n + 1), None, None).expect("sync");
+            let sources: Vec<String> = again["fold"]["sources"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect();
+            assert!(
+                sources.iter().any(|source| source.starts_with('b')),
+                "a merge is eligible on the frontier, not on the mass share: {again}"
+            );
+            return;
+        }
+        panic!("two blocks never stood over a 400-token window");
+    }
+
+    /// F3: planning does not end because a merge cannot be made. Once the merge
+    /// above is committed the frontier is one block of the second generation; the
+    /// next rows are still t1 material, so the next standing pair is
+    /// second-generation beside first-generation and `adjacent_same_tier` has no
+    /// pair to offer. Planning has to fall through to the leaf fold behind it —
+    /// without the fallback the cap turned every later turn into a refusal while
+    /// the projection kept growing, which is the 27-turn sequence in the
+    /// investigation.
+    #[test]
+    fn a_leaf_fold_is_offered_behind_a_merge_that_cannot_be_made() {
+        let dir = scratch("uneven");
+        let mut session = plain_session(dir, "ses_uneven", 400).configured(benefit_floor());
+        let mut merged = false;
+        for n in 14..=60 {
+            let reply = session.sync(&material(n), None, None).expect("sync");
+            let fold = &reply["fold"];
+            if fold.is_null() {
+                continue;
+            }
+            let sources: Vec<String> = fold["sources"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect();
+            let is_merge = sources.iter().any(|source| source.starts_with('b'));
+            let token = fold["token"].as_str().expect("a token");
+            session.commit("the rows in order", token).expect("commit");
+            if merged && !is_merge {
+                // The frontier is at its cap, no two blocks share a generation,
+                // and the plan is the leaf: exactly what F3 asks for.
+                assert!(
+                    sources.iter().all(|source| source.starts_with('m')),
+                    "the plan behind an impossible merge is a leaf over rows: {sources:?}"
+                );
+                return;
+            }
+            merged = merged || is_merge;
+        }
+        panic!("a merge never landed and no leaf was offered behind it");
+    }
+
+    /// The two floors, stated as numbers, because these are the numbers O2 turns
+    /// on. Under the band a leaf must clear `max(1024, 0.2 % of target)` — 1 024 at
+    /// 60 000, 128 000 and 200 000 tokens, where 0.2 % is 120, 256 and 400 — and a
+    /// merge is asked for nothing at all. Below the band the caller's own
+    /// `min_pressure_benefit` and tier threshold stand, unchanged.
+    #[test]
+    fn the_floor_a_leaf_must_clear_is_not_the_one_a_merge_is_asked() {
+        let fold = Plan::Fold { span: Span { covered: Vec::new() } };
+        let merge = Plan::Rollup {
+            rollup: Rollup {
+                children: Vec::new(),
+                covered: Vec::new(),
+                versions: Vec::new(),
+                tier: tiers::ROLLUP,
+            },
+        };
+        for target in [60_000u64, 128_000, 200_000] {
+            let session = plain_session(PathBuf::from("unused"), "ses_floor", target)
+                .configured(shipped_policy());
+            let policy = session.policy();
+            let floor = session.release_floor(&policy, true);
+            assert_eq!(
+                floor, 1_024,
+                "at {target} tokens the constant binds: 0.2 % is {} tokens",
+                target * 2 / 1000
+            );
+            assert_eq!(
+                session.plan_decline(&policy, &fold, floor - 1, floor),
+                Some(DECLINED_BENEFIT),
+                "a leaf one token under the floor is declined for that reason"
+            );
+            assert_eq!(
+                session.plan_decline(&policy, &fold, floor, floor),
+                None,
+                "and one that clears it is offered"
+            );
+            assert_eq!(
+                session.plan_decline(&policy, &merge, 40, floor),
+                None,
+                "a merge is asked about the frontier, not about release"
+            );
+        }
+        // Above a 512 000-token target the share overtakes the constant, so the
+        // floor keeps scaling with the window instead of ossifying at 1 024.
+        let session =
+            plain_session(PathBuf::from("unused"), "ses_wide", 1_000_000).configured(shipped_policy());
+        assert_eq!(session.release_floor(&session.policy(), true), 2_000);
+        // And below the band the ordinary gates still decide: the shipped file
+        // states 5 000 tokens or 1 % of the window for a plan, and 8 000 at the
+        // first rung — the tier threshold is the binding one at every supported
+        // window, which is exactly why the band has to bypass it.
+        let session =
+            plain_session(PathBuf::from("unused"), "ses_narrow", 60_000).configured(shipped_policy());
+        assert_eq!(session.release_floor(&session.policy(), false), 8_000);
     }
 
     #[test]
@@ -9998,7 +10819,7 @@ mod terminal_kind_tests {
     fn stalled() -> serde_json::Value {
         let dir = scratch("stalled");
         let history = rows(30, 6_000);
-        let mut session = Session::new(dir, "ses_stalled", 2_000).with_settings(Some(tight()));
+        let mut session = plain_session(dir, "ses_stalled", 2_000).configured(tight());
         let first = session.sync(&history, None, None).expect("sync");
         let size = first["tokens"].as_u64().expect("a token count");
         // The state a committed fold leaves when its summary was as large as the
@@ -10022,7 +10843,7 @@ mod terminal_kind_tests {
     fn protected() -> serde_json::Value {
         let dir = scratch("protected");
         let history = rows(1, 3_000);
-        let mut session = Session::new(dir, "ses_protected", 100);
+        let mut session = plain_session(dir, "ses_protected", 100);
         session.sync(&history, None, None).expect("sync")
     }
 
@@ -10189,7 +11010,7 @@ mod span_rule_tests {
     #[test]
     fn a_candidate_span_that_reaches_an_opaque_row_is_refused_by_the_daemon() {
         let dir = scratch("planner");
-        let mut session = Session::new(dir.clone(), "ses_span", 400);
+        let mut session = plain_session(dir.clone(), "ses_span", 400);
         // The checkpoint sits before the material, so a span over the readable
         // rows would have to cross it to be the oldest run in the history.
         let mut rows = vec![checkpoint("msg_cp", "CHECKPOINT: earlier work")];
@@ -10222,7 +11043,7 @@ mod span_rule_tests {
             }),
         };
         let dir = scratch("planner-control");
-        let mut control = Session::new(dir, "ses_span", 400);
+        let mut control = plain_session(dir, "ses_span", 400);
         let reply = control.sync(&plain, None, None).expect("sync");
         assert!(
             reply["fold"]["sources"].as_array().is_some_and(|s| s.len() >= 2),
@@ -10233,7 +11054,7 @@ mod span_rule_tests {
     #[test]
     fn an_oversized_opaque_row_is_not_digested_either() {
         let dir = scratch("digest-skip");
-        let mut session = Session::new(dir, "ses_skip", 100_000);
+        let mut session = plain_session(dir, "ses_skip", 100_000);
         // The only row past the digest threshold is opaque, so the digest path
         // has nothing it may take and must leave the plan alone.
         let big = "x".repeat(60_000);
@@ -10288,7 +11109,7 @@ mod floor_lag_tests {
     fn a_rewrite_whose_floor_cannot_be_written_says_the_floor_lags() {
         let dir = scratch("rewrite");
         let rows = material(6);
-        let mut session = Session::new(dir.clone(), "ses_floor", 100_000);
+        let mut session = plain_session(dir.clone(), "ses_floor", 100_000);
         session.sync(&rows, None, None).expect("first sync");
 
         // A handle for another store's namespace: the crate refuses every write
@@ -10313,8 +11134,173 @@ mod floor_lag_tests {
         // The next boot converges: the floor file was never corrupted, so recovery
         // reads it, the journal binds the rewritten history, and folding resumes.
         drop(session);
-        let mut reopened = Session::new(dir, "ses_floor", 100_000);
+        let mut reopened = plain_session(dir, "ses_floor", 100_000);
         let reply = reopened.sync(&rows[..5], None, None).expect("the next boot syncs");
         assert_eq!(reply["state"], serde_json::json!("within"), "{reply}");
+    }
+}
+
+/// N8: a withheld exchange must not leave the projection invalid. The daemon
+/// answers an over-window tool exchange by keeping it out of the projection; the
+/// shim's `applyProjection` refuses the whole projection when a lowered result is
+/// stranded with no owner in `covered`. So the daemon publishes a marker entry for
+/// every group it withholds: the marker names the exchange, carries a handle the
+/// shipped `expand` path resolves, and is anchored on a row that stays in the
+/// projection so the shim can place it.
+#[cfg(test)]
+mod withheld_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("acp-oc2-withheld-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    fn row(id: &str, raw: serde_json::Value) -> Row {
+        Row { id: id.into(), raw }
+    }
+
+    /// A policy that only withholds: no merge to compete with the omission and no
+    /// release gate to defer it.
+    fn policy() -> config::Config {
+        let mut file = shipped_policy();
+        file.frontier_cap = 64;
+        file.settings.nudge_growth_tokens = 0;
+        file.settings.min_growth_floor = 0;
+        file.settings.min_growth_ratio = settings::Ratio::ZERO;
+        file.settings.tier_nudge_tokens = settings::TierThresholds { t1: 0, t2: 0, t3: 0 };
+        file.settings.min_pressure_benefit_tokens = 0;
+        file.settings.min_pressure_benefit_ratio = settings::Ratio::ZERO;
+        file
+    }
+
+    /// One exchange whose result is most of a 400-token window, then three small
+    /// rows: the exchange is worth more than half the ceiling and the tail is
+    /// protected, so the only move available is to withhold it.
+    fn rows() -> Vec<Row> {
+        let output = "line of tool output ".repeat(100);
+        vec![
+            row(
+                "msg_1",
+                serde_json::json!({
+                    "type": "assistant",
+                    "content": [{ "type": "tool-call", "id": "call_1", "name": "read" }],
+                }),
+            ),
+            row(
+                "msg_2",
+                serde_json::json!({
+                    "type": "tool",
+                    "content": [{
+                        "type": "tool-result",
+                        "id": "call_1",
+                        "result": { "output": output },
+                    }],
+                }),
+            ),
+            row("msg_3", serde_json::json!({ "type": "user", "text": "ok" })),
+            row("msg_4", serde_json::json!({ "type": "user", "text": "ok" })),
+            row("msg_5", serde_json::json!({ "type": "user", "text": "ok" })),
+            row("msg_6", serde_json::json!({ "type": "user", "text": "ok" })),
+        ]
+    }
+
+    #[test]
+    fn a_withheld_exchange_leaves_a_marker_the_projection_can_use() {
+        let mut session = plain_session(scratch("marker"), "ses_withheld", 400)
+            .configured(policy());
+        let reply = session.sync(&rows(), None, None).expect("the withholding turn");
+        assert_eq!(
+            reply["structural"]["kind"], "omit",
+            "an exchange worth most of the window is withheld: {reply}"
+        );
+
+        let projection = reply["projection"].as_array().cloned().unwrap_or_default();
+        let marker = projection
+            .iter()
+            .find(|entry| entry["kind"] == "marker")
+            .unwrap_or_else(|| panic!("a withheld exchange leaves a marker: {reply}"));
+
+        // The marker carries a handle the shipped expand path resolves, and says
+        // plainly that the rows are retained rather than reconstructable from it.
+        let text = marker["text"].as_str().expect("a marker states its fact");
+        assert!(
+            text.contains("expand(row:1)"),
+            "the marker names the handle the daemon answers: {text}"
+        );
+        assert!(
+            text.contains("kept, not discarded"),
+            "the marker distinguishes withheld-and-retained from reconstruction: {text}"
+        );
+
+        // `covers` names every withheld row, and none of them is left in the
+        // projection as a message entry — that is what drops the lowered results
+        // whose owner the marker covers.
+        let covers: Vec<String> = marker["covers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| id.as_str().map(str::to_string))
+            .collect();
+        assert_eq!(covers, vec!["msg_1".to_string(), "msg_2".to_string()], "the withheld group is stated whole");
+        let messages: Vec<String> = projection
+            .iter()
+            .filter(|entry| entry["kind"] == "message")
+            .filter_map(|entry| entry["id"].as_str().map(str::to_string))
+            .collect();
+        for covered in &covers {
+            assert!(
+                !messages.contains(covered),
+                "a covered row is not also a message entry: {reply}"
+            );
+        }
+
+        // `at` is a row that stays in the projection: the first retained row after
+        // the exchange. The shim anchors the marker there and refuses the projection
+        // if the anchor is absent or ambiguous.
+        assert_eq!(
+            marker["at"].as_str(),
+            Some("msg_3"),
+            "the marker is anchored on the first retained row after the exchange: {reply}"
+        );
+        assert_eq!(
+            messages.iter().filter(|id| *id == "msg_3").count(),
+            1,
+            "the anchor names exactly one position: {reply}"
+        );
+
+        // The handle resolves to the retained bytes, not to a promise.
+        let answer = session
+            .expand(&serde_json::json!({
+                "handle": "row:1",
+                "depth": "full",
+                "max_tokens": 100_000,
+            }))
+            .expect("expand answers the marker's handle");
+        let items = answer["items"].as_array().cloned().unwrap_or_default();
+        assert!(
+            !items.is_empty(),
+            "the withheld exchange is still stored and readable: {answer}"
+        );
+
+        // And the report keeps its guard: a real summary may not cover a row the
+        // daemon is withholding.
+        assert!(
+            projection
+                .iter()
+                .filter(|entry| entry["kind"] == "summary")
+                .all(|entry| {
+                    let covers: Vec<&str> = entry["covers"]
+                        .as_array()
+                        .map(|list| list.iter().filter_map(|id| id.as_str()).collect())
+                        .unwrap_or_default();
+                    !covers.iter().any(|id| id == &"msg_1" || id == &"msg_2")
+                }),
+            "no summary covers a withheld row: {reply}"
+        );
     }
 }

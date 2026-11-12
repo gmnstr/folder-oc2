@@ -88,6 +88,7 @@ export interface Violation {
     | "unpaired_call"
     | "empty_assistant"
     | "empty_messages"
+    /** Retired (O4/N7): retained so historical records still decode; never emitted. */
     | "duplicate_assistant"
   /** Index of the message the violation was found in. */
   readonly message: number
@@ -460,9 +461,6 @@ export function validateStructure(messages: unknown): Structure {
     return { ok: false, violations, repairs }
   }
   const calls = new Map<string, { message: number; messageId: string | null; part: Record<string, unknown>; answered: boolean }>()
-  // The role of the message before this one, ignoring nothing: a `tool` message
-  // between two assistant turns is what makes the second one legitimate.
-  let previousRole: string | null = null
 
   for (let index = 0; index < messages.length; index++) {
     const raw = messages[index]
@@ -471,24 +469,15 @@ export function validateStructure(messages: unknown): Structure {
     const messageId = idOf(message.id)
     const parts = partsOf(message)
 
-    // F6: two assistant turns in a row, with no tool result between them, is the
-    // second shape DECISIONS.md names as a host_invalid reason. A `tool` message in
-    // between resets the role, so the legitimate `assistant → tool → assistant`
-    // sequence — a tool call answered and the turn continued — is untouched.
-    const role = typeof message.role === "string" ? message.role : null
-    if (role === "assistant" && previousRole === "assistant") {
-      violations.push({
-        rule: "duplicate_assistant",
-        message: index,
-        messageId,
-        part: null,
-        partId: null,
-        callId: null,
-        detail: "duplicate assistant message",
-      })
-    }
-    if (role !== null) previousRole = role
-
+    // O4/N7: consecutive assistant turns are a reachable host shape, not a
+    // structural violation. The investigation found a provider-executed tool row
+    // followed by an assistant row, two text-only assistant rows, and a running
+    // tool part followed by a later assistant row; the supported host path lowers
+    // each of them, and no provider rejection was established. The blanket
+    // `duplicate_assistant` refusal is therefore retired. Strict call/result
+    // consistency is unchanged: empty messages, empty assistant messages,
+    // duplicate call ids and results without calls are still refused, and a
+    // settled call without a result is still recorded as a host repair.
     if (message.role === "assistant" && parts !== null && parts.length === 0) {
       violations.push({
         rule: "empty_assistant",

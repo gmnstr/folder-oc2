@@ -49,6 +49,7 @@
 import { mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-obligations-"))
@@ -139,7 +140,7 @@ function drain(reason: string): void {
 const decoder = new TextDecoder()
 
 function start(sessionDir = dir): any {
-  const child = Bun.spawn([BIN, sessionDir], {
+  const child = Bun.spawn(daemonArgv(sessionDir), {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",

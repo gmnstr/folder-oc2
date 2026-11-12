@@ -13,6 +13,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { daemonArgv } from "./daemon-args.ts"
 
 // `fold.replaces`/`fold.bound` were v1 names for quantities protocol v2 states in
 // the prompt and in `bound_tokens`. The prompt is the daemon's own sentence, so it
@@ -28,7 +29,7 @@ const dir = mkdtempSync(join(tmpdir(), "acp-limits-"))
 const LIMIT = 1000
 const CEILING = (LIMIT * 3) / 4
 
-const proc = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
 // The bound every call is held to. A request with no reply inside it fails and

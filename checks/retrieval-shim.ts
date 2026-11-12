@@ -132,7 +132,7 @@ function sentLines(marker: string): any[] {
 // (a) The tool answers with the body; the request crosses the wire as v2.
 {
   const { bin, marker } = await daemon("d-expand", [
-    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", kind: "block", tier: 0, text: "ORIGINAL ROW TEXT", page: 1, pages: 1 }] }],
+    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", kind: "block", tier: 0, text: "ORIGINAL ROW TEXT" }], page: 1, pages: 1 }],
   ])
   const { expand } = await setUp(bin)
   check("the expand tool is registered", expand !== undefined)
@@ -258,15 +258,57 @@ function sentLines(marker: string): any[] {
   check("a refused expand names the daemon's failure", /^the daemon could not be asked: .*bad_request/.test(refused), refused)
 }
 
-// (h) The page reported is the page delivered (D3).
+// (h) The page reported is the page delivered (D3, N6).
+//
+// The daemon states paging once on the reply (`{items, page, pages}`), not on each
+// item. A shim that reads it off the first item finds nothing, defaults to 1/1, and
+// tells a caller who asked for page two that they received page one of one — the caller then never asks for page
+// three, which is how 46 of 89 folded rows were unreachable in the investigation.
 {
   const { bin } = await daemon("d-page", [
+    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", kind: "block", tier: 0, text: "PAGE TWO BODY" }], page: 2, pages: 3 }],
+  ])
+  const { expand } = await setUp(bin)
+  const result = await expand.execute({ handle: "blk:1", page: 2 }, { sessionID: SESSION })
+  check(
+    "the page the reply served is the page reported",
+    result?.structured?.page === 2,
+    JSON.stringify(result?.structured),
+  )
+  check(
+    "the page count the reply states is the page count reported",
+    result?.structured?.pages === 3,
+    JSON.stringify(result?.structured),
+  )
+  check(
+    "the page that was asked for is not echoed back as an answer",
+    result?.structured?.page !== 3,
+    JSON.stringify(result?.structured),
+  )
+}
+
+// (h2) A reply that states no paging reports one page of one — and a reply that
+// carries the fields the way an older daemon did is still read, so the fix does not
+// break a daemon that predates the reply-level form.
+{
+  const { bin } = await daemon("d-page-old", [
     ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", kind: "block", tier: 0, text: "PAGE BODY" }] }],
   ])
   const { expand } = await setUp(bin)
   const result = await expand.execute({ handle: "blk:1", page: 3 }, { sessionID: SESSION })
   check("a reply with no paging reports page 1", result?.structured?.page === 1, JSON.stringify(result?.structured))
   check("a reply with no paging reports one page", result?.structured?.pages === 1, JSON.stringify(result?.structured))
+
+  const legacy = await daemon("d-page-item", [
+    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", kind: "block", tier: 0, text: "PAGE THREE BODY", page: 3, pages: 4 }] }],
+  ])
+  const older = await setUp(legacy.bin)
+  const fromItem = await older.expand.execute({ handle: "blk:1", page: 3 }, { sessionID: SESSION })
+  check(
+    "item-level paging is still read when the reply states none",
+    fromItem?.structured?.page === 3 && fromItem?.structured?.pages === 4,
+    JSON.stringify(fromItem?.structured),
+  )
 }
 
 // (i) No session id is a local refusal (D4).
@@ -289,7 +331,7 @@ function sentLines(marker: string): any[] {
   check("a session-less search is refused locally", searched.ok === false && calls.length === 0, JSON.stringify(searched))
 
   const { bin, marker } = await daemon("d-nosession", [
-    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", text: "BODY", page: 1, pages: 1 }] }],
+    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", text: "BODY" }], page: 1, pages: 1 }],
   ])
   const { expand } = await setUp(bin)
   const fromTool = textOf(await expand.execute({ handle: "blk:1" }, {}))
@@ -300,7 +342,7 @@ function sentLines(marker: string): any[] {
 // (j) The item count and the body are the same fact (D6).
 {
   const { bin } = await daemon("d-blank", [
-    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", tier: 0, text: "REAL ROW TEXT", page: 1, pages: 1 }, { handle: "blk:2", tier: 0, text: "", page: 1, pages: 1 }] }],
+    ["verb\":\"expand", { version: 2, ok: true, verb: "expand", items: [{ handle: "blk:1", tier: 0, text: "REAL ROW TEXT" }, { handle: "blk:2", tier: 0, text: "" }], page: 1, pages: 1 }],
   ])
   const { expand } = await setUp(bin)
   const result = await expand.execute({ handle: "blk:1" }, { sessionID: SESSION })
