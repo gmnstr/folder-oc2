@@ -1139,6 +1139,12 @@ struct Policy {
     /// characters before it is sent, so the span is measured by what the prompt
     /// will actually carry instead of by the size of the row behind it.
     row_chars: u64,
+    /// Gross tokens one span may release, so a fold cannot take the projection
+    /// below the floor the policy protects (the recent tail plus the smallest
+    /// coverable span). `u64::MAX` when the caller has no floor to state — the
+    /// planner then cuts only by the prompt budget, which is every case that has
+    /// no protected tail configured.
+    release_cap: u64,
 }
 
 struct Session {
@@ -1679,6 +1685,9 @@ impl Session {
             frontier_cap: settings.frontier_cap,
             prompt_chars: prompt_chars_of(settings),
             row_chars: self.summary_row_chars(),
+            // Set per turn in `maybe_propose`, where the projection size is known;
+            // the policy alone cannot say how much room is left above the floor.
+            release_cap: u64::MAX,
         }
     }
 
@@ -1687,12 +1696,24 @@ impl Session {
     /// A configured band is the whole point of stating one, so it replaces the
     /// shipped three quarters rather than capping it: a file that asks for half the
     /// window is not asking for the smaller of half and three quarters.
+    ///
+    /// This is where a *fold* stops being generous, not where the conversation has
+    /// to end: a summary may take at most this share of the window, and the recent
+    /// tail is measured against it. Where the projection has to come back to is the
+    /// target the caller stated (`Session::limit`) — see `pressure_reached`.
+    /// The largest projection this session should end a turn with.
+    ///
+    /// `target_tokens` is the caller's number (`PROTOCOL-V2.md:31`), and the
+    /// caller applies `max_context_pressure` to *its* window before stating it:
+    /// with a 1 027 743-token window and `max_context_pressure = 0.1` the shim
+    /// sends 102 774, not 1 027 743. Applying the band a second time here turned
+    /// that into 10 277 — a tenth of a tenth — and every number derived from it
+    /// shrank with it: a fold was asked for a summary no larger than 10 277
+    /// tokens over a span of thirty thousand, so the projection fell to 5 630
+    /// daemon tokens, below the 16 799 floor the protected tail and the smallest
+    /// coverable span impose, and the live session could not hold its budget.
     fn ceiling_tokens(&self) -> u64 {
-        if self.limit == 0 {
-            0
-        } else {
-            self.settings.settings.max_context_pressure.scale_ceil(self.limit)
-        }
+        self.limit
     }
 
     /// Whether the projection has reached the budget it is held to.
@@ -1741,7 +1762,47 @@ impl Session {
         if request > self.ceiling_tokens() && self.seen == Some(tokens) {
             return true;
         }
-        self.settings.settings.pressure_reached(tokens, self.limit)
+        // The number the caller stated is where the projection has to come back to.
+        //
+        // This used to ask `max_context_pressure` again — the band applied to a
+        // `target_tokens` that already had it applied. A caller that sends the
+        // pressure target (`0.1 x admission` in the live session) then had the
+        // daemon divide by ten once more: it folded an 82 700-token projection of a
+        // 102 774-token target four times down to 10 735, spending four model calls
+        // to destroy material the caller had already asked it to keep, and a
+        // history whose remaining summaries outgrew the target could not be
+        // brought under it at all — the blocks a fold writes are bounded by the
+        // band, so folding more left the projection above the target while every
+        // foldable row was gone. The band still bounds a summary and the recent
+        // tail (`ceiling_tokens`), and the request clause above still treats a
+        // caller-reported overshoot as pressure; what it may not do is restate the
+        // target, because `PROTOCOL-V2.md:31` makes `target_tokens` the caller's
+        // number.
+        tokens > self.fold_start()
+    }
+
+    /// The size at which this session starts folding: three quarters of the target.
+    ///
+    /// A fold cannot shrink the turn that asks for it. The rows it would condense
+    /// are still in the projection the caller dispatches — the summary only exists
+    /// after a commit — so a daemon that waits until the projection *crosses*
+    /// `target_tokens` guarantees that the crossing turn dispatches something wider
+    /// than the window it was given, and that the first fold lands over material
+    /// large enough to have been folded earlier. Reserving the last quarter of the
+    /// target as headroom keeps every dispatch inside the window while leaving the
+    /// target itself as the line the projection has to come back under.
+    ///
+    /// It is a quarter of the *target*, not `max_context_pressure` of it: the
+    /// caller's `target_tokens` in a pressure-aware setup is already
+    /// `max_context_pressure × window`, so asking the file again would shrink the
+    /// trigger to a fraction of a fraction — the live session at a 1 048 576-token
+    /// window sends 102 774 and the daemon folded a 82 700-token projection down to
+    /// 10 735. And it is not `min_pressure_benefit_tokens` either, because a
+    /// 5 000-token step against a 1 600-token window saturates the trigger to zero
+    /// and every turn folds; the step stays where it belongs, as the slack a
+    /// converged fold may stop within.
+    fn fold_start(&self) -> u64 {
+        self.limit.saturating_mul(3) / 4
     }
 
     /// Whether the projection is inside the target the caller stated.
@@ -1921,7 +1982,7 @@ impl Session {
         // claim "no plan can be formed" from a turn that never looked for one.
         let terminal = if !moves_allowed {
             None
-        } else if tokens <= self.ceiling_tokens() {
+        } else if tokens <= target {
             Some(serde_json::json!({ "kind": "within" }))
         } else if fold.is_none() && !moved {
             // Over target, nothing proposed and nothing done. Two different facts
@@ -3925,14 +3986,20 @@ impl Session {
                 .min_pressure_benefit(self.limit)
                 .max(settings.tier_nudge_threshold(tiers::SUMMARY).unwrap_or(0))
         };
-        // A floor the window cannot reach is not a floor but a wall: once the
-        // projection is inside the band, nothing left to fold can release more
-        // than the band itself holds, so a floor at or above half the band
-        // declines every run in a small window and the daemon can never mint a
-        // proposal at all (the 1000-token boundary checks: release 834 against a
-        // 1024 floor, ceiling 750). The cap changes nothing at 60k and above,
-        // where the pressure floor is 1024 and half the band is 22 500+.
-        let reachable = (policy.ceiling / 2).max(1);
+        // A floor the window cannot reach is not a floor but a wall: nothing left
+        // to fold can release more than the projection still above the floor, so a
+        // floor near the target declines every run in a small window and the daemon
+        // can never mint a proposal at all (the 1000-token boundary checks: release
+        // 834 against a 1024 floor; the crash-matrix C2 arm at a 1400-token target:
+        // a 700-token run against a 700-token floor, `benefit_below_floor`).
+        //
+        // The cap is a quarter of the target, not a half: half was right while
+        // `ceiling` was the band (three quarters of the target), and using it now
+        // that `ceiling` *is* the target doubles the floor for every small window.
+        // At 60k and above neither number binds — the floor there is the 1024
+        // constant — so this only reopens windows too small to hold 1024 tokens of
+        // foldable material.
+        let reachable = (policy.ceiling / 4).max(1);
         policy.min_release.max(floor.min(reachable))
     }
 
@@ -4094,6 +4161,44 @@ impl Session {
         // skips runs below it and remembers the first one anyway, so a turn with
         // nothing better says "too little" rather than "nothing".
         let floor = self.release_floor(&policy, pressured);
+        // How much this turn's fold may release before the projection is under
+        // what the policy protects: the recent tail the caller asked to keep plus
+        // the smallest span the policy will cover. `G9` measured a dispatch of
+        // 5 630 daemon tokens against a floor of 16 799 when the band was applied
+        // twice; this is the guard that makes such a projection impossible rather
+        // than merely unlikely.
+        let protected = self
+            .settings
+            .limits
+            .protected_recent_tokens
+            .saturating_add(
+                self.settings
+                    .limits
+                    .output_floor_tokens
+                    .saturating_mul(policy.min_covered as u64),
+            );
+        // The floor only protects a projection that is above it: a history smaller
+        // than the protected tail has nothing to leave standing, so a cap applied
+        // there would only forbid the one span that could still be folded (the
+        // 3 000-token boundary sessions hit exactly that).
+        //
+        // The cap is on what a span may *release*, not on what it may cover: the
+        // summary the fold writes stands in for the rows it took, and `Plan::bound`
+        // asks for at most `1 / leaf_divisor` of them, so a span of `r` rows leaves
+        // at most `tokens - r + r / divisor` behind. Solving that for the floor
+        // gives `r <= (tokens - protected) * divisor / (divisor - 1)` — a strictly
+        // larger number than the shortfall, which is what let a single oversized
+        // exchange (the 528 000-character read) be excluded even though folding it
+        // was the one move that reached the target.
+        let divisor = policy.leaf_divisor.max(2);
+        let release_cap = if tokens > protected {
+            tokens
+                .saturating_sub(protected)
+                .saturating_mul(divisor)
+                .saturating_div(divisor - 1)
+        } else {
+            tokens
+        };
         // The planner cuts the rows a span covers to `prompt_chars`, but the prompt
         // is the instruction header plus those rows, so a span that used the whole
         // budget was handed to the summariser over it: `PROTOCOL-V2.md:53` bounds the
@@ -4127,6 +4232,7 @@ impl Session {
             // its cap.
             let reach = Policy {
                 frontier_cap: if merging { policy.frontier_cap } else { usize::MAX },
+                release_cap,
                 ..policy
             };
             let mut budget = policy.prompt_chars;
@@ -5282,8 +5388,10 @@ fn fit_span(
     budget: u64,
     min_covered: usize,
     row_chars: u64,
+    release_cap: u64,
 ) -> Option<Vec<MsgId>> {
     let mut used = 0u64;
+    let mut released = 0u64;
     let mut fits = 0usize;
     for id in &covered {
         let Some(message) = host.history.get(*id) else { break };
@@ -5299,7 +5407,18 @@ fn fit_span(
         if used.saturating_add(cost) > budget {
             break;
         }
+        // `G9`/`m02876`: a fold may not take the projection below what the policy
+        // protects. The floor is the protected recent tail plus the smallest span
+        // the policy will cover, so a span whose release would cross it is cut
+        // here rather than folded: a dispatch far under the floor was the 5 630
+        // daemon-token request the replay produced, and no summary is worth a
+        // projection that has thrown away history the caller asked to keep.
+        let release = budget::estimate_tokens(stored_text(&message.content));
+        if released.saturating_add(release) > release_cap {
+            break;
+        }
         used += cost;
+        released += release;
         fits += 1;
     }
     covered.truncate(fits);
@@ -5322,6 +5441,7 @@ fn next_span(
     prompt_chars: u64,
     floor: u64,
     row_chars: u64,
+    release_cap: u64,
 ) -> Option<Span> {
     // The run below the floor is kept, not forgotten: if no run clears it, the
     // caller has to say *why* this turn made no fold. "No span" would name a
@@ -5363,7 +5483,7 @@ fn next_span(
                 // The policy's own minimum is two rows; a settings file may ask for
                 // more, and a span below the floor is left for a later turn rather
                 // than summarised for nothing.
-                if let Some(covered) = fit_span(host, candidate.covered, prompt_chars, min_covered, row_chars) {
+                if let Some(covered) = fit_span(host, candidate.covered, prompt_chars, min_covered, row_chars, release_cap) {
                     if span_release(view, &covered) >= floor {
                         return Some(Span { covered });
                     }
@@ -5376,7 +5496,7 @@ fn next_span(
     // accumulate as bounded leaves instead of every fold swallowing the one
     // before it. Merging them is the rollup's job, and it costs one summary of
     // summaries rather than a second read of the rows.
-    run_span(host, view, keep, names, withheld, min_covered, prompt_chars, floor, row_chars).or(under)
+    run_span(host, view, keep, names, withheld, min_covered, prompt_chars, floor, row_chars, release_cap).or(under)
 }
 
 /// What a span would release if it were folded: the gross projection tokens its
@@ -5472,6 +5592,7 @@ fn run_span(
     prompt_chars: u64,
     floor: u64,
     row_chars: u64,
+    release_cap: u64,
 ) -> Option<Span> {
     let end_index = view.slots.len().checked_sub(keep)?;
     let mut index = 0usize;
@@ -5496,15 +5617,19 @@ fn run_span(
         let start = index;
         while index < end_index {
             let RenderSlot::Message { msg } = &view.slots[index] else { break };
-            // A row with no host id may sit *inside* a run — a lowered tool result
-            // arrives on its own message with no id of its own, and it is the bulk
-            // of what such an exchange costs. It may not *start* one: the summary
-            // is attributed by the rows it names, so a run begins and ends on a
-            // named row and carries the unnamed rows it passes through.
+            // A row with no host id may sit *inside* a run only when something
+            // names it — a lowered tool result arrives on its own message with no
+            // id and is paired by its tool call, which a run covers by name, and
+            // that row is the bulk of what the exchange costs. A row nothing pairs
+            // and nothing names is a barrier: it is carried verbatim because the
+            // host cannot address it, so a summary standing over it would leave its
+            // text in the request *and* inside the checkpoint (`checks/projection.ts`
+            // section 8, and the `row(s) dispatched verbatim and also inside a
+            // checkpoint` class R3 forbids). Such a run stops in front of it.
             if withheld.contains(&msg.id) || row_wall(host, msg.id) {
                 break;
             }
-            if !named(names, host, msg.id) && index == start {
+            if !named(names, host, msg.id) && host.history.get(msg.id).and_then(|m| m.group).is_none() {
                 break;
             }
             index += 1;
@@ -5532,7 +5657,7 @@ fn run_span(
         // A run longer than the summariser prompt is cut to its oldest rows: a
         // fold that cannot be handed over is not a fold, and a shorter one still
         // releases the head of the conversation.
-        if let Some(covered) = fit_span(host, covered, prompt_chars, min_covered, row_chars) {
+        if let Some(covered) = fit_span(host, covered, prompt_chars, min_covered, row_chars, release_cap) {
             let release = span_release(view, &covered);
             if release >= floor {
                 return Some(Span { covered });
@@ -7321,7 +7446,18 @@ impl Plan {
             // merge unsplittable and freeze the children's cost into the history.
             Plan::Rollup { .. } => rollup_bound(limit, policy.rollup_divisor),
         };
-        share.min(replaced.max(1)).min(limit)
+        let cap = match self {
+            // A fold has to buy something. `share` is a share of the window (or of
+            // the material, when that is larger), so once the caller's target is
+            // the number folding is measured against, `share` alone can equal the
+            // material: a fold that stands for what it replaces saves nothing, and
+            // the planner then spends a turn and reports the stall it created. A
+            // fold therefore keeps at least one divisor's worth of the span it
+            // takes, at every target.
+            Plan::Fold { .. } => replaced.saturating_sub((replaced / policy.leaf_divisor).max(1)),
+            Plan::Rollup { .. } => replaced,
+        };
+        share.min(cap.max(1)).min(replaced.max(1)).min(limit)
     }
 
     /// The tier of the material this plan distils, as this store writes it: rows
@@ -7459,7 +7595,7 @@ fn plan_for(
         }
     }
     if let Some(span) =
-        next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars, floor, policy.row_chars)
+        next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars, floor, policy.row_chars, policy.release_cap)
     {
         // A leaf fold is not filtered through the suppression record. What an
         // over-bound refusal rejects is the summary the caller wrote, not the
@@ -8775,17 +8911,25 @@ mod configured_tests {
         let policy = session.policy();
         // The shipped file, read through the same loader the binary uses: there is
         // no second, compiled policy underneath it any more.
-        assert_eq!(policy.ceiling, ceiling(1000), "three quarters of the window");
+        assert_eq!(policy.ceiling, 1_000, "the target the caller stated, not a share of it");
         assert_eq!(policy.keep_recent, 3, "the shipped file's tail");
         assert_eq!(policy.min_covered, 2);
         assert_eq!(policy.min_release, 0);
         assert_eq!(policy.leaf_divisor, 4);
         assert_eq!(policy.rollup_divisor, 3);
         assert_eq!(policy.frontier_cap, 2);
-        // The trigger is "over the ceiling", not "at it": the ceiling is three
-        // quarters of the window and a projection exactly there still fits.
-        assert!(!session.pressure_reached(policy.ceiling - 1));
-        assert!(session.pressure_reached(policy.ceiling));
+        // The trigger is one step inside the target the caller stated —
+        // `target_tokens` itself, not a share of it — so the crossing turn still
+        // dispatches inside the window it was given. At a 1 000-token target the
+        // shipped 5 000-token step caps at three quarters of the target.
+        assert_eq!(
+            session.fold_start(),
+            750,
+            "the headroom is a quarter of the target"
+        );
+        assert!(!session.pressure_reached(750));
+        assert!(session.pressure_reached(751));
+        assert!(session.pressure_reached(1_001));
         assert_eq!(session.growth, None, "no fold committed yet, no baseline");
     }
 
@@ -8793,16 +8937,21 @@ mod configured_tests {
     fn a_settings_file_moves_every_decision_point() {
         let session = configured(&explicit());
         let policy = session.policy();
-        assert_eq!(policy.ceiling, 400, "two fifths of the window");
+        assert_eq!(policy.ceiling, 1_000, "the target the caller stated, not a share of it");
         assert_eq!(policy.keep_recent, 3);
         assert_eq!(policy.min_covered, 2);
         assert_eq!(policy.min_release, 400);
         assert_eq!(policy.leaf_divisor, 5);
         assert_eq!(policy.rollup_divisor, 4);
         assert_eq!(policy.frontier_cap, 3);
-        // The configured band is a share of the window and it fires at its value.
-        assert!(session.pressure_reached(400));
-        assert!(!session.pressure_reached(399));
+        // The configured band bounds a summary and the recent tail; the target the
+        // file's session was opened with is what folding is measured against, one
+        // step inside it (the file's 1 500-token step caps at three quarters of
+        // this 1 000-token target).
+        assert_eq!(session.fold_start(), 750, "a quarter of the target");
+        assert!(!session.pressure_reached(750));
+        assert!(session.pressure_reached(751));
+        assert!(session.pressure_reached(1_001));
     }
 
     /// The bounds keep the shipped shape — a share of the window, or of the material
@@ -8857,8 +9006,8 @@ mod configured_tests {
             "the plan clears the configured floors: {fold}"
         );
         assert!(
-            fold["bound_tokens"].as_u64().unwrap_or(u64::MAX) <= 400,
-            "and stays inside them: {fold}"
+            fold["bound_tokens"].as_u64().unwrap_or(u64::MAX) <= 1000,
+            "and asks for no more than the target the caller stated: {fold}"
         );
 
         // A floor the plan cannot clear is still a decline the wire can name. The
@@ -11216,18 +11365,18 @@ mod rollup_identity_tests {
     /// proposal arrived for a session that had been reclaimed.
     #[test]
     fn the_pressure_floor_never_exceeds_what_the_band_can_release() {
-        // The boundary checks run at this window: the band is three quarters of
-        // it and the only runnable span releases 834 of those 750 tokens.
+        // The boundary checks run at this window: the target is the whole
+        // thousand and the only runnable span releases 834 of them.
         let session =
             plain_session(PathBuf::from("unused"), "ses_tight", 1_000).configured(shipped_policy());
         let policy = session.policy();
-        assert_eq!(policy.ceiling, 750, "three quarters of a 1000-token window");
+        assert_eq!(policy.ceiling, 1_000, "the target is the number folding is measured against");
         let floor = session.release_floor(&policy, true);
-        assert_eq!(floor, 375, "the floor is capped at half the band, not 1024");
+        assert_eq!(floor, 250, "the floor is capped at a quarter of the target, not 1024");
         assert_eq!(
             session.plan_decline(&policy, &Plan::Fold { span: Span { covered: Vec::new() } }, 834, floor),
             None,
-            "a run that releases 834 tokens clears a 375-token floor and is offered"
+            "a run that releases 834 tokens clears a 250-token floor and is offered"
         );
         // A window the cap cannot touch keeps the constant the parent's rule
         // states, so the supported windows are unchanged by the cap.
@@ -11236,9 +11385,9 @@ mod rollup_identity_tests {
                 .configured(shipped_policy());
             let policy = session.policy();
             assert!(
-                policy.ceiling / 2 > 1_024,
-                "half the band at {target} is {} tokens, well above the constant",
-                policy.ceiling / 2
+                policy.ceiling / 4 > 1_024,
+                "a quarter of the target at {target} is {} tokens, well above the constant",
+                policy.ceiling / 4
             );
             assert_eq!(session.release_floor(&policy, true), 1_024);
         }
@@ -11975,16 +12124,24 @@ mod idless_tests {
         rows
     }
 
+    /// The live case with the wiring the shim now uses: it sends the pressure
+    /// target — `max_context_pressure × admission`, 102 774 of a 1 048 576-token
+    /// window — as `target_tokens`. A projection over that number has work to do,
+    /// and the reply used to be a terminal with no proposal at all.
     #[test]
-    fn a_within_horizon_over_the_band_still_offers_a_fold() {
+    fn a_projection_over_the_pressure_target_still_offers_a_fold() {
         let dir = scratch("horizon");
-        let mut session = plain_session(dir, "ses_horizon", 1_048_576).configured(horizon_policy());
+        let mut session = plain_session(dir, "ses_horizon", 102_774).configured(horizon_policy());
         let reply = session.sync(&horizon_rows(), None, None).expect("the first sync answers");
 
         let tokens = reply["tokens"].as_u64().expect("the reply states the projection size");
+        assert!(
+            tokens > 102_774,
+            "the fixture is meant to sit over the pressure target the shim sends: {tokens}"
+        );
         assert_eq!(
-            reply["state"], "within",
-            "the projection is inside the caller's target, which is what this regression is about: {reply}"
+            reply["state"], "over",
+            "the projection is over the target the caller stated, and `state` says so: {reply}"
         );
         assert!(
             tokens > session.ceiling_tokens(),
@@ -11993,8 +12150,285 @@ mod idless_tests {
         );
         assert!(
             reply["fold"].is_object(),
-            "a within state over the band still offers the fold it can make: {reply}"
+            "an over-target projection offers the fold it can make: {reply}"
         );
         assert_eq!(reply["terminal"], serde_json::Value::Null, "a proposal is not a terminal: {reply}");
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    //! `O2` convergence to the target the caller states.
+    //!
+    //! The shim now sends the pressure target — `max_context_pressure × admission`
+    //! — as `target_tokens`, so the daemon is asked to leave the projection at or
+    //! under `target_tokens`, not at `max_context_pressure × target_tokens`. These
+    //! tests drive the same sync/commit loop a shim drives and read where the
+    //! projection actually stops.
+
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-pressure-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// The shipped policy with the live session's band: `max_context_pressure 0.1`.
+    fn banded() -> crate::config::Config {
+        let mut file = shipped_policy();
+        file.settings.max_context_pressure = settings::Ratio::new(1, 10);
+        file
+    }
+
+    fn material(n: usize, width: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(width)),
+                }),
+            })
+            .collect()
+    }
+
+    /// A history already inside the target is left alone.
+    ///
+    /// This is the negative control for the old rule: the daemon used to fold
+    /// whenever the projection was over `max_context_pressure × target_tokens`,
+    /// so a caller that stated the pressure target itself had the band applied a
+    /// second time and four model calls spent on a projection that already fitted
+    /// the number it gave.
+    #[test]
+    fn a_history_inside_the_target_is_not_folded() {
+        let dir = scratch("inside-target");
+        let mut session = Session::new(dir, "ses_inside_target", 102_774, banded());
+        // 150 rows of sixty units sits under three quarters of the target, which is
+        // where this policy starts folding. The old rule — the band applied to a
+        // target that already contained it, a tenth of a tenth — folded this same
+        // history four times down to 10 735.
+        let reply = session.sync(&material(150, 60), None, None).expect("sync");
+        let tokens = reply["tokens"].as_u64().expect("tokens");
+        assert!(
+            tokens <= 102_774,
+            "the fixture is meant to sit inside the target: {tokens}"
+        );
+        assert!(
+            tokens <= session.fold_start(),
+            "and under the point this policy starts folding from: {tokens} against {}",
+            session.fold_start()
+        );
+        assert!(
+            reply["fold"].is_null(),
+            "a projection under the fold start is not folded, whatever the band says: {reply}"
+        );
+        assert_eq!(
+            reply["terminal"]["kind"], "within",
+            "and it is reported as within, the same verdict `state` gives: {reply}"
+        );
+    }
+
+    /// What the live session looks like when the shim hands over its pressure
+    /// target: a history well over that number, and a summariser that writes the
+    /// largest summary the proposal allows.
+    #[test]
+    fn a_lower_target_is_pursued_until_the_projection_fits_it() {
+        let dir = scratch("lower-target");
+        let mut session = Session::new(dir, "ses_lower_target", 102_774, banded());
+        let rows = material(200, 200);
+        let mut folds = 0;
+        let mut floor_hit = false;
+        let mut trail = Vec::new();
+        let mut last = 0;
+        for _ in 0..12 {
+            let reply = session.sync(&rows, None, None).expect("sync");
+            last = reply["tokens"].as_u64().unwrap_or(0);
+            trail.push(format!(
+                "sync tokens={last} fold={} sources={} bound={} terminal={}",
+                reply["fold"].is_object(),
+                reply["fold"]["sources"].as_array().map(|s| s.len()).unwrap_or(0),
+                reply["fold"]["bound_tokens"],
+                reply["terminal"]
+            ));
+            let Some(fold) = reply["fold"].as_object() else {
+                let kind = reply["terminal"]["kind"].as_str().unwrap_or("none");
+                let reason = reply["terminal"]["certificate"]["reason"].as_str().unwrap_or("");
+                assert!(
+                    kind == "within" || (kind == "irreducible" && reason.contains("protected")),
+                    "the daemon stopped at {last} tokens over the 102774-token target with no named structural floor: kind={kind} reason={reason:?}"
+                );
+                floor_hit = kind == "irreducible";
+                break;
+            };
+            let bound = fold["bound_tokens"].as_u64().unwrap_or(1);
+            let token = fold["token"].as_str().expect("token").to_string();
+            let summary = "d".repeat((bound * 4) as usize);
+            let committed = session.commit(&summary, &token).expect("commit");
+            last = committed["tokens"].as_u64().unwrap_or(last);
+            trail.push(format!("commit tokens={last}"));
+            assert!(
+                last >= 22_048,
+                "a fold left the projection below the protected floor (20 000 recent + 2 x 1 024 output floor): {last} tokens after {folds} fold(s)"
+            );
+            folds += 1;
+        }
+        assert!(
+            last <= 102_774 || floor_hit,
+            "the projection never came under the target it was given: {last} > 102774 after {folds} fold(s) with no structural floor: {trail:#?}"
+        );
+        assert!(
+            folds >= 1,
+            "a history of {} tokens had to be folded to reach a 102774-token target: {trail:#?}",
+            // The first line records the projection before any fold.
+            trail.first().cloned().unwrap_or_default()
+        );
+    }
+
+    /// The shape the live session had: tool reads, each an assistant call row and
+    /// an id-less result row, repeated until the history is well over the target.
+    fn exchanges(rounds: usize, output: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for i in 0..rounds {
+            rows.push(Row {
+                id: format!("msg_{i:03}u"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("round {i} {}", "read the file again ".repeat(40)),
+                }),
+            });
+            rows.push(Row {
+                id: format!("msg_{i:03}a"),
+                raw: serde_json::json!({
+                    "type": "assistant",
+                    "content": [{ "type": "tool-call", "id": format!("call_{i}"), "name": "read" }],
+                }),
+            });
+            rows.push(Row {
+                id: String::new(),
+                raw: serde_json::json!({
+                    "type": "tool",
+                    "content": [{
+                        "type": "tool-result",
+                        "id": format!("call_{i}"),
+                        "result": { "output": "the horizon was measured against ".repeat(output) },
+                    }],
+                }),
+            });
+        }
+        rows
+    }
+
+    /// The live shape: reads keep arriving while the shim folds what the daemon
+    /// offers. Each round adds ten tool reads and then folds up to
+    /// `max_folds_per_turn` times, exactly as the shim's loop does.
+    #[test]
+    fn repeated_reads_stay_under_a_lowered_target() {
+        let dir = scratch("rounds");
+        let mut session = Session::new(dir, "ses_rounds", 102_774, banded());
+        let mut rows: Vec<Row> = Vec::new();
+        let mut trail = Vec::new();
+        for round in 0..12 {
+            let base = round * 10;
+            for i in base..base + 10 {
+                rows.push(Row {
+                    id: format!("msg_{i:04}u"),
+                    raw: serde_json::json!({
+                        "type": "user",
+                        "text": format!("round {i} {}", "read the file again ".repeat(40)),
+                    }),
+                });
+                rows.push(Row {
+                    id: format!("msg_{i:04}a"),
+                    raw: serde_json::json!({
+                        "type": "assistant",
+                        "content": [{ "type": "tool-call", "id": format!("call_{i}"), "name": "read" }],
+                    }),
+                });
+                rows.push(Row {
+                    id: String::new(),
+                    raw: serde_json::json!({
+                        "type": "tool",
+                        "content": [{
+                            "type": "tool-result",
+                            "id": format!("call_{i}"),
+                            "result": { "output": "the horizon was measured against ".repeat(400) },
+                        }],
+                    }),
+                });
+            }
+            let mut folds = 0;
+            let mut tokens = 0;
+            let mut floor_hit = false;
+            for _ in 0..8 {
+                let reply = session.sync(&rows, None, None).expect("sync");
+                tokens = reply["tokens"].as_u64().unwrap_or(0);
+                let Some(fold) = reply["fold"].as_object() else {
+                    let kind = reply["terminal"]["kind"].as_str().unwrap_or("none");
+                    let reason = reply["terminal"]["certificate"]["reason"].as_str().unwrap_or("");
+                    assert!(
+                        kind == "within" || (kind == "irreducible" && reason.contains("protected")),
+                        "round {round} stopped at {tokens} tokens over the 102774-token target with no named structural floor: kind={kind} reason={reason:?}"
+                    );
+                    floor_hit = true;
+                    break;
+                };
+                let bound = fold["bound_tokens"].as_u64().unwrap_or(1);
+                let token = fold["token"].as_str().expect("token").to_string();
+                let summary = "d".repeat((bound * 4) as usize);
+                let committed = session.commit(&summary, &token).expect("commit");
+                tokens = committed["tokens"].as_u64().unwrap_or(tokens);
+                folds += 1;
+            }
+            trail.push(format!("round {round}: folds={folds} tokens={tokens}"));
+            assert!(
+                tokens <= 102_774 || floor_hit,
+                "the projection stayed over the target it was given: {trail:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lower_target_is_pursued_through_tool_reads() {
+        let dir = scratch("tool-reads");
+        let mut session = Session::new(dir, "ses_tool_reads", 102_774, banded());
+        let rows = exchanges(40, 400);
+        let mut folds = 0;
+        let mut floor_hit = false;
+        let mut trail = Vec::new();
+        let mut last = 0;
+        for _ in 0..12 {
+            let reply = session.sync(&rows, None, None).expect("sync");
+            last = reply["tokens"].as_u64().unwrap_or(0);
+            trail.push(format!(
+                "sync tokens={last} fold={} sources={} bound={} terminal={}",
+                reply["fold"].is_object(),
+                reply["fold"]["sources"].as_array().map(|s| s.len()).unwrap_or(0),
+                reply["fold"]["bound_tokens"],
+                reply["terminal"]
+            ));
+            let Some(fold) = reply["fold"].as_object() else {
+                let kind = reply["terminal"]["kind"].as_str().unwrap_or("none");
+                let reason = reply["terminal"]["certificate"]["reason"].as_str().unwrap_or("");
+                assert!(
+                    kind == "irreducible" && reason.contains("protected"),
+                    "the daemon stopped at {last} tokens over the 102774-token target with no named structural floor: kind={kind} reason={reason:?} {trail:#?}"
+                );
+                floor_hit = true;
+                break;
+            };
+            let bound = fold["bound_tokens"].as_u64().unwrap_or(1);
+            let token = fold["token"].as_str().expect("token").to_string();
+            let summary = "d".repeat((bound * 4) as usize);
+            let committed = session.commit(&summary, &token).expect("commit");
+            last = committed["tokens"].as_u64().unwrap_or(last);
+            trail.push(format!("commit tokens={last}"));
+            folds += 1;
+        }
+        assert!(
+            last <= 102_774 || floor_hit,
+            "the projection never came under the target it was given: {last} > 102774 after {folds} fold(s) with no structural floor: {trail:#?}"
+        );
     }
 }
