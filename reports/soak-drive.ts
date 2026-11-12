@@ -32,8 +32,8 @@ import {
   inputBudget,
   observeUsage,
   type Calibration,
-  type ModelKind,
 } from "../plugin/admission"
+import type { ModelKind } from "../plugin/settings"
 import {
   RUN_SCHEMA,
   sha256,
@@ -100,9 +100,20 @@ export interface SoakConfig {
   readonly sessions?: ReadonlyArray<string>
 }
 
+/** The run file written for one arm; an arm the run was restricted away from has none. */
+type PairRuns = Partial<Record<Arm, string>>
+/** A manifest pair entry as written: `runs` holds one file per arm that actually ran. */
+type WrittenPair = Omit<RunManifest["pairs"][number], "runs"> & { readonly runs: PairRuns }
+/**
+ * The manifest as written. `RunManifest` types `pairs[].runs` as complete, but
+ * `config.arms` can restrict a run to one arm, so the map actually written is
+ * partial — the declaration, not the write, is the pessimistic side here.
+ */
+type WrittenManifest = Omit<RunManifest, "pairs"> & { readonly pairs: ReadonlyArray<WrittenPair> }
+
 export interface RunResult {
   readonly dir: string
-  readonly manifest: RunManifest
+  readonly manifest: WrittenManifest
   readonly rows: ReadonlyArray<SoakRow>
 }
 
@@ -202,7 +213,8 @@ export function parseSse(text: string): ParsedStream {
     const reported = event.usage as Record<string, unknown> | undefined
     if (reported) {
       const prompt = Number(reported.prompt_tokens ?? 0)
-      const cached = Number(reported.prompt_tokens_details?.cached_tokens ?? 0)
+      const promptDetails = reported.prompt_tokens_details as Record<string, unknown> | undefined
+      const cached = Number(promptDetails?.cached_tokens ?? 0)
       usage = {
         input_tokens: prompt,
         cached_tokens: Number.isFinite(cached) ? cached : 0,
@@ -276,7 +288,7 @@ export async function runSoak(config: SoakConfig): Promise<RunResult> {
 
   const allRows: SoakRow[] = []
   const fileEntries: { file: string; sha256: string; rows: number }[] = []
-  const manifestPairs: RunManifest["pairs"][number][] = []
+  const manifestPairs: WrittenPair[] = []
 
   try {
     for (const pair of pairPlan.pairs) {
@@ -284,7 +296,7 @@ export async function runSoak(config: SoakConfig): Promise<RunResult> {
       if (!rows) continue
       const turns = turnsOf(rows)
       const order: ReadonlyArray<Arm> = pair.order
-      const runs: Record<string, string> = {}
+      const runs: PairRuns = {}
 
       for (const arm of order) {
         if (config.arms && !config.arms.includes(arm)) continue
@@ -499,7 +511,7 @@ export async function runSoak(config: SoakConfig): Promise<RunResult> {
     stub.close()
   }
 
-  const manifest: RunManifest = {
+  const manifest: WrittenManifest = {
     schema: RUN_SCHEMA,
     run_id: config.runId,
     created_at: new Date().toISOString(),

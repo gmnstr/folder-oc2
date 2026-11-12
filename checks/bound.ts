@@ -37,7 +37,7 @@ type Waiter = {
 }
 
 /** One child's request lane: bounded waits, and waiters tagged with the child. */
-function transport(child: ReturnType<typeof Bun.spawn>, generation: number) {
+function transport(child: Bun.Subprocess<"pipe", "pipe", "pipe" | "inherit">, generation: number) {
   let buffer = ""
   let waiting: Waiter[] = []
   const decoder = new TextDecoder()
@@ -102,8 +102,8 @@ function transport(child: ReturnType<typeof Bun.spawn>, generation: number) {
       }, boundMs)
       waiting.push(waiter)
       try {
-        ;(child.stdin as any).write(`${JSON.stringify(request)}\n`)
-        const flushed = (child.stdin as any).flush?.()
+        child.stdin.write(`${JSON.stringify(request)}\n`)
+        const flushed = child.stdin.flush?.()
         if (flushed instanceof Promise) {
           void flushed.catch((error: unknown) =>
             waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`)),

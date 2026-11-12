@@ -23,6 +23,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import type { FileSink } from "bun"
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const FIXTURES = (await Bun.file(`${import.meta.dir}/fixtures/oc2-v2/rows.json`).json()) as {
@@ -52,12 +53,15 @@ function check(name: string, condition: boolean, detail?: unknown) {
 
 class Daemon {
   private process: ReturnType<typeof Bun.spawn>
+  private stdin: FileSink
   private buffer = ""
   private ready: string[] = []
   private waiters: ((line: string) => void)[] = []
 
   constructor(stateDir: string) {
-    this.process = Bun.spawn([BIN, stateDir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+    const child = Bun.spawn([BIN, stateDir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+    this.process = child
+    this.stdin = child.stdin
     void this.pump()
   }
 
@@ -91,8 +95,8 @@ class Daemon {
   }
 
   async send(request: unknown): Promise<any> {
-    this.process.stdin.write(`${JSON.stringify(request)}\n`)
-    await this.process.stdin.flush()
+    this.stdin.write(`${JSON.stringify(request)}\n`)
+    await this.stdin.flush()
     const line = await Promise.race([
       this.nextLine(),
       new Promise<string>((_, reject) => setTimeout(() => reject(new Error("daemon timeout")), 10_000)),

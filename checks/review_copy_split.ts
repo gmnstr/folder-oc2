@@ -60,7 +60,7 @@ function start(): Daemon {
   // Bumped when the child that owns this `waiting` list is replaced, so the old
   // reader cannot settle or fail the replacement's waiters.
   let generation = 0
-  const waiting: ((value: any) => void)[] = []
+  const waiting: Waiter[] = []
 
   // A call that is never answered fails inside a bound rather than hanging: a dead
   // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -134,8 +134,8 @@ function start(): Daemon {
     call: (request: unknown) =>
       new Promise((resolve, reject) => {
         park(verbOf(request), resolve, reject)
-        ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-        ;(proc.stdin as any).flush?.()
+        proc.stdin.write(`${JSON.stringify(request)}\n`)
+        proc.stdin.flush?.()
       }),
     // The state directory is reused by the restart leg below, and a daemon that
     // has been signalled still holds its lock for a moment: starting the next one

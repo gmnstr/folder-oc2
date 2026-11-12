@@ -9,6 +9,12 @@
 // result the host appended) is placed by position rather than lost, and that a
 // tool result whose call did not survive is never handed to the provider.
 
+// What the projection must preserve, typed against the module it checks rather
+// than against a hand-written shape — the cast this file used to carry described
+// `applyProjection` more loosely than it is declared, which is what made the
+// instrument drift from the code it measures.
+import type { Message } from "../plugin/projection.ts"
+
 const stub = Bun.plugin({
   name: "stub-opencode-plugin",
   setup(build) {
@@ -25,19 +31,11 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) failures++
 }
 
-const { applyProjection } = (await import("../plugin/index.ts")) as {
-  applyProjection: (
-    messages: ReadonlyArray<Record<string, any>>,
-    projection: ReadonlyArray<
-      | { kind: "message"; id: string }
-      | { kind: "summary"; block: number; text: string; at?: string; covers: string[] }
-    >,
-  ) => Record<string, any>[]
-}
+const { applyProjection } = await import("../plugin/index.ts")
 
 // One assistant row with a tool call, its result, then the messages the harness
 // appends around persisted rows.
-const messages = [
+const messages: Message[] = [
   { id: "msg_user", role: "user", content: [{ type: "text", text: "read the file" }] },
   {
     id: "msg_assistant",
@@ -62,16 +60,16 @@ const kept = applyProjection(messages, [
   { kind: "summary", block: 1, text: "I will read it", at: "msg_assistant", covers: ["msg_assistant"] },
   { kind: "message", id: "msg_tail" },
 ])
-const has = (predicate: (message: Record<string, any>) => boolean) => kept.some(predicate)
-const textOf = (message: Record<string, any>) =>
-  (message.content ?? []).map((part: Record<string, any>) => String(part.text ?? "")).join(" ")
+const has = (predicate: (message: Message) => boolean) => kept.some(predicate)
+const textOf = (message: Message) =>
+  (message.content ?? []).map((part) => String(part.text ?? "")).join(" ")
 const shape = kept.map((message) => message.id ?? (message.role === "tool" ? "tool" : textOf(message)))
 
 check("the summarised row goes", !has((m) => m.id === "msg_assistant"))
 check("an unrelated row stays", has((m) => m.id === "msg_user") && has((m) => m.id === "msg_tail"))
 check(
   "the tool result of the summarised row goes with it",
-  !kept.some((m) => m.role === "tool" && (m.content ?? []).some((p: any) => p.id === "call_kept_by_drop")),
+  !kept.some((m) => m.role === "tool" && (m.content ?? []).some((p) => p.id === "call_kept_by_drop")),
 )
 check(
   "a checkpoint keeps its place",
@@ -80,7 +78,7 @@ check(
 check("a step-limit notice keeps its place", has((m) => textOf(m).includes("step limit reached")))
 check(
   "a tool result with an unknown call id survives",
-  kept.some((m) => m.role === "tool" && (m.content ?? []).some((p: any) => p.id === "call_unknown")),
+  kept.some((m) => m.role === "tool" && (m.content ?? []).some((p) => p.id === "call_unknown")),
 )
 check(
   "the order is the projection's order",

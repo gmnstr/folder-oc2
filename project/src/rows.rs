@@ -292,6 +292,15 @@ pub fn span_foldable(rows: &[&Classified<'_>]) -> bool {
     let mut calls: Vec<&str> = Vec::new();
     let mut results: Vec<&str> = Vec::new();
     for row in rows {
+        // An opaque row is a barrier, and the barrier is enforced here rather than
+        // assumed from `classify`: the legacy arms below collect split ids without
+        // asking `foldable()`, so a row that keeps a split kind and also states an
+        // opaque reason would otherwise pair into a span. `classify` already forces
+        // `Kind::Opaque` for that reason; this check is what makes the agreement
+        // hold for any row a caller hands over.
+        if row.opaque.is_some() {
+            return false;
+        }
         match row.kind {
             Kind::LegacyCall => calls.extend(row.call_ids.iter().copied()),
             Kind::LegacyResult => results.extend(row.result_ids.iter().copied()),
@@ -323,7 +332,7 @@ fn label_of(raw: &Value) -> &str {
 pub fn classify(raw: &Value) -> Classified<'_> {
     let bytes = stored_bytes(raw);
     let label = label_of(raw);
-    match label {
+    let mut out = match label {
         "user" => user(raw, bytes),
         "system" => row(Kind::System, vec![Segment::Text(text_of(raw, "text"))], bytes),
         "synthetic" => row(Kind::Synthetic, vec![Segment::Text(text_of(raw, "text"))], bytes),
@@ -337,7 +346,18 @@ pub fn classify(raw: &Value) -> Classified<'_> {
         "tool" => legacy_result(raw, bytes),
         "assistant" => assistant(raw, bytes),
         _ => opaque("row type this model does not know", bytes),
+    };
+    // A row a fold can admit must render something: the same rule as `label_of`
+    // (`H1`), applied to the row's content. These are the kinds whose rendering
+    // comes from one text field, so they are the kinds a `text` that is not a
+    // string can silence — and `Segment::Text("")` still counts as carrying.
+    if matches!(label, "user" | "system" | "synthetic" | "skill") {
+        if let Some(reason) = unreadable_text(raw) {
+            out.opaque.get_or_insert(reason);
+            out.kind = Kind::Opaque;
+        }
     }
+    out
 }
 
 /// A user row: its text, plus whether the attachments it carries include media.
@@ -517,6 +537,25 @@ fn stored_bytes(raw: &Value) -> usize {
 
 fn text_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// The reason a row whose content is one text field cannot be read, if it cannot.
+///
+/// `text_of` answers the empty string for a `text` that is a number, an object or
+/// `null`; `Segment::Text("")` still counts as carrying, so without this the row is
+/// admitted to a span and the fold stands for a blank — `render` reads the same
+/// field and shows nothing. The test is the rendering itself, so the two cannot
+/// drift: a row that shows something (its parts, its attachment count) is readable
+/// and keeps folding, and only a row whose rendering is empty becomes opaque.
+fn unreadable_text(raw: &Value) -> Option<&'static str> {
+    let text = raw.get("text")?;
+    if text.is_string() {
+        return None;
+    }
+    if render(raw).trim().is_empty() {
+        return Some("the row's text is not a string and nothing else in the row renders");
+    }
+    None
 }
 
 fn json_chars(value: &Value) -> usize {
@@ -1103,6 +1142,77 @@ mod tests {
         assert_eq!(class.segments, vec![Segment::Text("ls -a")]);
         assert_eq!(class.bytes, serde_json::to_string(&raw).expect("json").len());
         assert!(class.bytes > render(&raw).len());
+    }
+
+    /// `L5`: an opaque reason wins over the split-call kind, and the rule is
+    /// enforced where spans are decided rather than trusted from `classify`.
+    ///
+    /// The coercion (`if out.opaque.is_some() { out.kind = Kind::Opaque }`) lived a
+    /// function away from `span_foldable`, whose legacy arms collect split ids
+    /// without consulting it. A legacy half that also carries an opaque reason must
+    /// never pair, even if a caller built the row with the split kind intact.
+    #[test]
+    fn a_legacy_half_carrying_an_opaque_reason_cannot_pair_into_a_span() {
+        let call = json!({"type": "assistant", "content": [{"type": "tool-call", "id": "call_9", "name": "read"}]});
+        let result = json!({"type": "tool", "content": [{"type": "tool-result", "id": "call_9", "result": {"output": "x"}}]});
+        let call = classify(&call);
+        let result = classify(&result);
+        assert!(span_foldable(&[&call, &result]), "the plain pair folds");
+
+        // `classify` coerces the kind, so the pair never reaches `span_foldable`.
+        let both = json!({"type": "assistant", "content": [
+            {"type": "tool-call", "id": "call_9", "name": "read"},
+            {"type": "image", "url": "x"},
+        ]});
+        let mut coerced = classify(&both);
+        assert_eq!(coerced.kind, Kind::Opaque);
+        assert_eq!(coerced.call_ids, vec!["call_9"], "the split id is still remembered");
+        assert!(!span_foldable(&[&coerced, &result]), "the coerced row bars the span");
+
+        // The rule must hold on the collector's own evidence, not only because
+        // `classify` rewrote the kind before the collector saw it.
+        coerced.kind = Kind::LegacyCall;
+        assert!(
+            !span_foldable(&[&coerced, &result]),
+            "a legacy half carrying an opaque reason never pairs"
+        );
+    }
+
+    /// `L6`: a row a span can admit must render something — `H1`'s rule applied to
+    /// the content side.
+    ///
+    /// `text_of` answers the empty string for a `text` that is not a string, so a
+    /// user row with `text: 42` classified as carrying (`Segment::Text("")`) while
+    /// `render` showed nothing: a fold could stand for a row whose contribution was
+    /// blank. Such a row is opaque instead — billed, kept verbatim, a barrier.
+    #[test]
+    fn a_user_row_whose_text_is_not_text_is_not_folded_as_a_blank() {
+        let raw = json!({"role": "user", "text": 42});
+        let class = classify(&raw);
+        assert!(
+            render(&raw).trim().is_empty(),
+            "the rendering is empty — which is exactly why admission has to be refused"
+        );
+        assert!(class.is_opaque(), "a row stating text this model cannot read is opaque");
+        assert!(!class.foldable());
+        assert!(!span_foldable(&[&class]));
+
+        // The reason is the rendering, not the field: a row that also carries parts
+        // renders what they say, so it still folds.
+        let with_parts = json!({"role": "user", "text": 42, "content": [{"type": "text", "text": "the answer"}]});
+        assert_eq!(render(&with_parts), "the answer");
+        assert!(classify(&with_parts).foldable());
+
+        // Attachments are shown as a count, and that count is something a fold can
+        // stand for.
+        let with_files = json!({"role": "user", "text": 42, "files": [{"type": "file", "mime": "image/png"}]});
+        assert_eq!(render(&with_files), "\n[files: 1]");
+        assert!(classify(&with_files).foldable());
+
+        // A stated string is read as it stands, whatever it says.
+        let stated = json!({"role": "user", "text": "42"});
+        assert_eq!(render(&stated), "42");
+        assert!(classify(&stated).foldable());
     }
 }
 

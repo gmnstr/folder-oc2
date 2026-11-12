@@ -65,7 +65,7 @@ interface Waiter {
 // Bumped when the child that owns this `waiting` list is replaced, so the old
 // reader cannot settle or fail the replacement's waiters.
 let generation = 0
-const waiting: ((value: any) => void)[] = []
+const waiting: Waiter[] = []
 
 // A call that is never answered fails inside a bound rather than hanging: a dead
 // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -141,8 +141,8 @@ function call(request: unknown): Promise<any> {
     park(verbOf(request), resolve, reject)
     // Protocol v2: the version is stated once, here, and the envelope carries
     // `verb` — the v1 `op` field is gone.
-    ;(proc.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
-    ;(proc.stdin as any).flush?.()
+    proc.stdin.write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
+    proc.stdin.flush?.()
   })
 }
 

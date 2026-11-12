@@ -54,7 +54,7 @@ type Waiter = {
   fail: (error: Error) => void
 }
 
-let proc: any = null
+let proc: Bun.Subprocess<"pipe", "pipe", "inherit">
 let generation = 0
 let waiting: Waiter[] = []
 const children = new Map<number, any>()
@@ -70,8 +70,8 @@ function failOutstanding(gen: number, why: string): void {
   }
 }
 
-function start(): any {
-  if (proc !== null) failOutstanding(generation, "the daemon was replaced before it answered")
+function start(): Bun.Subprocess<"pipe", "pipe", "inherit"> {
+  if (proc !== undefined) failOutstanding(generation, "the daemon was replaced before it answered")
   generation += 1
   const mine = generation
   const child = Bun.spawn([BIN, dir], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
@@ -106,6 +106,24 @@ function start(): any {
   return child
 }
 
+// R38: "kill, then sleep 120 ms" stood in for "the old daemon has finished
+// writing". The exit is the fact, not the delay: wait for it, so that a lineage
+// read or a spawn on the same directory can never race a dying writer.
+async function killThenWait(): Promise<void> {
+  const dying = proc
+  if (dying === undefined) return
+  try {
+    dying.kill()
+  } catch {
+    // Already gone: the exit below is the whole of what this waits for.
+  }
+  try {
+    await dying.exited
+  } catch {
+    // A killed child exits by signal; its failure is reported by its reader.
+  }
+}
+
 function call(request: unknown, boundMs = BOUND_MS): Promise<any> {
   const gen = generation
   const verb = String((request as any)?.verb ?? "request")
@@ -138,8 +156,8 @@ function call(request: unknown, boundMs = BOUND_MS): Promise<any> {
     try {
       // Protocol v2: the version is stated once, here, and the envelope carries
       // `verb` — the v1 `op` field is gone.
-      ;(proc.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
-      const flushed = (proc.stdin as any).flush?.()
+      proc.stdin.write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
+      const flushed = proc.stdin.flush?.()
       if (flushed instanceof Promise) {
         void flushed.catch((error: unknown) =>
           waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`)),
@@ -300,8 +318,7 @@ const heldBlocks = await blocksOf(s1)
 
 // 2. The rule survives a restart: the record is written before the parts exist
 //    and read back when the process comes up again.
-proc.kill()
-await new Promise((resolve) => setTimeout(resolve, 120))
+await killThenWait()
 proc = start()
 const restarted = await call({ verb: "sync", session: s1, limit: TIGHT, rows: rows(built.n) })
 check(
@@ -338,8 +355,7 @@ check(
     (sidecar.merge_memory.covers[0] ?? []).every((id: number) => id > 0),
   JSON.stringify(sidecar.merge_memory ?? null),
 )
-proc.kill()
-await new Promise((resolve) => setTimeout(resolve, 120))
+await killThenWait()
 writeLineageState(twoPath, { merge_memory: { ...sidecar.merge_memory, covers: [] } })
 proc = start()
 const forgetful = await call({ verb: "sync", session: s2, limit: TIGHT, rows: rows(built2.n) })
@@ -353,8 +369,7 @@ check("without the record the same rows offer the merge again", isRollup(forgetf
 const s3 = "ses_split_cap"
 const capBuild = await buildBlock(s3, 6)
 await call({ verb: "sync", session: s3, limit: TIGHT, rows: rows(capBuild.n) })
-proc.kill()
-await new Promise((resolve) => setTimeout(resolve, 120))
+await killThenWait()
 const capPath = join(dir, `${s3}.lineage`)
 const capFile = lineageState(capPath)
 const next = Number(capFile.next_id)
@@ -399,8 +414,7 @@ const cappedAgain = await call({ verb: "sync", session: s3, limit: TIGHT, rows: 
 check("the block the cap refused to record is intact", (await blocksOf(s3)) === cappedBlocks, `${await blocksOf(s3)} vs ${cappedBlocks}`)
 
 // Recovery keeps every remembered set, not just the newest one.
-proc.kill()
-await new Promise((resolve) => setTimeout(resolve, 120))
+await killThenWait()
 proc = start()
 const recovered = await call({ verb: "sync", session: s3, limit: TIGHT, rows: rows(capBuild.n) })
 const recoveredFile = lineageState(capPath)
@@ -504,8 +518,7 @@ check("and the split goes through once the record can be written", retried.struc
   check("the merged block covers the rows it was built from", Array.isArray(whole?.covers) && whole.covers.length >= 2, JSON.stringify(whole?.covers ?? null))
   check("nothing is lost while the block stands", namedIds(settled).join(",") === expectedIds(built6.n).join(","), namedIds(settled).join(","))
 
-  proc.kill()
-  await new Promise((resolve) => setTimeout(resolve, 120))
+  await killThenWait()
   const crashPath = join(dir, `${s6}.lineage`)
   const crashIds = lineageItemIds(crashPath)
   const crashEpoch = Number(lineageState(crashPath).epoch ?? 0)

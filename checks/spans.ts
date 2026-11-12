@@ -24,7 +24,7 @@ const LIMIT = 1000
 // Declared before the first `start()`: the reader captures it synchronously, so
 // a declaration below the call site would be read from its temporal dead zone.
 let generation = 0
-let proc: any
+let proc: Bun.Subprocess<"pipe", "pipe", "inherit">
 proc = start(dir)
 
 let buffer = ""
@@ -41,7 +41,7 @@ interface Waiter {
 
 // Bumped when the child that owns this `waiting` list is replaced, so the old
 // reader cannot settle or fail the replacement's waiters.
-let waiting: ((value: any) => void)[] = []
+let waiting: Waiter[] = []
 
 // A call that is never answered fails inside a bound rather than hanging: a dead
 // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -121,8 +121,8 @@ function start(at: string) {
 function call(request: unknown): Promise<any> {
   return new Promise((resolve, reject) => {
     park(verbOf(request), resolve, reject)
-    ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-    ;(proc.stdin as any).flush?.()
+    proc.stdin.write(`${JSON.stringify(request)}\n`)
+    proc.stdin.flush?.()
   })
 }
 

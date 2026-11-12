@@ -19,8 +19,28 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { analyseRun, type Analysis } from "../reports/soak-analyse"
 import { runSoak, type SoakConfig } from "../reports/soak-drive"
-import { readJsonl, writeJsonl, isRequestRow, isTurnRow, type RequestRow, type RunManifest, type SoakRow, type TurnRow } from "../reports/soak-rows"
+import { readJsonl, writeJsonl, isRequestRow, isTurnRow, type Arm, type RequestRow, type RunManifest, type SoakRow, type TurnRow } from "../reports/soak-rows"
 import type { StubPlanEntry, StubLedgerEntry } from "../reports/soak-stub-provider"
+
+// The controls below plant defects by rewriting a manifest or a row *after* the
+// run has been written, then re-reading the directory from disk. The wire types
+// mark those fields read-only because only the builder writes them; a control
+// needs the same record with the write allowed, which is what these views are.
+// Same object, same serialisation — only the type differs.
+type RunFileEntry = RunManifest["files"][number]
+type TamperFile = { -readonly [K in keyof RunFileEntry]: RunFileEntry[K] }
+/** A declared pair whose run map the pair-with-no-rows control leaves empty. */
+type TamperPair = {
+  pair: string
+  session: string
+  seed: number
+  order: Arm[]
+  runs: Partial<Record<Arm, string>>
+}
+type TamperManifest = {
+  -readonly [K in keyof RunManifest]: K extends "files" ? TamperFile[] : K extends "pairs" ? TamperPair[] : RunManifest[K]
+}
+type TamperRequest = { -readonly [K in keyof RequestRow]: RequestRow[K] }
 
 const ROOT = "/tmp/work/soak-checks"
 const FIXTURES = join(import.meta.dir, "fixtures/soak")
@@ -162,7 +182,7 @@ const onlyCandidate = (plan: ReadonlyArray<StubPlanEntry>) => (arm: string) => (
   const { dir, analysis } = await scenario("missing-request")
   check("missing-request: harness baseline run is clean", analysis.verdict.pass, analysis.failures)
   const manifestPath = join(dir, "run.json")
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as RunManifest
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as TamperManifest
   const target = manifest.files.find((entry) => entry.file.endsWith("--candidate.jsonl"))
   check("missing-request: candidate file located", Boolean(target), manifest.files.map((entry) => entry.file))
   if (target) {
@@ -237,7 +257,7 @@ const onlyCandidate = (plan: ReadonlyArray<StubPlanEntry>) => (arm: string) => (
   console.log("# scenario empty-files (manifest.files: []; expect FAIL incomplete.empty_manifest)")
   const { dir, analysis } = await scenario("empty-files")
   check("empty-files: harness run is clean before tampering", analysis.verdict.pass, analysis.failures)
-  const manifest = JSON.parse(readFileSync(join(dir, "run.json"), "utf8")) as RunManifest
+  const manifest = JSON.parse(readFileSync(join(dir, "run.json"), "utf8")) as TamperManifest
   manifest.files = []
   writeFileSync(join(dir, "run.json"), JSON.stringify(manifest, null, 2) + "\n")
   const tampered = analyseRun(dir)
@@ -251,7 +271,7 @@ const onlyCandidate = (plan: ReadonlyArray<StubPlanEntry>) => (arm: string) => (
   console.log("# scenario pair-no-rows (one ghost pair, no files; expect FAIL incomplete.empty_run)")
   const { dir, analysis } = await scenario("pair-no-rows")
   check("pair-no-rows: harness run is clean before tampering", analysis.verdict.pass, analysis.failures)
-  const manifest = JSON.parse(readFileSync(join(dir, "run.json"), "utf8")) as RunManifest
+  const manifest = JSON.parse(readFileSync(join(dir, "run.json"), "utf8")) as TamperManifest
   manifest.files = []
   manifest.pairs = [{ pair: "ghost@20261111", session: "ghost", seed: 20261111, order: ["baseline", "candidate"], runs: {} }]
   writeFileSync(join(dir, "run.json"), JSON.stringify(manifest, null, 2) + "\n")
@@ -267,7 +287,7 @@ const onlyCandidate = (plan: ReadonlyArray<StubPlanEntry>) => (arm: string) => (
   const { dir, analysis } = await scenario("duplicate-turn")
   check("duplicate-turn: harness run is clean before tampering", analysis.verdict.pass, analysis.failures)
   const manifestPath = join(dir, "run.json")
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as RunManifest
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as TamperManifest
   const target = manifest.files.find((entry) => entry.file.endsWith("--candidate.jsonl"))
   check("duplicate-turn: candidate file located", Boolean(target), manifest.files.map((entry) => entry.file))
   if (target) {
@@ -294,13 +314,13 @@ const onlyCandidate = (plan: ReadonlyArray<StubPlanEntry>) => (arm: string) => (
   const { dir, analysis } = await scenario("divergence")
   check("divergence: harness run is clean before tampering", analysis.verdict.pass, analysis.failures)
   const manifestPath = join(dir, "run.json")
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as RunManifest
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as TamperManifest
   const target = manifest.files.find((entry) => entry.file.endsWith("--candidate.jsonl"))
   check("divergence: candidate file located", Boolean(target), manifest.files.map((entry) => entry.file))
   if (target) {
     const path = join(dir, target.file)
     const rows = readJsonl<SoakRow>(path)
-    const request = rows.find((row): row is RequestRow => isRequestRow(row) && row.turn === 2)
+    const request: TamperRequest | undefined = rows.find((row): row is RequestRow => isRequestRow(row) && row.turn === 2)
     check("divergence: a completed request row was found", request?.terminal_state === "completed", request)
     if (request) {
       request.terminal_state = "structural_error"

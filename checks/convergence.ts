@@ -86,8 +86,8 @@ interface World {
   settings: any
   model: any
   messages: any[]
-  syncs: any[]
-  commits: any[]
+  /** Scripted sync replies, consumed in order. Omit when `syncFn` answers them. */
+  syncs?: any[]
   generateFn?: (args: any) => Promise<any>
   /** When set, the commit reply is produced here instead of the default `FOLD_OK`. */
   commitFn?: (request: any) => any
@@ -130,7 +130,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
         syncRequests.push(clone(request))
         const index = syncRequests.length - 1
         if (world.syncFn) return world.syncFn(request, index)
-        const next = world.syncs.shift()
+        const next = world.syncs?.shift()
         if (next === undefined) throw new Error("the check scripted no further sync reply")
         return clone(next)
       },

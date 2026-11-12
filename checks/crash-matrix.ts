@@ -575,6 +575,19 @@ async function killAfterCommitLands(label: string, deterministic: boolean): Prom
       untrack(first);
       return;
     }
+    if (outcome.kind === "lost") {
+      // The commit was in flight and no reply arrived, while the daemon is still
+      // standing — so this is not the exit case above. Record it as a failure
+      // rather than reading a reply that was never delivered.
+      check(
+        `${label} the commit is durable although the client never learned it`,
+        false,
+        "the client lost the commit without the daemon exiting",
+      );
+      await first.stop();
+      untrack(first);
+      return;
+    }
     const reply = outcome.reply;
     const recordsAfter = commitRecords(walkJournal(journal));
     killLanded = reply.ok === false && reply.error?.code === "floor" && recordsAfter === recordsBefore + 1;

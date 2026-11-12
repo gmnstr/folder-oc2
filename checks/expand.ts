@@ -8,10 +8,11 @@
 //
 // The check drives the real daemon over a pipe, so every wait is bounded by its
 // own promise and a timeout is a named FAIL rather than a hang (R7).
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Readable, Writable } from "node:stream";
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`;
 const dir = mkdtempSync(join(tmpdir(), "acp-expand-"));
@@ -27,14 +28,14 @@ function check(name: string, ok: boolean, detail?: unknown): void {
 }
 
 class Daemon {
-  private child: ReturnType<typeof spawn>;
+  private child: ChildProcessByStdio<Writable, Readable, Readable>;
   private buffer = "";
   private pending: Array<(line: string) => void> = [];
 
   constructor(path: string) {
     this.child = spawn(BIN, [path], { stdio: ["pipe", "pipe", "pipe"] });
-    this.child.stdout!.setEncoding("utf8");
-    this.child.stdout!.on("data", (chunk: string) => {
+    this.child.stdout.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk: string) => {
       this.buffer += chunk;
       let at = this.buffer.indexOf("\n");
       while (at >= 0) {
@@ -45,8 +46,8 @@ class Daemon {
         at = this.buffer.indexOf("\n");
       }
     });
-    this.child.stderr!.setEncoding("utf8");
-    this.child.stderr!.on("data", () => {});
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", () => {});
   }
 
   call(request: unknown, boundMs = 5_000): Promise<any> {
@@ -64,7 +65,7 @@ class Daemon {
         }
       };
       this.pending.push(settle);
-      this.child.stdin!.write(`${JSON.stringify(request)}\n`);
+      this.child.stdin.write(`${JSON.stringify(request)}\n`);
     });
   }
 

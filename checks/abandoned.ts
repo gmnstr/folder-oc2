@@ -43,6 +43,35 @@ const rows = Array.from({ length: 12 }, (_, i) => ({
   id: `msg_${i}`, type: "user", text: `turn ${i}: ${"context ".repeat(120)}`,
 }))
 const wireRows = rows.map(row => ({ id: row.id, type: row.type, raw: row }))
+
+// The daemon's answer. `Backend.call` types it as the `Reply` union, whose third
+// arm is a plain record for a verb the shim does not model — which is every
+// commit reply. This check asserts on the frame the daemon wrote, so it reads
+// that record and narrows each field it touches instead of assuming an arm.
+type Reply = Awaited<ReturnType<typeof backend.call>>
+const frame = (reply: Reply): Record<string, unknown> => reply as Record<string, unknown>
+/** A field of the frame that no shim arm models: `unknown` until narrowed. */
+const wireField = (reply: Reply, name: string): unknown => frame(reply)[name]
+/** Whether the reply offers a fold at all. */
+const hasFold = (reply: Reply): boolean => Boolean(wireField(reply, "fold"))
+/** The token of the fold the reply offers, if it offers one with a string token. */
+const foldToken = (reply: Reply): string | undefined => {
+  const fold = wireField(reply, "fold")
+  return typeof fold === "object" && fold !== null && "token" in fold && typeof fold.token === "string" ? fold.token : undefined
+}
+/** The row ids the projection's summary entries cover. */
+const coversOf = (reply: Reply): string[] => {
+  const entries = wireField(reply, "projection")
+  if (!Array.isArray(entries)) return []
+  return entries.flatMap((entry) => {
+    if (typeof entry !== "object" || entry === null || !("covers" in entry)) return []
+    return Array.isArray(entry.covers) ? entry.covers.map(String) : []
+  })
+}
+/** A field of a request the shim hands its backend, read without assuming a shape. */
+const requestFrame = (request: unknown): Record<string, unknown> =>
+  typeof request === "object" && request !== null ? (request as Record<string, unknown>) : {}
+const requestField = (request: unknown, name: string): unknown => requestFrame(request)[name]
 const oldError = console.error
 const oldInfo = console.info
 const notes: string[] = []
@@ -55,7 +84,7 @@ function check(name: string, ok: boolean, detail = "") {
 try {
   console.error = () => {}
   const held = await backend.call({ version: 2, verb: "sync", session: "ses_valid_pending", target_tokens: 1000, deficit: 0, rows: wireRows }, 10000)
-  check("a valid pending proposal is created", Boolean(held.fold))
+  check("a valid pending proposal is created", hasFold(held))
   for (const mode of ["timeout", "reject", "empty"] as const) {
     let proposed = 0
     // The token each session's last sync proposed: v2's abandon names the fold it
@@ -78,9 +107,10 @@ try {
           const reply = await backend.call(request, timeout)
           // The shim speaks v2 and stamps `version` itself; the daemon answers the
           // same verb, so the request names it in `verb` and nowhere else.
-          if (((request as any).verb) === "sync" && reply.fold) {
+          if (requestField(request, "verb") === "sync" && hasFold(reply)) {
             proposed++
-            if (typeof reply.fold.token === "string") pending.set((request as any).session, reply.fold.token)
+            const token = foldToken(reply)
+            if (token !== undefined) pending.set(String(requestField(request, "session")), token)
           }
           return reply
         } },
@@ -88,7 +118,7 @@ try {
           session: { context: async () => rows },
           generate: { text: () => mode === "timeout" ? new Promise(() => {}) : mode === "reject" ? Promise.reject(new Error("model failed")) : Promise.resolve({ text: "  " }) },
         },
-        options: { contextLimit: 1000 }, windows: new Map(), summaryTimeoutMs: 1, settings,
+        options: { contextLimit: 1000 }, windows: new Map(), settings,
       }, event) } catch (error) { if (!String(error).includes("Refusal")) throw error }
       // Leave nothing parked: this check is about abandoned proposals, so it
       // abandons what the attempt left behind. Without it, 96 sessions hold a
@@ -112,17 +142,17 @@ try {
   // therefore made against a proposal this session holds now, and still proves
   // that a session's fold is not cleared by other sessions' abandonment.
   const renewed = await backend.call({ version: 2, verb: "sync", session: "ses_valid_pending", target_tokens: 1000, deficit: 0, rows: wireRows }, 10000)
-  const committed = await backend.call({ version: 2, verb: "commit", session: "ses_valid_pending", fold: renewed.fold?.token, summary: "A valid summary" }, 10000)
-  check("unrelated valid pending proposal still commits", committed.ok === true && committed.accept === "committed")
+  const committed = await backend.call({ version: 2, verb: "commit", session: "ses_valid_pending", fold: foldToken(renewed), summary: "A valid summary" }, 10000)
+  check("unrelated valid pending proposal still commits", committed.ok === true && wireField(committed, "accept") === "committed")
   const old = await backend.call({ version: 2, verb: "sync", session: "ses_stale", target_tokens: 1000, deficit: 0, rows: wireRows }, 10000)
-  await backend.call({ version: 2, verb: "abandon", session: "ses_stale", fold: old.fold?.token }, 10000)
+  await backend.call({ version: 2, verb: "abandon", session: "ses_stale", fold: foldToken(old) }, 10000)
   const newer = await backend.call({ version: 2, verb: "sync", session: "ses_stale", target_tokens: 1000, deficit: 0, rows: wireRows }, 10000)
   let rejected = false
-  try { await backend.call({ version: 2, verb: "commit", session: "ses_stale", fold: old.fold?.token, summary: "stale" }, 10000) }
+  try { await backend.call({ version: 2, verb: "commit", session: "ses_stale", fold: foldToken(old), summary: "stale" }, 10000) }
   catch (error) { rejected = String(error).includes("stale_fold") }
-  check("a late commit cannot consume a replacement proposal", rejected && old.fold?.token !== newer.fold?.token)
-  const fresh = await backend.call({ version: 2, verb: "commit", session: "ses_stale", fold: newer.fold?.token, summary: "fresh" }, 10000)
-  check("the replacement proposal remains committable", fresh.accept === "committed")
+  check("a late commit cannot consume a replacement proposal", rejected && foldToken(old) !== foldToken(newer))
+  const fresh = await backend.call({ version: 2, verb: "commit", session: "ses_stale", fold: foldToken(newer), summary: "fresh" }, 10000)
+  check("the replacement proposal remains committable", wireField(fresh, "accept") === "committed")
 
   // The committed projection when only `generate.text` fails. A model failure is
   // not a reason to dispatch the host's raw array: the store already holds a block
@@ -152,29 +182,27 @@ try {
     const rows = projectionRows
     const wire = rows.map(row => ({ id: row.id, type: row.type, raw: row }))
     const seeded = await backend.call({ version: 2, verb: "sync", session: sessionID, target_tokens: 480, deficit: 0, rows: wire }, 10000)
-    check(`${mode}: a block is offered before the model is asked`, Boolean(seeded.fold))
-    const first = await backend.call({ version: 2, verb: "commit", session: sessionID, fold: seeded.fold?.token, summary: "FIRST-BLOCK" }, 10000)
-    check(`${mode}: and the first summary is committed`, first.accept === "committed")
+    check(`${mode}: a block is offered before the model is asked`, hasFold(seeded))
+    const first = await backend.call({ version: 2, verb: "commit", session: sessionID, fold: foldToken(seeded), summary: "FIRST-BLOCK" }, 10000)
+    check(`${mode}: and the first summary is committed`, wireField(first, "accept") === "committed")
     const callRows = mode === "failure" ? rows : [...rows, ...Array.from({ length: 24 }, (_, i) => ({
       id: `msg_${String(i + 14).padStart(3, "0")}`,
       type: "user",
       text: sized(i + 14),
     }))]
     const callWire = callRows.map(row => ({ id: row.id, type: row.type, raw: row }))
-    const covers: string[] = (first.projection ?? [])
-      .filter((entry: any) => entry.kind === "summary")
-      .flatMap((entry: any) => (entry.covers ?? []).map(String))
+    const covers = coversOf(first)
     const event: any = { sessionID, model: {}, messages: asMessages(callRows) }
     if (mode === "success") {
       const probe = await backend.call({ version: 2, verb: "sync", session: sessionID, target_tokens: 480, deficit: 0, rows: callWire }, 10000)
       check(
         "success: the daemon still offers a fold for the hook's turn",
-        Boolean(probe.fold),
+        hasFold(probe),
         // `budget.ceiling` is one of the v1 reply fields PROTOCOL-V2.md:92 removes;
         // v2 reports the same fact as `state`, measured against the ceiling the
         // daemon derives from the target the request names — so the diagnostic
         // prints the state and the target it was judged against.
-        `tokens=${probe.tokens} fold=${probe.fold?.token ?? "null"} state=${probe.state} target=480`,
+        `tokens=${String(wireField(probe, "tokens"))} fold=${foldToken(probe) ?? "null"} state=${String(wireField(probe, "state"))} target=480`,
       )
     }
     let threw: string | null = null
@@ -192,7 +220,6 @@ try {
         },
         options: { contextLimit: 480, stateDir: dir },
         windows: new Map(),
-        summaryTimeoutMs: 1000,
         settings,
       }, event)
     } catch (error) {

@@ -134,7 +134,7 @@ interface Waiter {
 // Bumped when the child that owns this `waiting` list is replaced, so the old
 // reader cannot settle or fail the replacement's waiters.
 let generation = 0
-const waiting: ((value: any) => void)[] = []
+const waiting: Waiter[] = []
 
 // A call that is never answered fails inside a bound rather than hanging: a dead
 // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -210,8 +210,8 @@ void (async () => {
 function call(request: Record<string, unknown>): Promise<any> {
   return new Promise((resolve, reject) => {
     park(verbOf(request), resolve, reject)
-    ;(child.stdin as any).write(`${JSON.stringify({ version: 2, session: SESSION, ...request })}\n`)
-    ;(child.stdin as any).flush?.()
+    child.stdin.write(`${JSON.stringify({ version: 2, session: SESSION, ...request })}\n`)
+    child.stdin.flush?.()
   })
 }
 
@@ -402,7 +402,7 @@ try {
   check("the daemon answers search", missing(searched) === null, JSON.stringify(searched).slice(0, 160))
   const matches = Array.isArray(searched?.matches) ? searched.matches : []
   const payload = [...stored.values()].join("")
-  const excerpts = matches.map((match: any) => String(match?.excerpt ?? ""))
+  const excerpts: string[] = matches.map((match: any) => String(match?.excerpt ?? ""))
   check(
     "search returns a bounded excerpt, never the payload",
     matches.length > 0 && excerpts.every((excerpt) => excerpt.length > 0 && excerpt.length <= 200 && excerpt.length < payload.length),

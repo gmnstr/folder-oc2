@@ -123,8 +123,8 @@ function daemon() {
       }, boundMs)
       waiting.push(waiter)
       try {
-        ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-        const flushed = (proc.stdin as any).flush?.()
+        proc.stdin.write(`${JSON.stringify(request)}\n`)
+        const flushed = proc.stdin.flush?.()
         if (flushed instanceof Promise) {
           void flushed.catch((error: unknown) =>
             waiter.fail(new Error(`the daemon's stdin refused a "${verb}" request: ${String(error)}`)),

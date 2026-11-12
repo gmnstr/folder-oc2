@@ -113,18 +113,64 @@ pub fn text(seq: u64, raw: &str, max_chars: usize) -> Result<String, Refusal> {
 /// The digest keeps the marker text itself — the pointer that costs nothing and is
 /// the only route to the full output — and reads neither the line numbers nor the
 /// path, so a host that changes either still keeps its pointer through a fold.
+///
+/// A candidate that turns out not to be a marker does not end the scan: the words
+/// `[showing ` occur in ordinary prose, and stopping there would hand the pointers
+/// after it to head/tail elision.
+///
+/// The marker ends at the first `]` that the path does not continue through: a path
+/// may itself contain `]` (`/tmp/out[1].log`), so a bracket followed by path text is
+/// part of the path and the scan goes on. Where the rendered row puts the next
+/// marker, a quote, a backslash (the host's escaped newline) or nothing at all, the
+/// bracket ends the marker.
+///
+/// How far past the suffix the closing bracket may sit. A marker's path is host text
+/// with no stated length, but an unbounded search would absorb the rest of a row
+/// whose newlines arrive escaped (one long line), so the closer has to be found
+/// within a window rather than anywhere in the row.
+const MARKER_CLOSE_WINDOW: usize = 1_024;
+
 fn saved_output_markers(rendered: &str) -> Vec<&str> {
+    const OPEN: &str = "[showing ";
+    const SUFFIX: &str = "; full output saved to ";
+    // Characters that keep a `]` inside the path rather than ending the marker.
+    let continues = |next: char| next.is_alphanumeric() || matches!(next, '.' | '/' | '_' | '-' | ':' | '~');
     let mut found: Vec<&str> = Vec::new();
     let mut rest = rendered;
-    while let Some(at) = rest.find("[showing ") {
+    while let Some(at) = rest.find(OPEN) {
         let candidate = &rest[at..];
-        let Some(saved) = candidate.find("; full output saved to ") else {
-            break;
+        // An opening that is not a marker is prose. Skip past it and keep looking:
+        // breaking here would end the scan at the first mention of the words and
+        // drop every later pointer into the elided middle.
+        let advance = || &candidate[OPEN.len()..];
+        let Some(saved) = candidate.find(SUFFIX) else {
+            rest = advance();
+            continue;
         };
-        let Some(close) = candidate[saved..].find(']') else {
-            break;
+        // The opening must still be open when the suffix arrives. A `]` in between
+        // closed it, so this `[showing ` never named an output file.
+        if candidate[..saved].contains(']') {
+            rest = advance();
+            continue;
+        }
+        let from = saved + SUFFIX.len();
+        let span_end = (from + MARKER_CLOSE_WINDOW).min(candidate.len());
+        let mut close = None;
+        for (offset, ch) in candidate[from..span_end].char_indices() {
+            if ch != ']' {
+                continue;
+            }
+            let next = candidate[from + offset + 1..].chars().next();
+            if !next.is_some_and(continues) {
+                close = Some(offset);
+                break;
+            }
+        }
+        let Some(close) = close else {
+            rest = advance();
+            continue;
         };
-        let end = saved + close + 1;
+        let end = from + close + 1;
         found.push(&candidate[..end]);
         rest = &candidate[end..];
     }
@@ -346,6 +392,51 @@ mod digest_tests {
         let raw = tool_row(200_000, Some(MARKER));
         let text = text(3, &raw, CEILING).expect("digestible");
         assert!(text.contains(MARKER), "the only pointer to the full output is kept:\n{text}");
+    }
+
+    #[test]
+    fn a_malformed_marker_does_not_end_the_scan() {
+        // `[showing 1 of 9 lines]` opens like a marker and closes before it says
+        // where the output went: it is prose, not a pointer. It must not be taken
+        // for one — swallowing the genuine marker that follows into its text — and
+        // it must not end the scan, which would drop every later pointer into the
+        // elided middle.
+        let genuine = "[showing lines 1-2000 of 40000; full output saved to /tmp/tool_1]";
+        let body = format!(
+            "{}\n[showing 1 of 9 lines] tail {genuine}\n{}",
+            "x".repeat(40_000),
+            "y".repeat(40_000)
+        );
+        assert_eq!(
+            saved_output_markers(&body),
+            vec![genuine],
+            "the genuine marker is the only marker in the row",
+        );
+        let raw = serde_json::json!({
+            "type": "assistant",
+            "content": [{
+                "type": "tool",
+                "name": "bash",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "cat big.log"},
+                    "content": [{"type": "text", "text": body}]
+                }
+            }]
+        })
+        .to_string();
+        let digest = text(0, &raw, CEILING).expect("digestible");
+        assert!(digest.contains(genuine), "the pointer survives the fold:\n{digest}");
+    }
+
+    #[test]
+    fn a_bracket_in_a_marker_path_does_not_truncate_the_marker() {
+        // The path is arbitrary host text and may itself contain `]`; the closing
+        // bracket is the one that ends the marker, not the first one after the
+        // suffix, or the digest would keep a pointer that stops mid-path.
+        let genuine = "[showing lines 1-2 of 9; full output saved to /tmp/out[1].log]";
+        let rendered = format!("before {genuine} after");
+        assert_eq!(saved_output_markers(&rendered), vec![genuine]);
     }
 
     #[test]

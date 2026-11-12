@@ -35,7 +35,8 @@ import {
 export interface Finding {
   readonly kind: "failure" | "note"
   readonly code: string
-  readonly pair: string
+  /** `null` for a run-wide finding that belongs to no pair. */
+  readonly pair: string | null
   readonly arm: Arm | null
   readonly turn: number | null
   readonly detail: string

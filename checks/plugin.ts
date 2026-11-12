@@ -46,7 +46,7 @@ const summary = (text: string, covers: string[], block = 1, at = covers[0]): Ent
   text,
   at,
   covers,
-})
+});
 
 // 1. A summary stands where its rows stood, not at the head.
 {

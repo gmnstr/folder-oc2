@@ -56,6 +56,9 @@ type Message = Parameters<typeof applyProjection>[0][number]
 type Entry = Parameters<typeof applyProjection>[1][number]
 type Summary = Extract<Entry, { kind: "summary" }>
 
+/** The text of an entry, read only from the arm that carries one. */
+const textOf = (entry: Entry): string => (entry.kind === "summary" ? entry.text : "")
+
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
@@ -520,7 +523,7 @@ const productionEntry = (block: number, text: string, covers: string[] = ["m42"]
   enveloped([{ kind: "summary", block, text, covers, at }])[0]
 
 const rendered = productionEntry(ROLLUP_BLOCK, ROLLUP_BODY)
-const renderedText = typeof rendered.text === "string" ? rendered.text : ""
+const renderedText = textOf(rendered)
 check(
   "shim: `enveloped()` renders the constant for the entry's own block",
   renderedText === checkpointEnvelope(ROLLUP_HANDLE, ROLLUP_BODY),
@@ -528,9 +531,9 @@ check(
 )
 check(
   "shim: the handle comes from the entry's block, so another block renders another handle",
-  productionEntry(ROLLUP_BLOCK + 1, ROLLUP_BODY).text !== renderedText &&
-    productionEntry(ROLLUP_BLOCK + 1, ROLLUP_BODY).text.startsWith(`${OPEN_FOR("blk:8")}\n`),
-  String(productionEntry(ROLLUP_BLOCK + 1, ROLLUP_BODY).text).split("\n")[0],
+  textOf(productionEntry(ROLLUP_BLOCK + 1, ROLLUP_BODY)) !== renderedText &&
+    textOf(productionEntry(ROLLUP_BLOCK + 1, ROLLUP_BODY)).startsWith(`${OPEN_FOR("blk:8")}\n`),
+  textOf(productionEntry(ROLLUP_BLOCK + 1, ROLLUP_BODY)).split("\n")[0],
 )
 check(
   "shim: a passthrough replacement would not render the envelope",
@@ -539,8 +542,8 @@ check(
 )
 check(
   "shim: an already-enveloped body is returned byte for byte, not re-wrapped",
-  productionEntry(ROLLUP_BLOCK, wrapped).text === wrapped,
-  productionEntry(ROLLUP_BLOCK, wrapped).text === wrapped ? "" : "the guard did not recognise the envelope",
+  textOf(productionEntry(ROLLUP_BLOCK, wrapped)) === wrapped,
+  textOf(productionEntry(ROLLUP_BLOCK, wrapped)) === wrapped ? "" : "the guard did not recognise the envelope",
 )
 
 // The shim path and the constant agree for a block handle.
@@ -599,7 +602,7 @@ check(
 const handleIntact = (text: string, handle: string) =>
   text.startsWith(`${OPEN_FOR(handle)}\n`) && text.endsWith(`\n${CLOSE}`) && text.includes(`expand("${handle}")`)
 {
-  const good = productionEntry(ROLLUP_BLOCK, ROLLUP_BODY).text as string
+  const good = textOf(productionEntry(ROLLUP_BLOCK, ROLLUP_BODY))
   const stripped = good.split(LEAF_HANDLE).join("").split(ROLLUP_HANDLE).join("")
   check("control: the framing predicate accepts the production render", handleIntact(good, ROLLUP_HANDLE))
   check("control: a render with the handle removed is rejected", !handleIntact(stripped, ROLLUP_HANDLE))

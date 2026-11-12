@@ -73,8 +73,6 @@ function deps(backend: Scripted, generate: (args: any) => unknown, summaryTimeou
     },
     options: { contextLimit: 100_000 },
     windows: new Map(),
-    callTimeoutMs: 1_000,
-    summaryTimeoutMs,
     // v2: `foldOnce` bounds the summariser call with the policy it reads, so the
     // knob a fixture wants must be in the settings the hook is handed — not in a
     // deps-level field the plugin no longer consults.
@@ -594,6 +592,167 @@ const event = () => ({
     small.target > 0 && small.target + 8_192 + 2_048 <= 100_000 && small.target >= 100_000 - 8_192 - 2_048 - 64,
     `target=${small.target} expected≈${100_000 - 8_192 - 2_048} catalogued=${catalogued.target}`,
   )
+}
+
+// (m) L2: a replayed decision is recorded as an admission, not only as a log line.
+//
+// P6: a transport retry asks again with the same body, and the shim answers it from
+// the array it remembered instead of taking a second move. That arm dispatched the
+// remembered array without writing the admission event every other dispatch arm
+// writes, so the record showed no admission for a turn the host did dispatch — and
+// the measurement cache was left describing an array that never went out.
+{
+  const { EventLog } = await import("../plugin/events.ts")
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "acp-hook-replay-"))
+  // A log that was never written has no file: that is the absence under test, not
+  // an error to crash on.
+  const lines = (path: string): any[] => {
+    let body = ""
+    try {
+      body = readFileSync(path, "utf8")
+    } catch {
+      return []
+    }
+    return body
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line))
+  }
+  // A fresh array with the same bytes each time: the memo is keyed by the prepared
+  // body, so a second call with this content is exactly the retry P6 is about.
+  const retried = () => [
+    { id: "msg_a", role: "user", content: [{ type: "text", text: "hello" }] },
+    { id: "msg_b", role: "assistant", content: [{ type: "text", text: "hi" }] },
+  ]
+  const projectionReplies = () => [
+    { ok: true, fold: { token: "tok_r", prompt: "PLEASE SUMMARISE" } },
+    { ok: true, verb: "commit", applied: true },
+    {
+      ok: true,
+      state: "within",
+      tokens: 40,
+      target_tokens: 1_000,
+      projection: [
+        { kind: "summary", block: 1, text: "REPLAYED TEXT", at: "msg_a", covers: ["msg_a"] },
+        { kind: "message", id: "msg_b" },
+      ],
+    },
+  ]
+  const requests = new Map<string, ReadonlyArray<any>>()
+  // A private journal: an unconfirmed commit from another case disables the memo,
+  // and this case is about the memo, not about that.
+  const unresolved = new Map<string, any>()
+  const first = scripted(projectionReplies())
+  const firstEvent: any = { ...event(), messages: retried() }
+  await handleContext({ ...deps(first, () => Promise.resolve({ text: "the summary" })), requests, unresolved } as any, firstEvent)
+  const dispatched = JSON.stringify(firstEvent.messages)
+  const replayLog = EventLog.open(dir)
+  const second = scripted([])
+  const secondEvent: any = { ...event(), messages: retried() }
+  await handleContext({ ...deps(second, () => Promise.resolve({ text: "" })), requests, events: replayLog } as any, secondEvent)
+  check("L2: the identical request is replayed without asking the daemon", second.calls.length === 0, JSON.stringify(second.calls.map((call) => call.request?.verb)))
+  check("L2: the replay dispatches the array it remembered", JSON.stringify(secondEvent.messages) === dispatched, String(JSON.stringify(secondEvent.messages)).slice(0, 200))
+  const admissions = lines(replayLog.status().path).filter((line) => line.kind === "admission")
+  check("L2: the replay writes an admission event", admissions.length === 1, JSON.stringify(lines(replayLog.status().path).map((line) => line.kind)))
+  check(
+    "L2: the replay event is marked as a replay",
+    admissions[0]?.detail?.dispatch === "replay" && admissions[0]?.detail?.replay === true,
+    JSON.stringify(admissions[0]?.detail ?? {}),
+  )
+  check(
+    "L2: the replay event carries the verdict the dispatch rested on",
+    typeof admissions[0]?.detail?.est === "number" && typeof admissions[0]?.detail?.budget === "number" && typeof admissions[0]?.detail?.upper === "number",
+    JSON.stringify(admissions[0]?.detail ?? {}),
+  )
+  check(
+    "L2: the replay event counts the array that went out",
+    admissions[0]?.detail?.messages === secondEvent.messages.length && admissions[0]?.detail?.session === undefined && admissions[0]?.session === "ses_hook_checks",
+    JSON.stringify(admissions[0] ?? {}),
+  )
+  rmSync(dir, { recursive: true, force: true })
+}
+
+// (n) L3: the two paths that dispatch without folding record the admission too.
+//
+// Both arms hand the host's own array back untouched — one because no window is
+// known, one because there are no rows to fold — and neither wrote an admission
+// event, so those turns were invisible in the record while every folding arm was
+// visible. The event says which path it was: the reason differs, the shape does not.
+{
+  const { EventLog } = await import("../plugin/events.ts")
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "acp-hook-l3-"))
+  // A log that was never written has no file: that is the absence under test, not
+  // an error to crash on.
+  const lines = (path: string): any[] => {
+    let body = ""
+    try {
+      body = readFileSync(path, "utf8")
+    } catch {
+      return []
+    }
+    return body
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line))
+  }
+  const untouched = () => [
+    { id: "msg_a", role: "user", content: [{ type: "text", text: "hello" }] },
+    { id: "msg_b", role: "assistant", content: [{ type: "text", text: "hi" }] },
+  ]
+
+  // No window known: the request is left alone and the size gate is skipped.
+  {
+    const log = EventLog.open(dir)
+    const backend = scripted([{ ok: true, fold: null, projection: null }])
+    const ev: any = { ...event(), messages: untouched() }
+    await handleContext({ ...deps(backend, () => Promise.resolve({ text: "" })), options: { contextLimit: 0 }, events: log } as any, ev)
+    const admissions = lines(log.status().path).filter((line) => line.kind === "admission")
+    check("L3: an unknown window still records an admission", admissions.length === 1, JSON.stringify(lines(log.status().path).map((line) => line.kind)))
+    check(
+      "L3: the unknown-window admission names the path it took",
+      admissions[0]?.detail?.reason === "no context window known",
+      JSON.stringify(admissions[0]?.detail ?? {}),
+    )
+    check(
+      "L3: the unknown-window admission says the host's array went out",
+      admissions[0]?.detail?.dispatch === "host" && admissions[0]?.detail?.messages === 2,
+      JSON.stringify(admissions[0]?.detail ?? {}),
+    )
+  }
+
+  // No rows to fold: the request fits, and it is dispatched exactly as it arrived.
+  {
+    const other = mkdtempSync(join(tmpdir(), "acp-hook-l3-empty-"))
+    const log = EventLog.open(other)
+    const backend = scripted([{ ok: true, fold: null, projection: null }])
+    const base = deps(backend, () => Promise.resolve({ text: "" }))
+    const ev: any = { ...event(), messages: untouched() }
+    await handleContext(
+      { ...base, ctx: { ...base.ctx, session: { context: async () => [] } }, events: log } as any,
+      ev,
+    )
+    const admissions = lines(log.status().path).filter((line) => line.kind === "admission")
+    check("L3: the empty-history path records an admission", admissions.length === 1, JSON.stringify(lines(log.status().path).map((line) => line.kind)))
+    check(
+      "L3: the empty-history admission names the path it took",
+      admissions[0]?.detail?.reason === "no rows to fold",
+      JSON.stringify(admissions[0]?.detail ?? {}),
+    )
+    check(
+      "L3: the empty-history admission carries the gate's verdict",
+      typeof admissions[0]?.detail?.est === "number" && typeof admissions[0]?.detail?.upper === "number" && typeof admissions[0]?.detail?.budget === "number",
+      JSON.stringify(admissions[0]?.detail ?? {}),
+    )
+    check("L3: the empty-history request is left as the host built it", ev.messages.length === 2 && ev.messages[1].id === "msg_b", String(ev.messages.length))
+    rmSync(other, { recursive: true, force: true })
+  }
+  rmSync(dir, { recursive: true, force: true })
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

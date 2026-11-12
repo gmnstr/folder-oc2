@@ -79,7 +79,7 @@ async function printPolicy(path: string): Promise<{ code: number; stdout: string
 // than the decimal the file wrote. This converts the file's literal the same way
 // and in the same terms — integer arithmetic, never a float — so the comparison
 // below is "did both sides read 0.45 as 9/20", not "do two f64s look alike".
-function rational(value: number | null): { numerator: string; denominator: string } | null {
+function rational(value: number | null): { numerator: number; denominator: number } | null {
   if (value === null) return null
   // JSON states a small ratio as `1e-7` as readily as `0.0000001`, and `String()`
   // renders the shortest text that round-trips, so that is the literal to read —

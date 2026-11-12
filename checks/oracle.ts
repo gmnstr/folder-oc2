@@ -681,9 +681,23 @@ export function compareWire(
       to += 1
       continue
     }
+    // The kinds that reach here are a call, a result, a text part and a media part:
+    // a message was answered above, and a media part only survives against a
+    // message. A call and a result are the pair that must still be the same call,
+    // so their ids are compared; a part and a media part carry no id to compare —
+    // for those two, being the same kind is the whole test.
     const sameShape =
-      right.kind === left.kind && (left.kind === "part" || (right.kind !== "message" && right.id === left.id))
-    if (!sameShape || right.json !== left.json) {
+      right.kind !== left.kind
+        ? false
+        : left.kind === "call"
+          ? right.kind === "call" && right.id === left.id
+          : left.kind === "result"
+            ? right.kind === "result" && right.id === left.id
+            : true
+    // `sameShape` can be true only where the two kinds agree, so a message on the
+    // right is already a mismatch; the bodies compared here belong to the four
+    // kinds that carry one.
+    if (!sameShape || (right.kind !== "message" && right.json !== left.json)) {
       findings.push({ at: left.at, detail: `wire has ${describe(right)}, hook has ${describe(left)}` })
     }
     from += 1

@@ -53,7 +53,7 @@ interface Waiter {
 // Bumped when the child that owns this `waiting` list is replaced, so the old
 // reader cannot settle or fail the replacement's waiters.
 let generation = 0
-let waiting: ((value: any) => void)[] = []
+let waiting: Waiter[] = []
 
 // A call that is never answered fails inside a bound rather than hanging: a dead
 // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -221,7 +221,7 @@ check(
   summaries.every((entry, i) => i === 0 || rowOf(entry.at) > rowOf(summaries[i - 1].at)),
   summaries.map((entry) => rowOf(entry.at)).join(","),
 )
-const messageIds = (reply.projection ?? [])
+const messageIds: string[] = (reply.projection ?? [])
   .filter((entry: any) => entry?.kind === "message")
   .map((entry: any) => String(entry.id))
 check(

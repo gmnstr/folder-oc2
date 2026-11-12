@@ -105,6 +105,12 @@ check(
 // judgement off line by line; a green run with either in the covered set is green by
 // suppression. The covered set is the one the compiler reported in `files`, so the scan
 // follows the include list rather than a glob of this file's own invention.
+//
+// The match is the directive form, not the bare words: TypeScript honours a suppression
+// only when the marker opens the comment (`// @ts-ignore`), so prose that names the
+// directives — this file's own comments and the pattern below — is not a suppression,
+// and matching the words anywhere would make the detector report itself.
+const DIRECTIVE = /^[ \t]*(?:\/\/|\/\*)[ \t]*@ts-(?:ignore|expect-error)\b/
 const covered = (Array.isArray(resolved.files) ? resolved.files : []).filter(
   (file): file is string => typeof file === "string",
 )
@@ -112,11 +118,12 @@ const suppressions: string[] = []
 for (const file of covered) {
   const text = readFileSync(join(ROOT, file), "utf8")
   text.split("\n").forEach((line, index) => {
-    if (/@ts-ignore|@ts-expect-error/.test(line)) suppressions.push(`${file}:${index + 1}`)
+    if (DIRECTIVE.test(line)) suppressions.push(`${file}:${index + 1}`)
   })
 }
+const SUPPRESSION_LABEL = "no @ts-ignore or @ts-expect-error in the covered files"
 check(
-  "no @ts-ignore or @ts-expect-error in the covered files",
+  SUPPRESSION_LABEL,
   covered.length > 0 && suppressions.length === 0,
   covered.length === 0
     ? "tsc --showConfig named no files, so nothing was scanned"

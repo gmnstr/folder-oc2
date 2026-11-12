@@ -36,7 +36,7 @@ function daemon(dir: string) {
   // Bumped when the child that owns this `waiting` list is replaced, so the old
   // reader cannot settle or fail the replacement's waiters.
   let generation = 0
-  const waiting: ((value: any) => void)[] = []
+  const waiting: Waiter[] = []
 
   // A call that is never answered fails inside a bound rather than hanging: a dead
   // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -109,8 +109,8 @@ function daemon(dir: string) {
   const call = (request: unknown): Promise<any> =>
     new Promise((resolve, reject) => {
       park(verbOf(request), resolve, reject)
-      ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-      ;(proc.stdin as any).flush?.()
+      proc.stdin.write(`${JSON.stringify(request)}\n`)
+      proc.stdin.flush?.()
     })
   const stop = async () => {
     proc.kill()
@@ -119,12 +119,27 @@ function daemon(dir: string) {
   return { call, stop }
 }
 
-const row = (i: number, type: string, text: string) => ({
+// A host row as it goes on the wire. An assistant row renders from its `content`
+// parts and a user row from `text`, but the daemon compares `(id, text)`, so a
+// rewrite sets `text` on either shape — on an assistant row that override is the
+// drift signal rather than a second, exclusionary field.
+interface RawRow {
+  type: string
+  content?: { type: string; text: string }[]
+  text?: string
+}
+interface HostRow {
+  id: string
+  type: string
+  raw: RawRow
+}
+
+const row = (i: number, type: string, text: string): HostRow => ({
   id: `msg_${String(i).padStart(3, "0")}`,
   type,
   raw: type === "assistant" ? { type, content: [{ type: "text", text }] } : { type, text },
 })
-const rows = (n: number) =>
+const rows = (n: number): HostRow[] =>
   Array.from({ length: n }, (_, i) => row(i, i % 3 === 2 ? "assistant" : "user", `turn ${i}: ${"detail ".repeat(28)}`))
 
 let failures = 0

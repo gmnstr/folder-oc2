@@ -47,7 +47,7 @@ interface Waiter {
 // Bumped when the child that owns this `waiting` list is replaced, so the old
 // reader cannot settle or fail the replacement's waiters.
 let generation = 0
-const waiting: ((value: any) => void)[] = []
+const waiting: Waiter[] = []
 
 // A call that is never answered fails inside a bound rather than hanging: a dead
 // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -121,8 +121,8 @@ void (async () => {
 function call(request: unknown): Promise<any> {
   return new Promise((resolve, reject) => {
     park(verbOf(request), resolve, reject)
-    ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-    ;(proc.stdin as any).flush?.()
+    proc.stdin.write(`${JSON.stringify(request)}\n`)
+    proc.stdin.flush?.()
   })
 }
 

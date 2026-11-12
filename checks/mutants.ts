@@ -267,12 +267,20 @@ const EXCLUDED = ["project/target", ".git", "node_modules"]
 /** The one thing under `project/target` a check really reads: the daemon binary. */
 const KEPT = ["project/target/debug/acp-oc2d"]
 
+/**
+ * The tally every check prints last: `FAIL (2)` (checks/accounting.ts:725) and the
+ * `FAIL (12 of 34)` variant (checks/obligations.ts:365, checks/journal.ts:838). It
+ * is a count, not a failure: counted as one it inflates every baseline by a line
+ * and names nothing, so a kill could be measured against a number instead of a red.
+ */
+const SUMMARY_LINE = /^FAIL \(\d+( of \d+)?\)$/
+
 /** Fail lines only: the checks print one `FAIL <name> <detail>` line per failure. */
 function failLines(output: string): string[] {
   return output
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => line.startsWith("FAIL"))
+    .filter((line) => line.startsWith("FAIL") && !SUMMARY_LINE.test(line))
 }
 
 interface Run {
@@ -306,13 +314,33 @@ function stageTree(): string {
     // Subtractive copy: the campaign tree is dirty, so `git archive HEAD` would
     // test a different tree than the one under review; the build directory and
     // the history carry nothing a check reads.
-    filter: (source) => {
+    filter: (source: string) => {
       const rel = source.slice(REPO.length).replace(/^\/+/, "")
       if (KEPT.some((keep) => keep === rel || keep.startsWith(`${rel}/`))) return true
       return !EXCLUDED.some((skip) => rel === skip || rel.startsWith(`${skip}/`))
     },
   })
   return root
+}
+
+/**
+ * A baseline is the control run: the check in the unmutated staged tree. A red
+ * control is not a usable baseline — in an unbuilt stage it is the missing daemon
+ * binary — so every "did the mutant make it go red" answer below would be
+ * measured against a check that was already red for a reason the mutant did not
+ * cause. That is a harness defect, not a kill: refuse the whole run by name and
+ * keep the tally from being printed at all.
+ */
+function refuseBaseline(check: string, result: Run, known: string[]): never {
+  const state = result.spawned ? `exit ${result.exit}` : `could not be started (exit ${result.exit})`
+  const lines = known.length > 0 ? known.map((line) => `  ${line}`).join("\n") : "  (no FAIL line printed)"
+  process.stderr.write(
+    `mutants: harness refusal — the baseline for ${check} is red in the unmutated staged tree (${state}).\n` +
+      `A kill requires the check to pass before the mutation, so no mutant is measured against this baseline.\n` +
+      `baseline FAIL lines:\n${lines}\n`,
+  )
+  rmSync(root, { recursive: true, force: true })
+  process.exit(2)
 }
 
 const root = stageTree()
@@ -329,8 +357,9 @@ const baseline = new Map<string, string[]>()
 for (const mutant of MUTANTS) {
   if (mutant.kind !== "bun" || baseline.has(mutant.check)) continue
   const result = run(stage, mutant.check)
-  baseline.set(mutant.check, failLines(result.output))
-  const known = baseline.get(mutant.check) ?? []
+  const known = failLines(result.output)
+  if (result.exit !== 0 || !result.spawned) refuseBaseline(mutant.check, result, known)
+  baseline.set(mutant.check, known)
   console.log(`baseline ${mutant.check} exit ${result.exit}${known.length > 0 ? ` (${known.length} failures already)` : ""}`)
 }
 

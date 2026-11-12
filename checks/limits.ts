@@ -45,7 +45,7 @@ interface Waiter {
 // Bumped when the child that owns this `waiting` list is replaced, so the old
 // reader cannot settle or fail the replacement's waiters.
 let generation = 0
-const waiting: ((value: any) => void)[] = []
+const waiting: Waiter[] = []
 
 // A call that is never answered fails inside a bound rather than hanging: a dead
 // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -121,8 +121,8 @@ function call(request: unknown): Promise<any> {
     park(verbOf(request), resolve, reject)
     // Protocol v2: every request carries `version: 2` (PROTOCOL-V2.md:7), so the
     // envelope is stamped at this one choke point and no call site can forget it.
-    ;(proc.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
-    ;(proc.stdin as any).flush?.()
+    proc.stdin.write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
+    proc.stdin.flush?.()
   })
 }
 
@@ -267,7 +267,7 @@ async function turn(session: string, incoming: unknown[], summary: string) {
   // The row that cannot be folded must not be inside the span either: the bound
   // matching the replaced material would also hold for a span that swallowed the
   // huge row and asked for a summary the size of the whole turn.
-  const covered = Array.isArray(fold?.sources) ? fold.sources.map(String) : []
+  const covered: string[] = Array.isArray(fold?.sources) ? fold.sources.map(String) : []
   const hugeAt = incoming.findIndex((entry: any) => entry.id === "msg_huge")
   const beforeHuge = incoming.slice(0, hugeAt < 0 ? 0 : hugeAt).map((entry: any) => entry.id)
   check(
@@ -553,8 +553,8 @@ const shownIds = (reply: any) =>
         }
       })()
       try {
-        ;(other.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
-        ;(other.stdin as any).flush?.()
+        other.stdin.write(`${JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })}\n`)
+        other.stdin.flush?.()
       } catch (error) {
         fail(`the daemon's stdin refused a ${verb} request: ${error instanceof Error ? error.message : String(error)}`)
       }

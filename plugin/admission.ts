@@ -223,6 +223,14 @@ const IMAGE_FILENAME = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|avif|svg)$/i
  * from a tool result takes. An image and a PDF carry C6.6's flat cost rather
  * than the length of whatever the adapter put in `data`.
  *
+ * A part is priced only when something in it establishes the price: the PDF test
+ * reads the media type or the filename, and the image test reads the media type
+ * (the filename only when no type is stated). The `type` field is a spelling, so
+ * `type: "image"` with neither an image media type nor an image filename is not a
+ * priced image — otherwise a 400 KB payload that happens to be typed `image` would
+ * leave the measured text and be charged 1 500 tokens, and both the estimate and
+ * the byte bound would sit under the payload they claim to cover.
+ *
  * Everything else is `unpriced`. Audio and video are billed by duration — a fact
  * a part count cannot express and a byte count cannot bound — and a `file` part
  * whose type says nothing about how it is billed is in the same position. A flat
@@ -238,9 +246,10 @@ function mediaKind(part: Record<string, unknown>): MediaKind | null {
   const mediaType = String(source?.mediaType ?? media?.mediaType ?? part.mediaType ?? part.mime ?? "")
   const filename = String(part.filename ?? part.name ?? "")
   if (/pdf/i.test(mediaType) || /\.pdf$/i.test(filename)) return "document"
-  if (type === "image") return "image"
-  // An absent media type is not an image: `file` on its own says nothing about
-  // the price, so it is measured rather than flat-costed.
+  // The type is a spelling, not a price. An `image` part whose media type says
+  // nothing about being an image is in the same position as a `file` part: measured
+  // rather than flat-costed. An absent media type falls back to the filename, and only
+  // that fallback can price a part from its name.
   const image = mediaType === "" ? IMAGE_FILENAME.test(filename) : /^image\//i.test(mediaType)
   return image ? "image" : "unpriced"
 }

@@ -246,7 +246,10 @@ const video = () => ({
   const smallAudio = countRequest(quiet, { kind: "unbounded", ratio })
   check(
     "media: an unpriced kind keeps its payload in the measured bytes",
-    bigAudio.upper >= 40_000 && bigAudio.upper > smallAudio.upper,
+    typeof bigAudio.upper === "number" &&
+      typeof smallAudio.upper === "number" &&
+      bigAudio.upper >= 40_000 &&
+      bigAudio.upper > smallAudio.upper,
     `${bigAudio.upper} vs ${smallAudio.upper}`,
   )
   check(
@@ -261,7 +264,12 @@ const video = () => ({
   )
   check("media: an unpriced kind is still one media part", bigAudio.media === 1, `${bigAudio.media}`)
   const clip = countRequest([{ id: "m1", role: "user", content: [text("watch"), video()] }], { kind: "unbounded", ratio })
-  check("media: a video payload is measured, not elided either", clip.upper! >= 4_096, `${clip.upper}`)
+  const clipUpper = clip.upper
+  check(
+    "media: a video payload is measured, not elided either",
+    typeof clipUpper === "number" && clipUpper >= 4_096,
+    `${clip.upper}`,
+  )
   const unpricedGate = decideSize(100_000, countRequest(loud, { kind: "bounded", ratio }), "upper_bound")
   check(
     "media: a request carrying an unpriced kind is never certain",
@@ -269,9 +277,49 @@ const video = () => ({
     JSON.stringify(unpricedGate),
   )
 }
+// M1: a part typed `image` is priced only when its media type actually says image.
+//
+// The flat credit is a claim about how the part is billed (a small image, charged at a
+// fixed rate), and a priced part is lifted out of the measured text. If the type alone
+// earned that credit, a part that merely says `image` — a 400 KB payload with no media
+// type — would leave the measured bytes entirely and be charged 1 500 tokens, so both
+// the estimate and the byte bound would sit under the real payload. `file`, `audio`,
+// `video` and unknown kinds already follow the other rule: unpriceable means kept in
+// the measured bytes.
+{
+  const ratio = 0.3
+  const untyped = { type: "image", data: "A".repeat(400_000) }
+  const typed = { type: "image", data: "A".repeat(400_000), mediaType: "image/png" }
+  const untypedMessages = [{ id: "m1", role: "user", content: [text("see"), untyped] }]
+  const typedMessages = [{ id: "m1", role: "user", content: [text("see"), typed] }]
+  const untypedCount = countRequest(untypedMessages, { kind: "unbounded", ratio })
+  const typedCount = countRequest(typedMessages, { kind: "unbounded", ratio })
+  const untypedExpected = Math.ceil(measuredChars(untypedMessages) * ratio)
+  const typedExpected = Math.ceil(measuredChars(typedMessages) * ratio) + 1_500
+  check(
+    "media: an image-typed part with no media type keeps its payload in the measured bytes",
+    untypedCount.upper! >= 400_000,
+    `${untypedCount.upper}`,
+  )
+  check(
+    "media: an image-typed part with no media type earns no flat credit",
+    untypedCount.est === untypedExpected,
+    `${untypedCount.est} vs ${untypedExpected}`,
+  )
+  check(
+    "media: an image-typed part whose media type says image is still priced",
+    typedCount.est === typedExpected,
+    `${typedCount.est} vs ${typedExpected}`,
+  )
+  check(
+    "media: an image-typed part whose media type says image is still elided",
+    typedCount.upper! < 400_000,
+    `${typedCount.upper}`,
+  )
+}
 
 
-const counter = (upper: number | null, est: number, kind: "bounded" | "validated" | "unbounded" = "bounded"): Counter => ({ upper, est, kind })
+const counter = (upper: number | null, est: number, kind: "bounded" | "validated" | "unbounded" = "bounded"): Counter => ({ upper, est, kind });
 {
   const certain = decideSize(200, counter(150, 100), "estimate")
   check("gate: an upper bound under budget is certain", certain.ok && certain.tier === "certain")

@@ -30,7 +30,12 @@ function v2(name: string, reply: any) {
 }
 
 class Daemon {
-  private process: ReturnType<typeof Bun.spawn>
+  // The spawn call below asks for stdin "pipe", stdout "pipe" and stderr "inherit",
+  // so those are the channels this field really holds. Spelled out, `stdin` is a
+  // `FileSink`; left as `ReturnType<typeof Bun.spawn>` it collapses to the option
+  // union (`FileSink | number | undefined`), and `write` / `flush` do not exist on
+  // the other two arms.
+  private process: Bun.Subprocess<"pipe", "pipe", "inherit">
   private buffer = ""
   private ready: string[] = []
   private waiters: { resolve: (line: string) => void; reject: (error: Error) => void }[] = []
@@ -107,8 +112,30 @@ class Daemon {
     }
   }
 
-  stop() {
+  /** Kill, then wait for the child to actually go.
+   *
+   * `kill` is a request: it returns while the process is still alive, and the
+   * state directory stays locked for as long as its owner is. Reusing the
+   * directory before the exit lands hands the next spawn a dir the previous
+   * daemon still holds — it refuses to start (`state_dir_locked`), the first
+   * write goes nowhere (EPIPE) and the request reads as a ten-second timeout
+   * instead of the shape it was meant to observe.
+   */
+  async stop(): Promise<void> {
     this.process.kill()
+    await this.process.exited
+  }
+
+  /** `kill` only asks, so the observable proof that the child is gone is its exit
+   * status: a signal is set even though `exitCode` stays null. These two readouts
+   * expose exactly that, and nothing else, so the caller need not touch `process`.
+   */
+  get exitCode(): Bun.Subprocess["exitCode"] {
+    return this.process.exitCode
+  }
+
+  get signalCode(): Bun.Subprocess["signalCode"] {
+    return this.process.signalCode
   }
 }
 
@@ -163,7 +190,38 @@ const texts = (reply: any): string[] =>
     { ids: ids(reply), texts: texts(reply) },
   )
   check("cold sync proposes no fold", reply.fold === null || reply.fold === undefined, reply.fold)
-  daemon.stop()
+  await daemon.stop()
+}
+
+// 1b. The next daemon starts on this same state directory, so the lock the last
+//     one held must be free before it is spawned. `kill` only asks: it returns
+//     before the process is gone, and the directory is locked for as long as its
+//     owner is alive. A daemon spawned into a directory the previous one still
+//     holds refuses to start (state_dir_locked), its first write goes nowhere
+//     (EPIPE) and the request reads as a ten-second timeout instead of the shape
+//     it was meant to observe. This block is the direct observation of that
+//     handover: a fresh daemon on the same directory must answer at all.
+{
+  const probe = new Daemon(dir)
+  // `status` answers only inside an open session, so the probe opens one the way
+  // a first caller does: by replaying the projection the cold daemon accepted.
+  // Both replies are read through the lock the probe had to acquire first.
+  const opened = await sync(probe, 1_000_000)
+  v2("lock probe sync", opened)
+  const reply = await status(probe)
+  v2("lock probe status", reply)
+  check("a fresh daemon acquires the state directory", opened.ok === true && reply.ok === true, reply)
+  await probe.stop()
+  // The lock check above is the outcome; this is the property that produces it.
+  // `kill` only asks, so a `stop` that returns before the child is gone hands a
+  // still-locked directory to the caller, and the next spawn races the teardown.
+  // Once `stop` waits, the process is gone by the time it returns: it died of a
+  // signal, so `signalCode` is set even though `exitCode` stays null.
+  check(
+    "the daemon has exited when stop returns",
+    probe.exitCode !== null || probe.signalCode !== null,
+    { exitCode: probe.exitCode, signalCode: probe.signalCode },
+  )
 }
 
 // 2. Restart, tight window: a fold is due and the prompt comes from the daemon.
@@ -193,7 +251,7 @@ let foldToken: unknown = null
   check("folded prefix is the oldest rows", ids(committed)[0] === `msg_${String(12 - ids(committed).length).padStart(5, "0")}`, ids(committed))
   check("the summary stands where its rows stood", committed.projection?.[0]?.kind === "summary" && texts(committed)[0] === "SUMMARY-OF-TURNS", committed.projection?.slice(0, 2))
   check("no second fold is proposed at once", committed.fold === null || committed.fold === undefined, committed.fold)
-  daemon.stop()
+  await daemon.stop()
 }
 
 // 3. Restart again: the committed fold is durable, and re-proposing the same
@@ -234,7 +292,7 @@ let foldToken: unknown = null
   check("row without id is refused", bad.ok === false && typeof bad.error?.code === "string", bad)
   const after = await status(daemon)
   check("daemon survives bad input", after.ok === true, after)
-  daemon.stop()
+  await daemon.stop()
 }
 
 console.log(failures === 0 ? "PASS" : `FAILURES: ${failures}`)

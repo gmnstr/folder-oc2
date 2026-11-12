@@ -22,7 +22,8 @@ Bun.plugin({
 })
 
 const { ACPOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
-const { EXPAND_TOOL, PREVIEW_CHARS, SEARCH_TOOL, expand: expandCall, search: searchCall } = await import("../plugin/retrieval.ts")
+const { EXPAND_TOOL, PREVIEW_CHARS, SEARCH_TOOL, expand: expandCall, search: searchCall, registerRetrieval } =
+  await import("../plugin/retrieval.ts")
 
 // DECISIONS.md D6, verbatim, held here as a literal on purpose: comparing the
 // registered description against the module's own constant would pass even if
@@ -306,6 +307,44 @@ function sentLines(marker: string): any[] {
   const count = typeof result?.structured?.items === "number" ? result.structured.items : -1
   check("an empty item contributes to neither the count nor the body", count === 1, `${count} items`)
   check("the body and the count agree", textOf(result) === "REAL ROW TEXT" && count === 1, `${count} items, ${JSON.stringify(textOf(result))}`)
+}
+
+// (k) L4: an editor shape the shim does not know is not a registration.
+// Registration is what `add` did. A host that hands the callback something
+// without one has registered nothing, and marking the record anyway would make
+// the second setup call return early and leave the tools absent for good.
+{
+  const added: any[] = []
+  let editor: "unexpected" | "known" = "unexpected"
+  const record = {
+    tool: {
+      transform: async (fn: (value: unknown) => unknown) => {
+        if (editor === "known") {
+          await fn({
+            list: () => added.slice(),
+            add: (spec: any) => {
+              added.push(spec)
+              return spec
+            },
+          })
+          return added
+        }
+        // No `add`: the shape this shim does not recognise.
+        await fn({ list: () => [] })
+        return []
+      },
+    },
+  }
+  const base = { backend: { call: async () => ({ ok: false, error: "unused" }) }, timeoutMs: 1_000 }
+  await registerRetrieval(record, base)
+  check("L4: an unexpected editor shape registers nothing", added.length === 0, String(added.length))
+  editor = "known"
+  await registerRetrieval(record, base)
+  const names = added.map((entry) => entry?.name).join(",")
+  check("L4: a later setup call still registers the tools", added.length === 2, names)
+  check("L4: the retry registers both tools by name", added.some((entry) => entry?.name === EXPAND_TOOL) && added.some((entry) => entry?.name === SEARCH_TOOL), names)
+  await registerRetrieval(record, base)
+  check("L4: a settled registration is not repeated a third time", added.length === 2, String(added.length))
 }
 
 rmSync(root, { recursive: true, force: true })

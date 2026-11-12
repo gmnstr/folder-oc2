@@ -22,7 +22,7 @@ const LIMIT = 1000
 
 // Restarts are part of the contract these checks pin, so the child is held in a
 // variable `start` reassigns: `call` always writes to the process that is live.
-let proc: any
+let proc: Bun.Subprocess<"pipe", "pipe", "inherit">
 // `buffer`, `waiting` and `generation` are declared before the first `start`
 // call: `start` bumps `generation` synchronously, and a `let` below that call
 // would be in its temporal dead zone.
@@ -35,7 +35,7 @@ let generation = 0
 // Starting a directory again therefore stops the child that holds it first.
 const children = new Map<string, any>()
 const decoder = new TextDecoder()
-proc = start(dir)
+proc = await start(dir)
 
 // A call that never settles turns "the daemon is down" into "the suite is slow":
 // when the child dies mid-request every parked promise waits forever, so a soak
@@ -66,14 +66,20 @@ const verbOf = (request: unknown): string => {
 // One live daemon per state directory: the daemon takes a lock on its directory,
 // so a second start against a directory whose process is still alive exits with
 // `state_dir_locked` and every later call would wait for a reply that cannot come.
-// Starting a directory again therefore stops the child that holds it first.
-function start(at: string) {
+// Starting a directory again therefore stops the child that holds it first, and
+// waits for that exit: `kill` only asks, and the lock outlives the request.
+async function start(at: string) {
   const previous = children.get(at)
   if (previous) {
     try {
       previous.kill()
     } catch {
       // It is already gone, which is what this is for.
+    }
+    try {
+      await previous.exited
+    } catch {
+      // A killed child exits; its own failure is reported by its reader.
     }
   }
   const child = Bun.spawn([BIN, at], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
@@ -147,8 +153,8 @@ function call(request: unknown): Promise<any> {
     try {
       // The daemon speaks protocol v2 only: every request names its version and
       // its verb, and a line without one is refused before it is read.
-      ;(child.stdin as any).write(`${JSON.stringify({ version: 2, ...(request as object) })}\n`)
-      ;(child.stdin as any).flush?.()
+      child.stdin.write(`${JSON.stringify({ version: 2, ...(request as object) })}\n`)
+      child.stdin.flush?.()
     } catch (error) {
       finish(new Error(`the daemon's stdin is closed, so ${verb} was never sent: ${String(error)}`))
     }
@@ -469,7 +475,7 @@ check(
 {
   const restartDir = mkdtempSync(join(tmpdir(), "acp-group-restart-"))
   const keep = "ses_group_restart"
-  let d = start(restartDir)
+  let d = await start(restartDir)
   const exchange = [
     user("msg_r0", `opening ${filler.repeat(12)}`),
     call_("msg_r1", "call_r", `read ${filler.repeat(4)}`),
@@ -492,7 +498,7 @@ check(
     `exit=${rivalExit} said=${rivalSaid.trim().slice(0, 160)}`,
   )
   d.kill()
-  d = start(restartDir)
+  d = await start(restartDir)
   // A second exchange arrives after the restart. The first one is already
   // excluded and stays excluded, so the only thing this turn can act on is the
   // new pair: excluding one half of it and leaving the other is what a replay
@@ -536,7 +542,7 @@ check(
   // The daemon this section killed is the one `call` writes to, so it is
   // replaced before the next section runs: a check that starts with a dead child
   // would report a broken pipe instead of a behaviour.
-  d = start(dir)
+  d = await start(dir)
 }
 
 // 10. A row that names two calls already owned by two different rows merges both

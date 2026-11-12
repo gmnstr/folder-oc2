@@ -1,5 +1,7 @@
-// Typecheck gate for the OpenCode shim (`plugin/**/*.ts`), run by
-// `checks/typecheck.ts` as `tsc --noEmit -p .`.
+// Typecheck gate for the OpenCode shim (`plugin/**/*.ts`) and the checks that measure
+// it (`checks/**/*.ts`), run by `checks/typecheck.ts` as `tsc --noEmit -p .`. The
+// checks are the campaign's instruments, so a file no conforming TypeScript parser
+// accepts cannot stand as evidence: they are held to the same baseline as the shim.
 //
 // `strict` is on: the whole family, not a subset. A gate that leaves a strictness
 // flag off is a gate whose blind spot is exactly the class of mistake it exists to
@@ -12,6 +14,13 @@
 //
 // Nothing is exempted: no per-file overrides, no includes narrowed to skip a file
 // that does not conform.
+//
+// `allowImportingTsExtensions` is on because the checks import the shim and the
+// daemon-facing modules by their written path (`../plugin/index.ts`), which is how
+// bun resolves them; without the flag every such import is TS5097 and that class
+// obscures the real count (259 diagnostics with it off, 239 with it on). It is a
+// module-resolution setting for imports that already exist, not an exemption: no
+// file is skipped and no diagnostic is suppressed. It requires `noEmit`, which is on.
 {
   "compilerOptions": {
     "target": "ESNext",
@@ -21,9 +30,10 @@
     "types": ["bun"],
     "typeRoots": ["/usr/lib/node_modules/@types", "./node_modules/@types"],
     "strict": true,
+    "allowImportingTsExtensions": true,
     "noEmit": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["plugin/**/*.ts"]
+  "include": ["plugin/**/*.ts", "checks/**/*.ts"]
 }

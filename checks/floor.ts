@@ -39,7 +39,7 @@ function daemon(dir: string) {
   // Bumped when the child that owns this `waiting` list is replaced, so the old
   // reader cannot settle or fail the replacement's waiters.
   let generation = 0
-  const waiting: ((value: any) => void)[] = []
+  const waiting: Waiter[] = []
 
   // A call that is never answered fails inside a bound rather than hanging: a dead
   // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -112,8 +112,8 @@ function daemon(dir: string) {
   const call = (request: unknown): Promise<any> =>
     new Promise((resolve, reject) => {
       park(verbOf(request), resolve, reject)
-      ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-      ;(proc.stdin as any).flush?.()
+      proc.stdin.write(`${JSON.stringify(request)}\n`)
+      proc.stdin.flush?.()
     })
   const stop = async () => {
     proc.kill()
@@ -122,7 +122,12 @@ function daemon(dir: string) {
   return { call, stop }
 }
 
-const row = (i: number, type: string, text: string) => ({
+// A row's `raw` is either the host's assistant shape (a `content` part list) or the
+// plain user shape (a single `text`). The rewrite leg below appends a sentence to
+// whatever the row carries, so both fields stay optional here instead of being a
+// two-arm union that literal would fall outside of.
+type RawRow = { type: string; text?: string; content?: { type: string; text: string }[] }
+const row = (i: number, type: string, text: string): { id: string; type: string; raw: RawRow } => ({
   id: `msg_${String(i).padStart(3, "0")}`,
   type,
   raw: type === "assistant" ? { type, content: [{ type: "text", text }] } : { type, text },

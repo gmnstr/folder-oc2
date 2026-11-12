@@ -20,7 +20,9 @@ const LIMIT = 1000
 
 interface Daemon {
   call(request: unknown): Promise<any>
-  kill(): void
+  /** Signal the child and resolve once it has actually exited, so a caller that
+   * restarts on the same state directory cannot race the dying process's flock. */
+  kill(): Promise<void>
 }
 
 function start(): Daemon {
@@ -40,7 +42,7 @@ function start(): Daemon {
   // Bumped when the child that owns this `waiting` list is replaced, so the old
   // reader cannot settle or fail the replacement's waiters.
   let generation = 0
-  const waiting: ((value: any) => void)[] = []
+  const waiting: Waiter[] = []
 
   // A call that is never answered fails inside a bound rather than hanging: a dead
   // or replaced daemon must read as a failure, not as a slow suite. A closed stdin
@@ -114,10 +116,13 @@ function start(): Daemon {
     call: (request: unknown) =>
       new Promise((resolve, reject) => {
         park(verbOf(request), resolve, reject)
-        ;(proc.stdin as any).write(`${JSON.stringify(request)}\n`)
-        ;(proc.stdin as any).flush?.()
+        proc.stdin.write(`${JSON.stringify(request)}\n`)
+        proc.stdin.flush?.()
       }),
-    kill: () => proc.kill(),
+    async kill(): Promise<void> {
+      proc.kill()
+      await proc.exited
+    },
   }
 }
 
@@ -236,7 +241,7 @@ check(
   anchors.every((id, i) => i === 0 || anchorAt(id) > anchorAt(anchors[i - 1])),
   anchors.join(","),
 )
-const slots = (latest.projection ?? []).map((entry: any) => (entry.kind === "summary" ? `s:${entry.at}` : entry.id))
+const slots: string[] = (latest.projection ?? []).map((entry: any) => (entry.kind === "summary" ? `s:${entry.at}` : entry.id))
 const summarySlots = slots.map((slot: string, i: number) => (slot.startsWith("s:") ? i : -1)).filter((i: number) => i >= 0)
 check(
   "the projection holds them in that same order",
@@ -374,7 +379,7 @@ const settled = rows(26)
 const confirm = await daemon.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: settled })
 const before = JSON.stringify(confirm.projection ?? null)
 check("there is a projection to compare", Array.isArray(confirm.projection) && confirm.projection.length > 0, before)
-daemon.kill()
+await daemon.kill()
 daemon = start()
 const again = await daemon.call({ version: 2, verb: "sync", session, limit: LIMIT, rows: settled })
 check("a restart reproduces the same projection", JSON.stringify(again.projection ?? null) === before, "projection differs")
@@ -511,7 +516,7 @@ if (resumed.fold) {
   check("the same rows with unique ids are served", unique.ok === true && unique.verb === "sync", JSON.stringify(unique).slice(0, 200))
 }
 
-daemon.kill()
+await daemon.kill()
 rmSync(dir, { recursive: true, force: true })
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
 process.exit(failures === 0 ? 0 : 1)

@@ -939,10 +939,25 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       reason: "no context window known",
       model: key,
     })
+    const counted = measure(messages)
     deps.measured?.set(sessionID, {
-      ...measure(messages),
+      ...counted,
       overhead: overheadOf(event).chars,
       idless: carriedChars(messages),
+    })
+    // ... and the turn itself, because it is dispatched. No gate ran here, so the
+    // record says `tier: null` and leaves the bound and the budget null rather
+    // than inventing numbers for a window nobody knows: what it must still carry is
+    // that this array went out and why nothing was folded.
+    deps.events?.append("admission", sessionID, {
+      tier: null,
+      est: counted.tokens,
+      upper: null,
+      budget: null,
+      model: key,
+      messages: messages.length,
+      dispatch: "host",
+      reason: "no context window known",
     })
     log(`no context window known for ${key}; the request is left untouched`)
     return
@@ -1128,11 +1143,30 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
   const requestKey = preparedKey(sessionID, messages)
   const remembered = pending === undefined ? deps.requests?.get(requestKey) : undefined
   if (remembered !== undefined) {
-    const replay = decideSize(budget, count(remembered), settings.size_gate)
+    const replayCount = count(remembered)
+    const replay = decideSize(budget, replayCount, settings.size_gate)
     if (replay.ok) {
       const answer = setOutputLimit(replay.est + overheadTokens)
       if (answer.ok) {
         event.messages = remembered
+        record(remembered)
+        // A replay dispatches an array, so it is an admission like every other
+        // dispatch: without this line the record showed no turn at all for a
+        // request the host did send, and the measurement cache still described
+        // whatever went out last. Same shape as the other arms; `dispatch:
+        // "replay"` and `replay: true` say which arm wrote it, because this one
+        // rested on a memo rather than on a move made in this attempt.
+        deps.events?.append("admission", sessionID, {
+          tier: replay.tier,
+          est: replay.est,
+          upper: replayCount.upper,
+          budget,
+          model: key,
+          messages: remembered.length,
+          removed: Math.max(0, messages.length - remembered.length),
+          dispatch: "replay",
+          replay: true,
+        })
         info(
           `replayed the decision for an identical request: ${replay.tier} tier, ` +
             `${replay.est} estimated tokens against a ${budget}-token budget`,
@@ -1174,6 +1208,20 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
       log(refusal.message)
       throw refusal
     }
+    // The turn is dispatched, so the record says so: the same shape the folding
+    // arms write, with the reason this path took. `removed: 0` is not an omission —
+    // nothing was removed, because there was nothing to fold.
+    deps.events?.append("admission", sessionID, {
+      tier: verdict.tier,
+      est: verdict.est,
+      upper: hostCount.upper,
+      budget,
+      model: key,
+      messages: messages.length,
+      removed: 0,
+      dispatch: "host",
+      reason: "no rows to fold",
+    })
     return
   }
 

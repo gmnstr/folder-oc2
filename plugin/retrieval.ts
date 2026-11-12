@@ -336,6 +336,7 @@ export async function registerRetrieval(
       },
     },
   ]
+  let added = 0
   await (tool.transform as (fn: (editor: unknown) => void) => Promise<unknown>)((editor: unknown) => {
     const sink = asRecord(editor)
     if (typeof sink.add !== "function") return
@@ -347,7 +348,12 @@ export async function registerRetrieval(
       if (present.has(spec.name)) continue
       ;(sink.add as (value: unknown) => void)(spec)
       present.add(spec.name)
+      added += 1
     }
   })
-  REGISTERED.add(record)
+  // Registration is what `add` did, not what the call returned. An editor shape
+  // this shim does not recognise registers nothing, and marking the record anyway
+  // would make every later setup call return early at the guard above — the tools
+  // stay absent for that context with no trace of why they never arrived.
+  if (added > 0) REGISTERED.add(record)
 }
