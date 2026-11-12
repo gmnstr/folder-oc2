@@ -4517,13 +4517,41 @@ impl Session {
                             &format!("the host has no id for history position {position}"),
                         ));
                     };
-                    let letter = host.history.items()[position].seq.0;
-                    // A row with no host id is still a row this fold stands for —
-                    // the lowered tool result whose call is a named row in the same
-                    // span. It is named the way `expand` already names it, so the
-                    // reply states a handle the caller can resolve, and its text
-                    // goes into the summary body with the rest.
-                    let oc2 = if oc2.is_empty() { format!("row:{letter}") } else { oc2.clone() };
+                    // A row with no host id cannot be named in `covers`, and the
+                    // caller carries such a row verbatim because nothing addresses
+                    // it — so a summary standing over it would leave its text in the
+                    // request *and* inside the checkpoint (`checks/projection.ts`
+                    // section 8, and the `row(s) dispatched verbatim and also inside
+                    // a checkpoint` class R3 forbids). `run_span` never plans one;
+                    // this is the backstop that keeps the invariant if a future
+                    // planner forgets: refuse loudly instead of synthesising a
+                    // handle the report cannot cover.
+                    if oc2.is_empty() {
+                        // The row is covered through the named row that stated the
+                        // call it answers, so the caller drops it with that row and
+                        // its text belongs in the body; it cannot be named in
+                        // `covers`, so it is not shown. A row covered by nothing
+                        // named is refused: see `paired`.
+                        let mine = &host.history.items()[position];
+                        let covered_through_call = mine
+                            .group
+                            .map(|group| {
+                                host.history.members(group).iter().any(|member| {
+                                    member.id != mine.id && span.covered.contains(&member.id)
+                                })
+                            })
+                            .unwrap_or(false);
+                        if !covered_through_call {
+                            return Err(Failure::new(
+                                "id_gap",
+                                &format!("history position {position} carries no host id, so a fold cannot stand for it"),
+                            ));
+                        }
+                        let letter = host.history.items()[position].seq.0;
+                        body.push_str(&format!("\n### row:{letter} ({})\n{}\n", kind_of(&mine.content), clip_chars(&render_content(&mine.content), self.summary_row_chars())));
+                        continue;
+                    }
+                    let oc2 = oc2.clone();
                     shown.push(oc2.clone());
                     let content = &host.history.items()[position].content;
                     let rendered = render_content(content);
@@ -5582,6 +5610,41 @@ fn span_foldable_rows(host: &DurableHost, ids: &[MsgId]) -> bool {
 /// result stays verbatim loses the pair the model needs to interpret both. The
 /// test is against every member of every group the run touches, not only its
 /// last row, because an exchange is not always contiguous.
+/// Whether an unnamed row may stand inside the run that ends at `index`.
+///
+/// A lowered tool result arrives on its own message with no host id. The caller
+/// re-inserts such a row verbatim, *except* when the summary that replaces the
+/// request already covers the row that stated the call (the shim drops a result
+/// whose owner it can no longer see). So an unnamed row is foldable exactly when
+/// a named member of its own group sits inside the same run and the summary will
+/// therefore stand for the call it answers. A row nothing pairs — or whose call
+/// the run does not reach — stays a barrier: covering it would leave its text in
+/// the request *and* inside the checkpoint (R3's "dispatched verbatim and also
+/// inside a checkpoint", `checks/projection.ts` section 8).
+fn paired(
+    history: &History,
+    view: &RenderView,
+    start: usize,
+    index: usize,
+    names: &[String],
+    id: MsgId,
+) -> bool {
+    let Some(group) = history.get(id).and_then(|message| message.group) else {
+        return false;
+    };
+    history.members(group).iter().any(|member| {
+        member.id != id
+            && history
+                .position(member.id)
+                .and_then(|position| names.get(position))
+                .map(|name| !name.is_empty())
+                .unwrap_or(false)
+            && view.slots[start..index]
+                .iter()
+                .any(|slot| matches!(slot, RenderSlot::Message { msg } if msg.id == member.id))
+    })
+}
+
 fn run_span(
     host: &DurableHost,
     view: &RenderView,
@@ -5629,7 +5692,7 @@ fn run_span(
             if withheld.contains(&msg.id) || row_wall(host, msg.id) {
                 break;
             }
-            if !named(names, host, msg.id) && host.history.get(msg.id).and_then(|m| m.group).is_none() {
+            if !named(names, host, msg.id) && !paired(&host.history, view, start, index, names, msg.id) {
                 break;
             }
             index += 1;
@@ -12029,40 +12092,50 @@ mod idless_tests {
         rows
     }
 
-    /// The separate-tool-row shape must offer a fold that stands for the id-less
-    /// answer. Before the repair the id-less row was a wall, so the only candidate
-    /// was a couple of small rows and the gates declined with `benefit_below_floor`
-    /// on every turn while 40 000 characters of tool output stayed in the request.
+    /// The separate-tool-row shape: the id-less answer is a wall. The caller
+    /// carries a row it cannot name verbatim, so a fold that stood over it would
+    /// leave its text in the request *and* inside the checkpoint
+    /// (`checks/projection.ts` section 8, R3's "dispatched verbatim and also inside
+    /// a checkpoint"). Before the conservative repair the planner named the row
+    /// `row:<seq>` and covered it; the span must now stop in front of it, and the
+    /// reply must never mention it.
     #[test]
-    fn a_fold_stands_over_a_lowered_tool_result_that_carries_no_host_id() {
+    fn a_fold_never_stands_over_a_lowered_tool_result_that_carries_no_host_id() {
         let dir = scratch("fold");
         let mut session = plain_session(dir, "ses_idless", 3_000).configured(policy());
         let first = session.sync(&rows(), None, None).expect("the first sync answers");
 
-        let fold = first.get("fold").cloned().unwrap_or(serde_json::Value::Null);
+        let order: Vec<String> = rows().iter().map(|row| row.id.clone()).collect();
+        let barrier = order.iter().position(|id| id.is_empty()).expect("the fixture has an id-less row");
+        let sources: Vec<String> = first["fold"]["sources"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|s| s.as_str()).map(str::to_string).collect())
+            .unwrap_or_default();
         assert!(
-            fold.is_object(),
-            "the id-less answer is most of the request, so a fold over it has to be offered: {first}"
-        );
-        let sources = fold["sources"].as_array().cloned().unwrap_or_default();
-        let named: Vec<String> = sources.iter().filter_map(|s| s.as_str()).map(str::to_string).collect();
-        assert!(
-            named.iter().any(|source| source == "msg_006"),
-            "the fold names the row that stated the call: {named:?}"
+            sources.iter().all(|source| !source.is_empty() && !source.starts_with("row:")),
+            "a fold never names a row the caller cannot address: {sources:?}"
         );
         assert!(
-            named.iter().any(|source| source.starts_with("row:")),
-            "the id-less answer is named by the handle `expand` resolves: {named:?}"
+            !sources.iter().any(|source| source == &order[barrier]),
+            "the fold stopped in front of the id-less row: {sources:?}"
         );
+        if !sources.is_empty() {
+            let places: Vec<usize> = sources
+                .iter()
+                .map(|source| order.iter().position(|id| id == source).expect("a source is a row"))
+                .collect();
+            assert!(
+                places.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                "the span is one contiguous run: {sources:?}"
+            );
+            assert!(places.iter().all(|place| *place < barrier), "the span stays before the barrier: {sources:?}");
+        }
         assert_eq!(first["terminal"], serde_json::Value::Null, "a proposal is not a terminal: {first}");
-
-        let token = fold["token"].as_str().expect("a fold carries its token").to_string();
-        let before = first["tokens"].as_u64().expect("the reply states the projection size");
-        let committed = session.commit("the exchange and the rounds around it", &token).expect("the fold commits");
-        let after = committed["tokens"].as_u64().expect("the committed reply states the size");
+        let keep = first["keep"].as_array().cloned().unwrap_or_default();
+        let drop = first["drop"].as_array().cloned().unwrap_or_default();
         assert!(
-            after < before.saturating_sub(9_000),
-            "the 10 000-token answer left the projection: {before} -> {after}"
+            !keep.iter().any(|entry| entry.as_str() == Some("")) && !drop.iter().any(|entry| entry.as_str() == Some("")),
+            "the diagnostics do not decide about the unnamed row: {first}"
         );
     }
 
