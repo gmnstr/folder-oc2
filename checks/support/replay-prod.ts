@@ -1459,7 +1459,15 @@ for (const step of steps) {
     const deficitEst = candidateEst >= 0 ? Math.max(0, candidateEst - HARD) : -1
     record.deficitEst = deficitEst
     const sufficientMass = deficitEst < 0 || bestRunEst >= deficitEst || totalUncoveredEst >= deficitEst
-    const foldableBacklog = bestRunRows >= minCovered && bestRunEst >= foldFloor && sufficientMass
+    // A fold is only available when a summary can be committed. This arm injects
+    // summariser faults on purpose (SUMMARY_FAIL_AT throws, SUMMARY_OVERSIZE_AT
+    // returns more than the bound it was given), and a daemon that declines to
+    // fold then is behaving correctly: the release exists on paper but the commit
+    // cannot land. Refusals inside those windows are therefore not "a legal fold
+    // was skipped"; every other window keeps the full test.
+    const summariserDown = SUMMARY_FAIL_AT.has(invocation) || SUMMARY_OVERSIZE_AT.has(invocation)
+    record.foldableSuppressed = summariserDown ? "summariser" : undefined
+    const foldableBacklog = !summariserDown && bestRunRows >= minCovered && bestRunEst >= foldFloor && sufficientMass
     record.foldableBacklog = foldableBacklog
     if (avoidable) violations.push(`invocation ${invocation}: avoidable refusal ${record.code}: ${why}`)
     if (foldableBacklog) {
