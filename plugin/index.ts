@@ -186,6 +186,11 @@ export interface SyncReply {
      * covers; `span` only says where the range starts and ends. */
     readonly sources?: ReadonlyArray<string>
     readonly bound_tokens?: number
+    /** The number the daemon asks the summariser *to write*, which is always below
+     * `bound_tokens` — the bound is what a commit is refused above, and asking for
+     * exactly it is what made the live pilot write answers that were thrown away
+     * (REVIEW-2026-11-13 F2). A daemon that predates the field omits it. */
+    readonly summary_target_tokens?: number
     /** The summariser prompt. PROTOCOL-V2.md does not list it; the brief requires
      * the daemon to supply it, and a fold without one cannot be executed. */
     readonly prompt?: string
@@ -1412,7 +1417,16 @@ async function foldOnce(
     await abandonFold(deps, sessionID, fold.token)
     return { result: "abandoned", detail: "the fold carried no prompt" }
   }
+  // What a fold costs, which nothing recorded before the live pilot was reviewed:
+  // the wall time of the model call, the size of the prompt, and the size of the
+  // answer against the number the daemon asked for (`summary_target_tokens`) and
+  // the number it refuses above (`bound_tokens`). Durations and counts only — the
+  // summary's text never reaches a log line (REVIEW-2026-11-13 F2).
+  const started = Date.now()
+  const asked = typeof fold.summary_target_tokens === "number" ? fold.summary_target_tokens : undefined
+  const allowed = typeof fold.bound_tokens === "number" ? fold.bound_tokens : undefined
   let text = ""
+  let modelMs: number | undefined
   try {
     const summaryModel = await summariserModel(deps, model)
     const generated: any = await withTimeout(
@@ -1421,6 +1435,17 @@ async function foldOnce(
       "the model did not answer",
     )
     text = typeof generated?.text === "string" ? generated.text.trim() : ""
+    // `ask` spells out the two numbers only when the daemon sent them: an older
+    // daemon sends no target, and a log line must not invent one.
+    const ask =
+      asked === undefined
+        ? ""
+        : `, asked for at most ${asked} tokens` + (allowed === undefined ? "" : ` of ${allowed} allowed`)
+    modelMs = Date.now() - started
+    info(
+      `fold ${fold.token}: the summary model answered in ${modelMs} ms with ${text.length} chars ` +
+        `from a ${prompt.length}-char prompt${ask}`,
+    )
   } catch (error) {
     const failure = classifyFailure(error)
     log(
@@ -1444,6 +1469,7 @@ async function foldOnce(
       deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
     )) as CommitReply
     if (reply.applied === false) info(`fold ${fold.token} was already committed; the journal says so`)
+    info(`fold ${fold.token}: committed in ${Date.now() - started} ms (model ${modelMs ?? "?"} ms)`)
     // The daemon repeats the post-commit projection on this reply, so the turn
     // can dispatch the history the commit wrote without a second sync
     // (project/src/main.rs:777-778). A reply that carries none — or carries a
@@ -1459,6 +1485,11 @@ async function foldOnce(
         return { result: "unresolved", detail: error.message }
       }
       log(`the daemon refused the commit: ${error.message}`)
+      info(
+        `fold ${fold.token}: refused after ${Date.now() - started} ms with ${text.length} chars` +
+          (asked === undefined ? "" : `, asked for at most ${asked} tokens`) +
+          (allowed === undefined ? "" : ` of ${allowed} allowed`),
+      )
       return { result: "abandoned", detail: error.message }
     }
     // No reply within the timeout. The commit may or may not be in the journal;
