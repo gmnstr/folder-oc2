@@ -38,6 +38,28 @@ function charsOf(text: string): number {
   return count
 }
 
+/** Where two rendered arrays part company, and both sides of that point.
+ *
+ * A byte-for-byte assertion that prints the first 120 characters is answered by
+ * its own prefix: on a checkpoint envelope the notice alone is longer than that,
+ * so a difference after it (the N7 account line, for one) sizes the output down
+ * to two identical strings and tells the reader nothing. This locates the first
+ * differing offset and prints a window around it, plus the lengths, so the
+ * failure names the change instead of hiding it. */
+function firstDifference(rendered: string, wanted: string): string {
+  const shared = Math.min(rendered.length, wanted.length)
+  let at = 0
+  while (at < shared && rendered[at] === wanted[at]) at += 1
+  const from = Math.max(0, at - 80)
+  const to = at + 120
+  if (at === shared && rendered.length === wanted.length) return "identical"
+  const tail = rendered.length === shared ? "rendered is a prefix" : wanted.length === shared ? "expected is a prefix" : "both continue"
+  return (
+    `first difference at ${at} of ${rendered.length}/${wanted.length} chars (${tail}): ` +
+    `rendered=${JSON.stringify(rendered.slice(from, to))} expected=${JSON.stringify(wanted.slice(from, to))}`
+  )
+}
+
 /** The daemon's basis, computed here rather than imported, so the check does not
  * validate the shim's measurement with the shim's own function. */
 function sizeOf(messages: ReadonlyArray<unknown>) {
@@ -601,9 +623,20 @@ const WHOLE = [
 
   // R5: a commit reply that carries a projection is authoritative. The shim admits
   // that array as it stands — no second sync is spent asking the daemon for the
-  // history it has just described — and renders exactly it. The one transformation
-  // between the reply and the request is the C4 checkpoint envelope, which
-  // `enveloped()` applies to every summary before placement.
+  // history it has just described — and renders exactly it. Two transformations
+  // stand between the reply and the request: the C4 checkpoint envelope, which
+  // `enveloped()` applies to every summary before placement, and the N7 account
+  // line a commit turn writes inside that envelope (0dd8fd3).
+  //
+  // The account below is a *literal*, not a second call to the product's
+  // `accounted()`: an oracle that asks the function under test what to expect
+  // agrees with it by construction, and that is exactly how this assertion went
+  // stale when the line was added. The numbers are this fixture's own — one row
+  // replaced, 50 estimated tokens before, 323 after the placed array is measured
+  // with the envelope and the account in it (`count(placed).est`). If the
+  // estimator or the fixture changes, this line has to be re-derived by hand:
+  // that is what makes it an oracle rather than a mirror.
+  const ACCOUNT = "This projection replaced 1 row: estimated 49 → 321 tokens."
   const verbs = backend.calls.map((call: any) => call?.request?.verb)
   check(
     "a committed fold costs one sync and one commit, not a second sync",
@@ -611,8 +644,8 @@ const WHOLE = [
     verbs.join(","),
   )
   const rendered = JSON.stringify(first.messages)
-  const target = JSON.stringify(applyProjection(sessionMessages() as any, enveloped(FOLDED as any) as any))
-  check("the hook renders the commit reply's projection, byte for byte", rendered === target, `${rendered.slice(0, 120)} vs ${target.slice(0, 120)}`)
+  const target = JSON.stringify(applyProjection(sessionMessages() as any, enveloped(FOLDED as any, ACCOUNT) as any))
+  check("the hook renders the commit reply's projection, byte for byte", rendered === target, firstDifference(rendered, target))
 
   await handleContext(deps(backend, measured), event())
   check(

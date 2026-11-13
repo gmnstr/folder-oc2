@@ -214,10 +214,18 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     check: "checks/envelope.ts",
     expect: "kill",
     note: "C4: the summary reaches the model inside the envelope; a passthrough ships model text as if the operator wrote it",
-    find: `    if (hasCheckpointEnvelope(text, checkpointHandle(entry.block))) return entry
-    return { ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text) }`,
-    replace: `    if (hasCheckpointEnvelope(text, checkpointHandle(entry.block))) return entry
-    return { ...entry }`,
+    find: `    return { ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text, line) }`,
+    replace: `    return { ...entry }`,
+  },
+  {
+    id: "index-account-line-dropped",
+    file: "plugin/index.ts",
+    kind: "bun",
+    check: "checks/accounting.ts",
+    expect: "kill",
+    note: "N7: the commit turn's model-visible array states what its own projection did; a bare envelope here is the exact regression the 0dd8fd3 accounting oracle missed, so this row proves the corrected byte comparison discriminates instead of agreeing with the product",
+    find: `      return enveloped(projection, checkpointAccount({ rows, before, after }))`,
+    replace: `      return bare`,
   },
   {
     id: "index-repeat-span-allowed",
