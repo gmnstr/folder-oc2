@@ -70,6 +70,10 @@ export type ExpandOutcome =
       readonly items: ReadonlyArray<ExpandItem>
       readonly page: number
       readonly pages: number
+      /** The block these rows actually came from, when the daemon followed the
+       * handle up a provenance chain into a block that absorbed it. Absent when the
+       * handle still names its own block. */
+      readonly served?: string
     }
   | { readonly ok: false; readonly unavailable: true; readonly reason: string }
   | { readonly ok: false; readonly unavailable: false; readonly error: string }
@@ -150,15 +154,23 @@ function pageNote(
   page: number,
   pages: number,
   items: number,
+  served?: string,
 ): string {
   if (pages <= 1) return ""
   const count = items === 1 ? "1 item" : `${items} items`
+  // A merged handle reads a wider record than the one it named, and the page count
+  // grows with it. Saying which block answered is the difference between a record
+  // that was widened and a page number that moved on its own.
+  const widened =
+    served === undefined
+      ? ""
+      : `These rows come from ${served}, which absorbed ${handle}. Next page continues in ${served}. `
   const call = `{ handle: "${handle}"${depth === undefined ? "" : `, depth: "${depth}"`}`
   const next =
     page < pages
       ? `Next page: call ${EXPAND_TOOL} with ${call}, page: ${page + 1} }.`
       : `This is the last page; page ${pages} again returns the same rows.`
-  return `\n\n— page ${page} of ${pages}, ${count}. ${next}`
+  return `\n\n— page ${page} of ${pages}, ${count}. ${widened}${next}`
 }
 
 /** `expand(session, handle, depth?, page?)` — what stands behind a handle: one level
@@ -217,6 +229,7 @@ export async function expand(
     typeof reply.page === "number" ? reply.page : typeof first.page === "number" ? first.page : 1
   const pageCount =
     typeof reply.pages === "number" ? reply.pages : typeof first.pages === "number" ? first.pages : 1
+  const served = typeof reply.served === "string" && reply.served.length > 0 ? reply.served : undefined
   // C2/C3: the model reads `content`, so the page position, the continuation and
   // each item's identity are part of the text — a caller must not have to inspect
   // `structured` to learn that three more pages exist or which handle a row belongs
@@ -228,10 +241,11 @@ export async function expand(
       : filled.map((item) => `${itemLabel(item)}\n${item.text}`).join("\n\n")
   return {
     ok: true,
-    text: `${body}${pageNote(handle, depth, pageNumber, pageCount, filled.length)}`,
+    text: `${body}${pageNote(handle, depth, pageNumber, pageCount, filled.length, served)}`,
     items: filled,
     page: pageNumber,
     pages: pageCount,
+    served,
   }
 }
 
@@ -357,7 +371,13 @@ export async function registerRetrieval(
         const outcome = await expand(targetFor(base, sessionOf(context)), handle, depth, page)
         if (outcome.ok) {
           return {
-            structured: { handle, page: outcome.page, pages: outcome.pages, items: outcome.items.length },
+            structured: {
+              handle,
+              page: outcome.page,
+              pages: outcome.pages,
+              items: outcome.items.length,
+              ...(outcome.served === undefined ? {} : { served: outcome.served }),
+            },
             content: [{ type: "text", text: outcome.text }],
           }
         }

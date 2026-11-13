@@ -3787,6 +3787,10 @@ impl Session {
         let state = host.kernel.state();
         let mut entries: Vec<serde_json::Value> = Vec::new();
         let mut why: Option<String> = None;
+        // The block whose rows this answer actually reads, when the handle named a
+        // block that a rollup has since absorbed. Named in the reply so a growing
+        // page count is a stated fact rather than a silent widening.
+        let mut served: Option<String> = None;
 
         // Every handle the system renders or documents is accepted (R9): `blk:<n>`
         // and `b<n>` name a block; `row:<n>`, `m<n>` (the projection's slot label)
@@ -3809,6 +3813,15 @@ impl Session {
             // provenance chain to the nearest active block that still covers it.
             // Bounded: each hop moves to a strictly later block, and the loop
             // stops at the first active one.
+            //
+            // The chain is longer than one hop as soon as a rollup is itself rolled
+            // up: b1 under a retired b3 under the standing b7. Looking only for an
+            // *active* parent stopped at the first retired link and called the rows
+            // retired while b7 was still holding them, so each hop takes the nearest
+            // parent whether or not it is active — preferring an active one when a
+            // block has both, and always a later block, which is what makes the
+            // bound a bound and not a guess.
+            let addressed = number;
             for _ in 0..32 {
                 let active = state
                     .blocks
@@ -3820,15 +3833,24 @@ impl Session {
                 let parent = state
                     .blocks
                     .values()
-                    .find(|candidate| {
-                        candidate.is_active()
+                    .filter(|candidate| {
+                        candidate.id.0 > number
                             && candidate.children.iter().any(|child| child.0 == number)
                     })
+                    .min_by_key(|candidate| (!candidate.is_active(), candidate.id.0))
                     .map(|candidate| candidate.id.0);
                 match parent {
                     Some(next) => number = next,
                     None => break,
                 }
+            }
+            if number != addressed
+                && state
+                    .blocks
+                    .get(&BlockId(number))
+                    .is_some_and(|block| block.is_active())
+            {
+                served = Some(format!("b{number}"));
             }
             match state.blocks.get(&BlockId(number)) {
                 None => why = Some(format!("block {number} is not in this projection")),
@@ -3942,11 +3964,18 @@ impl Session {
         }
         let total = pages.len();
         let selected = pages.swap_remove(page.min(total) - 1);
-        Ok(serde_json::json!({
+        let mut reply = serde_json::json!({
             "items": selected,
             "page": page.min(total),
             "pages": total,
-        }))
+        });
+        // Only when the answer came from a block other than the one named: a handle
+        // that still names its own block says nothing extra, and a reply that always
+        // carried this field would make the field noise instead of news.
+        if let Some(served) = served {
+            reply["served"] = serde_json::Value::String(served);
+        }
+        Ok(reply)
     }
 
     /// Read-only retrieval: which rows and blocks mention a string.
