@@ -33,7 +33,7 @@
 //! A monotonic lease bounds how long an abandoned in-memory proposal pins a session.
 //! The wall clock is only used to name a stale journal aside on operator reset.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::io::AsRawFd;
@@ -3861,15 +3861,14 @@ impl Session {
                     }
                 }
                 Some(block) if !block.children.is_empty() => {
+                    // A block's children are one rung down in the same
+                    // projection. Which of them may be named is `child_entry`'s
+                    // rule; here they are offered in the order the block holds
+                    // them, and one child that may not be named refuses the page.
                     for child in &block.children {
-                        match state.blocks.get(child) {
-                            Some(kid) if kid.is_active() => entries.push(serde_json::json!({
-                                "handle": format!("b{}", kid.id.0),
-                                "kind": "block",
-                                "tier": kid.tier,
-                                "text": kid.summary,
-                            })),
-                            _ => why = Some(format!("a child of block {number} is no longer present")),
+                        match child_entry(&state.blocks, *child, number) {
+                            Ok(entry) => entries.push(entry),
+                            Err(reason) => why = Some(reason),
                         }
                     }
                 }
@@ -7303,6 +7302,35 @@ impl Failure {
     /// v1 key: a field kept so a caller stays green hides a protocol divergence.
     fn to_json(&self) -> serde_json::Value {
         serde_json::json!({ "code": self.kind, "detail": self.detail })
+    }
+}
+
+/// What `expand` publishes for one child of the block it is rendering, or the
+/// reason the page is refused.
+///
+/// One rule covers every position a child can be in. A child of an active block
+/// is retired by construction — the kernel forbids an active child under an
+/// active parent (`../acp-rust/src/kernel.rs:2652-2655`) — and ordinary
+/// retirement is *not* invalidity: "a consumed, decomposed or unfolded
+/// dependency stays legal at every position; only a tombstone may not be named"
+/// (`../acp-rust/src/kernel.rs:2605-2606`). So a consumed, decomposed or
+/// unfolded child is rendered as the block it still is; a tombstone is not
+/// rendered (`kernel.rs:2662`, `../acp-rust/src/retrieval.rs:131-138`); and a
+/// child the projection does not hold is reported, never invented.
+fn child_entry(
+    blocks: &BTreeMap<BlockId, acp_txn::kernel::Block>,
+    child: BlockId,
+    number: u64,
+) -> Result<serde_json::Value, String> {
+    match blocks.get(&child) {
+        Some(kid) if !kid.is_invalidated() => Ok(serde_json::json!({
+            "handle": format!("b{}", kid.id.0),
+            "kind": "block",
+            "tier": kid.tier,
+            "text": kid.summary,
+        })),
+        Some(kid) => Err(format!("child b{} of block {number} is a tombstone", kid.id.0)),
+        None => Err(format!("a child of block {number} is no longer present")),
     }
 }
 
@@ -10941,6 +10969,92 @@ mod decompose_tests {
         }
         let distinct: BTreeSet<&String> = seen.iter().collect();
         assert_eq!(distinct.len(), seen.len(), "the parts share no row: {seen:?}");
+    }
+}
+
+/// The rule `expand` applies to a block's children, pinned state by state.
+///
+/// The protocol cannot put most of these states in front of the daemon: a
+/// consumed child is reachable through an ordinary rollup, a decomposed child
+/// through a split, but an unfolded or invalidated child cannot sit under an
+/// active parent (the kernel refuses both — `kernel.rs:2646-2651` for unfold,
+/// `DependsOnInvalidated` for a tombstone), and a child the projection does not
+/// hold is a corrupt projection. So the states are built directly and the rule
+/// is tested here rather than through a daemon that cannot be told to lie.
+#[cfg(test)]
+mod expand_lineage_tests {
+    use super::*;
+    use acp_txn::kernel::{Block, BlockStatus, Retirement};
+
+    fn held(status: BlockStatus) -> BTreeMap<BlockId, Block> {
+        let mut blocks = BTreeMap::new();
+        blocks.insert(
+            BlockId(7),
+            Block {
+                id: BlockId(7),
+                epoch: acp_txn::Epoch(2),
+                tier: 2,
+                summary: "CHILD seven".to_string(),
+                sources: Vec::new(),
+                children: Vec::new(),
+                copied: Vec::new(),
+                status,
+                restored: false,
+                refolds: 0,
+            },
+        );
+        blocks
+    }
+
+    #[test]
+    fn a_consumed_child_is_rendered() {
+        let blocks = held(BlockStatus::Retired(Retirement::Consumed(BlockId(3))));
+        let entry = child_entry(&blocks, BlockId(7), 3).expect("a consumed child is still named");
+        assert_eq!(entry["handle"], "b7", "{entry}");
+        assert_eq!(entry["kind"], "block", "{entry}");
+        assert_eq!(entry["tier"], serde_json::json!(2), "{entry}");
+        assert_eq!(entry["text"], "CHILD seven", "{entry}");
+    }
+
+    #[test]
+    fn a_decomposed_child_is_rendered() {
+        let blocks = held(BlockStatus::Retired(Retirement::Decomposed {
+            into: vec![BlockId(8), BlockId(9)],
+        }));
+        let entry = child_entry(&blocks, BlockId(7), 3).expect("a decomposed child is still named");
+        assert_eq!(entry["handle"], "b7", "{entry}");
+        assert_eq!(entry["text"], "CHILD seven", "{entry}");
+    }
+
+    #[test]
+    fn an_unfolded_child_is_rendered() {
+        let blocks = held(BlockStatus::Retired(Retirement::Unfolded));
+        let entry = child_entry(&blocks, BlockId(7), 3).expect("an unfolded child is still named");
+        assert_eq!(entry["handle"], "b7", "{entry}");
+        assert_eq!(entry["text"], "CHILD seven", "{entry}");
+    }
+
+    #[test]
+    fn an_active_child_is_rendered() {
+        // Not reachable under an active parent: this is the status the old
+        // filter tested, and testing it was what turned every child away.
+        let blocks = held(BlockStatus::Active);
+        let entry = child_entry(&blocks, BlockId(7), 3).expect("an active child is named");
+        assert_eq!(entry["handle"], "b7", "{entry}");
+    }
+
+    #[test]
+    fn an_invalidated_child_is_a_tombstone() {
+        let blocks = held(BlockStatus::Retired(Retirement::Invalidated));
+        let why = child_entry(&blocks, BlockId(7), 3).expect_err("a tombstone may not be named");
+        assert_eq!(why, "child b7 of block 3 is a tombstone", "{why}");
+    }
+
+    #[test]
+    fn a_child_the_projection_does_not_hold_is_reported() {
+        let blocks: BTreeMap<BlockId, Block> = BTreeMap::new();
+        let why = child_entry(&blocks, BlockId(7), 3).expect_err("a missing child is not invented");
+        assert_eq!(why, "a child of block 3 is no longer present", "{why}");
     }
 }
 

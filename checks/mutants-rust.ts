@@ -102,6 +102,14 @@ const MUTANTS: RustMutant[] = [
     check: cargo("digest_leaf_tests::", "cargo test digest_leaf_tests::"),
     note: "a leaf-shaped fold may name several rows, or none, and a fold may name rows and blocks at once; the kernel would then commit a leaf no single row explains",
   },
+  {
+    id: "expand-names-only-active-children",
+    file: "project/src/main.rs",
+    find: "        Some(kid) if !kid.is_invalidated() => Ok(serde_json::json!({",
+    replace: "        Some(kid) if kid.is_active() => Ok(serde_json::json!({",
+    check: bun("checks/expand-lineage.ts"),
+    note: "the child filter goes back to `is_active`, and since the kernel forbids an active child under an active parent (kernel.rs:2652-2655) every child of a rollup takes the failure arm — here it is even named a tombstone, which it is not — so a merged range can no longer be expanded one rung down",
+  },
   // `budget-ignores-the-observation` used to live here: it patched the one span
   // where a measured observation could outbid the daemon's own count --
   // `observed.map_or(tokens, |observation| observation.tokens.max(tokens))` ->
