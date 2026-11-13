@@ -609,12 +609,13 @@ check(
   const charsFor = (tokens: number) => 4 * tokens - fixed
 
   // v2 removed the reply's `budget` object (PROTOCOL-V2.md:92), so the ceiling is
-  // not echoed back: the daemon applies 3/4 of the target when no settings file is
-  // loaded (CEILING_NUM/CEILING_DEN at project/src/main.rs:75-76, read by
-  // ceiling_tokens at :1537). The target is the one this check states, so the
-  // ceiling below is the daemon's own arithmetic applied to a number the check
-  // chose, not a number the check invents.
-  const ceilingOf = (_reply: any, target: number): number => Math.floor((target * 3) / 4)
+  // not echoed back. It used to be three quarters of the caller's limit; a014c1d
+  // ("Fold to the caller's target, not to a band of it") made `ceiling_tokens`
+  // return the limit itself, because a quarter-of-the-window ceiling asked for
+  // summaries far below the structural floor. The target is the one this check
+  // states, so the ceiling below is the daemon's own arithmetic applied to a
+  // number the check chose, not a number the check invents.
+  const ceilingOf = (_reply: any, target: number): number => target
   // The floor belongs to the window the checks below run in, not to the probe's:
   // the probe used a window of its own to measure a row, and the ceiling is
   // stated per target.

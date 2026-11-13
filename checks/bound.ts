@@ -210,11 +210,23 @@ const fatRows = (n: number) =>
 {
   const synced = await call({ verb: "sync", session: oversizeSession, target_tokens: LIMIT, rows: fatRows(20) })
   const fold = synced.fold
+  // `a014c1d` made the ceiling the caller's target: the daemon used to apply
+  // `max_context_pressure` to the target a second time, so a caller that already
+  // stated a pressure target was answered with a tenth of a tenth of the window
+  // and asked for summaries that released nothing. This section pinned the old
+  // three-quarters-of-the-window number and went red against every daemon
+  // committed since; the ceiling is `LIMIT`, and the assertion below says so.
+  const ceiling = LIMIT
   check("a fold is proposed over material far larger than the window", Boolean(fold), JSON.stringify(standsFor(fold) ?? null))
-  check("the fold replaces several times the window", (standsFor(fold) ?? 0) >= 4 * ((LIMIT * 3) / 4), `replaces=${standsFor(fold)}`)
-  check("the bound is the window's ceiling, not a share of the material", fold?.bound_tokens === Math.floor((LIMIT * 3) / 4), `bound=${fold?.bound_tokens} ceiling=${Math.floor((LIMIT * 3) / 4)}`)
+  check("the fold replaces several times the window", (standsFor(fold) ?? 0) >= 4 * ceiling, `replaces=${standsFor(fold)}`)
+  check("the bound is the window's ceiling, not a share of the material", fold?.bound_tokens === ceiling, `bound=${fold?.bound_tokens} ceiling=${ceiling}`)
   check("a quarter of the material would have allowed more", Math.floor((standsFor(fold) ?? 0) / 4) > (fold?.bound_tokens ?? 0), `quarter=${Math.floor((standsFor(fold) ?? 0) / 4)} bound=${fold?.bound_tokens}`)
-  const refused = await call({ verb: "commit", session: oversizeSession, fold: fold?.token, summary: text(900) })
+  check(
+    "the ask sits under the bound it is accepted at",
+    Number(fold?.summary_target_tokens ?? 0) >= 1 && Number(fold?.summary_target_tokens) < Number(fold?.bound_tokens),
+    `ask=${fold?.summary_target_tokens} bound=${fold?.bound_tokens}`,
+  )
+  const refused = await call({ verb: "commit", session: oversizeSession, fold: fold?.token, summary: text(ceiling + 1) })
   check("a summary above the window is refused", refused.ok === false && refused.error?.code === "over_bound", JSON.stringify(refused))
   // The reply's own words, quoted back rather than a remembered sentence: the
   // refusal states `the summary is {size} tokens; this proposal allowed {bound}`
@@ -225,7 +237,9 @@ const fatRows = (n: number) =>
     String(refused.detail ?? ""),
   )
   const again = await call({ verb: "sync", session: oversizeSession, target_tokens: LIMIT, rows: fatRows(20) })
-  const accepted = await call({ verb: "commit", session: oversizeSession, fold: again.fold?.token, summary: text(700) })
+  // Above the ask, under the bound: the headroom is the point of asking for less,
+  // so a summary the summariser overshot its instruction with must still land.
+  const accepted = await call({ verb: "commit", session: oversizeSession, fold: again.fold?.token, summary: text(ceiling - 50) })
   check("a summary inside the window is accepted", accepted.accept === "committed", JSON.stringify(accepted.detail ?? accepted.accept))
 }
 
