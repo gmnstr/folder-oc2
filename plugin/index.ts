@@ -1422,6 +1422,16 @@ async function foldOnce(
   // answer against the number the daemon asked for (`summary_target_tokens`) and
   // the number it refuses above (`bound_tokens`). Durations and counts only — the
   // summary's text never reaches a log line (REVIEW-2026-11-13 F2).
+  //
+  // The size is counted here because the runtime will not count it: the stateless
+  // generate (`p("Generate.text")`) builds its request from `{payload:{prompt,
+  // model}}` alone — no `generation.maxTokens`, and the answer is reduced to
+  // `.text`, so there is no output cap to ask for, no finish reason that would say
+  // a provider ceiling cut the answer short, and no usage to read. A plugin cannot
+  // reach the cap either: `session.hook("generate", …)` sets `options.maxTokens`
+  // only for session-scoped requests (`SessionModelRequest.prepare`), and this call
+  // runs no hook. So the answer is measured and reported, never shortened: a
+  // summary the daemon accepts must be the summary the model wrote.
   const started = Date.now()
   const asked = typeof fold.summary_target_tokens === "number" ? fold.summary_target_tokens : undefined
   const allowed = typeof fold.bound_tokens === "number" ? fold.bound_tokens : undefined
@@ -1435,16 +1445,31 @@ async function foldOnce(
       "the model did not answer",
     )
     text = typeof generated?.text === "string" ? generated.text.trim() : ""
+    // The size in the daemon's own basis: code points over four, the division
+    // `budget::estimate_tokens` rounds up with, so this count and the daemon's
+    // refusal are the same arithmetic on the same text.
+    const answered = Array.from(text).length
+    const answerTokens = Math.ceil(answered / 4)
+    const promptChars = Array.from(prompt).length
     // `ask` spells out the two numbers only when the daemon sent them: an older
     // daemon sends no target, and a log line must not invent one.
     const ask =
       asked === undefined
         ? ""
         : `, asked for at most ${asked} tokens` + (allowed === undefined ? "" : ` of ${allowed} allowed`)
+    // Whether the answer fitted, against the two thresholds the daemon published.
+    // Both halves matter: over the ask is the overshoot the live pilot measured, and
+    // over the bound is the refusal that costs a whole second turn.
+    const fit =
+      allowed !== undefined && answerTokens > allowed
+        ? `, over the ${allowed}-token bound the daemon refuses`
+        : asked !== undefined && answerTokens > asked
+          ? `, over the ${asked}-token ask` + (allowed === undefined ? "" : ` inside the ${allowed}-token bound`)
+          : ""
     modelMs = Date.now() - started
     info(
-      `fold ${fold.token}: the summary model answered in ${modelMs} ms with ${text.length} chars ` +
-        `from a ${prompt.length}-char prompt${ask}`,
+      `fold ${fold.token}: the summary model answered in ${modelMs} ms with ${answered} chars ` +
+        `(${answerTokens} tokens) from a ${promptChars}-char prompt${ask}${fit}`,
     )
   } catch (error) {
     const failure = classifyFailure(error)
