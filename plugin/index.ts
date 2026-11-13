@@ -357,6 +357,75 @@ export function overheadOf(event: any): Overhead {
   return { chars: system + tools, system, tools }
 }
 
+/** The variant ids a model offers, as the host lists them, or `null` when the host
+ * cannot say.
+ *
+ * The host publishes variants per model — `{variants:[{id:"low"…},{id:"high"…}]}`
+ * in the profile, and `["low","high","max"]` from `ctx.model.list()` — so the shim
+ * asks rather than assuming: a model with no `low` variant must keep the variant it
+ * was given, and a host that cannot answer must not have one invented for it.
+ * Memoised per (provider, model) for the life of the plugin: the list does not
+ * change under a running session, and a fold is not the place to re-ask. */
+async function variantsOf(
+  ctx: any,
+  providerID: string,
+  id: string,
+  cache?: Map<string, ReadonlyArray<string> | null>,
+): Promise<ReadonlyArray<string> | null> {
+  const cacheKey = `${providerID}/${id}`
+  const known = cache?.get(cacheKey)
+  if (known !== undefined) return known
+  let ids: ReadonlyArray<string> | null = null
+  try {
+    const list = await ctx.model?.list?.()
+    const models = Array.isArray(list) ? list : Array.isArray(list?.data) ? list.data : Array.isArray(list?.models) ? list.models : []
+    for (const entry of models) {
+      if (String(entry?.providerID ?? "") !== providerID || String(entry?.id ?? "") !== id) continue
+      const variants = entry?.variants
+      if (!Array.isArray(variants)) break
+      ids = variants.map((variant: any) => String(typeof variant === "string" ? variant : variant?.id ?? "")).filter((name: string) => name.length > 0)
+      break
+    }
+  } catch (error) {
+    log(`variant list unavailable: ${detailOf(error)}`)
+    ids = null
+  }
+  cache?.set(cacheKey, ids)
+  return ids
+}
+
+/** The model a fold's summary is written with.
+ *
+ * The summariser is on the turn's critical path: it runs inside the same request
+ * the user is waiting for, and on the deployed profile it inherited the
+ * conversation's `#high` variant — 55–120 s per fold, one timeout at 120.119 s,
+ * against 7.763 s for an ordinary turn. Reasoning effort is what a summary does not
+ * need, so a model that offers `low` writes it at `low` while the conversation keeps
+ * the variant the user chose.
+ *
+ * Three cases keep this from being a silent policy of its own: the model is not at
+ * `high` (already cheaper, or unstated — untouched), the host does not list a `low`
+ * variant (untouched: inventing one would fail the call and cost the fold), or the
+ * host cannot list variants at all (untouched). Only the reference changes; the
+ * provider and model id are the conversation's, so nothing here is specific to one
+ * provider. */
+export function summaryModelOf(model: unknown, variants: ReadonlyArray<string> | null): unknown {
+  const ref = model as { providerID?: unknown; id?: unknown; variant?: unknown } | null | undefined
+  if (ref === null || typeof ref !== "object") return model
+  if (ref.variant !== "high") return model
+  if (variants === null || !variants.includes("low")) return model
+  return { ...(ref as Record<string, unknown>), variant: "low" }
+}
+
+async function summariserModel(deps: ContextDeps, model: unknown): Promise<unknown> {
+  const ref = model as { providerID?: unknown; id?: unknown } | null | undefined
+  if (ref === null || typeof ref !== "object") return model
+  const variants = await variantsOf(deps.ctx as any, String(ref.providerID ?? ""), String(ref.id ?? ""), deps.variants)
+  const chosen = summaryModelOf(model, variants)
+  if (chosen !== model) log(`the summary is written at the low variant of ${String(ref.providerID ?? "")}/${String(ref.id ?? "")}`)
+  return chosen
+}
+
 /** OC2 2.2.5 deprecated `ctx.generate` in favour of `ctx.experimental.generate`. */
 function generateText(ctx: ContextDeps["ctx"], prompt: string, model: unknown): unknown {
   const experimental = ctx.experimental?.generate?.text
@@ -372,10 +441,18 @@ export interface ContextDeps {
     generate: { text(args: { prompt: string; model: unknown }): unknown }
     /** OC2 2.2.5 moved `generate` here; the old path still answers when absent. */
     experimental?: { generate?: { text(args: { prompt: string; model: unknown }): unknown } }
+    /** The host's model catalogue, asked for the variants a model offers. Optional:
+     * a host that cannot list them keeps the summariser on the conversation's own
+     * variant rather than guessing at one. */
+    model?: { list(args?: unknown): unknown }
   }
   options: Options
   windows: Map<string, number>
   settings: Settings
+  /** The variant ids each (provider, model) offers, as the host listed them, with
+   * `null` for "the host could not say". Memoised so a fold does not re-ask the
+   * catalogue every time it looks for a cheaper variant. */
+  variants?: Map<string, ReadonlyArray<string> | null>
   /** Per (provider, model) calibration, in memory for the life of the plugin. */
   calibration?: Map<string, Calibration>
   /** Admitted arrays, keyed by prepared request, so a retry of the same body is
@@ -1337,8 +1414,9 @@ async function foldOnce(
   }
   let text = ""
   try {
+    const summaryModel = await summariserModel(deps, model)
     const generated: any = await withTimeout(
-      Promise.resolve(generateText(deps.ctx, prompt, model)),
+      Promise.resolve(generateText(deps.ctx, prompt, summaryModel)),
       timeoutMs,
       "the model did not answer",
     )
@@ -2954,6 +3032,9 @@ export const ACPOpenCode = Plugin.define({
       requests: new Map(),
       measured: new Map(),
       held: new Map(),
+      // The catalogue is asked once per (provider, model) for the variants it
+      // offers, so a fold can pick a cheaper variant of the same model.
+      variants: new Map(),
       enabled: true,
       events,
       // A chat surface exists only in an evaluation the host gives one to; the server
