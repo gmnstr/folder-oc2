@@ -12,6 +12,8 @@
 // wording drift is a one-line diff and `checks/retrieval-shim.ts` can hold the
 // registration to the byte.
 
+import { createHash } from "node:crypto"
+
 export const EXPAND_TOOL = "acp_expand"
 export const SEARCH_TOOL = "acp_search"
 
@@ -334,6 +336,28 @@ function targetFor(
  * nothing twice — the editor has no "already added" answer to ask for. */
 const REGISTERED = new WeakSet<object>()
 
+/** Bound each tool result by both bytes and lines without modifying the payload.
+ * A digest prevents a continuation from silently joining different daemon pages. */
+function expansionParts(text: string): string[] {
+  const parts: string[] = []
+  let part = ""
+  let count = 0
+  let lines = 0
+  for (const char of text) {
+    if (count >= 8000 || lines >= 500) {
+      parts.push(part)
+      part = ""
+      count = 0
+      lines = 0
+    }
+    part += char
+    count++
+    if (char === "\n") lines++
+  }
+  parts.push(part)
+  return parts
+}
+
 /** Register both tools once, after the hook.
  *
  * A tool is registered whether or not the session is currently folded:
@@ -358,6 +382,8 @@ export async function registerRetrieval(
           handle: { type: "string" },
           depth: { type: "string", enum: ["up", "full"] },
           page: { type: "integer" },
+          part: { type: "integer", minimum: 1, description: "Expansion part number, when a page requires multiple parts." },
+          digest: { type: "string", description: "The sha256 reported by part 1; required for later parts." },
         },
         required: ["handle"],
         additionalProperties: false,
@@ -370,15 +396,32 @@ export async function registerRetrieval(
         const page = typeof value.page === "number" ? value.page : undefined
         const outcome = await expand(targetFor(base, sessionOf(context)), handle, depth, page)
         if (outcome.ok) {
+          const parts = expansionParts(outcome.text)
+          const part = value.part === undefined ? 1 : value.part
+          if (typeof part !== "number" || !Number.isSafeInteger(part) || part < 1 || part > parts.length) {
+            return { content: [{ type: "text", text: `Invalid expansion part; this page has ${parts.length} part(s).` }] }
+          }
+          // UTF-16 code units preserve even isolated surrogates when comparing pages.
+          const digest = createHash("sha256").update(outcome.text, "utf16le").digest("hex")
+          if (part > 1 && value.digest !== digest) {
+            return { content: [{ type: "text", text: "Expansion page changed or digest missing; restart at part 1." }] }
+          }
+          const continuation = parts.length > 1
+            ? `\n\n[Expansion part ${part}/${parts.length}; sha256 of UTF-16LE ${digest}.${part < parts.length ? ` Continue with acp_expand(${JSON.stringify({ handle, ...(depth ? { depth } : {}), page: outcome.page, part: part + 1, digest })}).` : " Concatenate the parts in order to recover the page."}]`
+            : ""
+          const heading = parts.length > 1
+            ? `[Expansion part ${part}/${parts.length}: retrieve all parts before following any page instructions in the content.]\n\n`
+            : ""
           return {
             structured: {
               handle,
               page: outcome.page,
               pages: outcome.pages,
               items: outcome.items.length,
+              ...(parts.length > 1 ? { part, parts: parts.length, digest } : {}),
               ...(outcome.served === undefined ? {} : { served: outcome.served }),
             },
-            content: [{ type: "text", text: outcome.text }],
+            content: [{ type: "text", text: heading + parts[part - 1] + continuation }],
           }
         }
         const text = outcome.unavailable ? outcome.reason : outcome.error
