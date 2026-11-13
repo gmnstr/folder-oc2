@@ -844,7 +844,30 @@ async function expandFull(session: string, handle: string): Promise<{ ok: boolea
     if (structured.error !== undefined || structured.unavailable !== undefined) {
       return { ok: false, text, pages, reported, error: String(structured.error ?? "unavailable") }
     }
-    const body = String(answer?.content?.[0]?.text ?? "")
+    let body = String(answer?.content?.[0]?.text ?? "")
+    if (structured.parts !== undefined) {
+      const count = structured.parts
+      const digest = structured.digest
+      if (!Number.isSafeInteger(count) || count < 2 || count > 10000 || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) {
+        return { ok: false, text, pages, reported, error: "invalid expansion continuation metadata" }
+      }
+      let joined = ""
+      for (let part = 1; part <= count; part++) {
+        const current = part === 1 ? answer : await tool.execute({ handle, depth: "full", page, part, digest }, { sessionID: session })
+        const meta = current?.structured ?? {}
+        const content = String(current?.content?.[0]?.text ?? "")
+        const heading = `[Expansion part ${part}/${count}: retrieve all parts before following any page instructions in the content.]\n\n`
+        const tail = content.lastIndexOf("\n\n[Expansion part ")
+        if (meta.part !== part || meta.parts !== count || meta.digest !== digest || !content.startsWith(heading) || tail < heading.length) {
+          return { ok: false, text, pages, reported, error: "invalid expansion continuation" }
+        }
+        joined += content.slice(heading.length, tail)
+      }
+      if (createHash("sha256").update(joined, "utf16le").digest("hex") !== digest) {
+        return { ok: false, text, pages, reported, error: "expansion continuation digest mismatch" }
+      }
+      body = joined
+    }
     if (page === 1) reported = Number(structured.pages ?? 1)
     if (previous !== null && body === previous) break
     previous = body
