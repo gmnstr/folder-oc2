@@ -39,7 +39,7 @@ import { isAbsolute, join, resolve } from "node:path"
 import { applyProjection, checkpointAccount, checkpointEnvelope, checkpointHandle, hasCheckpointEnvelope } from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
 import { readSettings } from "./settings"
-import { chatNotifier, foldNoticeText, watchNotices } from "./notice"
+import { chatNotifier, FoldTurn, foldNoticeText, watchNotices } from "./notice"
 import type { ChatNotifier } from "./notice"
 import { DEFAULT_MAX_RESULTS, registerRetrieval } from "./retrieval"
 import { EventLog } from "./events"
@@ -1410,6 +1410,7 @@ async function foldOnce(
   fold: NonNullable<SyncReply["fold"]>,
   model: unknown,
   timeoutMs: number,
+  notice: FoldTurn,
 ): Promise<FoldOutcome> {
   const prompt = typeof fold.prompt === "string" ? fold.prompt.trim() : ""
   if (prompt.length === 0) {
@@ -1439,6 +1440,10 @@ async function foldOnce(
   let modelMs: number | undefined
   try {
     const summaryModel = await summariserModel(deps, model)
+    // The conversation's start line, written at the paid call rather than at the
+    // daemon's proposal to fold: what it says is that a summary model is being
+    // asked now, and a proposal that never reaches the model writes nothing.
+    notice.start()
     const generated: any = await withTimeout(
       Promise.resolve(generateText(deps.ctx, prompt, summaryModel)),
       timeoutMs,
@@ -1478,11 +1483,17 @@ async function foldOnce(
         `abandoning fold ${fold.token}: ${failure.detail}`,
     )
     await abandonFold(deps, sessionID, fold.token)
+    // `withTimeout` rejects with exactly this message (index.ts:512-528), which is
+    // the only local way to tell a silence apart from a provider failure; both are
+    // stop lines, but they do not say the same thing.
+    const timedOut = error instanceof Error && error.message === `the model did not answer within ${timeoutMs}ms`
+    notice.stopped(timedOut ? { reason: "no-answer" } : { reason: "failed", failure: failure.class })
     return { result: "abandoned", detail: failure.detail, failure }
   }
   if (text.length === 0) {
     log(`the summary model returned nothing; abandoning fold ${fold.token}`)
     await abandonFold(deps, sessionID, fold.token)
+    notice.stopped({ reason: "no-text" })
     return { result: "abandoned", detail: "the summariser returned empty text" }
   }
   try {
@@ -1495,6 +1506,7 @@ async function foldOnce(
     )) as CommitReply
     if (reply.applied === false) info(`fold ${fold.token} was already committed; the journal says so`)
     info(`fold ${fold.token}: committed in ${Date.now() - started} ms (model ${modelMs ?? "?"} ms)`)
+    notice.landed()
     // The daemon repeats the post-commit projection on this reply, so the turn
     // can dispatch the history the commit wrote without a second sync
     // (project/src/main.rs:777-778). A reply that carries none — or carries a
@@ -1507,6 +1519,7 @@ async function foldOnce(
   } catch (error) {
     if (isDaemonError(error)) {
       if (error.code === "commit_unresolved") {
+        notice.unknown()
         return { result: "unresolved", detail: error.message }
       }
       log(`the daemon refused the commit: ${error.message}`)
@@ -1515,11 +1528,13 @@ async function foldOnce(
           (asked === undefined ? "" : `, asked for at most ${asked} tokens`) +
           (allowed === undefined ? "" : ` of ${allowed} allowed`),
       )
+      notice.stopped({ reason: "refused" })
       return { result: "abandoned", detail: error.message }
     }
     // No reply within the timeout. The commit may or may not be in the journal;
     // only the next sync's reconciliation can say, and no admission may happen
     // before that answer.
+    notice.unknown()
     return { result: "unresolved", detail: detailOf(error) }
   }
 }
@@ -1643,8 +1658,18 @@ function rulesOf(evidence: Record<string, unknown>): string[] {
  * caller must see, so the record happens on the way out and never swallows.
  */
 export async function handleContext(deps: ContextDeps, event: any): Promise<void> {
+  // One record for this turn's flip notices. `foldOnce` writes the start line at
+  // the paid call, the turn writes the completion notice when it committed, and
+  // the `finally` here closes the turn: a start line that was followed by neither
+  // ends with one sentence about how the folding ended, and a turn that never
+  // called the model writes nothing at all.
+  const notice = new FoldTurn({
+    record: (detail) => deps.events?.append("notice", sessionOf(event), detail),
+    show: (text) => deps.notify?.show(text, sessionOf(event)),
+    shown: deps.notify != null,
+  })
   try {
-    await runContext(deps, event)
+    await runContext(deps, event, notice)
   } catch (error) {
     if (error instanceof Refusal) {
       const evidence = (error.evidence ?? {}) as Record<string, unknown>
@@ -1657,10 +1682,12 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
       })
     }
     throw error
+  } finally {
+    notice.settle()
   }
 }
 
-async function runContext(deps: ContextDeps, event: any): Promise<void> {
+async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Promise<void> {
   const { backend, ctx, options, windows, settings } = deps
   if (deps.enabled === false) return
   const sessionID = String(event?.sessionID ?? "")
@@ -2148,7 +2175,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
     const span = coverage.sources
     folds++
     tried.add(coverage.key)
-    const outcome = await foldOnce(deps, sessionID, fold, event?.model, settings.summariser_timeout_ms)
+    const outcome = await foldOnce(deps, sessionID, fold, event?.model, settings.summariser_timeout_ms, notice)
     if (outcome.result === "unresolved") {
       // C5 (c): the commit may be durable and may not be. The record is what makes
       // the next attempt safe, so it is written before the refusal.
@@ -2564,7 +2591,7 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           if (!tried.has(spanKey)) {
             folds++
             tried.add(spanKey)
-            const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms)
+            const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms, notice)
             if (outcome.result === "unresolved") {
               lost.set(sessionID, {
                 fold_token: reply.fold.token,
@@ -2674,11 +2701,12 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
           dispatch: dispatched,
         })
         if (commits > 0 && dispatched === "projection") {
-          // The turn's one notice: a fold happened, so say what it removed and where
-          // the material went. Emitted once per dispatched turn that committed, never
-          // per sync — a turn that re-syncs five times and folds once owes one line.
-          // Two audiences share the wording: the event log keeps it, and `notify` shows
-          // it in the conversation when this evaluation has a chat surface.
+          // The turn's one completion notice: a fold happened, so say what it removed
+          // and where the material went. Emitted once per dispatched turn that
+          // committed, never per sync — a turn that re-syncs five times and folds once
+          // owes one line. Two audiences share the wording: the event log keeps it, and
+          // `notify` shows it in the conversation when this evaluation has a chat
+          // surface.
           const rows = foldedRows > 0 ? foldedRows : messages.length - final.length
           const before = count(messages).est
           const text = foldNoticeText({
@@ -2688,6 +2716,8 @@ async function runContext(deps: ContextDeps, event: any): Promise<void> {
             after: finalCount.est,
             handles: committedBlocks,
           })
+          // This request used the commit, so the turn owes no stop line.
+          notice.done()
           deps.events?.append("notice", sessionID, {
             kind: "fold",
             text,

@@ -1,5 +1,5 @@
 /**
- * Notices: what a fold did, said once per turn that actually folded.
+ * Notices: when a fold starts, what it did, and how it ended when it did not.
  *
  * A projection changes what the model sees but says nothing about itself: the
  * checkpoint envelope carries the retained material and a handle, not the row
@@ -51,6 +51,157 @@ export function foldNoticeText(notice: FoldNotice): string {
         ? `, checkpoint ${named[0]}${more > 0 ? ` and ${more} more` : ""}`
         : `, checkpoints ${named.join(", ")}${more > 0 ? ` and ${more} more` : ""}`
   return `Context folded: ${removed}, ${size}${where}.`
+}
+
+/** The `detail.kind` values a fold's notices carry. All of them are `notice`
+ * events with a `detail.text`, so the reader below carries one list instead of
+ * a per-line special case. */
+export const FOLD_NOTICE_KINDS: readonly string[] = ["fold_start", "fold", "fold_stopped"]
+
+/**
+ * The start line: a summary model is being called, now.
+ *
+ * One constant sentence, emitted at the call rather than at the daemon's
+ * proposal to fold, so its presence means a paid request was actually made.
+ * Nothing about the rows, the prompt or the summary travels here: a human
+ * surface has no business holding conversation content.
+ */
+export function foldStartText(): string {
+  return "Folding context…"
+}
+
+/**
+ * Why a turn's folding ended with nothing to show. A closed set, so every stop
+ * line says one thing that is true of the turn and nothing that is not.
+ */
+export type FoldStopReason =
+  /** The summary model raised; `failure` carries classifyFailure's class. */
+  | "failed"
+  /** The model did not answer within the summariser timeout. */
+  | "no-answer"
+  /** The model answered with nothing to commit. */
+  | "no-text"
+  /** The daemon refused the commit. */
+  | "refused"
+  /** A commit was sent and whether it landed is unknown. */
+  | "unconfirmed"
+  /** A commit landed, and this request was answered without it. */
+  | "not-used"
+  /** The attempt ended without a recorded outcome. */
+  | "incomplete"
+
+export interface FoldStop {
+  readonly reason: FoldStopReason
+  /** classifyFailure's class for `failed`: a fixed vocabulary token, never a message. */
+  readonly failure?: string
+}
+
+/** The stop line, in the same voice as the completion notice: what stopped, not why in provider detail. */
+export function foldStoppedText(stop: FoldStop): string {
+  switch (stop.reason) {
+    case "failed": {
+      const classified = typeof stop.failure === "string" && /^[a-z][a-z.-]*$/.test(stop.failure) ? stop.failure : ""
+      return `Context folding stopped: the summary model failed${classified === "" ? "" : ` (${classified})`}.`
+    }
+    case "no-answer":
+      return "Context folding stopped: the summary model did not answer in time."
+    case "no-text":
+      return "Context folding stopped: the summary model returned no text."
+    case "refused":
+      return "Context folding stopped: the daemon refused the commit."
+    case "unconfirmed":
+      return "Context folding stopped: whether the fold landed is unknown."
+    case "not-used":
+      return "Context folding stopped: the fold was committed but not used for this request."
+    case "incomplete":
+      return "Context folding stopped: the fold did not complete."
+  }
+}
+
+/** Where a turn's notices go: the event log always, the conversation when there is one. */
+export interface FoldTurnAudience {
+  /** Record one notice as an event; a no-op when this evaluation has no log. */
+  record(detail: Record<string, unknown>): void
+  /** Show the same line in the conversation, when this evaluation has a surface. */
+  show(text: string): void
+  /** Whether `show` reaches a human here, recorded so a silent absence is named. */
+  readonly shown: boolean
+}
+
+/**
+ * One turn's folding, as far as a notice is owed.
+ *
+ * The start line is written at the model call (`start`), the completion notice
+ * by the turn itself, and `settle` closes the turn: a start with neither of the
+ * other two would leave a reader waiting on a fold that already ended, so the
+ * turn owes one sentence about how it ended. A turn that never attempted a fold
+ * owes nothing, which is how "no fold" is told apart from "a fold that stopped".
+ */
+export class FoldTurn {
+  private readonly audience: FoldTurnAudience
+  private started = false
+  private closed = false
+  private committed = false
+  private unconfirmed = false
+  private stop: FoldStop | null = null
+
+  constructor(audience: FoldTurnAudience) {
+    this.audience = audience
+  }
+
+  /** A summary model is about to be called — said once per turn, however many folds it makes. */
+  start(): void {
+    if (this.started) return
+    this.started = true
+    this.write("fold_start", foldStartText(), {})
+  }
+
+  /** A commit landed. */
+  landed(): void {
+    this.committed = true
+  }
+
+  /** A commit was sent and its landing is unknown. */
+  unknown(): void {
+    this.unconfirmed = true
+  }
+
+  /** The fold stopped before a commit, for a stated reason. */
+  stopped(stop: FoldStop): void {
+    this.stop = stop
+  }
+
+  /** The turn wrote its own completion notice: nothing further is owed. */
+  done(): void {
+    this.closed = true
+  }
+
+  /** The turn is over: report how the folding ended, once. */
+  settle(): void {
+    if (this.closed || !this.started) return
+    this.closed = true
+    const stop = this.result()
+    this.write("fold_stopped", foldStoppedText(stop), {
+      reason: stop.reason,
+      ...(stop.failure === undefined ? {} : { failure: stop.failure }),
+    })
+  }
+
+  private result(): FoldStop {
+    if (this.unconfirmed) return { reason: "unconfirmed" }
+    if (this.committed) return { reason: "not-used" }
+    if (this.stop !== null) return this.stop
+    return { reason: "incomplete" }
+  }
+
+  private write(kind: string, text: string, extra: Record<string, unknown>): void {
+    try {
+      this.audience.record({ kind, text, ...extra, shown: this.audience.shown })
+      if (this.audience.shown) this.audience.show(text)
+    } catch {
+      // A notice that cannot be written is not a failed turn.
+    }
+  }
 }
 
 /** A chat-visible notice surface, if this evaluation has one. */
@@ -111,6 +262,8 @@ export interface NoticeCursor {
 /** Enough remembered sequence numbers that a burst of events cannot make the log
  * re-report one of them, and few enough that a long-lived watcher stays bounded. */
 const SEEN = 128
+/** The logged `detail.kind` values this reader carries, as a membership test. */
+const NOTICE_KINDS = new Set<string>(FOLD_NOTICE_KINDS)
 /** The largest single read. A notice is one short line, so this is a cost bound on
  * a burst, not a bound on what the log may hold: unfinished bytes stay unread until
  * the next pass. */
@@ -176,7 +329,8 @@ export function readNotices(path: string, cursor: NoticeCursor): NoticeEntry[] {
     if (parsed.kind !== "notice") continue
     if (typeof parsed.seq !== "number" || !Number.isInteger(parsed.seq)) continue
     const detail = parsed.detail as { kind?: unknown; text?: unknown } | null | undefined
-    if (detail?.kind !== "fold" || typeof detail.text !== "string") continue
+    if (typeof detail?.kind !== "string" || !NOTICE_KINDS.has(detail.kind)) continue
+    if (typeof detail.text !== "string") continue
     if (cursor.seen.includes(parsed.seq)) continue
     cursor.seen.push(parsed.seq)
     if (cursor.seen.length > SEEN) cursor.seen.splice(0, cursor.seen.length - SEEN)
@@ -190,8 +344,9 @@ export function readNotices(path: string, cursor: NoticeCursor): NoticeEntry[] {
 }
 
 /**
- * Reports `notice` events written to the shim's log to a chat surface, one call per
- * fold — no per-sync traffic, because only a committed fold writes one.
+ * Reports `notice` events written to the shim's log to a chat surface, one call
+ * per line — no per-sync traffic, because a turn writes a start line only at a
+ * model call and a completion line only when it committed.
  *
  * This exists for the split evaluation: the fold happens in the server-side
  * evaluation, which has no `ui` (see `chatNotifier`), while the chat surface exists

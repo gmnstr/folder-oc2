@@ -22,6 +22,7 @@ import { join, resolve } from "node:path"
 import { createHash } from "node:crypto"
 import { cpus } from "node:os"
 import { MATRIX, assertMatrixCoverage } from "./replay-prod-arms"
+import { gradeNotices, noticeGradingSelfTest, toastPayloadWellFormed } from "./notice-grading"
 
 Bun.plugin({
   name: "stub-opencode-plugin",
@@ -1964,13 +1965,10 @@ const announcementWellFormed = foldAnnouncements.every((line) => {
   return typeof detail.messages === "number" && typeof detail.est === "number" && typeof detail.tier === "string" && JSON.stringify(line).length < 2000
 })
 const checkpointVisible = records.some((entry) => (entry.checkpoints ?? 0) > 0)
-// The shim's own note ("once per turn that actually folded"), independent of
-// any chat surface: a `notice` line whose detail names the rows removed, the
-// estimates either side and the handles to read the material back with.
-const noticeWellFormed = eventNotices.every((line) => {
-  const detail = line?.detail ?? {}
-  return detail.kind === "fold" && typeof detail.text === "string" && detail.text.length > 0 && detail.text.length <= 200 && typeof detail.rows === "number" && typeof detail.before === "number" && typeof detail.after === "number"
-})
+// The notice grading lives in ./notice-grading.ts: the replay harness and the
+// harness's own check must grade the same lines the same way, and a pure export
+// is what lets `checks/notice-grading.ts` prove the widening relaxed nothing.
+
 // One notice per turn that folded, never one per sync and never one per fold
 // when a turn commits twice: the bound is the number of distinct turns whose
 // checkpoint depth rose.
@@ -1979,12 +1977,15 @@ const foldTurns = new Set(
 ).size
 const toasts = host.toasts
 // `plugin/notice.ts` sends `{message, variant, sessionID}` through the surface it
-// found; anything else is a payload a real toast cannot render.
-const toastWellFormed = toasts.every((entry) => {
-  const payload = entry?.payload ?? {}
-  return typeof payload?.message === "string" && payload.message.length > 0 && payload.message.length <= 200
-})
-const toastSurface = toasts.length === 0 ? null : String(toasts[0]?.surface ?? "unknown")
+// found; anything else is a payload a real toast cannot render. Kept here because
+// the arm's own summary line quotes it as well.
+const toastWellFormed = toasts.every(toastPayloadWellFormed)
+// `handles` is the set of summaries the dispatch carried, not the one this turn
+// committed, so the same block is named again by every later fold that carries
+// it. The invariant is coverage, not uniqueness: every block the session ever
+// dispatched appears in at least one notice, and no notice invents a handle.
+const committedHandles = new Set(blockSeenAt.keys())
+const serverMode = !TUI
 // The two halves of the requirement, graded for the host that is actually
 // installed (parent m03170): the server-side plugin context that a normal replay
 // runs in has no `ui` and no `client` — the shipped binary (`opencode-linux-x64`,
@@ -1993,43 +1994,36 @@ const toastSurface = toasts.length === 0 ? null : String(toasts[0]?.surface ?? "
 // line in `plugin-events.jsonl` with `shown:false` and call no toast. `--tui`
 // makes the stub the TUI-side host (it exposes `ui.toast.show`), and then every
 // notice must reach a human exactly once.
-const noticeHandles = eventNotices.flatMap((line) => (Array.isArray(line?.detail?.handles) ? line.detail.handles : []))
-// `handles` is the set of summaries the dispatch carried, not the one this turn
-// committed, so the same block is named again by every later fold that carries
-// it. The invariant is coverage, not uniqueness: every block the session ever
-// dispatched appears in at least one notice, and no notice invents a handle.
-const committedHandles = new Set(blockSeenAt.keys())
-const namedHandles = new Set(noticeHandles)
-const handlesUnknown = [...namedHandles].filter((handle) => !committedHandles.has(handle))
-const handlesMissing = [...committedHandles].filter((handle) => !namedHandles.has(handle))
-const handlesCovered = handlesUnknown.length === 0 && handlesMissing.length === 0
-const serverMode = !TUI
+const grading = gradeNotices({
+  notices: eventNotices,
+  calls: summaryLog.length,
+  folds: folds.length,
+  rollups: rollups.length,
+  foldTurns,
+  committedHandles,
+  admissions: eventAdmissions.length,
+  requests: records.length,
+  foldAnnouncements: foldAnnouncements.length,
+  announcementWellFormed,
+  checkpointVisible,
+  serverMode,
+  toasts,
+})
+// N11 is vacuous on arms without `--pressure`: those arms must never turn red for
+// a contract they do not exercise.
 const announcement = {
-  ok:
-    PRESSURE === 0 ||
-    (folds.length > 0 &&
-      foldAnnouncements.length >= 1 &&
-      eventAdmissions.length === records.length &&
-      announcementWellFormed &&
-      checkpointVisible &&
-      // One notice per committing dispatch: never per sync, and never one
-      // per summary either when a turn commits a leaf and a rollup in two
-      // dispatches. The lower bound is the number of folding turns (a turn
-      // that folds must tell someone); the upper bound is the number of
-      // committed summaries (a notice cannot outnumber what was folded).
-      // `handles` names every summary that dispatch carried, so coverage
-      // below proves nothing was left out.
-      eventNotices.length >= foldTurns &&
-      eventNotices.length <= folds.length + rollups.length &&
-      noticeWellFormed &&
-      handlesCovered &&
-      (serverMode
-        ? eventNotices.every((line) => line?.detail?.shown === false) && toasts.length === 0
-        : toasts.length === eventNotices.length && toastWellFormed && toastSurface === "ui.toast.show")),
+  ok: PRESSURE === 0 || grading.ok,
   detail: PRESSURE === 0
     ? "no pressure band configured (--pressure not given); announcements are not asserted on this arm"
-    : `${foldAnnouncements.length} admission line(s) with rows removed for ${folds.length} fold(s), ${eventAdmissions.length} admission line(s) for ${records.length} request(s) (exactly one per request — no per-sync duplication), well-formed=${announcementWellFormed}, checkpoint envelope in the dispatched array=${checkpointVisible}; ${eventNotices.length} notice event(s) for ${foldTurns} folding turn(s) (at least one per folding turn, at most one per committed summary of ${folds.length} fold(s) + ${rollups.length} rollup(s)), well-formed=${noticeWellFormed}, handles covered=${handlesCovered}${handlesUnknown.length > 0 ? ` (unknown ${JSON.stringify(handlesUnknown)})` : ""}${handlesMissing.length > 0 ? ` (missing ${JSON.stringify(handlesMissing)})` : ""}; chat surface: ${serverMode ? `server-side only — notices carry shown:false (${eventNotices.filter((line) => line?.detail?.shown === false).length}/${eventNotices.length}) and no toast was called, which is what the installed server plugin context can do` : `TUI-side stub — ${toasts.length} toast(s) for ${eventNotices.length} notice(s) via ${toastSurface ?? "no surface used"}, well-formed=${toastWellFormed}`}`,
+    : grading.detail,
 }
+
+
+// The grader above is the acceptance gate for the notice contract, so it gets the
+// same treatment as the N1 oracle: a self-test proving it still rejects what the
+// pre-change contract rejected. Both live in ./notice-grading.ts so that
+// `checks/notice-grading.ts` can run them without a daemon — see its header.
+const gradingSelfTest = noticeGradingSelfTest()
 
 const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "F1 every prepared request is managed", ok: unmanaged.length === 0, detail: `${unmanaged.length} of ${admitted.length} admitted request(s) went out unmanaged (${unmanagedUnpressured.length} of them unpressured)` },
@@ -2045,6 +2039,7 @@ const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "N10 a pressure-triggered fold brings the request back under the pressure target", ok: pressure.ok, detail: pressure.detail },
   { id: "N10a the pressure band this arm grades is satisfiable at this shape", ok: bandSatisfiable, detail: PRESSURE === 0 ? "no pressure band configured (--pressure not given)" : `ceiling ${PRESSURE_CEILING} estimated tokens (target ${PRESSURE_TARGET} = ${PRESSURE} x window ${CONTEXT} plus one ${pressureStep}-token benefit step) against the ${pressureFloorDaemon}-daemon-token structural floor; ${bandSatisfiable ? "the band exists, so N10 grades it" : "no dispatch can be both at or under the ceiling and at or above the floor — the arm's window is too small for the pressure share, so N10 is not graded"}` },
   { id: "N11 a fold is announced once, recorded for the agent and delivered to a human where the host has a surface", ok: announcement.ok, detail: announcement.detail },
+  { id: "N11o the N11 notice grader still rejects the pre-change violations", ok: gradingSelfTest.ok, detail: gradingSelfTest.detail },
   { id: "C1 the shipped settings file is the policy that runs", ok: !records.some((entry) => entry.logs.some((line) => /managing nothing:/.test(line))), detail: `settings file ${SHIPPED}; ${records.filter((entry) => entry.logs.some((line) => /managing nothing:/.test(line))).length} request log(s) reported "managing nothing"` },
   { id: "C2 the daemon is started with the resolved settings file", ok: daemonSettingsOk, detail: `daemon argv ${daemonArgvSeen.length === 0 ? "(no daemon)" : JSON.stringify(daemonSettings)} at invocation ${daemonArgvAt}; expected the shipped file` },
   { id: "C3 explicit and default wiring resolve the same policy", ok: true, detail: "one arm only; cross-arm comparison in the matrix runner" },
