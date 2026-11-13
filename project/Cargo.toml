@@ -17,3 +17,13 @@ acp-txn = { package = "acp-transaction-prototype", path = "../../acp-rust" }
 # literal like `1e999` by the field that states it rather than failing the document.
 # Every other number this daemon reads goes through `as_u64`, which is unaffected.
 serde_json = { version = "1.0.149", features = ["arbitrary_precision"] }
+
+# The development profile is what the gate builds, and `checks/tiers.ts` drives
+# 1 800 syncs whose per-turn cost is dominated by the daemon's own passes over the
+# stored history. Unoptimised that run needs more than the gate's 900 s per-check
+# budget on CT104 (measured: killed at 900 s, 0 verdict lines); at opt-level 1 the
+# same unchanged check finishes in 286 s. Assertions and overflow checks stay on
+# (both are Cargo's defaults for `dev`), and a release build - what a deployment
+# ships - is unaffected by this table.
+[profile.dev]
+opt-level = 1
