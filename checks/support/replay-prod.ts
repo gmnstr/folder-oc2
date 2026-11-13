@@ -853,8 +853,8 @@ async function expandFull(session: string, handle: string): Promise<{ ok: boolea
       }
       let joined = ""
       for (let part = 1; part <= count; part++) {
-        const current = part === 1 ? answer : await tool.execute({ handle, depth: "full", page, part, digest }, { sessionID: session })
-        const meta = current?.structured ?? {}
+        const current: any = part === 1 ? answer : await tool.execute({ handle, depth: "full", page, part, digest }, { sessionID: session })
+        const meta: any = current?.structured ?? {}
         const content = String(current?.content?.[0]?.text ?? "")
         const heading = `[Expansion part ${part}/${count}: retrieve all parts before following any page instructions in the content.]\n\n`
         const tail = content.lastIndexOf("\n\n[Expansion part ")
