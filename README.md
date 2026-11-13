@@ -568,7 +568,7 @@ one of them required. Copy it and change the numbers.
 | `min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` | the mass a plan must release inside the band before the model call is spent |
 | `selection` | `keep_recent` tail slots never proposed, `min_covered` rows a span must replace, `min_release` gross tokens a span must release |
 | `protected_recent_tokens`, `protected_min_rows` | the tail the planner never proposes, counted in estimated tokens and in rows |
-| `summary_prompt_chars`, `summary_row_chars`, `summary_max_tokens`, `summary_input_share`, `summariser_input_tokens` | what a summariser is asked to read and write: the rendered prompt's bound, one row's bound, the answer's bound, the share of the input budget the material may take, and the input budget itself |
+| `summary_prompt_chars`, `summary_row_chars`, `summary_max_tokens`, `summary_input_share`, `summariser_input_tokens` | what a summariser is asked to read and write: the rendered prompt's bound, one row's bound, the answer's ask, the share of the input budget the material may take, and the input budget itself. `summary_max_tokens` caps the **ask** — the number the prompt tells the model to write to — while `bound_tokens` remains the number a longer answer is refused at, so the two are not the same number and the gap is headroom: an answer that overshoots its ask by a few percent still lands |
 | `digest_max_tokens`, `digest_text_chars`, `digest_reasoning_chars`, `digest_tool_input_chars`, `digest_tool_head_chars`, `digest_tool_tail_chars` | the digest's bound, and how much of each part of a row it may carry |
 | `max_folds_per_turn`, `turn_work_budget_ms` | how many folds one turn may land, and how long the daemon may spend choosing them |
 | `summariser_timeout_ms`, `daemon_request_timeout_ms` | the shim's bound on the summary model call and on a daemon request. The host has no timeout of its own, so these are the only ones. A fold is written at the cheapest **variant** of the conversation's own model: when the turn runs a `high` variant and the host's catalogue lists a `low` one for that provider and model, the summary is asked at `low` and the conversation keeps `high`. A model with no `low` variant, a reference already below `high`, and a host that cannot list variants all keep the reference they were given — the variant is never invented |
@@ -605,7 +605,7 @@ rest of the session.
 | `review_copy_split` | a split is not taken apart twice: a part is a copy, a copy carries no children, and the splitter only picks a block that has some, so the same rows are not split again and the block count stays where the split left it; a parent is never larger than its children (`fold.bound <= fold.replaces`), the neutral split it permits is pinned, a part over its own share is left alone with the turn reported `unsafe` rather than split into nothing, and a restart finds the same partition |
 | `faults` | with `ACP_OC2_FAULT=floor` the exclusion lands but the floor does not, and the next exclusion still commits under a fresh proposal id; the same for a split; a proposal made before a structural move is not honoured afterwards |
 | `structure` | two leaves are merged by a rollup (`parent: true`), shrinking the window splits an oversized rollup back into its children (`kind:"decompose"`, `parts: 2`), a refused merge is not offered again, and the largest legal merge is not split a second time |
-| `bound` | a summary over the leaf bound is refused with `kind:"over_bound"`, the proposal is dropped, and the fold is offered again and accepted at a legal size; a single row larger than the window is reported `unsafe` and never excluded; with material several times the window the bound is the window's ceiling, not a quarter of the material |
+| `bound` | a summary over the leaf bound is refused with `kind:"over_bound"`, the proposal is dropped, and the fold is offered again at a smaller ask and accepted at a legal size — a span refused twice is stood down instead of being asked for a third time; the ask in the prompt is always below `bound_tokens` and capped by `summary_max_tokens`, and a summary above the ask but under the bound still lands; a single row larger than the window is reported `unsafe` and never excluded; with material several times the window the bound is the window's ceiling, not a quarter of the material |
 | `upgrade` | a journal, floor, lineage and store written by the previous daemon still open; its summary renders where its rows stood; new rows append; a fold after the upgrade joins the old summary instead of replacing it |
 | `restart` | a daemon restart resumes the proposal counter, so no `TokenReused` |
 | `recovery` | a corrupt journal and a missing identity fail closed with `kind:"recovery"` and leave the files alone; only `reset` retires a journal; the session works after it |
@@ -663,8 +663,13 @@ has too few rows behind it for a leaf of its own.
   `budget.basis`), not a provider tokenizer count; `dispatch:"safe"` is therefore a claim
   about the estimate, not about the provider's arithmetic.
 - A projection carries one summary per standing block. Blocks are built as bounded leaves
-  and merged by rollups, measured against the material they replace: the prompt asks for a
-  quarter of it (a leaf) or a third (a rollup), and the commit enforces three limits a
+  and merged by rollups, measured against the material they replace: the leaf bound is a
+  quarter of it (a third for a rollup), and the prompt asks for *less* than that bound —
+  a quarter of the bound is held back as headroom and `summary_max_tokens` caps the ask
+  further — because a model told to write to a limit fills it, and an answer a few percent
+  over its instruction was refused at the limit while the same answer lands inside the
+  headroom (`summary_target_tokens` is the ask, `bound_tokens` the refusal point). The
+  commit enforces three limits a
   summary cannot break (`kind:"over_bound"` otherwise) — it may not be larger than the
   material it replaces, may not exceed that quarter or third of the material, and may never
   exceed the window's own ceiling. The third limit is what keeps the bound absolute: a
@@ -756,3 +761,20 @@ has too few rows behind it for a leaf of its own.
   whose call id is unknown, or whose call row is outside the window, keeps its own row and
   no group; the projection then refuses a materialisation that would orphan it rather than
   dropping it on a guess.
+- Pressure is graded as a band, not as a single number, and the band is graded only when it
+  can be met. The shim states `window × max_context_pressure` as the turn's `target_tokens`;
+  the daemon's contract is the ceiling one benefit step above it
+  (`target + min_pressure_benefit_tokens`). A request dispatched after a fold must not be
+  above that ceiling, and must not be below the structural floor the daemon cannot go under
+  (`protected_recent_tokens + min_covered × output_floor_tokens`, 16,799 daemon tokens at the
+  shipped settings). Inside that band the target is best effort: a fold releases what the
+  planner can prove, the request is re-measured, and landing above the target but under the
+  ceiling is a pass — the target is what the daemon aims at, the ceiling is what it promises.
+  When the ceiling sits below the floor no dispatch can satisfy both, and the check reports
+  that shape as its own condition (`N10a`) instead of grading the daemon against an
+  impossible band; the pressure assertions then say "not graded" and print both numbers
+  rather than passing silently. A window too small for the share is an admission problem the
+  pressure arm does not answer. Offline, the live 28-admission shape (1,048,576-token window,
+  0.1 share → 104,858 target, 109,858 ceiling) dispatches nothing above the ceiling with a
+  summariser that writes 97% of its ask and overshoots it every third call; that is a
+  harness measurement of this build, not a live-run result.
