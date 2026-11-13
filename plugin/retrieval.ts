@@ -71,8 +71,8 @@ export type ExpandOutcome =
       readonly page: number
       readonly pages: number
       /** The block these rows actually came from, when the daemon followed the
-       * handle up a provenance chain into a block that absorbed it. Absent when the
-       * handle still names its own block. */
+       * handle up a provenance chain into a block that now covers it. Absent when
+       * the handle still names its own block. */
       readonly served?: string
     }
   | { readonly ok: false; readonly unavailable: true; readonly reason: string }
@@ -164,7 +164,7 @@ function pageNote(
   const widened =
     served === undefined
       ? ""
-      : `These rows come from ${served}, which absorbed ${handle}. Next page continues in ${served}. `
+      : `These rows come from ${served}, which now covers ${handle}. Next page continues in ${served}. `
   const call = `{ handle: "${handle}"${depth === undefined ? "" : `, depth: "${depth}"`}`
   const next =
     page < pages

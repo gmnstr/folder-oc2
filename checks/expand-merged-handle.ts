@@ -259,7 +259,7 @@ try {
   const afterWhole = await expand("blk:1", "full", 1, 100_000)
   const afterRows = texts(afterWhole)
   check(
-    "after the merge the absorbed handle names the block that absorbed it",
+    "after the merge the retired handle names the block that now covers it",
     afterWhole?.ok === true && afterWhole?.served === `b${top}`,
     `served=${String(afterWhole?.served)} expected=b${top}`,
   )
@@ -292,8 +292,8 @@ try {
   )
   const note = first.ok ? first.text : ""
   check(
-    "the shim's text names the absorbed handle and the block that absorbed it",
-    note.includes(`These rows come from b${top}, which absorbed blk:1.`),
+    "the shim's text names the handle and the block that now covers it",
+    note.includes(`These rows come from b${top}, which now covers blk:1.`),
     note.slice(-240),
   )
   check(
@@ -326,7 +326,7 @@ try {
   )
   check(
     "and its content says the same in words, before the page note",
-    asToolText.includes(`These rows come from b${top}, which absorbed blk:1.`) && asToolText.includes(`page 1 of ${widenedPages}`),
+    asToolText.includes(`These rows come from b${top}, which now covers blk:1.`) && asToolText.includes(`page 1 of ${widenedPages}`),
     asToolText.slice(-200),
   )
   const asToolUp = spec === undefined ? undefined : await spec.execute({ handle: "blk:1", depth: "up" }, { sessionID: SESSION })
@@ -416,7 +416,7 @@ try {
   const noteNow = deepPage2.ok ? deepPage2.text : ""
   check(
     "the note names the serving block at the point of use, so the change is visible where it matters",
-    noteNow.includes(`These rows come from b${ceilingBlock}, which absorbed blk:1.`) &&
+    noteNow.includes(`These rows come from b${ceilingBlock}, which now covers blk:1.`) &&
       noteNow.includes(`page 2 of ${String(deepPage2.ok ? deepPage2.pages : "")}`),
     noteNow.slice(-220),
   )
