@@ -193,6 +193,16 @@ const KILL_DAEMON_AT = new Set(list("kill-daemon-at"))
 const RESTART_PLUGIN_AT = new Set(list("restart-plugin-at"))
 const SUMMARY_FAIL_AT = new Set(list("summary-fail-at"))
 const SUMMARY_OVERSIZE_AT = new Set(list("summary-oversize-at"))
+/** A realistic summariser writes *near* what it is asked for, not a fifth of it.
+ *  `--summary-fill 0.97` makes every answer `fill × the asked target` long. The
+ *  default (0) keeps the historical 1,200-token-or-70%-of-the-ask behaviour for
+ *  the other arms. */
+const SUMMARY_FILL = Number(arg("summary-fill", "0"))
+/** Every Nth summariser call lands 8% over the ask — a model that reads "at most
+ *  N" and writes a little more, which the headroom between the ask and the refusal
+ *  bound has to absorb. Counted in calls, not invocations, so the schedule cannot
+ *  miss by landing on a turn that folds nothing. */
+const SUMMARY_OVERSHOOT_EVERY = Number(arg("summary-overshoot-every", "0"))
 /** The summariser returns a body that tries to close its own envelope and speak
  * after it — what a summary of attacker-controlled tool output can be made to do. */
 const SUMMARY_INJECT_AT = new Set(list("summary-inject-at"))
@@ -665,7 +675,7 @@ const host: Host = { hook: null, tools: new Map(), teardown: null, logs: [], set
 let visible: Row[] = []
 let invocation = 0
 let summaryCalls = 0
-const summaryLog: Array<{ invocation: number; kind: string; bound: number; replaced: number; promptChars: number; outChars: number; mode: string }> = []
+const summaryLog: Array<{ invocation: number; kind: string; target: number; bound: number; replaced: number; promptChars: number; outChars: number; mode: string }> = []
 
 const SYSTEM = [
   { type: "text", text: prose(rng(7), 6000, "system") },
@@ -684,19 +694,30 @@ const TOOLS = Object.fromEntries(
 async function summarise(args: { prompt: string }): Promise<{ text: string }> {
   summaryCalls += 1
   const prompt = String(args.prompt ?? "")
-  const bound = Number(/Write at most (\d+) tokens/.exec(prompt)?.[1] ?? 400)
+  // Since REVIEW-2026-11-13 F2 the prompt states two numbers: the target it asks
+  // the answer to hit and the bound a longer answer is refused above. A daemon
+  // that predates the field states only the bound, so the target falls back to it.
+  const target = Number(/Write at most (\d+) tokens/.exec(prompt)?.[1] ?? 400)
+  const bound = Number(/a summary longer than (\d+) tokens is refused/.exec(prompt)?.[1] ?? target)
   const replaced = Number(/stands for (\d+) tokens/.exec(prompt)?.[1] ?? 0)
   const kind = prompt.startsWith("Merge the conversation summaries") ? "rollup" : "fold"
   let mode = "ok"
   if (SUMMARY_FAIL_AT.has(invocation)) {
-    summaryLog.push({ invocation, kind, bound, replaced, promptChars: prompt.length, outChars: 0, mode: "throw" })
+    summaryLog.push({ invocation, kind, target, bound, replaced, promptChars: prompt.length, outChars: 0, mode: "throw" })
     throw new Error("replay: injected summariser failure")
   }
   const facts = [...new Set(prompt.match(/FACT-\d+: the build tag for turn \d+ is [0-9a-f]{12}/g) ?? [])]
   // A realistic summary is far under its ceiling when the ceiling is generous and
-  // close to it when it is tight: 1,200 tokens or 70% of the bound, whichever is
-  // smaller, at four characters a token.
-  let budgetChars = Math.floor(Math.min(1200, bound * 0.7) * 4)
+  // close to it when it is tight: 1,200 tokens or 70% of the *target*, whichever is
+  // smaller, at four characters a token. `--summary-fill` replaces that with a
+  // summariser that writes `fill` of what it was asked for, and
+  // `--summary-overshoot-at` with one that lands 8% over the ask.
+  let budgetChars = Math.floor(Math.min(1200, target * 0.7) * 4)
+  if (SUMMARY_FILL > 0) budgetChars = Math.floor(target * SUMMARY_FILL * 4)
+  if (SUMMARY_OVERSHOOT_EVERY > 0 && (summaryLog.length + 1) % SUMMARY_OVERSHOOT_EVERY === 0) {
+    budgetChars = Math.floor(target * 1.08 * 4)
+    mode = "overshoot"
+  }
   if (SUMMARY_OVERSIZE_AT.has(invocation)) {
     budgetChars = bound * 4 * 3
     mode = "oversize"
@@ -709,7 +730,7 @@ async function summarise(args: { prompt: string }): Promise<{ text: string }> {
   let n = 0
   while (body.length < budgetChars) body += `- item ${n++} of ${digest.slice(0, 16)}: decision recorded, file touched, open question retained.\n`
   const text = body.slice(0, Math.max(40, budgetChars))
-  summaryLog.push({ invocation, kind, bound, replaced, promptChars: prompt.length, outChars: text.length, mode })
+  summaryLog.push({ invocation, kind, target, bound, replaced, promptChars: prompt.length, outChars: text.length, mode })
   return { text }
 }
 
@@ -1803,6 +1824,8 @@ const backlogRefusals = refused.filter((entry) => entry.foldableBacklog === true
 const folds = summaryLog.filter((entry) => entry.kind === "fold" && entry.mode !== "throw")
 const rollups = summaryLog.filter((entry) => entry.kind === "rollup" && entry.mode !== "throw")
 injections = summaryLog.filter((entry) => entry.mode === "inject").length
+const overshoots = summaryLog.filter((entry) => entry.mode === "overshoot")
+const submitted = summaryLog.filter((entry) => entry.mode !== "throw")
 const maxBlock = records.reduce((max, entry) => Math.max(max, entry.maxBlock ?? 0), 0)
 let longestRefusalRun = 0
 let longestRefusalRunAll = 0
@@ -1893,11 +1916,26 @@ const foldPoints = records.filter((entry, index) => index > 0 && (entry.hookMaxB
 const foldedAdmitted = records.filter((entry) => entry.outcome === "admitted" && (entry.hookMaxBlock ?? 0) > 0)
 const foldPointsMissed = foldedAdmitted.filter((entry) => (entry.dispatchedEst ?? Number.POSITIVE_INFINITY) > PRESSURE_CEILING)
 const belowFloor = foldedAdmitted.filter((entry) => (entry.dispatchedDaemon ?? 0) < pressureFloorDaemon)
+// N10 grades a band, not a number: a dispatch after a fold must bill at or under
+// the ceiling and at or above the structural floor. That band only exists when
+// the ceiling is at or above the floor. The floor is the smallest request the
+// daemon can dispatch at all — the standing checkpoints and the protected tail
+// bill that much before any row is chosen — so a window small enough to put the
+// pressure ceiling under it makes the two halves of the contract contradict each
+// other: no dispatch can be both. That is a shape error in the arm, not a
+// convergence failure in the product, and it is reported as its own condition
+// (N10a) rather than silently grading red (which would blame the daemon for an
+// impossible request) or silently grading green (which would let any arm pass
+// the moment folding was turned off).
+const bandSatisfiable = PRESSURE === 0 || PRESSURE_CEILING >= pressureFloorDaemon
+const pressureNote = bandSatisfiable
+  ? ""
+  : `; not graded: the ${PRESSURE_CEILING}-token ceiling sits under the ${pressureFloorDaemon}-daemon-token structural floor, so no dispatch can be both at or under the ceiling and at or above the floor (window ${CONTEXT} is too small for the ${PRESSURE} pressure share)`
 const pressure = {
-  ok: PRESSURE === 0 || (foldedAdmitted.length > 0 && pressuredShrank.length > 0 && foldPointsMissed.length === 0 && belowFloor.length === 0),
+  ok: PRESSURE === 0 || (bandSatisfiable && foldedAdmitted.length > 0 && pressuredShrank.length > 0 && foldPointsMissed.length === 0 && belowFloor.length === 0),
   detail: PRESSURE === 0
     ? "no pressure band configured (--pressure not given)"
-    : `${foldPoints.length} fold point(s), ${foldedAdmitted.length} request(s) dispatched after a fold, ${pressuredShrank.length} of ${pressuredAdmitted.length} pressured request(s) dispatched fewer rows than the host array; ceiling ${PRESSURE_CEILING} estimated tokens (target ${PRESSURE_TARGET} = ${PRESSURE} x window ${CONTEXT}, one ${pressureStep}-token benefit step); ${foldPointsMissed.length} dispatch(es) above the ceiling${foldPointsMissed.length > 0 ? ` — invocation:est ${JSON.stringify(foldPointsMissed.slice(0, 6).map((entry) => [entry.invocation, entry.dispatchedEst]))}` : ""}; ${belowFloor.length} dispatch(es) below the ${pressureFloorDaemon}-daemon-token structural floor${belowFloor.length > 0 ? ` — ${JSON.stringify(belowFloor.slice(0, 4).map((entry) => [entry.invocation, entry.dispatchedDaemon]))}` : ""}`,
+    : `${foldPoints.length} fold point(s), ${foldedAdmitted.length} request(s) dispatched after a fold, ${pressuredShrank.length} of ${pressuredAdmitted.length} pressured request(s) dispatched fewer rows than the host array; ceiling ${PRESSURE_CEILING} estimated tokens (target ${PRESSURE_TARGET} = ${PRESSURE} x window ${CONTEXT}, one ${pressureStep}-token benefit step); ${foldPointsMissed.length} dispatch(es) above the ceiling${foldPointsMissed.length > 0 ? ` — invocation:est ${JSON.stringify(foldPointsMissed.slice(0, 6).map((entry) => [entry.invocation, entry.dispatchedEst]))}` : ""}; ${belowFloor.length} dispatch(es) below the ${pressureFloorDaemon}-daemon-token structural floor${belowFloor.length > 0 ? ` — ${JSON.stringify(belowFloor.slice(0, 4).map((entry) => [entry.invocation, entry.dispatchedDaemon]))}` : ""}${pressureNote}`,
 }
 
 // The announcement is whatever the shim actually exposes: a structured
@@ -2005,6 +2043,7 @@ const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "N8 a withheld exchange is named and reachable", ok: withheldUnreachable.length === 0, detail: `${withheldRows.length} withheld row(s), ${markerExpansions.size} marker handle(s) expanded, ${withheldUnreachable.length} unreachable${withheldUnreachable.length > 0 ? ` ${JSON.stringify(withheldDetail)}` : ""}` },
   { id: "N9 a summary cannot close the checkpoint envelope", ok: envelopeViolations.length === 0 && withEnvelope.length === 0 && (SUMMARY_INJECT_AT.size === 0 || (injections > 0 && folds.length >= 1)), detail: `${withEnvelope.length} request(s) with an envelope violation; ${injections} injected summary/summaries, ${folds.length} fold(s); ${literalsOutside} delimiter literal(s) in host text outside envelopes` },
   { id: "N10 a pressure-triggered fold brings the request back under the pressure target", ok: pressure.ok, detail: pressure.detail },
+  { id: "N10a the pressure band this arm grades is satisfiable at this shape", ok: bandSatisfiable, detail: PRESSURE === 0 ? "no pressure band configured (--pressure not given)" : `ceiling ${PRESSURE_CEILING} estimated tokens (target ${PRESSURE_TARGET} = ${PRESSURE} x window ${CONTEXT} plus one ${pressureStep}-token benefit step) against the ${pressureFloorDaemon}-daemon-token structural floor; ${bandSatisfiable ? "the band exists, so N10 grades it" : "no dispatch can be both at or under the ceiling and at or above the floor — the arm's window is too small for the pressure share, so N10 is not graded"}` },
   { id: "N11 a fold is announced once, recorded for the agent and delivered to a human where the host has a surface", ok: announcement.ok, detail: announcement.detail },
   { id: "C1 the shipped settings file is the policy that runs", ok: !records.some((entry) => entry.logs.some((line) => /managing nothing:/.test(line))), detail: `settings file ${SHIPPED}; ${records.filter((entry) => entry.logs.some((line) => /managing nothing:/.test(line))).length} request log(s) reported "managing nothing"` },
   { id: "C2 the daemon is started with the resolved settings file", ok: daemonSettingsOk, detail: `daemon argv ${daemonArgvSeen.length === 0 ? "(no daemon)" : JSON.stringify(daemonSettings)} at invocation ${daemonArgvAt}; expected the shipped file` },
@@ -2023,6 +2062,23 @@ const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "R3 every dispatched request is structurally valid, fits and is accounted", ok: violations.length === 0, detail: `${violations.length} violation(s)${violations.length > 0 ? `; first: ${violations[0]}` : ""}` },
   { id: "R4 the session stays managed", ok: unmanaged.length === 0, detail: `${unmanaged.length} of ${admitted.length} admitted request(s) went out unmanaged` },
   { id: "R5 folding continues past the first generations under pressure", ok: pressured.length === 0 || (folds.length >= 3 && maxBlock >= 3 && rollups.length >= EXPECT_ROLLUPS), detail: `${pressured.length} pressured request(s), ${folds.length} fold(s), ${rollups.length} rollup(s) (expected at least ${EXPECT_ROLLUPS}), highest block ${maxBlock}` },
+  // REVIEW-2026-11-13 F2/F7: the ask must leave headroom below the bound the daemon
+  // refuses above, and a summary that lands over the ask (what a real model does)
+  // must still commit. Landing is graded by the checkpoints the dispatches actually
+  // carried, not by the call log: `folds`/`rollups` count summariser *calls*, so a
+  // refused answer is still counted there and equality with the call count proves
+  // nothing. The discriminating control is a daemon whose ask equals its bound
+  // (`summary_target` rewritten to return `bound`), which fails `some(target < bound)`
+  // even though the run still converges — measured, not assumed.
+  {
+    id: "F2 the ask leaves headroom and a summary over the ask still lands",
+    ok:
+      summaryLog.every((entry) => entry.target <= entry.bound) &&
+      (SUMMARY_FILL === 0 || summaryLog.some((entry) => entry.target < entry.bound)) &&
+      (SUMMARY_OVERSHOOT_EVERY === 0 || overshoots.length >= 1) &&
+      (SUMMARY_FILL === 0 || checkpointVisible),
+    detail: `${summaryLog.length} summariser call(s): ${folds.length} fold(s), ${rollups.length} rollup(s), ${overshoots.length} over the ask (every ${SUMMARY_OVERSHOOT_EVERY || "—"}), ${summaryLog.length - submitted.length} thrown, checkpoints ${checkpointVisible ? "carried" : "absent"}; asks ${summaryLog.slice(0, 4).map((entry) => `${entry.target}/${entry.bound}`).join(", ")}${summaryLog.length > 4 ? ", …" : ""} (target/bound)`,
+  },
   { id: "R6 retained originals are recoverable through the adapter", ok: expandFailures === 0 && unrecoverable.length === 0, detail: `${expandFailures} expansion failure(s); ${unrecoverable.length} row(s) not byte-recoverable${unrecoverable.length > 0 ? ` (first ${unrecoverable[0]}; ${withheldDetail.filter((entry: any) => entry.row_handle_has_bytes).length} of ${withheldDetail.length} probeable via row:<seq>)` : ""}` },
   { id: "R6b the retrieval tool tells the model how many pages a record has", ok: pagingGaps.length === 0, detail: `${pagingGaps.length} disagreement(s)${pagingGaps.length > 0 ? `; first ${pagingGaps[0]}` : ""}` },
   { id: "R7 no daemon outlives the plugin", ok: leftover.length === 0, detail: `${leftover.length} daemon(s) still running after teardown` },

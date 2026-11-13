@@ -153,6 +153,24 @@ export const MATRIX: ArmSpec[] = [
     expect: "N10",
     note: "oracle control: restoring the unfolded host array after a pressure-triggered fold must be caught as a convergence failure (N10; R3 also flags the restored rows as double-charged). It must not be red on N11, which grades the announcement, not the size",
   },
+  {
+    name: "pressure-1m-real",
+    args: ["--workload", "live28", "--turns", "28", "--context", "1048576", "--output", "32000", "--pressure", "0.1", "--summary-fill", "0.97", "--summary-overshoot-every", "3"],
+    expect: "pass",
+    note: "REVIEW-2026-11-13 F7: the same live 28-admission shape with a summariser that behaves like a model instead of an oracle — it writes 97% of the ask, and every third call lands 8% over it. The old 1,200-token stub made the pressure arm prove nothing about the refusal path: on the live pilot two answers came back 1.7% and 13.5% over the number the prompt told the model to fill. This arm must stay inside the 104858-token target and must not refuse a single answer (F2 grades both halves)",
+  },
+  {
+    name: "control-pressure-real",
+    args: ["--workload", "live28", "--turns", "28", "--context", "1048576", "--output", "32000", "--pressure", "0.1", "--summary-fill", "0.97", "--summary-overshoot-every", "3", "--plant", "pressure-regress"],
+    expect: "N10",
+    note: "planted control for pressure-1m-real: the realistic summariser changes nothing about the oracle, so restoring the unfolded array after a pressure-triggered fold must still be caught by N10. If this arm passes with the overshooting summariser, the convergence oracle has gone blind to the case the realistic answers create",
+  },
+  {
+    name: "pressure-impossible",
+    args: ["--workload", "live28", "--turns", "28", "--context", "1048576", "--output", "32000", "--pressure", "0.005", "--summary-fill", "0.97"],
+    expect: "N10a",
+    note: "the explicit impossible-load outcome, isolated from a broken window: the live 1 M shape with a 0.5% pressure share puts the ceiling (5 243 + one 5 000-token benefit step = 10 243) under the 16 799-daemon-token structural floor, so no dispatch can be both at or under the ceiling and at or above the floor. N10 must then say it is not graded instead of blaming the daemon for an impossible request or passing vacuously; this arm is the discriminating half of that distinction and must never be green on N10a. (A window smaller than the daemon's own overhead is a different failure — over_budget before any fold — and is not what this arm isolates.)",
+  },
 ]
 
 /** The required categories (main's gate brief) and the arms that cover each one.
@@ -169,8 +187,8 @@ export const CATEGORIES: Record<string, string[]> = {
   "envelope safety with >=1 fold": ["envelope-breakout-128k"],
   "envelope literal text outside an envelope (zero folds)": ["control-envelope-literal-128k"],
   "configuration consistency": ["config-audit", "config-invalid-settings", "config-daemon-no-settings", "default-wiring-200k"],
-  "pressure convergence and fold announcement (live 28-admission shape)": ["pressure-1m"],
-  "planted negative controls": ["control-duplicate-row", "control-drop-row", "control-oversize", "control-pressure-nofold"],
+  "pressure convergence and fold announcement (live 28-admission shape)": ["pressure-1m", "pressure-1m-real", "pressure-impossible"],
+  "planted negative controls": ["control-duplicate-row", "control-drop-row", "control-oversize", "control-pressure-nofold", "control-pressure-real"],
 }
 
 /**
@@ -206,7 +224,10 @@ export const CHECK_GROUPS: Record<"a" | "b", string[]> = {
     "control-drop-row",
     "control-oversize",
     "pressure-1m",
+    "pressure-1m-real",
+    "pressure-impossible",
     "control-pressure-nofold",
+    "control-pressure-real",
   ],
 }
 
