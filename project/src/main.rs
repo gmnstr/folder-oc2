@@ -1031,6 +1031,10 @@ struct Pending {
     /// A plan that needs more than this is refused at commit instead of quietly
     /// making the projection worse than the one it replaced.
     bound: u64,
+    /// The number the prompt asks the summariser to write to, always at or under
+    /// [`Pending::bound`]. The bound is an acceptance limit, not a target: an
+    /// answer written to the limit sits exactly on the edge the daemon refuses at.
+    target: u64,
 }
 
 /// The transaction a proposal will commit: exactly the moves that need text from
@@ -1145,6 +1149,11 @@ struct Policy {
     /// planner then cuts only by the prompt budget, which is every case that has
     /// no protected tail configured.
     release_cap: u64,
+    /// `limits.summary_max_tokens`: the most the prompt may ask a summariser to
+    /// write. `bound` is what the daemon accepts; asking for the whole of it
+    /// invites the answer that gets refused, and a longer answer is a longer model
+    /// call, so this caps the ask on top of the headroom [`summary_target`] keeps.
+    summary_max: u64,
 }
 
 struct Session {
@@ -1190,6 +1199,10 @@ struct Session {
     /// recreate them names fresh blocks, which is exactly what an identity key
     /// cannot see. See [`Suppression`].
     suppressed: Suppression,
+    /// Covered sets whose summary came back over the bound, and the size it came
+    /// back at, under the history they were refused for. Bounds how long a leaf
+    /// span may keep costing a model call it cannot satisfy. See [`LeafRefusals`].
+    leaf_refusals: LeafRefusals,
     /// The payload rows withheld from the projection under the history they were
     /// withheld for. Written ahead of the reply that leaves them out, so a crash
     /// between the record and the reply leaves the same projection, never one the
@@ -1460,6 +1473,91 @@ impl SuppressDocument {
     }
 }
 
+/// Leaf spans whose summary came back over the bound, under this history.
+///
+/// A refusal is about the answer, not about the rows, so the span is worth one more
+/// try with a smaller ask, measured against the size that actually came back. This
+/// record also decides when the retries are spent and the span stops being offered
+/// at all (`LeafRefusals::exhausted`, consulted by [`plan_for`]). It is deliberately
+/// not `Suppression`: that record means "these rows are not worth folding", and a
+/// leaf refusal says nothing about the rows. Keyed the way `Suppression` is: a row
+/// that arrives changes what the span is worth, so the lesson stops applying.
+const LEAF_REFUSAL_RETRIES: u8 = 1;
+
+#[derive(Clone, Debug, Default)]
+struct LeafRefusals {
+    epoch: u64,
+    len: usize,
+    entries: Vec<LeafRefusal>,
+}
+
+#[derive(Clone, Debug)]
+struct LeafRefusal {
+    covered: BTreeSet<MsgId>,
+    /// Size, in tokens, of the summary the daemon refused.
+    size: u64,
+    /// How many summaries this covered set has had refused.
+    attempts: u8,
+}
+
+/// What a history mark is: the pair `Suppression` compares, taken by value so a
+/// record can be updated while the host itself is only borrowed.
+fn history_marks(history: &History) -> (u64, usize) {
+    (history.epoch().0, history.items().len())
+}
+
+impl LeafRefusals {
+    fn same_history(&self, marks: (u64, usize)) -> bool {
+        self.epoch == marks.0 && self.len == marks.1
+    }
+
+    /// The size of the summary refused for `covered` under this history, if one was.
+    fn refused_size(&self, marks: (u64, usize), covered: &BTreeSet<MsgId>) -> Option<u64> {
+        if !self.same_history(marks) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|entry| &entry.covered == covered)
+            .map(|entry| entry.size)
+    }
+
+    /// Whether `covered` has used up its retry under this history.
+    ///
+    /// One re-offer at a smaller ask, then nothing: a span that keeps coming back
+    /// is a model call per turn that cannot land, which is how the live pilot
+    /// spent two minutes on rows it had already refused twice.
+    fn exhausted(&self, marks: (u64, usize), covered: &BTreeSet<MsgId>) -> bool {
+        if !self.same_history(marks) {
+            return false;
+        }
+        self.entries
+            .iter()
+            .any(|entry| &entry.covered == covered && entry.attempts > LEAF_REFUSAL_RETRIES)
+    }
+
+    /// Record one refusal of `covered` and report how many that span has had.
+    fn record(&mut self, marks: (u64, usize), covered: BTreeSet<MsgId>, size: u64) -> u8 {
+        if !self.same_history(marks) {
+            self.epoch = marks.0;
+            self.len = marks.1;
+            self.entries.clear();
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.covered == covered) {
+            entry.attempts = entry.attempts.saturating_add(1);
+            entry.size = size;
+            return entry.attempts;
+        }
+        self.entries.push(LeafRefusal { covered, size, attempts: 1 });
+        if self.entries.len() > SUPPRESSED_CAP {
+            // Bounded like the suppression record: the oldest lesson goes, never a
+            // newer one. Losing one costs an extra ask, not a promise.
+            self.entries.remove(0);
+        }
+        1
+    }
+}
+
 /// How many payload sets one history may withhold before the daemon stops
 /// withholding at all.
 ///
@@ -1644,6 +1742,7 @@ impl Session {
             cleared_transition: false,
             last_used: 0,
             suppressed: Suppression::default(),
+            leaf_refusals: LeafRefusals::default(),
             obligations: Obligations::default(),
             commits_since_compact: 0,
             move_cap: None,
@@ -1688,6 +1787,7 @@ impl Session {
             // Set per turn in `maybe_propose`, where the projection size is known;
             // the policy alone cannot say how much room is left above the floor.
             release_cap: u64::MAX,
+            summary_max: settings.limits.summary_max_tokens,
         }
     }
 
@@ -4054,6 +4154,19 @@ impl Session {
         None
     }
 
+    /// How many tokens this proposal should ask its summariser to write.
+    ///
+    /// The bound is the acceptance limit; the ask is smaller (see
+    /// [`summary_target`]), and a span whose summary was already refused is asked
+    /// for less than the answer that was refused, because the refusal is the only
+    /// measurement of that summariser's overshoot there is.
+    fn summary_ask(&self, host: &DurableHost, plan: &Plan, bound: u64, policy: &Policy) -> u64 {
+        let refused = plan
+            .covered_set()
+            .and_then(|covered| self.leaf_refusals.refused_size(history_marks(&host.history), &covered));
+        summary_target(bound, refused, policy)
+    }
+
     /// Ask the policy whether anything is due and, if it is, hand the plugin a
     /// prompt to run. The plugin's model call is transport; the decision and the
     /// text are here.
@@ -4240,22 +4353,23 @@ impl Session {
             for _ in 0..3 {
                 let narrowed = Policy { prompt_chars: budget, ..reach };
                 let Some(candidate) = plan_for(
-                    host, &view, keep, &self.suppressed, &self.ids, &withheld, &narrowed, merging,
-                    floor,
+                    host, &view, keep, &self.suppressed, &self.leaf_refusals, &self.ids, &withheld,
+                    &narrowed, merging, floor,
                 ) else {
                     break;
                 };
                 let replaced = candidate.replaces(&view, host);
                 let bound = candidate.bound(limit, replaced, &policy);
+                let target = self.summary_ask(host, &candidate, bound, &policy);
                 let (shown, body) = self.excerpt(host, &candidate)?;
-                let prompt = fold_prompt(&candidate, bound, replaced, &body);
+                let prompt = fold_prompt(&candidate, target, bound, replaced, &body);
                 let length = prompt.chars().count() as u64;
                 // The room the rows may use is the budget less this pass's header, so
                 // the next pass cuts rows rather than hoping the overflow happens to
                 // cross a boundary: rows are whole and a budget one character smaller
                 // can still select the same ones.
                 let header =
-                    fold_prompt(&candidate, bound, replaced, "").chars().count() as u64;
+                    fold_prompt(&candidate, target, bound, replaced, "").chars().count() as u64;
                 let fits = length <= policy.prompt_chars;
                 attempt = Some((candidate, replaced, bound, shown, prompt, length));
                 if fits {
@@ -4304,6 +4418,12 @@ impl Session {
         // `bound`, `shown` and `prompt` were fixed by the pass that fitted the prompt
         // to the budget; the gates below judge the plan that pass chose, not the
         // wider one it started from.
+        //
+        // The ask the prompt carries is recomputed from the plan that was actually
+        // chosen: a span refused earlier is asked for less than the answer that was
+        // refused, so the retry after an `over_bound` is a smaller question rather
+        // than the same one again.
+        let target = self.summary_ask(host, &plan, bound, &policy);
         // Independent random wire token prevents late responses matching a new
         // proposal after eviction or daemon restart, even if kernel IDs repeat.
         let mut nonce = [0u8; 16];
@@ -4344,6 +4464,7 @@ impl Session {
             plan,
             tokens,
             bound,
+            target,
         });
         self.fold_state = FoldState::Due;
         Ok(Some(serde_json::json!({
@@ -4355,6 +4476,12 @@ impl Session {
             "sources": shown.clone(),
             "span": proposal_span(&shown),
             "bound_tokens": bound,
+            // The number the prompt actually asked for. `bound_tokens` is the
+            // acceptance limit, not a target: a client that sizes its answer to the
+            // bound writes the summary that gets refused. Additive on the wire —
+            // protocol v2 readers ignore what they do not know
+            // (PROTOCOL-V2.md:41).
+            "summary_target_tokens": target,
             "prompt": prompt,
             "token": token,
         })))
@@ -4592,39 +4719,57 @@ impl Session {
         }
         // A summary past the bound the proposal was issued with makes the
         // projection worse than the one it was meant to fix. Refusing here leaves
-        // the projection exactly as it was, and the rows it covered are
-        // remembered as refused so the next sync does not propose the same work
-        // again; a wrong answer never becomes state.
+        // the projection exactly as it was, and the work it covered is remembered
+        // so the next sync does not spend a model call on the same question twice;
+        // a wrong answer never becomes state.
         let size = budget::estimate_tokens(text);
         if size > pending.bound {
             self.pending = None;
             self.fold_state = FoldState::Idle;
-            if let Plan::Rollup { rollup } = &pending.plan {
-                // The merge is refused, so it must not be offered again until the
-                // host's rows change: an answer that came back over its bound is
-                // the same merge, asked a second time, with the same outcome. A
-                // leaf fold is deliberately not recorded here — the refusal is
-                // about the summary's size, and the next sync offers the same
-                // span again so a smaller answer can land (checks/bound.ts). The
-                // record is written before the error is returned, so a crash
-                // between here and the next sync cannot cost the suppression; if
-                // it cannot be written, that is reported instead of the refusal,
-                // because a refusal the daemon cannot remember is one it would
-                // repeat.
-                let covered: BTreeSet<MsgId> = rollup.covered.iter().copied().collect();
-                if let Err(error) = self.remember(covered) {
-                    return Err(Failure::new(
-                        "merge_memory",
-                        &format!(
-                            "the merge was refused as over bound ({size} tokens for {}) and could not be remembered: {}; nothing was applied",
-                            pending.bound, error.detail
-                        ),
-                    ));
+            // The marks are taken by value before the host is borrowed mutably
+            // below, so the leaf record can be written while nothing is borrowed.
+            let marks = self.host.as_ref().map(|host| history_marks(&host.history));
+            match &pending.plan {
+                Plan::Rollup { rollup } => {
+                    // The merge is refused, so it must not be offered again until
+                    // the host's rows change: an answer that came back over its
+                    // bound is the same merge, asked a second time, with the same
+                    // outcome. The record is written before the error is returned,
+                    // so a crash between here and the next sync cannot cost the
+                    // suppression; if it cannot be written, that is reported
+                    // instead of the refusal, because a refusal the daemon cannot
+                    // remember is one it would repeat.
+                    let covered: BTreeSet<MsgId> = rollup.covered.iter().copied().collect();
+                    if let Err(error) = self.remember(covered) {
+                        return Err(Failure::new(
+                            "merge_memory",
+                            &format!(
+                                "the merge was refused as over bound ({size} tokens for {}) and could not be remembered: {}; nothing was applied",
+                                pending.bound, error.detail
+                            ),
+                        ));
+                    }
+                }
+                Plan::Fold { span } => {
+                    // A leaf refusal is about the answer, not about the rows, so
+                    // the span is offered once more at a smaller ask
+                    // (`summary_target` reads the refused size back) and `plan_for`
+                    // stands it down after that (`LeafRefusals::exhausted`). It is
+                    // not written into the merge record: a merge refusal is a
+                    // statement about two blocks' price, and this one is not
+                    // (checks/bound.ts pins the retry).
+                    let covered: BTreeSet<MsgId> = span.covered.iter().copied().collect();
+                    if let Some(marks) = marks {
+                        self.leaf_refusals.record(marks, covered, size);
+                    }
                 }
             }
             return Err(Failure::new(
                 "over_bound",
-                &format!("the summary is {size} tokens; this proposal allowed {}", pending.bound),
+                &format!(
+                    "the summary is {size} tokens; this proposal allowed {}, of which the ask was {}",
+                    pending.bound, pending.target
+                ),
             ));
         }
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
@@ -7210,6 +7355,7 @@ mod lease_tests {
             } },
             tokens: 0,
             bound: u64::MAX,
+            target: u64::MAX,
         }
     }
 
@@ -7543,6 +7689,16 @@ impl Plan {
         }
     }
 
+    /// The rows this plan would cover, when it is a fold: the set a refusal is
+    /// remembered against. A merge covers no rows — its refusals are recorded
+    /// against the children it would have put back together, so it answers `None`.
+    fn covered_set(&self) -> Option<BTreeSet<MsgId>> {
+        match self {
+            Plan::Fold { span } => Some(span.covered.iter().copied().collect()),
+            Plan::Rollup { .. } => None,
+        }
+    }
+
     /// Tokens this plan would take out of the projection: the rows a fold covers,
     /// or the summaries a rollup restates. A fold covers rows only, so there is no
     /// block summary to add.
@@ -7579,15 +7735,42 @@ impl Plan {
     }
 }
 
-/// The whole summariser instruction: the plan's own instructions, the bound the
-/// summary must respect, and the rows the fold stands for.
+/// The number the prompt asks a summariser to write to.
+///
+/// `bound` is what the daemon accepts, and it is not a number to write to: an
+/// answer written to the bound sits exactly on the edge the refusal is decided at,
+/// so a model that fills the ask to the token has no room at all. The live pilot
+/// measured that behaviour — 11,758 and 13,128 tokens against a stated 11,562, both
+/// refused, each after a minute and a half of a blocked turn — because the prompt's
+/// number was the acceptance limit itself. So the ask holds a quarter of the bound
+/// back as headroom, and the operator's `summary_max_tokens` (`README.md:571`,
+/// "the answer's bound") caps it for the same reason: a shorter answer is also a
+/// shorter model call.
+///
+/// A span whose summary was already refused is asked for half of the previous
+/// ask: the refusal is the only measurement of that summariser's overshoot there
+/// is, and asking the same number again is the repetition that cost the live pilot
+/// ~180 s over two proposals. The retry never asks for as much as the answer that
+/// was refused.
+fn summary_target(bound: u64, refused: Option<u64>, policy: &Policy) -> u64 {
+    let headroom = (bound / 4).max(1);
+    let base = bound.saturating_sub(headroom).max(1).min(policy.summary_max.max(1));
+    match refused {
+        Some(size) => base.saturating_div(2).max(1).min(size.saturating_sub(1).max(1)),
+        None => base,
+    }
+}
+
+/// The whole summariser instruction: the plan's own instructions, the target the
+/// summary is asked for, the bound it is accepted at, and the rows the fold stands
+/// for.
 ///
 /// Protocol v2 publishes this as one string (`fold.prompt`) and the shim never
 /// assembles or edits it, so it is assembled in exactly one place — which is also
 /// where its length is measured against the prompt budget (`PROTOCOL-V2.md:53`).
-fn fold_prompt(plan: &Plan, bound: u64, replaced: u64, body: &str) -> String {
+fn fold_prompt(plan: &Plan, target: u64, bound: u64, replaced: u64, body: &str) -> String {
     format!(
-        "{}\n\nWrite at most {bound} tokens: this fold stands for {replaced} tokens of history, and a longer summary is refused, leaving the rows as they are.\n\n{}",
+        "{}\n\nWrite at most {target} tokens: this fold stands for {replaced} tokens of history, and a summary longer than {bound} tokens is refused, leaving the rows as they are.\n\n{}",
         plan.instructions(),
         body
     )
@@ -7610,6 +7793,7 @@ fn plan_for(
     view: &RenderView,
     keep: usize,
     suppressed: &Suppression,
+    refused: &LeafRefusals,
     names: &[String],
     withheld: &BTreeSet<MsgId>,
     policy: &Policy,
@@ -7660,13 +7844,19 @@ fn plan_for(
     if let Some(span) =
         next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars, floor, policy.row_chars, policy.release_cap)
     {
-        // A leaf fold is not filtered through the suppression record. What an
-        // over-bound refusal rejects is the summary the caller wrote, not the
-        // rows the proposal named, so the same span with a smaller answer is a
-        // different question and is offered again (checks/bound.ts pins that
-        // retry). A merge is different: the same two blocks always price the
-        // same, so re-deriving it could only reach the same answer.
-        return Some(Plan::Fold { span });
+        // A leaf fold is offered again after one over-bound refusal — what that
+        // refusal rejects is the summary the caller wrote, not the rows the
+        // proposal named, so the same span with a smaller answer is a different
+        // question (checks/bound.ts pins that retry). Once the retry is spent,
+        // though, the span is stood down for this history: asking it a third time
+        // buys the same refusal, which is how the live pilot blocked three turns
+        // in a row on rows it had already refused twice. A merge is different
+        // from both: the same two blocks always price the same, so re-deriving it
+        // could only reach the same answer.
+        let covered: BTreeSet<MsgId> = span.covered.iter().copied().collect();
+        if !refused.exhausted(history_marks(&host.history), &covered) {
+            return Some(Plan::Fold { span });
+        }
     }
     merged.map(|rollup| Plan::Rollup { rollup })
 }
@@ -10214,6 +10404,99 @@ mod incremental_tests {
         assert_eq!(
             accepted.expect("a summary inside the bound lands")["accept"], "committed",
             "a smaller answer for the same rows is accepted"
+        );
+    }
+
+    #[test]
+    fn the_prompt_asks_for_less_than_the_bound_it_enforces() {
+        let dir = scratch("summary-target");
+        let mut session = plain_session(dir, "ses_summary_target", 400);
+        let rows = material(12);
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let fold = &reply["fold"];
+        let bound = fold["bound_tokens"].as_u64().expect("a bound");
+        let target = fold["summary_target_tokens"].as_u64().expect("the ask the prompt carries");
+        assert!(target >= 1, "the ask is a size a model can answer: {reply}");
+        // The live pilot's two refused answers were 1.7 % and 13.5 % over a bound
+        // the prompt told the model to fill exactly, and each refusal cost a turn
+        // and a model call. The ask is a different number from the limit on
+        // purpose, so a small overshoot still lands.
+        assert!(
+            target < bound,
+            "the prompt asks for less than the bound it refuses over ({target} vs {bound})"
+        );
+        let prompt = fold["prompt"].as_str().expect("a prompt");
+        assert!(
+            prompt.contains(&format!("Write at most {target} tokens")),
+            "the prompt states the ask the reply reports: {prompt}"
+        );
+        // The acceptance limit did not move — a summary written exactly at the
+        // bound still lands, so the target is a smaller ask and not a smaller
+        // door (checks/limits.ts commits at the bound).
+        let exactly = "d".repeat(bound as usize * 4);
+        let accepted = session.commit(&exactly, fold["token"].as_str().expect("a token"));
+        assert_eq!(
+            accepted.expect("a summary at the bound lands")["accept"], "committed",
+            "the bound is still the size that is accepted"
+        );
+    }
+
+    #[test]
+    fn the_ask_is_capped_by_the_operator_s_summary_max_tokens() {
+        let dir = scratch("summary-target-cap");
+        let mut settings = plain_policy();
+        settings.limits.summary_max_tokens = 7;
+        let mut session = Session::new(dir, "ses_summary_cap", 400, settings);
+        let rows = material(12);
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let fold = &reply["fold"];
+        let bound = fold["bound_tokens"].as_u64().expect("a bound");
+        let target = fold["summary_target_tokens"].as_u64().expect("an ask");
+        assert!(bound > 7, "the structural bound is above the cap in this fixture: {reply}");
+        // `summary_max_tokens` was parsed and read nowhere; a setting that does
+        // not reach the prompt is documentation, not a limit (README.md:571).
+        assert_eq!(target, 7, "`summary_max_tokens` caps the ask, not just the answer: {reply}");
+    }
+
+    #[test]
+    fn a_span_refused_twice_is_stood_down_rather_than_asked_again() {
+        let dir = scratch("over-bound-leaf-twice");
+        let mut session = plain_session(dir, "ses_over_bound_twice", 400);
+        let rows = material(12);
+        let first = session.sync(&rows, None, None).expect("sync");
+        let span = first["fold"]["span"].clone();
+        let token = first["fold"]["token"].as_str().expect("a token").to_string();
+        let bound = first["fold"]["bound_tokens"].as_u64().expect("a bound");
+        let first_target = first["fold"]["summary_target_tokens"].as_u64().expect("an ask");
+        let oversized = "a summary that is far too long ".repeat(bound as usize / 4 + 64);
+        let refused = session.commit(&oversized, &token).expect_err("an over-bound summary is refused");
+        assert_eq!(refused.kind, "over_bound");
+
+        // One retry is allowed, and it asks for less than the answer that was
+        // refused instead of repeating the question: the live pilot's proposals 4
+        // and 5 were the same span with the same bound, and cost ~180 s of blocked
+        // turns without releasing a row.
+        let retry = session.sync(&rows, None, None).expect("sync");
+        assert_eq!(retry["fold"]["span"], span, "the span is offered once more: {retry}");
+        let retry_target = retry["fold"]["summary_target_tokens"].as_u64().expect("an ask");
+        assert!(
+            retry_target < first_target,
+            "the retry asks for less than the refused answer ({retry_target} vs {first_target})"
+        );
+
+        let token = retry["fold"]["token"].as_str().expect("a token").to_string();
+        let again = "another summary that is far too long ".repeat(bound as usize / 4 + 64);
+        let refused = session.commit(&again, &token).expect_err("a second over-bound summary is refused");
+        assert_eq!(refused.kind, "over_bound");
+
+        // The retry budget is spent, so the rows are stood down until the
+        // history changes: a span offered forever is a model call per turn that
+        // cannot land.
+        let third = session.sync(&rows, None, None).expect("sync");
+        let offered = third.get("fold").and_then(|fold| fold.get("span")).cloned();
+        assert!(
+            offered.as_ref() != Some(&span),
+            "the span refused twice is not offered a third time: {third}"
         );
     }
 
