@@ -451,6 +451,11 @@ function commitFails(fault: unknown) {
   }
 }
 
+for (const fault of [daemonFault("commit_unresolved", SECRET), new Error(SECRET)]) {
+  const run = await turnThrough(join(root, `unresolved-secret-${fault.name}`), commitFails(fault), undefined, `ses_unresolved_${fault.name}`)
+  check("unresolved refusal never carries daemon error details", run.error?.code === "commit_unresolved" && !JSON.stringify(run.error.evidence).includes(SECRET), JSON.stringify(run.error?.evidence))
+}
+
 {
   let first = true
   const inner = quietDaemon()

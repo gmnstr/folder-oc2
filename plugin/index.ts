@@ -1520,7 +1520,7 @@ async function foldOnce(
     if (isDaemonError(error)) {
       if (error.code === "commit_unresolved") {
         notice.unknown()
-        return { result: "unresolved", detail: error.message }
+        return { result: "unresolved" }
       }
       log("the daemon refused the commit")
       info(
@@ -1535,7 +1535,7 @@ async function foldOnce(
     // only the next sync's reconciliation can say, and no admission may happen
     // before that answer.
     notice.unknown()
-    return { result: "unresolved", detail: detailOf(error) }
+    return { result: "unresolved" }
   }
 }
 
