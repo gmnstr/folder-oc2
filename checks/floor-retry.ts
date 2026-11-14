@@ -36,9 +36,6 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 
-// The binary under test. `ACP_OC2_BIN` lets a mutant or a second build be run
-// against this same check without editing it.
-const BIN = process.env.ACP_OC2_BIN ?? `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const LIMIT = 1000
 
 function daemon(dir: string) {

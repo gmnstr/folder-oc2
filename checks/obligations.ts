@@ -51,9 +51,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-obligations-"))
-const LIMIT = 400
 const FILLER = "lorem ipsum dolor sit amet "
 
 let failures = 0

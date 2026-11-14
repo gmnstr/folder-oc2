@@ -35,7 +35,6 @@ Bun.plugin({
 const { handleContext } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 const { readSettings } = await import("../plugin/settings.ts")
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-split-remerge-"))
 const WIDE = 1000
 const TIGHT = 200
@@ -411,7 +410,7 @@ check("and it reports the turn over its window", capped.state === "over", JSON.s
 // The block the split could not record is still whole: nothing moved, and the
 // cap refused the record before any part was prepared.
 const cappedBlocks = await blocksOf(s3)
-const cappedAgain = await call({ verb: "sync", session: s3, limit: TIGHT, rows: rows(capBuild.n) })
+await call({ verb: "sync", session: s3, limit: TIGHT, rows: rows(capBuild.n) })
 check("the block the cap refused to record is intact", (await blocksOf(s3)) === cappedBlocks, `${await blocksOf(s3)} vs ${cappedBlocks}`)
 
 // Recovery keeps every remembered set, not just the newest one.

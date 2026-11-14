@@ -84,7 +84,6 @@ const rows = Array.from({ length: 12 }, (_, i) =>
 );
 
 const daemon = new Daemon(dir);
-const state = join(dir, "state");
 
 try {
   // A window small enough that a fold is due: 12 rows of ~1,300 characters are

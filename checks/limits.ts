@@ -28,7 +28,6 @@ const standsFor = (fold: any): number => Number(/stands for (\d+) tokens/.exec(S
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-limits-"))
 const LIMIT = 1000
-const CEILING = (LIMIT * 3) / 4
 
 const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 

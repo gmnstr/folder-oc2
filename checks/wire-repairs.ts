@@ -19,7 +19,6 @@
 //       materialised or sized, so an array that fitted unfolded was never tried.
 //   N11 the not_converged refusal said the work budget was spent even when a
 //       growth/benefit gate had declined and no time was spent.
-import { Plugin } from "@opencode/plugin"
 import type { ContextDeps } from "../plugin/index.ts"
 
 Bun.plugin({

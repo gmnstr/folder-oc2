@@ -14,7 +14,6 @@ import { rmSync } from "node:fs"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 
 let failures = 0
 function check(name: string, condition: boolean, detail?: unknown) {

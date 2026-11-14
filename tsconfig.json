@@ -21,6 +21,14 @@
 // obscures the real count (259 diagnostics with it off, 239 with it on). It is a
 // module-resolution setting for imports that already exist, not an exemption: no
 // file is skipped and no diagnostic is suppressed. It requires `noEmit`, which is on.
+//
+// `noUnusedLocals` is on for the same reason `strict` is: the gate's job is to catch
+// the class of mistake nobody notices, and an identifier declared and never read is
+// exactly that — it reads as working code and is not. With `strict` but without this
+// flag the gate passed a shim carrying a reader no call site used (REVIEW-2026-11-13
+// F6). `noUnusedParameters` stays off: a parameter a signature requires but a body
+// does not use is often the honest shape of an interface, and the compiler cannot
+// tell the two apart.
 {
   "compilerOptions": {
     "target": "ESNext",
@@ -30,6 +38,7 @@
     "types": ["bun"],
     "typeRoots": ["/usr/lib/node_modules/@types", "./node_modules/@types"],
     "strict": true,
+    "noUnusedLocals": true,
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "skipLibCheck": true,

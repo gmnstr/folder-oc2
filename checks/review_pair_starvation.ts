@@ -28,7 +28,6 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-pair-starvation-"))
 
 const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
@@ -146,7 +145,6 @@ const rows = (from: number, count: number) => Array.from({ length: count }, (_, 
 // A summary of exactly `tokens` tokens under the daemon's `chars / 4` estimate.
 const text = (tokens: number) => `SUMMARY ${"detail ".repeat(Math.ceil((tokens * 4) / 7))}`.slice(0, tokens * 4)
 
-const BIG = 1000
 const BUILD = 400
 const SMALL = 200
 // Forty tokens a leaf, so a merge of two of them (eighty) still fits under the

@@ -458,7 +458,6 @@ for (const item of cases) {
       covered[0],
     ),
   )
-  const entry = projectionEntries[projectionEntries.length - 1]
   const placed = applyProjection(messages, projectionEntries)
   if (item.name === "empty-history") {
     // A history with nothing to fold places nothing: `at` cannot resolve, so

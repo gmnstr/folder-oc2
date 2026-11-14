@@ -73,37 +73,19 @@ mod config;
 mod digest;
 mod rows;
 
-/// Messages kept verbatim at the tail of every projection. The policy also
-/// refuses to cut a group, so this is the minimum, not the exact result.
 /// The protocol version this build speaks. Every reply states it, and a request
 /// that states a different one — or none at all — is answered once with
 /// `version_mismatch`; the connection stays open, so the caller can see the code
 /// and speak again correctly.
 const PROTOCOL: u64 = 2;
 
+/// Messages kept verbatim at the tail of every projection. The policy also
+/// refuses to cut a group, so this is the minimum, not the exact result. Only the
+/// tests pin the number: the daemon reads `selection.keep_recent` from the settings
+/// file.
+#[cfg(test)]
 const KEEP_RECENT: usize = 8;
 
-/// Fold once the projection passes this share of the model's window. OpenCode's
-/// own compaction is disabled, which also disables its overflow recovery, so the
-/// adapter has to stay clear of the limit rather than react to it.
-const CEILING_NUM: u64 = 3;
-const CEILING_DEN: u64 = 4;
-
-/// Share of the window a block standing for rows may use. A summary that can grow
-/// to the whole ceiling stops being an excerpt and becomes a second copy of the
-/// conversation with none of its order.
-const LEAF_DIVISOR: u64 = 4;
-
-/// Share of the window a block standing for other blocks may use. Looser than a
-/// leaf, because restating several summaries costs more than restating rows.
-const ROLLUP_DIVISOR: u64 = 3;
-
-/// How many blocks may stand in a projection before the next proposal merges
-/// them instead of covering more rows. A frontier that keeps growing is a row of
-/// blocks, each charged in full on every request; the merge is the only step that
-/// retires one, and it reads summaries rather than rows. Two leaves are enough
-/// for the projection to be describing the conversation in more than one place.
-const FRONTIER_CAP: usize = 2;
 /// The smallest gross release a fold may promise once the projection is over its
 /// pressure band.
 ///
@@ -1091,7 +1073,9 @@ const DECLINED_BENEFIT: &str = "benefit_below_floor";
 /// window. A planner bounded by the whole window (200_000 tokens = 800_000
 /// characters) would hand the summariser a prompt it cannot answer, and the turn
 /// would end as `summariser_unavailable` — the fold would be refused by the model
-/// rather than being planned within what the model can read.
+/// rather than being planned within what the model can read. Only the tests pin the
+/// shipped figure; the daemon reads `limits.summary_prompt_chars`.
+#[cfg(test)]
 const PROMPT_CHARS: u64 = 120_000;
 
 /// The same bound the shipped constants state, computed from a settings file:
@@ -1110,10 +1094,6 @@ fn prompt_chars_of(settings: &crate::config::Config) -> u64 {
         .saturating_mul(4);
     settings.limits.summary_prompt_chars.min(share_chars)
 }
-
-/// The row size past which a model fold is pointless when no settings file says
-/// otherwise: the shipped `summary_row_chars`.
-const SUMMARY_ROW_CHARS: u64 = 40_000;
 
 #[derive(Clone, Copy, Debug)]
 struct Policy {
@@ -1944,7 +1924,9 @@ impl Session {
     /// `tiers::SUMMARY` — so the mapping happens here, at the boundary, and no
     /// stored number is renumbered. A frontier deeper than the policy names is
     /// judged by the deepest number it does name, so a deep branch stays mergeable
-    /// instead of being stranded by a rung the file never mentions.
+    /// instead of being stranded by a rung the file never mentions. Only the tests
+    /// call it.
+    #[cfg(test)]
     fn policy_rung(tier: u8) -> u8 {
         tier.saturating_add(1).min(tiers::ARCHIVE)
     }
@@ -1974,6 +1956,8 @@ impl Session {
         self.dir.join(format!("{}.inflight", self.name))
     }
 
+    /// One turn's sync without a deficit: the shape every test fixture drives.
+    #[cfg(test)]
     fn sync(
         &mut self,
         rows: &[Row],
@@ -2104,7 +2088,7 @@ impl Session {
             // `irreducible`. Both name what stood in the way, in counts.
             match self.fold_state {
                 FoldState::Declined(reason) => {
-                    let mut certificate = self.irreducibility(tokens);
+                    let mut certificate = self.irreducibility();
                     if let Some(object) = certificate.as_object_mut() {
                         object.insert("reason".into(), serde_json::Value::from(reason));
                     }
@@ -2115,7 +2099,7 @@ impl Session {
                 }
                 _ => Some(serde_json::json!({
                     "kind": "irreducible",
-                    "certificate": self.irreducibility(tokens),
+                    "certificate": self.irreducibility(),
                 })),
             }
         } else {
@@ -2266,7 +2250,7 @@ impl Session {
     /// an unsettled row blocks every span it touches, an opaque row cannot be
     /// digested, the protected tail is never folded, and a withheld row is left out
     /// on purpose.
-    fn irreducibility(&self, _tokens: u64) -> serde_json::Value {
+    fn irreducibility(&self) -> serde_json::Value {
         let policy = self.policy();
         let keep = policy.keep_recent;
         let mut rows = 0usize;
@@ -2285,11 +2269,9 @@ impl Session {
                 .map(|(msg, _)| *msg)
                 .collect();
             let held = self.obligations.rows(&host.history);
-            let mut covered_rows = 0usize;
             for message in host.history.items() {
                 rows += 1;
                 if covered.contains(&message.id) {
-                    covered_rows += 1;
                     continue;
                 }
                 open += 1;
@@ -2306,7 +2288,6 @@ impl Session {
                     }
                 }
             }
-            let _ = covered_rows;
             let state = host.kernel.state();
             blocks = state.blocks.values().filter(|block| block.epoch == state.epoch).count();
         }
@@ -5002,7 +4983,7 @@ impl Session {
             // call), then withhold a payload (a promise to the shim).
             let moved = match self.split_rollup(limit, &policy)? {
                 Some(reply) => Some(reply),
-                None => match self.digest_oversized(&policy)? {
+                None => match self.digest_oversized()? {
                     Some(reply) => Some(reply),
                     None => self.omit_payload(limit, &policy)?,
                 },
@@ -5094,7 +5075,7 @@ impl Session {
     /// nothing: the kernel keeps the row, and `expand(row:<seq>)` still returns it.
     /// The oldest such row comes first, so the head of the conversation is what
     /// gets released.
-    fn digest_oversized(&mut self, _policy: &Policy) -> Result<Option<serde_json::Value>, Failure> {
+    fn digest_oversized(&mut self) -> Result<Option<serde_json::Value>, Failure> {
         let cap = self.summary_row_chars();
         let index = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
@@ -5992,10 +5973,6 @@ fn whole_groups(history: &History, covered: &[MsgId]) -> bool {
         None => true,
         Some(group) => history.members(group).iter().all(|member| inside.contains(&member.id)),
     })
-}
-
-fn ceiling(limit: u64) -> u64 {
-    limit.saturating_mul(CEILING_NUM) / CEILING_DEN
 }
 
 /// Tokens the model reads for this projection.
@@ -7758,26 +7735,6 @@ impl Plan {
             Plan::Rollup { .. } => replaced,
         };
         share.min(cap.max(1)).min(replaced.max(1)).min(limit)
-    }
-
-    /// The tier of the material this plan distils, as this store writes it: rows
-    /// stand at [`LEAF_TIER`], and a merge rests on children that all stand at one
-    /// tier. The kernel's own naming is one level up; [`Session::policy_rung`] does
-    /// that translation, so nothing stored is renumbered here.
-    fn tier(&self, host: &DurableHost) -> u8 {
-        match self {
-            Plan::Fold { .. } => LEAF_TIER,
-            Plan::Rollup { rollup } => {
-                let state = host.kernel.state();
-                rollup
-                    .children
-                    .iter()
-                    .filter_map(|child| state.blocks.get(child))
-                    .map(|block| block.tier)
-                    .max()
-                    .unwrap_or(LEAF_TIER)
-            }
-        }
     }
 
     /// The rows this plan stands for: the set a refusal is remembered against.
@@ -9575,6 +9532,7 @@ mod configured_tests {
     }
 }
 
+#[cfg(test)]
 mod arguments_tests {
     use super::*;
 
@@ -12545,9 +12503,8 @@ mod span_rule_tests {
             material(1).remove(0),
         ];
         let _ = session.sync(&rows, None, None).expect("sync");
-        let policy = session.policy();
         assert!(
-            session.digest_oversized(&policy).expect("plan").is_none(),
+            session.digest_oversized().expect("plan").is_none(),
             "a digest of an opaque row would stand for text this model cannot read"
         );
     }

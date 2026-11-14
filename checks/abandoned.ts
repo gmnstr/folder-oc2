@@ -175,7 +175,6 @@ try {
     type: "user",
     text: sized(i),
   }))
-  const projectionWire = projectionRows.map(row => ({ id: row.id, type: row.type, raw: row }))
   const asMessages = (list: typeof projectionRows) =>
     list.map(row => ({ id: row.id, role: "user", content: [{ type: "text", text: row.text }] }))
   // The two modes need different amounts of history. A model is only asked when a

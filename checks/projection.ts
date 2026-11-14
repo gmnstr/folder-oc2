@@ -15,7 +15,6 @@ import { applyProjection } from "../plugin/projection"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-projection-"))
 const session = "ses_projection_checks"
 const LIMIT = 1000

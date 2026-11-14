@@ -22,7 +22,6 @@ import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-lineage-"))
 const session = "ses_lineage_checks"
 const LIMIT = 1000

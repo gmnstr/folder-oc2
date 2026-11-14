@@ -28,7 +28,6 @@ import {
   type RequestRow,
   type RunManifest,
   type SoakRow,
-  type TerminalState,
   type TurnRow,
 } from "./soak-rows"
 

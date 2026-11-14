@@ -240,15 +240,13 @@ export class Refusal extends Error {
     readonly code:
       | "fold_malformed"
       | "host_invalid"
-      | "projection_invalid"
       | "projection_invalid_over_budget"
       | "daemon_unavailable_over_budget"
       | "commit_unresolved"
       | "irreducible"
       | "not_converged"
       | "summariser_unavailable"
-      | "over_budget"
-      | "settings_invalid",
+      | "over_budget",
     message: string,
     readonly evidence?: unknown,
   ) {
@@ -1113,30 +1111,12 @@ export function sharedEventLog(stateDir: string): EventLog {
   return created
 }
 
-/** The host's session context is `unknown` at the boundary — `ContextDeps` says so, and
- * nothing in this plugin can check the host's own types. A value that is not an array is
- * refused by name here: reading it as an empty history would take the no-rows path and
- * admit the request unmeasured, and letting `rowsOf` throw a TypeError would leave the
- * turn to the host's error channel with no stated reason. */
-function contextOf(context: unknown): ReadonlyArray<any> {
-  if (!Array.isArray(context)) {
-    const shape = context === null ? "null" : typeof context
-    throw new Refusal(
-      "host_invalid",
-      `the host's session context is ${shape}, not an array of messages (field: session.context); the message budget cannot ` +
-        `be measured against it, so the turn is refused here rather than admitted unmeasured`,
-      { field: "session.context", shape },
-    )
-  }
-  return context
-}
-
-/** `event.messages` arrives `unknown` for the same reason the session context does,
- * and reads wrongly through the same coercion: a value of the wrong shape turned
- * into `[]` takes the empty branch, so the host is told its message array was empty
- * — something it never sent — instead of what it did send. A present value of the
- * wrong shape is refused by name here; a missing field is left to that branch, which
- * is the honest reading of a host that sent no array at all. */
+/** `event.messages` arrives `unknown` at the boundary — the host's own types are not
+ * this plugin's to check — and a value of the wrong shape, turned into `[]`, would take
+ * the empty branch, so the host would be told its message array was empty — something
+ * it never sent — instead of what it did send. A present value of the wrong shape is
+ * refused by name here; a missing field is left to that branch, which is the honest
+ * reading of a host that sent no array at all. */
 function messagesOf(value: unknown): ReadonlyArray<Message> {
   if (value === undefined) return []
   if (!Array.isArray(value)) {
@@ -1793,7 +1773,7 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
 }
 
 async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Promise<void> {
-  const { backend, ctx, options, windows, settings } = deps
+  const { backend, options, windows, settings } = deps
   if (deps.enabled === false) return
   const sessionID = String(event?.sessionID ?? "")
   if (!sessionID) return
@@ -2107,9 +2087,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   // from: freshness asks whether the entry describes the rows in front of this
   // turn, and only the host array is the next turn's host array. `measure(sent)`
   // stays what it is — a description of the request actually dispatched.
-  // The daemon currently discards `measured` (`project/src/main.rs:1700-1704`), so
-  // this is about the field staying true to the array it travels with, not about a
-  // size the daemon acts on today.
+  // The daemon reads `measured` as the caller's own evidence of pressure
+  // (`Session::pressure_reached`), so this is both about the field staying true to
+  // the array it travels with and about a size the daemon acts on: a request over
+  // the target is pressured even when the daemon's projection sits under the band.
   const body = serialiseBody(messages)
   const identity = contentIdentity(messages, body)
   const served = deps.measured?.get(sessionID)
@@ -2378,7 +2359,6 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           `the daemon's held prefix does not match the one sent; sending every row again` +
             (pair !== undefined ? ` (it holds ${pair.count}, digest ${pair.digest.slice(0, 12)})` : ""),
         )
-        delete request.held
         reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
       }
       // The daemon states what it now holds; the next sync echoes exactly this.

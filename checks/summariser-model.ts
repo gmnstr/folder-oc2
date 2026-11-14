@@ -216,7 +216,7 @@ const rows = () => [user("u1", body), user("u2", body), user("u3", "the row the 
 {
   const generated = recorder()
   const broken = catalogue({ fails: true })
-  const { deps, events } = harness(join(root, "broken-catalogue"), foldingDaemon(), generated, broken)
+  const { deps } = harness(join(root, "broken-catalogue"), foldingDaemon(), generated, broken)
   await handleContext(deps, event(rows(), HIGH, "ses_broken"))
   const asked: any = generated.calls[0] ?? {}
   check(

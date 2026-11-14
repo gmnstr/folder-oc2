@@ -16,11 +16,7 @@ import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
-const LIMIT = 1000
 const BIG = 1000
-const SMALL = 500
-const WIDE = 4000
 const FILLER = "lorem ipsum dolor sit amet "
 const big = FILLER.repeat(120)
 
@@ -98,13 +94,6 @@ function start(dir: string, fault?: string): Daemon {
     if (next) next.settle(reply)
   }
 
-  function drain(reason: string): void {
-    const parked = waiting.splice(0, waiting.length)
-    for (const waiter of parked) {
-      waiter.fail(new Error(`${reason} before answering ${waiter.verb}; ${parked.length} call(s) were outstanding`))
-    }
-  }
-
   const decoder = new TextDecoder()
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader()
   void (async () => {
@@ -168,8 +157,6 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) failures++
 }
 
-const summarySlots = (reply: any) =>
-  (reply.projection ?? []).filter((entry: any) => entry.kind === "summary")
 const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the conversation summaries below")
 
 // --- 1. A floor failure during a withdrawal must not poison the next withdrawal.

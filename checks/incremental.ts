@@ -39,11 +39,6 @@ function check(name: string, ok: boolean, detail = "") {
   }
 }
 
-function pend(name: string, reason: string) {
-  console.log(`PEND ${name} (${reason})`)
-  pends += 1
-}
-
 // --- freshness -----------------------------------------------------------------
 // A daemon older than its own sources answers a previous protocol, so every verdict
 // below would be about a binary nobody ships — the way a stale daemon once faked ten

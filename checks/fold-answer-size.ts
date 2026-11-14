@@ -36,7 +36,7 @@ Bun.plugin({
 })
 
 const module = (await import("../plugin/index.ts")) as any
-const { handleContext, EventLog } = module
+const { handleContext } = module
 const { readSettings } = await import("../plugin/settings.ts")
 
 const SHIPPED = join(import.meta.dir, "..", "project", "settings-v2.json")

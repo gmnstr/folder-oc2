@@ -42,10 +42,8 @@
 //! billing moved onto this rendering, a request could be called `safe` on a
 //! rendering the window refuses on the whole row, and every accounting identity in
 //! the daemon would drift the moment a rendering changed. So: rendering changes
-//! here must not move billing, and `Classified::bytes` is the same figure the
-//! opaque path already bills.
-
-#![allow(dead_code)] // the span planner (WP3) is the consumer of `foldable`, `span_foldable` and `bytes`.
+//! here must not move billing; `Classified::bytes` (test builds only) keeps that
+//! rule assertable.
 
 use serde_json::Value;
 
@@ -129,18 +127,6 @@ pub enum ToolStatus {
 }
 
 impl ToolStatus {
-    /// The status as the row spells it. Read by digest rendering (WP4); the
-    /// renderer here takes the stored string directly so its bytes stay exact.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ToolStatus::Streaming => "streaming",
-            ToolStatus::Running => "running",
-            ToolStatus::Completed => "completed",
-            ToolStatus::Error => "error",
-            ToolStatus::Unknown => "",
-        }
-    }
-
     /// Nothing is in flight once a call completed or failed; `streaming` and
     /// `running` are exactly the states whose output is not final yet.
     pub fn settled(self) -> bool {
@@ -154,8 +140,12 @@ pub struct ToolPart<'a> {
     pub name: &'a str,
     pub status: ToolStatus,
     /// The provider ran this tool itself; the host never saw a call to answer.
+    /// Read only by the row corpus tests.
+    #[cfg(test)]
     pub provider_executed: bool,
-    /// Characters of `state.input` as the prompt shows it.
+    /// Characters of `state.input` as the prompt shows it. Read only by the row
+    /// corpus tests.
+    #[cfg(test)]
     pub input_chars: usize,
     /// Characters of `state.content`, or of `state.error` when there is no
     /// content. The same figure the renderer bills.
@@ -186,12 +176,18 @@ pub struct Classified<'a> {
     pub opaque: Option<&'static str>,
     /// The row carries attachments the host bills as media rather than as text:
     /// a character or byte estimate over such a row overcounts it by orders of
-    /// magnitude, and the host charges a flat figure per part.
+    /// magnitude, and the host charges a flat figure per part. Read only by the
+    /// row corpus tests.
+    #[cfg(test)]
     pub has_media: bool,
-    /// How many attachments are media (images and PDFs).
+    /// How many attachments are media (images and PDFs). Read only by the row
+    /// corpus tests.
+    #[cfg(test)]
     pub media_parts: usize,
     /// The row's own bytes as stored, without the id prefix. What an opaque row
-    /// costs and what a report may quote without re-reading it.
+    /// costs and what a report may quote without re-reading it. Read only by the
+    /// row corpus tests.
+    #[cfg(test)]
     pub bytes: usize,
 }
 
@@ -218,7 +214,9 @@ impl<'a> Classified<'a> {
     }
 
     /// The call ids this row pairs on: the calls it names, or the results it
-    /// answers. Empty for every row that is not a split half.
+    /// answers. Empty for every row that is not a split half. Read only by the
+    /// row corpus tests.
+    #[cfg(test)]
     pub fn pair_ids(&self) -> &[&'a str] {
         match self.kind {
             Kind::LegacyCall => &self.call_ids,
@@ -245,7 +243,9 @@ impl<'a> Classified<'a> {
         }
     }
 
-    /// Characters of tool output this row carries.
+    /// Characters of tool output this row carries. Read only by the row corpus
+    /// tests.
+    #[cfg(test)]
     pub fn tool_output_chars(&self) -> usize {
         self.segments
             .iter()
@@ -330,23 +330,28 @@ fn label_of(raw: &Value) -> &str {
 
 /// Classify one stored row.
 pub fn classify(raw: &Value) -> Classified<'_> {
-    let bytes = stored_bytes(raw);
     let label = label_of(raw);
     let mut out = match label {
-        "user" => user(raw, bytes),
-        "system" => row(Kind::System, vec![Segment::Text(text_of(raw, "text"))], bytes),
-        "synthetic" => row(Kind::Synthetic, vec![Segment::Text(text_of(raw, "text"))], bytes),
-        "compaction" => compaction(raw, bytes),
-        "shell" => row(Kind::Shell, vec![Segment::Text(text_of(raw, "command"))], bytes),
-        "agent-switched" => row(Kind::AgentSwitched, Vec::new(), bytes),
-        "model-switched" => row(Kind::ModelSwitched, Vec::new(), bytes),
-        "idle" => row(Kind::Idle, Vec::new(), bytes),
-        "location-switched" => row(Kind::LocationSwitched, Vec::new(), bytes),
-        "skill" => row(Kind::Skill, vec![Segment::Text(text_of(raw, "text"))], bytes),
-        "tool" => legacy_result(raw, bytes),
-        "assistant" => assistant(raw, bytes),
-        _ => opaque("row type this model does not know", bytes),
+        "user" => user(raw),
+        "system" => row(Kind::System, vec![Segment::Text(text_of(raw, "text"))]),
+        "synthetic" => row(Kind::Synthetic, vec![Segment::Text(text_of(raw, "text"))]),
+        "compaction" => compaction(raw),
+        "shell" => row(Kind::Shell, vec![Segment::Text(text_of(raw, "command"))]),
+        "agent-switched" => row(Kind::AgentSwitched, Vec::new()),
+        "model-switched" => row(Kind::ModelSwitched, Vec::new()),
+        "idle" => row(Kind::Idle, Vec::new()),
+        "location-switched" => row(Kind::LocationSwitched, Vec::new()),
+        "skill" => row(Kind::Skill, vec![Segment::Text(text_of(raw, "text"))]),
+        "tool" => legacy_result(raw),
+        "assistant" => assistant(raw),
+        _ => opaque("row type this model does not know"),
     };
+    // `bytes` is the row's stored size, and the daemon bills that figure through
+    // `budget` rather than through this model; only the row corpus tests read it.
+    #[cfg(test)]
+    {
+        out.bytes = stored_bytes(raw);
+    }
     // A row a fold can admit must render something: the same rule as `label_of`
     // (`H1`), applied to the row's content. These are the kinds whose rendering
     // comes from one text field, so they are the kinds a `text` that is not a
@@ -361,21 +366,27 @@ pub fn classify(raw: &Value) -> Classified<'_> {
 }
 
 /// A user row: its text, plus whether the attachments it carries include media.
-fn user<'a>(raw: &'a Value, bytes: usize) -> Classified<'a> {
-    let mut out = row(Kind::User, vec![Segment::Text(text_of(raw, "text"))], bytes);
-    if let Some(files) = raw.get("files").and_then(Value::as_array) {
-        for file in files {
-            if is_media(file) {
-                out.has_media = true;
-                out.media_parts += 1;
+fn user<'a>(raw: &'a Value) -> Classified<'a> {
+    let out = row(Kind::User, vec![Segment::Text(text_of(raw, "text"))]);
+    #[cfg(test)]
+    let out = {
+        let mut out = out;
+        if let Some(files) = raw.get("files").and_then(Value::as_array) {
+            for file in files {
+                if is_media(file) {
+                    out.has_media = true;
+                    out.media_parts += 1;
+                }
             }
         }
-    }
+        out
+    };
     out
 }
 
 /// An image or a PDF: the two kinds the host bills flat rather than by size
 /// (`compaction.ts:152-153`). A data URL is media whatever its mime says.
+#[cfg(test)]
 fn is_media(file: &Value) -> bool {
     let mime = file.get("mime").and_then(Value::as_str).unwrap_or("");
     if mime.starts_with("image/") || mime == "application/pdf" {
@@ -393,13 +404,13 @@ fn is_media(file: &Value) -> bool {
 /// carry `native.messages`, a provider replacement window of several messages that
 /// the row does not spell out, and an encrypted window has no readable size at
 /// all. Folding or digesting it would remove messages nothing here has seen.
-fn compaction<'a>(raw: &'a Value, bytes: usize) -> Classified<'a> {
-    let mut out = row(Kind::Compaction, vec![Segment::Text(text_of(raw, "summary"))], bytes);
+fn compaction<'a>(raw: &'a Value) -> Classified<'a> {
+    let mut out = row(Kind::Compaction, vec![Segment::Text(text_of(raw, "summary"))]);
     out.opaque = Some("compaction rows lower to a window this model cannot read");
     out
 }
 
-fn row<'a>(kind: Kind, segments: Vec<Segment<'a>>, bytes: usize) -> Classified<'a> {
+fn row<'a>(kind: Kind, segments: Vec<Segment<'a>>) -> Classified<'a> {
     Classified {
         kind,
         segments,
@@ -407,13 +418,16 @@ fn row<'a>(kind: Kind, segments: Vec<Segment<'a>>, bytes: usize) -> Classified<'
         result_ids: Vec::new(),
         settled: true,
         opaque: None,
+        #[cfg(test)]
         has_media: false,
+        #[cfg(test)]
         media_parts: 0,
-        bytes,
+        #[cfg(test)]
+        bytes: 0,
     }
 }
 
-fn opaque<'a>(reason: &'static str, bytes: usize) -> Classified<'a> {
+fn opaque<'a>(reason: &'static str) -> Classified<'a> {
     Classified {
         kind: Kind::Opaque,
         segments: Vec::new(),
@@ -421,14 +435,17 @@ fn opaque<'a>(reason: &'static str, bytes: usize) -> Classified<'a> {
         result_ids: Vec::new(),
         settled: true,
         opaque: Some(reason),
+        #[cfg(test)]
         has_media: false,
+        #[cfg(test)]
         media_parts: 0,
-        bytes,
+        #[cfg(test)]
+        bytes: 0,
     }
 }
 
-fn legacy_result<'a>(raw: &'a Value, bytes: usize) -> Classified<'a> {
-    let mut out = row(Kind::LegacyResult, Vec::new(), bytes);
+fn legacy_result<'a>(raw: &'a Value) -> Classified<'a> {
+    let mut out = row(Kind::LegacyResult, Vec::new());
     if let Some(parts) = raw.get("content").and_then(Value::as_array) {
         for part in parts {
             if part.get("type").and_then(Value::as_str) != Some("tool-result") {
@@ -442,10 +459,10 @@ fn legacy_result<'a>(raw: &'a Value, bytes: usize) -> Classified<'a> {
     out
 }
 
-fn assistant<'a>(raw: &'a Value, bytes: usize) -> Classified<'a> {
-    let mut out = row(Kind::Assistant, Vec::new(), bytes);
+fn assistant<'a>(raw: &'a Value) -> Classified<'a> {
+    let mut out = row(Kind::Assistant, Vec::new());
     let Some(parts) = raw.get("content").and_then(Value::as_array) else {
-        return opaque("assistant row without a content array", bytes);
+        return opaque("assistant row without a content array");
     };
     let mut split_call = false;
     let mut split_result = false;
@@ -463,17 +480,23 @@ fn assistant<'a>(raw: &'a Value, bytes: usize) -> Classified<'a> {
                 if status == ToolStatus::Unknown {
                     out.opaque.get_or_insert("tool part without a known status");
                 }
-                out.segments.push(Segment::Tool(ToolPart {
+                let tool = ToolPart {
                     name: text_of(part, "name"),
                     status,
+                    #[cfg(test)]
                     provider_executed: provider_executed(part),
-                    input_chars: state.and_then(|state| state.get("input")).map(json_chars).unwrap_or(0),
+                    #[cfg(test)]
+                    input_chars: state
+                        .and_then(|state| state.get("input"))
+                        .map(json_chars)
+                        .unwrap_or(0),
                     output_chars: state
                         .and_then(|state| state.get("content").or_else(|| state.get("error")))
                         .map(json_chars)
                         .unwrap_or(0),
                     error: state.and_then(|state| state.get("error")).is_some(),
-                }));
+                };
+                out.segments.push(Segment::Tool(tool));
             }
             "tool-call" => {
                 split_call = true;
@@ -524,13 +547,16 @@ fn status_of(state: Option<&Value>) -> ToolStatus {
 /// row marks it on the part (`executed`); an earlier shape keeps it one level down
 /// (`provider.executed`). The part-level field is the real one and is preferred;
 /// reading the nested field as well costs nothing and keeps the older rows honest.
+/// Read only by the row corpus tests.
+#[cfg(test)]
 fn provider_executed(part: &Value) -> bool {
     part.get("executed").and_then(Value::as_bool) == Some(true)
         || part.get("provider").and_then(|provider| provider.get("executed")).and_then(Value::as_bool) == Some(true)
 }
 
 /// The row's own bytes, as OC2 stored it. The id prefix the daemon writes in
-/// front of it is not part of the row.
+/// front of it is not part of the row. Read only by the row corpus tests.
+#[cfg(test)]
 fn stored_bytes(raw: &Value) -> usize {
     serde_json::to_string(raw).map(|text| text.len()).unwrap_or(0)
 }

@@ -111,11 +111,6 @@ function check(name: string, ok: boolean, detail = "") {
   }
 }
 
-function pend(name: string, reason: string) {
-  pends += 1
-  console.log(`PEND ${name} (${reason})`)
-}
-
 // --- the wire ------------------------------------------------------------
 //
 // One NDJSON child, one request in flight at a time: the daemon answers in order,

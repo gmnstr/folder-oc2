@@ -573,22 +573,15 @@ const emitFixtures = async (result: Result, directory: string, outDir: string): 
   await writeFile(path.join(outDir, "MANIFEST.json"), `${JSON.stringify(manifest, null, 2)}\n`)
 }
 
-/** The admission vocabulary a fixture may state. `refused` is the decision word
- * the soak protocol uses for the same verdict (reports/soak-protocol.md:158
- * `decision: admitted|refused`); `ok` is the word the emitted fixtures already
- * carry. Nothing else is understood. */
-const ADMISSIONS = ["ok", "refused"] as const
-type Admission = (typeof ADMISSIONS)[number]
-
-const isAdmission = (value: string | undefined): value is Admission =>
-  value !== undefined && (ADMISSIONS as ReadonlyArray<string>).includes(value)
-
 /** Bare mode: the gate runs every checks/*.ts with no arguments, so this must be
  * self-sufficient from checked-in inputs. It sweeps the emitted WP1a fixtures and
  * the hand-authored refusal fixtures and names the live pairing as pending — an
  * absent capture is never a pass, and neither is an expectation this sweep does
- * not understand: a fixture that states no admission, or one outside
- * ADMISSIONS, fails rather than being trusted (`expected.admission` is the
+ * not understand: a fixture that states no admission, or one whose
+ * `expected.admission` is outside the two words the fixtures use — `ok`, and
+ * `refused`, the soak protocol's word for the same verdict
+ * (reports/soak-protocol.md:158 `decision: admitted|refused`) — fails rather
+ * than being trusted (`expected.admission` is the
  * assertion, so an unread assertion is an unverified fixture).
  *
  * Both directions are graded: `ok` requires a valid array, `refused` requires at

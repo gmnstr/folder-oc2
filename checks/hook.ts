@@ -6,7 +6,6 @@
 // a fold the daemon proposes is summarised, committed and applied; a model call
 // that fails or never settles leaves the request exactly as OC2 built it; and a
 // reply that asks for an unsafe dispatch still applies its drop list.
-import { Plugin } from "@opencode/plugin"
 import type { ContextDeps } from "../plugin/index.ts"
 
 Bun.plugin({
@@ -20,7 +19,7 @@ Bun.plugin({
 })
 
 const { handleContext, Refusal } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
-const { checkpointEnvelope, checkpointHandle } = await import("../plugin/projection.ts")
+const { checkpointHandle } = await import("../plugin/projection.ts")
 const { readSettings } = await import("../plugin/settings.ts")
 const shipped = await readSettings(`${import.meta.dir}/../project/settings-v2.json`)
 // The shipped policy reserves 8,192 tokens for the answer and 2,048 as margin,

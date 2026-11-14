@@ -124,7 +124,6 @@ pub struct Config {
 /// below; the call sites that consume the whole surface (the fold planner, the
 /// summariser caller, the admission rule) land one at a time, and none of them may
 /// invent a default for a field this type already holds.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub protected_recent_tokens: u64,
@@ -156,7 +155,6 @@ pub struct Limits {
 }
 
 /// How an admission decides that a request fits a window.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizeGate {
     /// Admit on the shim's estimate, with the provider's overflow as the residual.
@@ -167,7 +165,6 @@ pub enum SizeGate {
 }
 
 /// What a model's context window is known by.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelKind {
     /// A provable upper bound exists, so the byte gate can admit a request.
@@ -179,7 +176,6 @@ pub enum ModelKind {
 }
 
 /// One model's admission policy, stated by the file and derived in writing.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelPolicy {
     pub kind: ModelKind,

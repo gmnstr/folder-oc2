@@ -21,7 +21,6 @@ import { join } from "node:path"
 import { applyProjection } from "../plugin/projection"
 import { daemonArgv } from "./daemon-args.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-pinned-anchor-"))
 const FILLER = "lorem ipsum dolor sit amet "
 

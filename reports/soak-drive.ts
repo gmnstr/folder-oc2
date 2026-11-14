@@ -44,7 +44,6 @@ import {
   type RunManifest,
   type SoakRow,
   type TerminalState,
-  type TurnRow,
   writeJsonl,
 } from "./soak-rows"
 import { startStub, type StubMode, type StubPlanEntry } from "./soak-stub-provider"
@@ -234,7 +233,6 @@ function turnsOf(rows: ReadonlyArray<CorpusRow>): number[] {
 }
 
 export async function runSoak(config: SoakConfig): Promise<RunResult> {
-  const corpusDir = resolve(config.corpusDir)
   const outDir = resolve(config.outDir)
   mkdirSync(outDir, { recursive: true })
   mkdirSync(join(outDir, "runs"), { recursive: true })

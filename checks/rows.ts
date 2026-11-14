@@ -27,7 +27,6 @@ import type { FileSink } from "bun"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const FIXTURES = (await Bun.file(`${import.meta.dir}/fixtures/oc2-v2/rows.json`).json()) as {
   fixtures: Array<{
     name: string

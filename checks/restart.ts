@@ -17,7 +17,6 @@ import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-restart-"))
 const session = "ses_restart_checks"
 const LIMIT = 1000

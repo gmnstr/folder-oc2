@@ -220,9 +220,8 @@ const unmeasurable = () => [
 
 // (3) F4: a message list of the wrong shape is refused by its shape.
 //
-// `event.messages` is `unknown` at the boundary, like `session.context`, and
-// `contextOf` (plugin/index.ts:562-578) names a wrong shape precisely. The hook
-// coerced a non-array to `[]` (plugin/index.ts:906), so the host was told its
+// `event.messages` is `unknown` at the boundary, and a value of the wrong shape has
+// to be refused by its own shape. Coercing a non-array to `[]` told the host its
 // message array was empty — a thing it never sent — instead of what it did send.
 {
   const backend = scripted([])

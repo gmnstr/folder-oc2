@@ -165,7 +165,6 @@ function number(value: Record<string, unknown>, name: string, at: string, check:
 }
 
 const positive = (n: number): string | null => (n > 0 ? null : "must be greater than zero")
-const nonNegative = (n: number): string | null => (n >= 0 ? null : "must not be negative")
 const share = (n: number): string | null => (n > 0 && n <= 1 ? null : "is a share of a whole: greater than zero and at most one")
 const shareOrZero = (n: number): string | null => (n >= 0 && n < 1 ? null : "is a share: at least zero and below one")
 const ratio = (n: number): string | null => (n > 0 && n < 1 ? null : "is a ratio between two parts: greater than zero and below one")

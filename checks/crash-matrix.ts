@@ -316,10 +316,6 @@ function tornCommitFrame(): Buffer {
   return buf;
 }
 
-function sha256(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
 // ---------------------------------------------------------------------------
 // driving a fold
 
@@ -754,7 +750,6 @@ async function C3(): Promise<void> {
 async function C4(): Promise<void> {
   const session = "cm-c4";
   const dir = stateDir("c4");
-  const seqA = { n: 0 };
   const rowsA = conversation(BASE_SHAPE);
   // Rewritten history: the first six turns are replaced, the tail is carried.
   const rewritten = conversation(["user-plain", "tool-completed", "user-media", "assistant-text-and-reasoning", "user-attachments", "tool-error"]);

@@ -70,7 +70,7 @@ function start(dir: string, extra: string[] = []) {
   void (async () => {
     for await (const chunk of proc.stderr) stderr += decoder.decode(chunk, { stream: true })
   })()
-  const pump = (async () => {
+  void (async () => {
     for await (const chunk of proc.stdout) {
       buffered += decoder.decode(chunk, { stream: true })
       for (let at = buffered.indexOf("\n"); at >= 0; at = buffered.indexOf("\n")) {

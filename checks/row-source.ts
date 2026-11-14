@@ -19,7 +19,6 @@
 //       offered against the session context's smaller row list does not.
 // (b) is what fails on the old row source: there the wire rows and the array the
 // projection is applied to are two different arrays, and the plan cannot land.
-import { Plugin } from "@opencode/plugin"
 import type { ContextDeps } from "../plugin/index.ts"
 
 Bun.plugin({

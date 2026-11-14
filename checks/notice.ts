@@ -71,9 +71,6 @@ const body = "lorem ipsum dolor sit amet ".repeat(1_850) // ≈ 13,112 daemon to
 function user(id: string, text: string) {
   return { id, role: "user", content: [{ type: "text", text }] }
 }
-function rowsOf(messages: ReadonlyArray<any>) {
-  return messages.map((message) => ({ id: message.id, type: message.role === "assistant" ? "assistant" : "user", raw: message }))
-}
 
 const projection = [{ kind: "summary", block: 7, at: "u1", covers: ["u1", "u2"], text: "Two early rows condensed." }]
 

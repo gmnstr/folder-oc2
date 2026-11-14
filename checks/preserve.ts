@@ -15,7 +15,7 @@
 // instrument drift from the code it measures.
 import type { Message } from "../plugin/projection.ts"
 
-const stub = Bun.plugin({
+Bun.plugin({
   name: "stub-opencode-plugin",
   setup(build) {
     build.module("@opencode/plugin", () => ({

@@ -19,7 +19,6 @@ import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const LIMIT = 100_000
 const session = "ses_recovery_checks"
 

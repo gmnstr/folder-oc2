@@ -9,8 +9,6 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, existsSync } from "node:f
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 
-import { Plugin } from "@opencode/plugin"
-
 Bun.plugin({
   name: "stub-opencode-plugin",
   setup(build) {

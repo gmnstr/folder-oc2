@@ -13,7 +13,6 @@
 //
 // Both shapes must cost one daemon attempt: a replacement daemon on the same
 // directory would meet the same lock, turning one failed turn into a loop.
-import { Plugin } from "@opencode/plugin"
 import type { ContextDeps } from "../plugin/index.ts"
 
 Bun.plugin({

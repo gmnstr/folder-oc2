@@ -15,7 +15,6 @@ import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-budget-"))
 const session = "ses_budget_checks"
 // The window has to leave room for the daemon's own release floor. Inside the

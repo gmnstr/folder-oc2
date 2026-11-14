@@ -23,7 +23,6 @@ import { tmpdir } from "node:os"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 const BOUND_MS = 60_000
 const WATCHDOG_MS = 600_000
 type Reply = Record<string, any>

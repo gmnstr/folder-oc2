@@ -17,7 +17,7 @@
 // alone. They never read the shim's verdicts, and they never import the shim's
 // counters: a replay that graded the shim with the shim's own functions could not
 // see the defects it exists to find.
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, statfsSync, realpathSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, statSync, statfsSync, realpathSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { createHash } from "node:crypto"
 import { cpus } from "node:os"
@@ -789,7 +789,6 @@ function makeCtx(wiring: string = WIRING, settingsFile: string = SHIPPED, stateD
 }
 
 const realError = console.error
-const realInfo = console.info
 console.error = (...args: unknown[]) => void host.logs.push(args.map(String).join(" "))
 console.info = (...args: unknown[]) => void host.logs.push(args.map(String).join(" "))
 function say(text: string): void {
@@ -1133,7 +1132,6 @@ const steps = ROWS_FILE.length > 0 ? await stepsFromFile(ROWS_FILE) : workload(W
 const overheadEst = est(SYSTEM) + est(TOOLS)
 const reserve = Math.max(OUTPUT, Number(settings.output_reserve_floor))
 const HARD = CONTEXT - reserve - Number(settings.admission_margin) - overheadEst
-const KEEP = Math.max(1, Number(settings.selection?.keep_recent ?? 3), Number(settings.protected_min_rows ?? 4))
 // The daemon bills `chars / 4`, while the shim's estimator bills `RATIO`
 // tokens per ASCII char, so a daemon token is worth `4 * RATIO` estimated
 // tokens. That conversion is used only where the daemon's own units are the
@@ -1285,7 +1283,6 @@ let firstFoldHostShare = 0
 // double charge, even though the host array is still far inside the hard
 // budget. Capture the host's billed size at the first fold so the condition can
 // tell "folded because the band was exceeded" from "folded for no reason".
-let firstFoldHostDaemon = 0
 let firstFoldHostEst = 0
 let injections = 0
 let planted = false
@@ -1446,7 +1443,6 @@ for (const step of steps) {
       firstFoldRatio = record.dispatchedEst! / HARD
       firstFoldHostFits = record.hostFits === true
       firstFoldHostShare = record.hostEst / HARD
-      firstFoldHostDaemon = record.hostDaemon ?? 0
       firstFoldHostEst = record.hostEst ?? 0
     }
 
