@@ -604,7 +604,7 @@ rest of the session.
 | `floor-retry` | the floor failure and what survives it: a commit whose floor cannot be read or written fails as `kind:"floor"` saying the commit was applied, the spent fold token cannot be replayed (`kind:"no_fold"`), a retry does not roll the accepted commit back, and a daemon started while the floor still lags the journal recovers the accepted state instead of refusing to open, re-proposes no spent fold, and writes the floor on the next commit — the same sequence with a writable floor is the control |
 | `review_copy_split` | a split is not taken apart twice: a part is a copy, a copy carries no children, and the splitter only picks a block that has some, so the same rows are not split again and the block count stays where the split left it; a parent is never larger than its children (`fold.bound <= fold.replaces`), the neutral split it permits is pinned, a part over its own share is left alone with the turn reported `unsafe` rather than split into nothing, and a restart finds the same partition |
 | `faults` | with `ACP_OC2_FAULT=floor` the exclusion lands but the floor does not, and the next exclusion still commits under a fresh proposal id; the same for a split; a proposal made before a structural move is not honoured afterwards |
-| `structure` | two leaves are merged by a rollup (`parent: true`), shrinking the window splits an oversized rollup back into its children (`kind:"decompose"`, `parts: 2`), a refused merge is not offered again, and the largest legal merge is not split a second time |
+| `structure` | two leaves are merged by a rollup (`parent: true`), shrinking the window splits an oversized rollup back into its children (`kind:"decompose"`, `parts: 2`), a refused merge is offered once more at a smaller ask and stood down after a second refusal, and the largest legal merge is not split a second time |
 | `bound` | a summary over the leaf bound is refused with `kind:"over_bound"`, the proposal is dropped, and the fold is offered again at a smaller ask and accepted at a legal size — a span refused twice is stood down instead of being asked for a third time; the ask in the prompt is always below `bound_tokens` and capped by `summary_max_tokens`, and a summary above the ask but under the bound still lands; a single row larger than the window is reported `unsafe` and never excluded; with material several times the window the bound is the window's ceiling, not a quarter of the material |
 | `upgrade` | a journal, floor, lineage and store written by the previous daemon still open; its summary renders where its rows stood; new rows append; a fold after the upgrade joins the old summary instead of replacing it |
 | `restart` | a daemon restart resumes the proposal counter, so no `TokenReused` |
@@ -682,7 +682,8 @@ has too few rows behind it for a leaf of its own.
   sync and offered again. Once
   two blocks stand, a merge is preferred over covering more rows: nothing else retires a
   block, and every block left standing is charged in full on every request. A refused merge
-  is remembered until the projection fits again, so it is not re-offered on every turn.
+  is retried once at a smaller ask, exactly as a leaf is, and stood down after a second
+  refusal: re-asking the same pair at the identical ask is a model call that cannot land.
 - An oversized rollup is split back into its children instead of being unfolded into rows:
   the move is `Op::Decompose` over copy parts, each copying one child's provenance, summary
   and tier, so it costs no model call and invents no text. A part owns its source's

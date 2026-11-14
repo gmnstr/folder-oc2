@@ -1378,6 +1378,19 @@ const COMPACT_BYTES: u64 = 2 * 1024 * 1024;
 /// the same history is somehow restored. The epoch is also what the lineage file
 /// already persists and what `Lineage::replay` re-derives, so the mark survives a
 /// restart without a new identity scheme.
+///
+/// This record holds the *splitter's* statement — these rows are not worth
+/// merging, they came apart on purpose — and that statement is about the rows
+/// themselves, so it is right for an append to retire it: new material beside the
+/// rows can make merging them worth it again. A refused *answer* is a different
+/// statement, and it lives in `LeafRefusals`, keyed by the epoch alone, because
+/// the summary that came back too long says nothing about the rows that arrived
+/// afterwards. Merges used to be recorded here too, and the cost was measured: a
+/// merge refused as over bound was asked again at the identical ask on the next
+/// turn, and an append cleared the record, so one pair was asked five and another
+/// seven times (pilot: 12 refusals, 489.6 s, no commits). So `epoch`/`len` stays
+/// exactly as it is, and the refused size that makes a retry cheaper is read from
+/// `LeafRefusals` — the divergence is deliberate, not an oversight.
 #[derive(Clone, Debug, Default)]
 struct Suppression {
     epoch: u64,
@@ -1390,7 +1403,7 @@ impl Suppression {
         self.epoch == history.epoch().0 && self.len == history.items().len()
     }
 
-    /// Whether `covered` was already split or refused under this history.
+    /// Whether `covered` was already split under this history.
     fn holds(&self, history: &History, covered: &BTreeSet<MsgId>) -> bool {
         self.same_history(history) && self.covers.iter().any(|set| set == covered)
     }
@@ -3117,13 +3130,15 @@ impl Session {
             .map_err(|error| Failure::new("applied_record", &format!("the applied-fold record could not be written: {}", error.detail)))
     }
 
-    /// Remember that `covered` was split or refused, and record it before anything
-    /// that depends on the record happens.
+    /// Remember that `covered` was split, and record it before anything that
+    /// depends on the record happens.
     ///
     /// This is the write-ahead half of the rule: a split that is not recorded must
     /// not exist, so the caller records first and prepares the decompose only
     /// afterwards. A failure here leaves the store exactly as it was — the lineage
-    /// is atomic, and nothing in the kernel has moved yet.
+    /// is atomic, and nothing in the kernel has moved yet. Refused answers are not
+    /// this record's business: they are measured, not decided, and live in
+    /// `LeafRefusals` (`Session::commit`'s over-bound branch).
     fn remember(&mut self, covered: BTreeSet<MsgId>) -> Result<(), Failure> {
         {
             let host = self
@@ -4746,35 +4761,35 @@ impl Session {
         }
         // A summary past the bound the proposal was issued with makes the
         // projection worse than the one it was meant to fix. Refusing here leaves
-        // the projection exactly as it was, and the work it covered is remembered
-        // so the next sync does not spend a model call on the same question twice;
-        // a wrong answer never becomes state.
+        // the projection exactly as it was, and the rows it stood for are
+        // remembered so the next sync does not ask the same question at the same
+        // ask; a wrong answer never becomes state.
         let size = budget::estimate_tokens(text);
         if size > pending.bound {
             self.pending = None;
             self.fold_state = FoldState::Idle;
             // The marks are taken by value before the host is borrowed mutably
-            // below, so the leaf record can be written while nothing is borrowed.
+            // below, so the refusal record can be written while nothing is
+            // borrowed.
             let marks = self.host.as_ref().map(|host| history_marks(&host.history));
             match &pending.plan {
                 Plan::Rollup { rollup } => {
-                    // The merge is refused, so it must not be offered again until
-                    // the host's rows change: an answer that came back over its
-                    // bound is the same merge, asked a second time, with the same
-                    // outcome. The record is written before the error is returned,
-                    // so a crash between here and the next sync cannot cost the
-                    // suppression; if it cannot be written, that is reported
-                    // instead of the refusal, because a refusal the daemon cannot
-                    // remember is one it would repeat.
+                    // A merge refusal is about the answer, exactly as a leaf's is:
+                    // the same rows were asked for and the summariser wrote past
+                    // the bound. It is therefore recorded in the same place, keyed
+                    // by the rows the children hold together (`covered_set`), which
+                    // is what `summary_ask` reads back to retry at a smaller ask
+                    // and what `plan_for` consults to stand the merge down after a
+                    // second refusal. `Suppression` is left to the splitter: its
+                    // record says "these rows are not worth merging", a statement
+                    // about the rows, while this one is a measurement of an answer.
+                    // The live pilot is the reason the distinction matters — one
+                    // pair was asked five times at 2427 against a bound of 3235
+                    // and another seven times at 4000 against 6831, because an
+                    // append cleared the row record and the ask never moved.
                     let covered: BTreeSet<MsgId> = rollup.covered.iter().copied().collect();
-                    if let Err(error) = self.remember(covered) {
-                        return Err(Failure::new(
-                            "merge_memory",
-                            &format!(
-                                "the merge was refused as over bound ({size} tokens for {}) and could not be remembered: {}; nothing was applied",
-                                pending.bound, error.detail
-                            ),
-                        ));
+                    if let Some(marks) = marks {
+                        self.leaf_refusals.record(marks, covered, size);
                     }
                 }
                 Plan::Fold { span } => {
@@ -7745,13 +7760,19 @@ impl Plan {
         }
     }
 
-    /// The rows this plan would cover, when it is a fold: the set a refusal is
-    /// remembered against. A merge covers no rows — its refusals are recorded
-    /// against the children it would have put back together, so it answers `None`.
+    /// The rows this plan stands for: the set a refusal is remembered against.
+    ///
+    /// A fold covers the rows its span cut. A merge covers the rows its children
+    /// already hold, together — `Rollup::covered` is exactly that union, and it is
+    /// the key that lets a refused merge be retried at a smaller ask instead of
+    /// being asked the same question forever. The two keys cannot collide: a leaf
+    /// key names rows no block holds, a merge key names rows that are already in
+    /// blocks ("a merge covers no rows of its own" is a statement about *new*
+    /// coverage, not about identity).
     fn covered_set(&self) -> Option<BTreeSet<MsgId>> {
         match self {
             Plan::Fold { span } => Some(span.covered.iter().copied().collect()),
-            Plan::Rollup { .. } => None,
+            Plan::Rollup { rollup } => Some(rollup.covered.iter().copied().collect()),
         }
     }
 
@@ -7875,10 +7896,15 @@ fn plan_for(
         // would offer a leaf fold while a legal pair stood one row further on,
         // for as long as the host sent the same rows. A merge may not put a
         // withheld row behind a summary either, for the same reason a fold may
-        // not: the summary would name a row the shim was promised was gone.
+        // not: the summary would name a row the shim was promised was gone. And a
+        // merge whose answer came back over the bound twice is stood down here,
+        // by the same record a leaf uses: the first refusal is retried at the
+        // smaller ask `summary_target` computes from it, the second is spent.
         adjacent_same_tier(host, &|covered: &[MsgId]| {
             let covered: BTreeSet<MsgId> = covered.iter().copied().collect();
-            !suppressed.holds(&host.history, &covered) && !covered.iter().any(|id| withheld.contains(id))
+            !suppressed.holds(&host.history, &covered)
+                && !refused.exhausted(history_marks(&host.history), &covered)
+                && !covered.iter().any(|id| withheld.contains(id))
         })
     };
     let standing = host
@@ -7906,9 +7932,11 @@ fn plan_for(
         // question (checks/bound.ts pins that retry). Once the retry is spent,
         // though, the span is stood down for this history: asking it a third time
         // buys the same refusal, which is how the live pilot blocked three turns
-        // in a row on rows it had already refused twice. A merge is different
-        // from both: the same two blocks always price the same, so re-deriving it
-        // could only reach the same answer.
+        // in a row on rows it had already refused twice. A merge follows the same
+        // rule through the same record (`Session::commit` writes it, the merge
+        // filter above reads it): the pilot's 5- and 7-refusal merges were the
+        // same pair re-asked at an identical ask, so one retry at the smaller ask
+        // and then silence is what a merge is worth.
         let covered: BTreeSet<MsgId> = span.covered.iter().copied().collect();
         if !refused.exhausted(history_marks(&host.history), &covered) {
             return Some(Plan::Fold { span });
@@ -11646,6 +11674,143 @@ mod rollup_identity_tests {
             Some(rev),
             "a replay of the merge that committed at revision {rev} is recognised from the block \
              it consumed; answering `no_fold` would tell the caller its merge never landed"
+        );
+    }
+
+    /// The key a refused merge is remembered under. A merge covers no new rows, but
+    /// it stands for the rows its children hold together, and that union is what the
+    /// retry has to be measured against: `summary_ask` reads the refused size back by
+    /// this key, so `Plan::Rollup` answers with it. `None` here was the defect — the
+    /// refusal was never read back, so a refused merge was asked again at the
+    /// identical ask, five and seven times in the live pilot.
+    #[test]
+    fn a_refused_merge_is_keyed_by_the_rows_its_children_hold() {
+        let plan = Plan::Rollup {
+            rollup: Rollup {
+                children: vec![BlockId(1), BlockId(2)],
+                covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
+                versions: vec![0, 0],
+                tier: tiers::ROLLUP,
+            },
+        };
+        let covered = plan
+            .covered_set()
+            .expect("a merge is remembered against the rows it restores, not against nothing");
+        assert_eq!(
+            covered,
+            BTreeSet::from([MsgId(1), MsgId(2), MsgId(3), MsgId(4)]),
+            "the key is the union its children hold, not the merge's own identity"
+        );
+        let policy = plain_session(PathBuf::from("unused"), "ses_rollup_key", 400).policy();
+        let plain = summary_target(1_000, None, &policy);
+        let mut refusals = LeafRefusals::default();
+        refusals.record((7, 12), covered.clone(), 900);
+        let after_append = refusals.refused_size((7, 13), &covered);
+        assert_eq!(after_append, Some(900), "an appended row must not erase the refusal");
+        assert!(
+            summary_target(1_000, after_append, &policy) < plain,
+            "a refused merge must reduce the next ask even after an append ({plain} unchanged)"
+        );
+        assert!(!refusals.exhausted((7, 13), &covered), "one refusal is worth one retry");
+        refusals.record((7, 13), covered.clone(), 880);
+        assert!(
+            refusals.exhausted((7, 14), &covered),
+            "a merge refused twice is stood down, another append notwithstanding"
+        );
+        assert!(
+            !refusals.exhausted((8, 14), &covered),
+            "rewriting the history must discard the old lesson"
+        );
+    }
+
+    /// A merge refused as over bound costs one retry and then nothing, exactly as a
+    /// refused leaf does. The live pilot is the defect: one pair was asked five times
+    /// at ask 2427 against bound 3235 and another seven times at 4000 against 6831,
+    /// every answer refused (12 refusals, 489.6 s, no commits, and the pair landed on
+    /// the attempt after the appends stopped). The refusal was keyed to a history the
+    /// next row retired, and `covered_set` answered `None` for a merge, so the ask
+    /// never moved.
+    #[test]
+    fn a_refused_merge_retries_at_a_smaller_ask_then_stands_down() {
+        let dir = scratch("over-bound-merge");
+        let mut session = plain_session(dir, "ses_over_bound_merge", 400).configured(merging());
+        let mut first = None;
+        for n in 14..=26 {
+            let reply = session.sync(&material(n), None, None).expect("sync");
+            let fold = &reply["fold"];
+            if fold.is_null() {
+                continue;
+            }
+            let sources: Vec<String> = fold["sources"]
+                .as_array()
+                .expect("sources")
+                .iter()
+                .map(|handle| handle.as_str().expect("a handle").to_string())
+                .collect();
+            let token = fold["token"].as_str().expect("a token").to_string();
+            if sources.iter().any(|handle| handle.starts_with('b')) {
+                first = Some((
+                    sources,
+                    token,
+                    fold["bound_tokens"].as_u64().expect("a bound"),
+                    fold["summary_target_tokens"].as_u64().expect("an ask"),
+                    n,
+                ));
+                break;
+            }
+            session.commit("the rows in order", &token).expect("commit");
+        }
+        let (sources, token, bound, target, n) =
+            first.expect("a rollup is offered once two blocks stand");
+        let oversized = "x".repeat((bound as usize + 1) * 4);
+        let refused =
+            session.commit(&oversized, &token).expect_err("an over-bound merge is refused");
+        assert_eq!(refused.kind, "over_bound");
+
+        // One retry, and it asks for less than the answer that was refused instead
+        // of repeating the question — the same rule `checks/bound.ts` pins for a
+        // leaf, and the one the pilot showed was missing for a merge.
+        let again = session.sync(&material(n + 1), None, None).expect("append sync");
+        let retry = &again["fold"];
+        let retry_sources: Vec<String> = retry["sources"]
+            .as_array()
+            .expect("sources")
+            .iter()
+            .map(|handle| handle.as_str().expect("a handle").to_string())
+            .collect();
+        assert!(
+            retry_sources.iter().any(|handle| handle.starts_with('b')),
+            "the refused merge is offered once more: {again}"
+        );
+        let retry_target = retry["summary_target_tokens"].as_u64().expect("an ask");
+        assert!(
+            retry_target < target,
+            "a refused merge must reduce the next ask even after an append \
+             ({retry_target} vs {target}): {again}"
+        );
+
+        let retry_token = retry["token"].as_str().expect("a token").to_string();
+        let refused = session
+            .commit(&oversized, &retry_token)
+            .expect_err("the second over-bound merge is refused");
+        assert_eq!(refused.kind, "over_bound");
+
+        // The retry budget is spent: the same pair is not offered a third time,
+        // another append notwithstanding, because a merge offered forever is a
+        // model call per turn that cannot land.
+        let third = session.sync(&material(n + 2), None, None).expect("second append sync");
+        let offered: Vec<String> = third["fold"]["sources"]
+            .as_array()
+            .map(|handles| {
+                handles
+                    .iter()
+                    .map(|handle| handle.as_str().expect("a handle").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_ne!(
+            offered, sources,
+            "the merge refused twice is not offered a third time after another append: {third}"
         );
     }
 
