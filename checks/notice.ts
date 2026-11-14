@@ -425,6 +425,16 @@ async function turnThrough(
   }
   return { events, deps, turn, error }
 }
+async function captureErrors<T>(run: () => Promise<T>): Promise<{ value: T; lines: string[] }> {
+  const original = console.error
+  const lines: string[] = []
+  console.error = (...args: unknown[]) => { lines.push(args.map(String).join(" ")) }
+  try {
+    return { value: await run(), lines }
+  } finally {
+    console.error = original
+  }
+}
 function daemonFault(code: string, detail: string): Error {
   const error: any = new Error(`${code}: ${detail}`)
   error.name = "DaemonError"
@@ -444,11 +454,13 @@ function commitFails(fault: unknown) {
 {
   const chat = fakeChat()
   const fault = new Error(`provider.rate-limit: 429 upstream said ${SECRET} while condensing`)
-  const run = await turnThrough(join(root, "stop-failed"), foldingDaemon(), chat.notifier, "ses_failed", (deps) => {
+  const captured = await captureErrors(() => turnThrough(join(root, "stop-failed"), foldingDaemon(), chat.notifier, "ses_failed", (deps) => {
     deps.ctx.generate.text = async () => {
       throw fault
     }
-  })
+  }))
+  const run = captured.value
+  check("provider error logs identify the class without exposing the body", captured.lines.some((s) => s.includes("provider.rate-limit")) && captured.lines.every((s) => !s.includes(SECRET) && !s.includes("429 upstream said")), JSON.stringify(captured.lines))
   check(
     "a failed model call is not reported as a fold",
     noticeKinds(run.events) === "fold_start,fold_stopped",
@@ -524,12 +536,14 @@ function commitFails(fault: unknown) {
 
 {
   const chat = fakeChat()
-  const run = await turnThrough(
+  const captured = await captureErrors(() => turnThrough(
     join(root, "stop-refused"),
     commitFails(daemonFault("commit_refused", `the daemon would not write it (${SECRET})`)),
     chat.notifier,
     "ses_refused",
-  )
+  ))
+  const run = captured.value
+  check("commit refusal logs omit the daemon error body", captured.lines.some((s) => s.includes("daemon refused the commit")) && captured.lines.every((s) => !s.includes(SECRET) && !s.includes("daemon would not write it")), JSON.stringify(captured.lines))
   check(
     "a daemon that refuses the commit ends the fold by saying so",
     noticeTexts(run.events)[1] === "Context folding stopped: the daemon refused the commit.",

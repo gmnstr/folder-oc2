@@ -1480,7 +1480,7 @@ async function foldOnce(
     const failure = classifyFailure(error)
     log(
       `the summary model failed (${failure.class}${failure.provider_overflow ? ", context overflow" : ""}); ` +
-        `abandoning fold ${fold.token}: ${failure.detail}`,
+        `abandoning fold ${fold.token}`,
     )
     await abandonFold(deps, sessionID, fold.token)
     // `withTimeout` rejects with exactly this message (index.ts:512-528), which is
@@ -1522,7 +1522,7 @@ async function foldOnce(
         notice.unknown()
         return { result: "unresolved", detail: error.message }
       }
-      log(`the daemon refused the commit: ${error.message}`)
+      log("the daemon refused the commit")
       info(
         `fold ${fold.token}: refused after ${Date.now() - started} ms with ${text.length} chars` +
           (asked === undefined ? "" : `, asked for at most ${asked} tokens`) +
