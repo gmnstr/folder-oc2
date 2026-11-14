@@ -30,9 +30,15 @@ export const EXPAND_DESCRIPTION =
 /** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved.
  *
  * Amended once, with the operator's approval (C4): the description pointed at
- * `expand`, which is not a tool the model has; the registered name is `acp_expand`. */
+ * `expand`, which is not a tool the model has; the registered name is `acp_expand`.
+ *
+ * Amended again at the operator's direction (2026-11-14): search does not match text
+ * that a fold moved into a checkpoint — the daemon searches the active block summaries
+ * and the currently bound rows only (`project/src/main.rs:3984-4018`) — so a model
+ * told only "use `acp_expand` to read them" reads a miss as "this was never said".
+ * The sentence below is that fact and nothing beyond it. */
 export const SEARCH_DESCRIPTION =
-  "Find where earlier material was condensed. Returns handles and a short location line; use `acp_expand` to read them. Read-only."
+  "Find where earlier material was condensed. Returns handles and a short location line; use `acp_expand` to read them. Rows already folded into a checkpoint are not matched by search — read that material with `acp_expand` on the checkpoint's handle. Read-only."
 
 /** A preview is a location line, never the payload. */
 export const PREVIEW_CHARS = 200
@@ -445,7 +451,15 @@ export async function registerRetrieval(
         const value = asRecord(input)
         const outcome = await search(targetFor(base, sessionOf(context)), textOf(value.query))
         if (outcome.ok) {
-          const text = formatHits(outcome.matches)
+          // A miss and a broken tool must not read the same. An empty hit list used to
+          // return an empty text block, and a model cannot tell that from a tool that
+          // produced nothing at all (live run 6's agent reported exactly that). The
+          // line names the query and the projection — the model's own argument, quoted
+          // — and says nothing about where the text might otherwise be.
+          const text =
+            outcome.matches.length === 0
+              ? `no matches for ${JSON.stringify(textOf(value.query))} in this projection`
+              : formatHits(outcome.matches)
           return { structured: { matches: outcome.matches.length }, content: [{ type: "text", text }] }
         }
         return { structured: { error: outcome.error }, content: [{ type: "text", text: outcome.error }] }

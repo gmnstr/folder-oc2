@@ -610,9 +610,26 @@ export class Backend {
   ) {}
 
   /** Serialized: the backend is a single writer per session, and a fold proposal
-   * must not be prepared against state another request has already moved. */
+   * must not be prepared against state another request has already moved.
+   *
+   * The round trip is timed around this request alone, after the queue wait: what a
+   * slow turn costs in the daemon has to be tellable from what it costs in the
+   * provider, and a duration measured from before the queue would carry the previous
+   * request's time. The verb is the protocol's own word — a shape, never a payload. */
   call(request: unknown, timeoutMs: number): Promise<Reply> {
-    const run = this.queue.then(() => this.send(request, timeoutMs))
+    const verb =
+      typeof request === "object" && request !== null && typeof (request as Record<string, unknown>).verb === "string"
+        ? String((request as Record<string, unknown>).verb)
+        : "request"
+    const run = this.queue.then(async () => {
+      const started = Date.now()
+      try {
+        return await this.send(request, timeoutMs)
+      } finally {
+        // Both outcomes, because a failed call still spent the turn's time.
+        info(`backend ${verb}: ${Date.now() - started} ms`)
+      }
+    })
     this.queue = run.catch(() => undefined)
     return run
   }
@@ -1397,6 +1414,60 @@ export function foldCoverage(fold: NonNullable<SyncReply["fold"]>): {
   return { sources, span, key: sources.join(","), count: sources.length }
 }
 
+/** One summary model call, while it has not settled.
+ *
+ * `generateText` has no abort to give it: the runtime's stateless generate builds
+ * its request from `{prompt, model}` alone, and nothing in the plugin-facing call
+ * accepts a cancel. So a call the turn stopped waiting for keeps running to
+ * completion — an orphan request the shim cannot recall. What it can still
+ * guarantee is what an operator can observe, and this map is where that is held:
+ *
+ * - at most one generation per session is in flight. A second fold proposed while
+ *   the first is still running would be a second paid request racing it for the same
+ *   journal, so the proposal is abandoned instead (the daemon gets its `abandon`,
+ *   and the loop moves on to model-free work, exactly as after a timeout);
+ * - the timeout path never acts on a late answer, and a late answer touches no
+ *   state. The slot is released as the turn stops waiting, so one hung provider
+ *   call cannot end that session's folding; the orphan is said once, as a line
+ *   naming the fold and how long the request ran, and then dropped.
+ *
+ * Per evaluation of this module, like every other map here: the daemon registry is
+ * anchored on `globalThis` because two evaluations must share one child, but a
+ * generation belongs to the hook instance that started it.
+ *
+ * The limit this leaves is the orphan itself: after its slot is released it may
+ * still be running, so a later fold can overlap a request the shim has already
+ * stopped waiting for, and no abort exists to recall it. What that overlap cannot
+ * do is write: nothing awaits the orphan, so its answer reaches no commit. */
+interface Generation {
+  readonly fold: string
+  readonly started: number
+  readonly work: Promise<unknown>
+  /** Set when the turn stopped waiting. A settlement after this is late. */
+  given: boolean
+}
+
+const generations = new Map<string, Generation>()
+
+/** Register the call as this session's one generation, and log its late arrival. */
+function beginGeneration(sessionID: string, fold: string, work: Promise<unknown>): Generation {
+  const generation: Generation = { fold, started: Date.now(), work, given: false }
+  generations.set(sessionID, generation)
+  const settled = () => {
+    if (generations.get(sessionID) === generation) generations.delete(sessionID)
+    if (generation.given) {
+      // Durations and the fold token only: the answer's text is never on a log line
+      // (REVIEW-2026-11-13 F2), and there is no longer any path that could commit it.
+      log(
+        `fold ${generation.fold}: the summary model answered after ${Date.now() - generation.started} ms, ` +
+          `after the fold was abandoned; the answer was discarded`,
+      )
+    }
+  }
+  work.then(settled, settled)
+  return generation
+}
+
 /** One model fold: ask the model, commit the text, or take the proposal back.
  *
  * A summariser that fails is not a turn-ending event: the proposal is abandoned
@@ -1444,11 +1515,38 @@ async function foldOnce(
     // daemon's proposal to fold: what it says is that a summary model is being
     // asked now, and a proposal that never reaches the model writes nothing.
     notice.start()
-    const generated: any = await withTimeout(
+    // A proposal that arrives while this session's previous call is still running is
+    // abandoned rather than asked: the call cannot be cancelled, and two concurrent
+    // paid requests over the same journal is the failure this map exists to prevent.
+    // Abandoning is the outcome a timeout has, and it moves the ladder the same way.
+    if (generations.has(sessionID)) {
+      log(
+        `an earlier summary model call for this session is still running; abandoning fold ${fold.token} ` +
+          `rather than starting a second`,
+      )
+      await abandonFold(deps, sessionID, fold.token)
+      notice.stopped({ reason: "no-answer" })
+      return { result: "abandoned", detail: "a summary model call from this session is still running" }
+    }
+    const generation = beginGeneration(
+      sessionID,
+      fold.token,
       Promise.resolve(generateText(deps.ctx, prompt, summaryModel)),
-      timeoutMs,
-      "the model did not answer",
     )
+    let generated: any
+    try {
+      generated = await withTimeout(generation.work, timeoutMs, "the model did not answer")
+    } catch (error) {
+      // The turn stops waiting; the request does not. Marking it is what makes the
+      // answer that still arrives a stated discard instead of a silent one, and
+      // releasing the slot is what keeps a provider that never answers from ending
+      // this session's folding for good: the orphan is no longer awaited by anything,
+      // so it cannot commit, and a later fold is a second request rather than a
+      // second writer.
+      generation.given = true
+      if (generations.get(sessionID) === generation) generations.delete(sessionID)
+      throw error
+    }
     text = typeof generated?.text === "string" ? generated.text.trim() : ""
     // The size in the daemon's own basis: code points over four, the division
     // `budget::estimate_tokens` rounds up with, so this count and the daemon's
@@ -1660,6 +1758,10 @@ function rulesOf(evidence: Record<string, unknown>): string[] {
  * caller must see, so the record happens on the way out and never swallows.
  */
 export async function handleContext(deps: ContextDeps, event: any): Promise<void> {
+  // Entry to exit, for every turn: the fold runs inline on the request the model is
+  // waiting for, so this is the shim's own cost on the user's path. A duration only —
+  // the turn's rows, prompt and summaries never reach a log line.
+  const entered = Date.now()
   // One record for this turn's flip notices. `foldOnce` writes the start line at
   // the paid call, the turn writes the completion notice when it committed, and
   // the `finally` here closes the turn: a start line that was followed by neither
@@ -1686,6 +1788,7 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
     throw error
   } finally {
     notice.settle()
+    info(`context hook: ${Date.now() - entered} ms`)
   }
 }
 
