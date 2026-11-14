@@ -501,6 +501,29 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     store,
   }
 
+  // A floor error is returned after the daemon has applied the commit. It must
+  // retain the fold token and reconcile before proposing another span.
+  const floorStore = new Map<string, any>()
+  const floorFault: any = new Error("floor checkpoint failed after commit")
+  floorFault.name = "DaemonError"
+  floorFault.code = "floor"
+  const floorAttempt = await attempt({
+    ...base,
+    store: floorStore,
+    syncs: [{ version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", sources: ["u1"], span: ["u1", "u1"], prompt: "Condense row one." } }],
+    commitFn: () => { throw floorFault },
+  }, "ses_floor_applied")
+  check("S6 floor: applied commit failure refuses as unresolved", !floorAttempt.ok && floorAttempt.refusal?.code === "commit_unresolved", String(floorAttempt.refusal?.code ?? "admitted"))
+  const floorRetry = await attempt({
+    ...base,
+    store: floorStore,
+    syncFn: (_request, index) => {
+      if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [], reconciliation: { fold_token: "f1", applied: true }, projection }
+      throw new Error("unexpected additional sync")
+    },
+  }, "ses_floor_applied")
+  check("S6 floor: retry reconciles the original token first", floorRetry.syncRequests[0]?.fold_token === "f1", JSON.stringify(floorRetry.syncRequests[0]?.fold_token ?? null))
+
   // Attempt 1: the commit request never gets an answer.
   const first: World = {
     ...base,

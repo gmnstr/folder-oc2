@@ -1518,7 +1518,9 @@ async function foldOnce(
     }
   } catch (error) {
     if (isDaemonError(error)) {
-      if (error.code === "commit_unresolved") {
+      // A floor persistence error is emitted after the commit was applied. The
+      // token must be reconciled before this session can prepare another fold.
+      if (error.code === "commit_unresolved" || error.code === "floor") {
         notice.unknown()
         return { result: "unresolved" }
       }
