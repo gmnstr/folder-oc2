@@ -171,15 +171,16 @@ async function turn(contextLimit: number, messages: Array<Record<string, unknown
     `stops=${result.backend.stops}`,
   )
   check(
-    "failing open says so, names the lock, and says the turn is unmanaged",
+    "failing open reports the unmanaged turn without exposing daemon detail",
     result.printed.some(
       line =>
         line.includes("left the request untouched") &&
-        line.includes("state_dir_locked") &&
+        line.includes("the daemon could not be asked") &&
         line.includes("unmanaged"),
     ),
     JSON.stringify(result.printed),
   )
+  check("unmanaged logs omit the daemon's raw detail", result.printed.every(line => !line.includes(`the state directory ${STATE_DIR} is held by another daemon`)), JSON.stringify(result.printed))
   // Truthfulness of the record, which is the defect this check was extended for: a
   // request the daemon never answered was recorded as `admission`, so the log claimed
   // 22 managed turns for a session that folded nothing and measured nothing.
