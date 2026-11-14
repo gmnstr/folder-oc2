@@ -340,7 +340,7 @@ const event = () => ({
     Boolean(refused && /against a 500-token window/.test(refused.message) && /\d+ in messages/.test(refused.message)),
     refused?.message ?? "",
   )
-  check("the refusal carries the daemon's reason", Boolean(refused && /no scripted reply left/.test(refused.message)), refused?.message ?? "")
+  check("the refusal explains daemon unavailability without exposing its error", Boolean(refused && /daemon could not be asked/.test(refused.message) && !/no scripted reply left/.test(refused.message)), refused?.message ?? "")
   check(
     "the refused turn made no further backend call",
     backend.calls.length === 2 && backend.calls.every((call) => call.request?.verb === "sync") && ev.messages.length === 2,
