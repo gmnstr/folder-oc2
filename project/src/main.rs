@@ -54,7 +54,7 @@ const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
 
 use acp_txn::identity::RecoveryPoint;
-use acp_txn::history::{Authored, History};
+use acp_txn::history::{Authored, History, Message};
 use acp_txn::kernel::{
     AcceptOutcome, Binding, BlockRef, Disposition, FoldRange, FrontierPart, Kernel, MsgRef,
     Op, Prepared, ProposalDef, RangePoint, Reconciliation, Rendered, RenderSlot,
@@ -3926,12 +3926,14 @@ impl Session {
             // id match is tried first and only a handle no row is called by falls
             // back to the sequence reading (register L1). `row:<seq>` stays
             // explicit — it is the one form that always means the sequence.
-            let named = state.binding.items.iter().find(|item| id_of(&item.content) == handle);
+            //
+            // Handles are read against the live rows, the same rows the
+            // projection lists: a row a sync appended is answerable here at
+            // once, without waiting for a commit to move the binding.
+            let rows = live_rows(host);
+            let named = rows.iter().find(|item| id_of(&item.content) == handle);
             let by_seq = |seq: u64| {
-                state
-                    .binding
-                    .items
-                    .iter()
+                rows.iter()
                     .find(|item| item.seq.0 == seq)
                     .map(|item| (item.seq.0, item.content.clone()))
             };
@@ -4024,7 +4026,7 @@ impl Session {
                 }));
             }
         }
-        for item in &state.binding.items {
+        for item in live_rows(host) {
             if matches.len() >= limit {
                 break;
             }
@@ -5728,6 +5730,24 @@ fn span_release(view: &RenderView, covered: &[MsgId]) -> u64 {
         .filter(|slot| matches!(slot, RenderSlot::Message { msg } if covered.contains(&msg.id)))
         .map(slot_tokens)
         .sum()
+}
+
+/// The rows a handle resolves against: the live history.
+///
+/// `report()` lists, names and prices the projection from these same rows, so
+/// every handle it shows is one retrieval can answer. The committed binding is
+/// the journal's record of the history as of the last commit, and a sync that
+/// stays within budget commits nothing, so the binding stands still while
+/// appends pile up behind it. A verb that read the binding could not reach a
+/// row the projection was showing: search answered `matches: []` and expand
+/// called `row:<n>` "no longer available" for every row added after the first
+/// sync of a session (DEFECT-2026-11-14-retrieval-scope).
+///
+/// The binding keeps its own job — the journal, replay and lineage — and a row
+/// the host's compaction stopped sending is gone from the live history too, so
+/// it keeps answering `no longer available`.
+fn live_rows(host: &DurableHost) -> &[Message] {
+    host.history.items()
 }
 
 /// Whether the projection can name this row.
@@ -10458,6 +10478,124 @@ mod incremental_tests {
 
         // With no id of that shape, `m<n>` still reads as the slot label.
         assert_eq!(named(&session, "m5").0, "row:5", "`m5` names slot 5 when no row is called that");
+    }
+
+    /// The handles a search answers with, in order.
+    fn found(session: &Session, query: &str) -> Vec<String> {
+        let reply = session
+            .search(&serde_json::json!({"query": query, "max_results": 20}))
+            .expect("search answers");
+        reply["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .filter_map(|entry| entry["handle"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The rows a handle expands to, and the reason when it names none.
+    fn expanded(session: &Session, handle: &str) -> (Vec<(String, String)>, String) {
+        let page = session
+            .expand(&serde_json::json!({"handle": handle, "depth": "full"}))
+            .expect("expand answers");
+        let rows = page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["handle"].as_str().unwrap_or_default().to_string(),
+                    entry["text"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        let reason = page["reason"].as_str().unwrap_or_default().to_string();
+        (rows, reason)
+    }
+
+    // RETRIEVAL-SCOPE: a sync appends rows to the history without committing,
+    // so the committed binding stops at the last commit. Both verbs read that
+    // binding, and every row the projection was showing since the first sync
+    // was unreachable: search answered `matches: []` and expand said the row
+    // was not in this history.
+    #[test]
+    fn a_row_appended_after_the_first_sync_is_reachable() {
+        let dir = scratch("retrieval-growth");
+        let mut session = plain_session(dir, "ses_retrieval_growth", 4000);
+
+        session.sync(&material(2), None, None).expect("first sync");
+        assert_eq!(found(&session, "row 1 "), vec!["row:2".to_string()], "a row the first sync carried is findable");
+
+        session.sync(&material(4), None, None).expect("append sync");
+        assert_eq!(
+            found(&session, "row 3 "),
+            vec!["row:4".to_string()],
+            "a row appended after the first sync is findable"
+        );
+        let (rows, reason) = expanded(&session, "row:4");
+        assert_eq!(rows.len(), 1, "and it expands: {reason}");
+        assert!(rows[0].1.contains("row 3 "), "to its own text: {}", rows[0].1);
+
+        // The append does not renumber what was already there: row 1 is still
+        // the first row, and its handle still names it.
+        let (first, reason) = expanded(&session, "row:1");
+        assert_eq!(first[0].0, "row:1", "the first row keeps its handle: {reason}");
+        assert!(first[0].1.contains("row 0 "), "and its text: {}", first[0].1);
+        assert_eq!(found(&session, "row 0 "), vec!["row:1".to_string()], "search still finds it under that handle");
+    }
+
+    #[test]
+    fn every_row_appended_across_syncs_stays_reachable() {
+        let dir = scratch("retrieval-growth-many");
+        let mut session = plain_session(dir, "ses_retrieval_growth_many", 6000);
+
+        for n in 2..=7 {
+            session.sync(&material(n), None, None).expect("sync");
+            let handle = format!("row:{n}");
+            assert_eq!(
+                found(&session, &format!("row {} ", n - 1)),
+                vec![handle.clone()],
+                "row {n} is findable at the sync that carries it"
+            );
+            let (rows, reason) = expanded(&session, &handle);
+            assert_eq!(rows.len(), 1, "row {n} expands at that sync: {reason}");
+            assert!(rows[0].1.contains(&format!("row {} ", n - 1)), "to its own text: {}", rows[0].1);
+        }
+
+        let (first, _) = expanded(&session, "row:1");
+        assert!(first[0].1.contains("row 0 "), "six appends do not move the first row's handle: {}", first[0].1);
+
+        // A handle no row is called still refuses, with the reason it always had.
+        let (none, reason) = expanded(&session, "row:9999");
+        assert!(none.is_empty(), "a handle no row is called answers with no items: {none:?}");
+        assert_eq!(reason, "no longer available: `row:9999` names no row in this history");
+    }
+
+    // A row a fold covers is retired from the projection — the summary takes
+    // its place — but it is still a row of this history, and its handle still
+    // names it rather than a row the daemon invents. The block's own full page
+    // names it by the same handle, which is the check that the two agree.
+    #[test]
+    fn a_row_a_fold_covers_is_still_the_row_its_handle_names() {
+        let dir = scratch("retrieval-folded-row");
+        let mut session = plain_session(dir, "ses_retrieval_folded_row", 400);
+        let reply = session.sync(&material(6), None, None).expect("sync");
+        let token = reply["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        session.commit("The first six rows, in order.", &token).expect("commit");
+
+        let (folded, reason) = expanded(&session, "row:2");
+        assert_eq!(folded.len(), 1, "a row a block covers is still a row: {reason}");
+        assert_eq!(folded[0].0, "row:2", "named by the handle the projection used for it");
+        assert!(folded[0].1.contains("row 1 "), "and carrying its own text: {}", folded[0].1);
+
+        let page = session.expand(&serde_json::json!({"handle": "b1", "depth": "full"})).expect("expand answers");
+        let listed: Vec<String> = page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|entry| entry["handle"].as_str().map(str::to_string))
+            .collect();
+        assert!(listed.contains(&"row:2".to_string()), "the block's full page names the same row by the same handle: {listed:?}");
     }
 
     #[test]
