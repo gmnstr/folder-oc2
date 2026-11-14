@@ -398,13 +398,16 @@ export async function registerRetrieval(
         if (outcome.ok) {
           const parts = expansionParts(outcome.text)
           const part = value.part === undefined ? 1 : value.part
-          if (typeof part !== "number" || !Number.isSafeInteger(part) || part < 1 || part > parts.length) {
+          if (typeof part !== "number" || !Number.isSafeInteger(part) || part < 1) {
             return { content: [{ type: "text", text: `Invalid expansion part; this page has ${parts.length} part(s).` }] }
           }
           // UTF-16 code units preserve even isolated surrogates when comparing pages.
           const digest = createHash("sha256").update(outcome.text, "utf16le").digest("hex")
           if (part > 1 && value.digest !== digest) {
             return { content: [{ type: "text", text: "Expansion page changed or digest missing; restart at part 1." }] }
+          }
+          if (part > parts.length) {
+            return { content: [{ type: "text", text: `Invalid expansion part; this page has ${parts.length} part(s).` }] }
           }
           const continuation = parts.length > 1
             ? `\n\n[Expansion part ${part}/${parts.length}; sha256 of UTF-16LE ${digest}.${part < parts.length ? ` Continue with acp_expand(${JSON.stringify({ handle, ...(depth ? { depth } : {}), page: outcome.page, part: part + 1, digest })}).` : " Concatenate the parts in order to recover the page."}]`

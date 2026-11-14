@@ -27,9 +27,14 @@ for (let part = 1; part <= count; part++) {
   joined += text.slice(start + 2, marker)
 }
 if (joined !== full.text) throw new Error("page not recovered exactly")
+const outOfRange = await run({ handle: "row:1", depth: "full", part: count + 1, digest })
+if (!outOfRange.content[0].text.includes("Invalid expansion part")) throw new Error("unchanged page must reject invalid part")
 payload += "changed"
 const changed = await run({ handle: "row:1", depth: "full", part: 2, digest })
 if (!changed.content[0].text.includes("changed or digest missing")) throw new Error("changed page not rejected")
 const missing = await run({ handle: "row:1", depth: "full", part: 2 })
 if (!missing.content[0].text.includes("changed or digest missing")) throw new Error("missing digest not rejected")
+payload = "shorter page after a fold"
+const shrunk = await run({ handle: "row:1", depth: "full", part: count, digest })
+if (!shrunk.content[0].text.includes("changed or digest missing")) throw new Error("shrunk page should report changed digest, not invalid part")
 console.log(`PASS ${count} bounded parts, exact payload and stale/missing digest controls`)
