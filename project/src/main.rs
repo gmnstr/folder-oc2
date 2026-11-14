@@ -1480,14 +1480,14 @@ impl SuppressDocument {
 /// record also decides when the retries are spent and the span stops being offered
 /// at all (`LeafRefusals::exhausted`, consulted by [`plan_for`]). It is deliberately
 /// not `Suppression`: that record means "these rows are not worth folding", and a
-/// leaf refusal says nothing about the rows. Keyed the way `Suppression` is: a row
-/// that arrives changes what the span is worth, so the lesson stops applying.
+/// leaf refusal says nothing about the rows. Appending unrelated rows leaves the
+/// covered span unchanged, so its refusal survives appends. A history rewrite
+/// advances the epoch and invalidates the lesson.
 const LEAF_REFUSAL_RETRIES: u8 = 1;
 
 #[derive(Clone, Debug, Default)]
 struct LeafRefusals {
     epoch: u64,
-    len: usize,
     entries: Vec<LeafRefusal>,
 }
 
@@ -1508,7 +1508,7 @@ fn history_marks(history: &History) -> (u64, usize) {
 
 impl LeafRefusals {
     fn same_history(&self, marks: (u64, usize)) -> bool {
-        self.epoch == marks.0 && self.len == marks.1
+        self.epoch == marks.0
     }
 
     /// The size of the summary refused for `covered` under this history, if one was.
@@ -1540,7 +1540,6 @@ impl LeafRefusals {
     fn record(&mut self, marks: (u64, usize), covered: BTreeSet<MsgId>, size: u64) -> u8 {
         if !self.same_history(marks) {
             self.epoch = marks.0;
-            self.len = marks.1;
             self.entries.clear();
         }
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.covered == covered) {
@@ -10513,6 +10512,46 @@ mod incremental_tests {
         // `summary_max_tokens` was parsed and read nowhere; a setting that does
         // not reach the prompt is documentation, not a limit (README.md:571).
         assert_eq!(target, 7, "`summary_max_tokens` caps the ask, not just the answer: {reply}");
+    }
+
+    #[test]
+    fn refused_leaf_is_remembered_when_new_rows_arrive() {
+        let mut refusals = LeafRefusals::default();
+        let covered = BTreeSet::from([MsgId(1), MsgId(2)]);
+        refusals.record((1, 12), covered.clone(), 2878);
+        assert_eq!(refusals.refused_size((1, 13), &covered), Some(2878),
+            "appending unrelated rows must not erase the lesson for the same span");
+        refusals.record((1, 13), covered.clone(), 2861);
+        assert!(refusals.exhausted((1, 14), &covered),
+            "two refusals of the same span must remain exhausted after another append");
+        assert!(!refusals.exhausted((1, 14), &BTreeSet::from([MsgId(3)])),
+            "another span must not inherit the refusal");
+        assert!(!refusals.exhausted((2, 14), &covered),
+            "rewriting the history must discard the old lesson");
+    }
+
+    #[test]
+    fn a_refused_leaf_retries_after_appending_rows() {
+        let dir = scratch("over-bound-leaf-append");
+        let mut policy = plain_policy();
+        policy.limits.summary_prompt_chars = 2_500;
+        let mut session = Session::new(dir, "ses_over_bound_append", 400, policy);
+        let rows = material(12);
+        let first = session.sync(&rows, None, None).expect("sync");
+        let fold = &first["fold"];
+        let bound = fold["bound_tokens"].as_u64().expect("bound");
+        let target = fold["summary_target_tokens"].as_u64().expect("target");
+        let token = fold["token"].as_str().expect("token");
+        assert_eq!(session.commit(&"x".repeat((bound as usize + 1) * 4), token).unwrap_err().kind, "over_bound");
+        let again = session.sync(&material(13), None, None).expect("append sync");
+        assert_eq!(again["fold"]["span"], fold["span"], "fixture must select the same span");
+        assert!(again["fold"]["summary_target_tokens"].as_u64().unwrap() < target,
+            "a refusal must reduce the next ask even after an append: {again}");
+        let retry_token = again["fold"]["token"].as_str().expect("retry token");
+        assert_eq!(session.commit(&"x".repeat((bound as usize + 1) * 4), retry_token).unwrap_err().kind, "over_bound");
+        let third = session.sync(&material(14), None, None).expect("second append sync");
+        assert_ne!(third["fold"]["span"], fold["span"],
+            "the twice-refused span must not cost a third model call after another append");
     }
 
     #[test]
