@@ -578,11 +578,12 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     ...base,
     messages: small,
     syncFn: () => {
-      throw new Error("the backend exited with code 9")
+      throw new Error("the backend exited with secret-fixture-reconcile")
     },
   }
   const unavailable = await attempt(dark, "ses_dark")
   check("S6: a failed reconciliation refuses instead of admitting", !unavailable.ok && unavailable.refusal?.code === "daemon_unavailable_over_budget", String(unavailable.refusal?.code ?? "admitted"))
+  check("S6: reconciliation refusal excludes untrusted error body", !String(unavailable.refusal?.message ?? "").includes("secret-fixture-reconcile"))
   check("S6: the refusal says the record is still outstanding", unavailable.refusal?.evidence?.outstanding === true && unavailable.refusal?.evidence?.fold_token === "f9", JSON.stringify(unavailable.refusal?.evidence?.fold_token ?? null))
   check("S6: the record survives the failed attempt", store.has("ses_dark"), JSON.stringify([...store.keys()]))
 }
@@ -669,7 +670,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
 // ---------------------------------------------------------------------------
 {
   const gone = () => {
-    throw new Error("the backend exited with code 9")
+    throw new Error("the backend exited with secret-fixture-floor")
   }
   const small = [user("u1", "hello"), assistant("a1", "hi")]
   const oversized = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
@@ -683,6 +684,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
 
   const over = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: oversized, syncs: [], syncFn: gone }, "ses_open_over")
   check("S9b: an array over budget is not dispatched on the daemon's absence", over.refusal?.code === "daemon_unavailable_over_budget", String(over.refusal?.code ?? "admitted"))
+  check("S9b: over-budget refusal excludes untrusted error body", !String(over.refusal?.message ?? "").includes("secret-fixture-floor"))
   check("S9b: the refusal reports the estimate it could not place", typeof over.refusal?.evidence?.est === "number", JSON.stringify(over.refusal?.evidence ?? null))
   check("S9b: nothing was admitted", JSON.stringify(over.event.messages) === JSON.stringify(oversized))
 
@@ -690,6 +692,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
   const floor = await attempt({ settings: floorPolicy, model: SMALL_MODEL, messages: tight, syncs: [], syncFn: gone }, "ses_open_floor")
   check("S9c: an answer that cannot leave its floor is not dispatched either", floor.refusal?.code === "daemon_unavailable_over_budget", String(floor.refusal?.code ?? "admitted"))
   check("S9c: the refusal says the floor is what stopped it", /floor/.test(String(floor.refusal?.message ?? "")), String(floor.refusal?.message ?? "").slice(0, 90))
+  check("S9c: floor refusal excludes untrusted error body", !String(floor.refusal?.message ?? "").includes("secret-fixture-floor"))
 
   const wide = await attempt({ settings: policy({ ...SMALL_OVERRIDES }), model: SMALL_MODEL, messages: tight, syncs: [], syncFn: gone }, "ses_open_wide")
   check("S9d: the same array with room for the floor is admitted (control for S9c)", wide.ok, wide.error ?? "")

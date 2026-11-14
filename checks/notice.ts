@@ -452,6 +452,33 @@ function commitFails(fault: unknown) {
 }
 
 {
+  let first = true
+  const inner = quietDaemon()
+  const backend = { async call(request: any) {
+    if (first && request?.verb === "sync") {
+      first = false
+      throw daemonFault("resync", `resync body ${SECRET}`)
+    }
+    return inner.call(request)
+  } }
+  const run = await turnThrough(join(root, "resync-secret"), backend, fakeChat().notifier, "ses_resync_secret")
+  const recorded = lines(run.events.status().path).filter((line) => line.kind === "resync")
+  check("resync event omits untrusted body", recorded.length === 1 && !JSON.stringify(recorded).includes(SECRET), JSON.stringify(recorded))
+}
+
+{
+  const inner = foldingDaemon()
+  const backend = { async call(request: any) {
+    if (request?.verb === "abandon") throw new Error(`abandon body ${SECRET}`)
+    return inner.call(request)
+  } }
+  const captured = await captureErrors(() => turnThrough(join(root, "abandon-secret"), backend, fakeChat().notifier, "ses_abandon_secret", (deps) => {
+    deps.ctx.generate.text = async () => { throw new Error("provider failed") }
+  }))
+  check("abandon failure logs no daemon body", captured.lines.some((s) => s.includes("abandon failed")) && captured.lines.every((s) => !s.includes(SECRET)), JSON.stringify(captured.lines))
+}
+
+{
   const chat = fakeChat()
   const fault = new Error(`provider.rate-limit: 429 upstream said ${SECRET} while condensing`)
   const captured = await captureErrors(() => turnThrough(join(root, "stop-failed"), foldingDaemon(), chat.notifier, "ses_failed", (deps) => {

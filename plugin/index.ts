@@ -1546,8 +1546,8 @@ async function abandonFold(deps: ContextDeps, sessionID: string, token: string):
       { verb: "abandon", session: sessionID, fold: token },
       deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
     )
-  } catch (error) {
-    log(`abandon failed: ${detailOf(error)}`)
+  } catch {
+    log("abandon failed")
   }
 }
 
@@ -2268,7 +2268,6 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           count: pair?.count ?? null,
           digest: pair?.digest.slice(0, 12) ?? null,
           echoed: heldPair?.count ?? null,
-          detail: detailOf(error),
         })
         info(
           `the daemon's held prefix does not match the one sent; sending every row again` +
@@ -2291,7 +2290,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         const refusal = new Refusal(
           "daemon_unavailable_over_budget",
           `fold ${pending.fold_token} was committed and its reply never arrived, and the reconciling sync failed ` +
-            `too (${detailOf(error)}); whether that fold landed is still unknown, so nothing is admitted here and ` +
+            `too; whether that fold landed is still unknown, so nothing is admitted here and ` +
             `the record stays outstanding for the next attempt`,
           {
             code: isDaemonError(error) ? error.code : "unavailable",
@@ -2311,7 +2310,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         if (!setOutputLimit(verdict.est + overheadTokens).ok) {
           const refusal = new Refusal(
             "daemon_unavailable_over_budget",
-            `the daemon could not be asked (${detailOf(error)}) and the host's own request leaves the answer ` +
+            `the daemon could not be asked and the host's own request leaves the answer ` +
               `under its ${settings.output_floor_tokens}-token floor; this turn is refused here`,
             { code: isDaemonError(error) ? error.code : "unavailable", budget },
           )
@@ -2336,7 +2335,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           reason: `the daemon could not be asked (${cause}); the array passed the gate on its own`,
         })
         record(messages)
-        log(`left the request untouched, unmanaged: ${detailOf(error)}`)
+        log("left the request untouched, unmanaged: the daemon could not be asked")
         return
       }
       const code = isDaemonError(error) ? error.code : "unavailable"
@@ -2350,7 +2349,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         "daemon_unavailable_over_budget",
         `the request is ${demanded + overheadTokens} tokens (${demanded} in messages and ${overheadTokens} in ` +
           `the prompt and tool schemas) against a ${limit}-token window; the daemon could not be asked ` +
-          `(${detailOf(error)}) and offered no further move, so dispatching it would spend a failed turn ` +
+          `and offered no further move, so dispatching it would spend a failed turn ` +
           `this hook cannot repair`,
         { code, budget, window: limit, est: verdict.ok ? null : verdict.evidence.est, upper: verdict.ok ? null : verdict.evidence.upper },
       )
