@@ -1,11 +1,11 @@
 //! The settings file: one version, every field stated, refusals before startup.
 //!
-//! Version 2 makes the file flat. The nine policy fields the kernel's [`Settings`]
+//! Version 3 is flat. The policy fields the kernel's [`Settings`]
 //! has always carried (`nudge_growth_tokens` through `selection`) sit at the root,
 //! beside the bounds this adapter adds: how long a summary may be, when a fold is
 //! worth proposing, how long a model call may take, what a request may reserve, and
 //! what each model may be admitted on. The kernel is unchanged — [`Settings`] is
-//! still built from exactly those nine fields, and everything else here is the
+//! is built from those fields, and everything else here is the
 //! daemon's own policy, read by the daemon and nowhere else.
 //!
 //! There are no defaults, in the file or in this module. Every field is required, an
@@ -23,40 +23,20 @@
 //! boundary decision depends on how a decimal rounded. `Ratio::new` panics on a zero
 //! denominator, so a zero is refused here, by name, before the kernel ever sees it.
 //!
-//! ## What a version 1 file states, in version 2 terms
-//!
-//! Version 2 keeps every number a version 1 file could state; only where and how it
-//! is written changed.
-//!
-//! | version 1 | version 2 |
-//! |---|---|
-//! | `leaf_bound_divisor`, `rollup_bound_divisor`, `frontier_cap` at the root | unchanged at the root |
-//! | `settings.nudge_growth_tokens` | `nudge_growth_tokens` |
-//! | `settings.min_growth_floor` | `min_growth_floor` |
-//! | `settings.min_growth_ratio` as `{numerators, denominator}` | `min_growth_ratio` as a decimal |
-//! | `settings.tier_nudge_tokens` | `tier_nudge_tokens`, unchanged |
-//! | `settings.tier_mass_share`, each share an object | `tier_mass_share`, each share a decimal or null |
-//! | `settings.max_context_pressure` as an object | `max_context_pressure` as a decimal |
-//! | `settings.min_pressure_benefit_tokens` | `min_pressure_benefit_tokens` |
-//! | `settings.min_pressure_benefit_ratio` as an object | `min_pressure_benefit_ratio` as a decimal |
-//! | `settings.selection` | `selection`, unchanged |
-//!
-//! A version 1 file is refused, and refused in its own terms: its `version` line is
-//! the one fact that matters, and a list of forty-one keys it does not carry would
-//! obscure it.
+//! Other versions are refused before their fields are interpreted.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use acp_txn::selection::SelectionPolicy;
-use acp_txn::settings::{Ratio, Settings, TierShares, TierThresholds};
+use acp_txn::settings::{Ratio, Settings, TierThresholds};
 use serde_json::Value;
 
 /// The only version this build reads.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 
-/// Every key a version 2 document carries, and the only keys it may carry.
-const ROOT_KEYS: [&str; 43] = [
+/// Every key a version 3 document carries, and the only keys it may carry.
+const ROOT_KEYS: [&str; 42] = [
     "admission_margin",
     "daemon_request_timeout_ms",
     "digest_max_tokens",
@@ -95,7 +75,6 @@ const ROOT_KEYS: [&str; 43] = [
     "summary_max_tokens",
     "summary_prompt_chars",
     "summary_row_chars",
-    "tier_mass_share",
     "tier_nudge_tokens",
     "turn_work_budget_ms",
     "version",
@@ -105,7 +84,7 @@ const ROOT_KEYS: [&str; 43] = [
 /// The policy a daemon runs under: the file, read once, before a request is heard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// The nine policy fields the kernel's [`Settings`] carries. Version 2 states
+    /// The policy fields the kernel's [`Settings`] carries. Version 3 states
     /// them at the root; this is the kernel's own shape, built from them.
     pub settings: Settings,
     /// How much of a window a leaf fold may spend on the messages it replaces.
@@ -114,13 +93,13 @@ pub struct Config {
     pub rollup_bound_divisor: u64,
     /// How many frontier blocks the projection keeps in view.
     pub frontier_cap: usize,
-    /// The bounds version 2 adds that the kernel never reads.
+    /// The bounds the kernel never reads.
     pub limits: Limits,
     /// What each model may be admitted on, keyed `<provider>/<model>`.
     pub models: BTreeMap<String, ModelPolicy>,
 }
 
-/// The numbers version 2 adds that the kernel does not read: what the daemon asks a
+/// The numbers the kernel does not read: what the daemon asks a
 /// model to write, when it asks, how long it waits, and what it reserves.
 ///
 /// Read by the daemon's own call sites. Every field is parsed and pinned by the tests
@@ -139,16 +118,13 @@ pub struct Limits {
     /// summariser request, so a fold over a large span leaves several small
     /// checkpoints instead of one that stood for a quarter of the budget.
     ///
-    /// `0` turns the cut off: the selected span is proposed as one unit, which is
-    /// what every version 2 file read before this field existed did. The value is a
+    /// `0` turns the cut off: the selected span is proposed as one unit. The value is a
     /// target, not a limit — a unit ends at the next completed exchange or turn
     /// boundary, so a unit may exceed it by the row that crosses it.
     pub span_target_tokens: u64,
     /// How many neighbouring summaries one merge proposal may consume.
     ///
-    /// `1` is the frozen rule: a merge pairs exactly two blocks of one tier, and
-    /// nothing about the behaviour every version 2 file had before this field
-    /// existed changes while this key is at its default. A larger value lets one
+    /// `1` makes a merge pair exactly two blocks of one tier. A larger value lets one
     /// proposal stand a run of adjacent same-tier blocks under a single summary —
     /// the rollup the pair path makes, with more children — which is the only way
     /// to retire a standing frontier faster than folding rows adds to it.
@@ -267,10 +243,6 @@ impl Config {
                 "t2": settings.tier_nudge_tokens.t2,
                 "t3": settings.tier_nudge_tokens.t3,
             },
-            "tier_mass_share": {
-                "t2": settings.tier_mass_share.t2.map_or(Value::Null, ratio_json),
-                "t3": settings.tier_mass_share.t3.map_or(Value::Null, ratio_json),
-            },
             "max_context_pressure": ratio_json(settings.max_context_pressure),
             "min_pressure_benefit_tokens": settings.min_pressure_benefit_tokens,
             "min_pressure_benefit_ratio": ratio_json(settings.min_pressure_benefit_ratio),
@@ -341,9 +313,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
 
 fn read(value: &Value) -> Result<Config, String> {
     let root = object(value, "settings")?;
-    // The version is decided first. A version 1 file is a different document shape,
-    // and its one useful refusal is that it is version 1 — not a list of forty-one keys
-    // it was never written to carry.
+    // Decide the version before interpreting a document's fields.
     let version = field(root, "version", "settings")?;
     if exact(version).and_then(|number| number.whole()) != Some(VERSION as i128) {
         return Err(format!(
@@ -358,7 +328,6 @@ fn read(value: &Value) -> Result<Config, String> {
             min_growth_floor: count(root, "min_growth_floor", "settings", 0)?,
             min_growth_ratio: rate(root, "min_growth_ratio", "settings", Bound::Between)?,
             tier_nudge_tokens: tier_thresholds(root)?,
-            tier_mass_share: tier_shares(root)?,
             max_context_pressure: rate(root, "max_context_pressure", "settings", Bound::Share)?,
             min_pressure_benefit_tokens: count(
                 root,
@@ -542,27 +511,13 @@ fn tier_thresholds(root: &Object) -> Result<TierThresholds, String> {
     })
 }
 
-fn tier_shares(root: &Object) -> Result<TierShares, String> {
-    let at = "settings.tier_mass_share";
-    let table = object(field(root, "tier_mass_share", "settings")?, at)?;
-    only(table, &["t2", "t3"], at)?;
-    // The second tier's share is what makes a rollup worth proposing; the third
-    // tier's may be null, which is how a policy states it never distils that far.
-    let t2 = rate(table, "t2", at, Bound::Share)?;
-    let t3 = match field(table, "t3", at)? {
-        Value::Null => None,
-        _ => Some(rate(table, "t3", at, Bound::Share)?),
-    };
-    Ok(TierShares { t2: Some(t2), t3 })
-}
-
 fn selection(root: &Object) -> Result<SelectionPolicy, String> {
     let at = "settings.selection";
     let table = object(field(root, "selection", "settings")?, at)?;
     only(table, &["keep_recent", "min_covered", "min_release"], at)?;
     Ok(SelectionPolicy {
         // A one-slot span protects nothing and a one-message span saves nothing, so
-        // the floors version 1 shipped survive into version 2.
+        // Preserve the selection floors.
         keep_recent: usize_of(
             count(table, "keep_recent", at, 2)?,
             "settings.selection.keep_recent",
@@ -785,7 +740,7 @@ mod config_tests {
     use super::*;
 
     /// The file this build ships, read exactly as a daemon reads it.
-    const SHIPPED: &str = include_str!("../settings-v2.json");
+    const SHIPPED: &str = include_str!("../settings-v3.json");
 
     fn shipped() -> Value {
         serde_json::from_str(SHIPPED).expect("the shipped file is JSON")
@@ -812,11 +767,6 @@ mod config_tests {
             "0.45 is nine twentieths, not the nearest double"
         );
         assert_eq!(
-            printed["tier_mass_share"]["t2"],
-            serde_json::json!({ "numerator": 7, "denominator": 20 })
-        );
-        assert_eq!(printed["tier_mass_share"]["t3"], Value::Null);
-        assert_eq!(
             printed["limits"]["estimator_prior_tokens_per_char"],
             serde_json::json!({ "numerator": 5, "denominator": 16 })
         );
@@ -829,9 +779,9 @@ mod config_tests {
             printed["models"]["anthropic/claude-opus-4-6"]["kind"],
             serde_json::json!("validated")
         );
-        // The printout states the policy and nothing else: fifteen groups, no field
+        // The printout states the policy and nothing else: fourteen groups, no field
         // invented along the way.
-        assert_eq!(printed.as_object().map(|object| object.len()), Some(15));
+        assert_eq!(printed.as_object().map(|object| object.len()), Some(14));
     }
 
     #[test]
@@ -844,8 +794,6 @@ mod config_tests {
         assert_eq!(settings.tier_nudge_tokens.t1, 8_000);
         assert_eq!(settings.tier_nudge_tokens.t2, 8_000);
         assert_eq!(settings.tier_nudge_tokens.t3, 20_000);
-        assert_eq!(settings.tier_mass_share.t2, Some(Ratio::new(35, 100)));
-        assert_eq!(settings.tier_mass_share.t3, None);
         assert_eq!(settings.max_context_pressure, Ratio::new(75, 100));
         assert_eq!(settings.min_pressure_benefit_tokens, 5_000);
         assert_eq!(settings.min_pressure_benefit_ratio, Ratio::new(1, 100));
@@ -961,38 +909,14 @@ mod config_tests {
     }
 
     #[test]
-    fn a_version_1_file_is_refused_in_its_own_terms() {
-        let version_1 = serde_json::json!({
-            "version": 1,
-            "leaf_bound_divisor": 5,
-            "rollup_bound_divisor": 4,
-            "frontier_cap": 3,
-            "settings": {
-                "nudge_growth_tokens": 2000,
-                "min_growth_floor": 500,
-                "min_growth_ratio": { "numerator": 1, "denominator": 2 },
-                "tier_nudge_tokens": { "t1": 2000, "t2": 4000, "t3": 8000 },
-                "tier_mass_share": { "t2": { "numerator": 1, "denominator": 4 }, "t3": null },
-                "max_context_pressure": { "numerator": 2, "denominator": 5 },
-                "min_pressure_benefit_tokens": 1500,
-                "min_pressure_benefit_ratio": { "numerator": 1, "denominator": 10 },
-                "selection": { "keep_recent": 3, "min_covered": 2, "min_release": 400 }
-            }
-        });
-        let error = read_value(&version_1).expect_err("version 1 is not accepted");
+    fn an_unsupported_version_is_refused_before_unknown_fields() {
+        let mut value = shipped();
+        value["version"] = serde_json::json!(4);
+        value["bogus"] = serde_json::json!(1);
+        let error = read_value(&value).expect_err("unsupported version is refused");
         assert_eq!(
-            error, "version 1 is not supported; this build reads version 2",
-            "a version 1 file is refused for exactly one reason"
-        );
-
-        // The same file with a key no version reads is still refused for its
-        // version alone: the version decides, before the key list is consulted.
-        let mut with_unknown = version_1;
-        with_unknown["bogus"] = serde_json::json!(1);
-        let error = read_value(&with_unknown).expect_err("version 1 is not accepted");
-        assert_eq!(
-            error, "version 1 is not supported; this build reads version 2",
-            "the version line is the single reason, unknown key or not"
+            error, "version 4 is not supported; this build reads version 3",
+            "version is checked before unknown fields"
         );
     }
 
@@ -1007,7 +931,7 @@ mod config_tests {
                 "the refusal names the field: {error}"
             );
             assert!(
-                error.contains("version 2 reads"),
+                error.contains("version 3 reads"),
                 "and says what this version does read: {error}"
             );
         }
@@ -1085,31 +1009,9 @@ mod config_tests {
     #[test]
     fn a_share_is_refused_when_it_is_not_a_number() {
         let mut value = shipped();
-        value["tier_mass_share"]["t3"] = serde_json::json!("0.2");
+        value["max_context_pressure"] = serde_json::json!("0.2");
         let error = read_value(&value).expect_err("a share written as a string is refused");
-        assert_eq!(error, "`settings.tier_mass_share.t3` must be a finite number");
-    }
-
-    #[test]
-    fn a_third_tier_share_may_be_stated_or_null() {
-        let mut value = shipped();
-        value["tier_mass_share"]["t3"] = serde_json::json!(0.5);
-        let config = read_value(&value).expect("a stated third-tier share loads");
-        assert_eq!(config.settings.tier_mass_share.t3, Some(Ratio::new(1, 2)));
-
-        value["tier_mass_share"]["t3"] = Value::Null;
-        let config = read_value(&value).expect("a null third-tier share loads");
-        assert_eq!(config.settings.tier_mass_share.t3, None);
-
-        value["tier_mass_share"]
-            .as_object_mut()
-            .expect("an object")
-            .remove("t3");
-        let error = read_value(&value).expect_err("the key itself is required");
-        assert_eq!(
-            error,
-            "`settings.tier_mass_share.t3` is required; version 2 has no defaults"
-        );
+        assert_eq!(error, "`settings.max_context_pressure` must be a finite number");
     }
 
     #[test]
@@ -1206,11 +1108,11 @@ mod config_tests {
         let mut value = shipped();
         value.as_object_mut().expect("an object").remove("version");
         let error = read_value(&value).expect_err("a version is required");
-        assert_eq!(error, "`settings.version` is required; version 2 has no defaults");
+        assert_eq!(error, "`settings.version` is required; version 3 has no defaults");
 
         value = shipped();
-        value["version"] = serde_json::json!(3);
+        value["version"] = serde_json::json!(4);
         let error = read_value(&value).expect_err("version 3 is not this build");
-        assert_eq!(error, "version 3 is not supported; this build reads version 2");
+        assert_eq!(error, "version 4 is not supported; this build reads version 3");
     }
 }

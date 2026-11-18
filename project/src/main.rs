@@ -1,4 +1,4 @@
-// A settings fixture states all forty fields of version 2 in one `json!` literal,
+// A settings fixture states the version 3 fields in one `json!` literal,
 // which expands past the default macro recursion limit.
 #![recursion_limit = "256"]
 
@@ -4740,7 +4740,7 @@ impl Session {
     ///
     /// A leaf fold is asked the two floors: the caller's `selection.min_release`
     /// and the band's `release_floor`. The gates that used to stand here — growth
-    /// (`nudge_due`), tier mass (`tier_nudge_due`) and the flat
+    /// (`nudge_due`), tier mass and the flat
     /// `min_pressure_benefit` — answered "is it time for *any* fold?", a question
     /// the pressure band has already answered for this daemon, and each
     /// independently blocked a bounded, structurally eligible leaf: at a 60 000
@@ -5350,7 +5350,7 @@ impl Session {
             .and_then(|view| view.msg_ref(id))
             .ok_or_else(|| Failure::new("row_gone", &format!("row {index} is not in the issued view")))?;
         let seq = reference.seq.0;
-        // `SETTINGS-V2.md:59` bounds a digest by two numbers, not one: the character
+        // A digest is bounded by two numbers, not one: the character
         // budget above (`digest_max_tokens*4`) and the share of the row the digest
         // replaces — `replaced_chars/leaf_bound_divisor`, and shorter than the row,
         // which `digest::text` refuses on its own. The share is the term that binds
@@ -8607,8 +8607,8 @@ fn child_entry(
 // named on the command line.
 #[cfg(test)]
 fn shipped_policy() -> config::Config {
-    config::parse(include_str!("../settings-v2.json"))
-        .expect("the shipped settings file is a complete version-2 policy")
+    config::parse(include_str!("../settings-v3.json"))
+        .expect("the shipped settings file is a complete version-3 policy")
 }
 
 // A policy with the eligibility gates inert: the behaviour the daemon had when it
@@ -10544,7 +10544,7 @@ mod configured_tests {
     /// synthetic: the file states a policy, it does not name a deployment.
     fn explicit() -> serde_json::Value {
         serde_json::json!({
-            "version": 2,
+            "version": 3,
             "leaf_bound_divisor": 5,
             "rollup_bound_divisor": 4,
             "frontier_cap": 3,
@@ -10552,7 +10552,6 @@ mod configured_tests {
             "min_growth_floor": 500,
             "min_growth_ratio": 0.5,
             "tier_nudge_tokens": { "t1": 2000, "t2": 4000, "t3": 8000 },
-            "tier_mass_share": { "t2": 0.25, "t3": null },
             "max_context_pressure": 0.4,
             "min_pressure_benefit_tokens": 1500,
             "min_pressure_benefit_ratio": 0.1,
@@ -11236,7 +11235,7 @@ mod digest_leaf_tests {
         assert_eq!(reply["kind"], "digest", "the move says what it did");
         let seq = reply["seq"].as_u64().expect("a digest names its row");
         // The ceiling a digest is written under is the smaller of the token budget
-        // and the share of the row it replaces (`SETTINGS-V2.md:59`), so the
+        // and the share of the row it replaces, so the
         // expectation is built the way the daemon builds it: a test that asked only
         // for `digest::ceiling` would pin the token budget alone and pass while the
         // share term went unenforced.
@@ -11468,7 +11467,7 @@ mod digest_leaf_tests {
         // The budget is one row wide, so the row alone is what the planner can
         // reach and the header is what used to be spent on top of it.
         let mut tight =
-            config::parse(include_str!("../settings-v2.json")).expect("the shipped policy");
+            config::parse(include_str!("../settings-v3.json")).expect("the shipped policy");
         tight.limits.summary_prompt_chars = 40_100;
         tight.settings.selection.min_covered = 1;
         let mut session = plain_session(scratch("prompt-budget"), "ses_prompt_budget", 900)
@@ -11522,7 +11521,7 @@ mod digest_leaf_tests {
     #[test]
     fn the_digest_ceiling_follows_the_settings_file() {
         let rows = rows_with_a_tool_output(3);
-        let mut tight = config::parse(include_str!("../settings-v2.json")).expect("the shipped policy");
+        let mut tight = config::parse(include_str!("../settings-v3.json")).expect("the shipped policy");
         tight.limits.digest_max_tokens = 250;
         let mut session = plain_session(scratch("tight"), "ses_tight", 1000).configured(tight);
         session.sync(&rows, None, None).expect("sync");
@@ -11552,7 +11551,7 @@ mod digest_leaf_tests {
 
     #[test]
     fn a_digest_is_also_bounded_by_the_share_of_the_row_it_replaces() {
-        // `SETTINGS-V2.md:59` states two terms, and this is the one the token budget
+        // The digest ceiling states two terms, and this is the one the token budget
         // does not state: a digest may not keep more than `1/leaf_bound_divisor` of
         // the row it stands for. The row here renders to about twenty thousand
         // characters, so the shipped divisor of four allows about five thousand —
@@ -12675,7 +12674,7 @@ mod decompose_tests {
     /// The gates a two-block history can reach: a merge releases a few dozen
     /// tokens, which no production threshold would call worth a model call.
     fn merging() -> crate::config::Config {
-        let mut file = config::parse(include_str!("../settings-v2.json")).expect("the shipped policy");
+        let mut file = config::parse(include_str!("../settings-v3.json")).expect("the shipped policy");
         file.frontier_cap = 1;
         file.settings.tier_nudge_tokens = acp_txn::settings::TierThresholds { t1: 1, t2: 1, t3: 1 };
         file.settings.nudge_growth_tokens = 1;
@@ -13241,7 +13240,7 @@ mod rollup_identity_tests {
     /// what lets a run of blocks stand long enough to be merged in one proposal.
     fn fixture(cap: usize, width: usize) -> crate::config::Config {
         let mut file: serde_json::Value =
-            serde_json::from_str(include_str!("../settings-v2.json")).expect("the shipped policy");
+            serde_json::from_str(include_str!("../settings-v3.json")).expect("the shipped policy");
         file["frontier_cap"] = serde_json::json!(cap);
         file["wide_merge_width"] = serde_json::json!(width);
         // The gates are the smallest the schema allows: this fixture is about the
@@ -13368,7 +13367,7 @@ mod rollup_identity_tests {
             // is never selected in the first place.
             let ceiling = rollup_bound(
                 400,
-                crate::config::parse(include_str!("../settings-v2.json"))
+                crate::config::parse(include_str!("../settings-v3.json"))
                     .expect("the shipped policy")
                     .rollup_bound_divisor,
             );
@@ -13693,7 +13692,7 @@ mod rollup_identity_tests {
     /// benefit floor: the only decline a caller can reach through the wire.
     fn benefit_floor() -> crate::config::Config {
         let mut file: serde_json::Value =
-            serde_json::from_str(include_str!("../settings-v2.json")).expect("the shipped policy");
+            serde_json::from_str(include_str!("../settings-v3.json")).expect("the shipped policy");
         file["frontier_cap"] = serde_json::json!(1);
         file["tier_nudge_tokens"] = serde_json::json!({"t1": 1, "t2": 1, "t3": 1});
         file["nudge_growth_tokens"] = serde_json::json!(1);
@@ -13762,13 +13761,10 @@ mod rollup_identity_tests {
         panic!("two blocks never stood over a 400-token window");
     }
 
-    /// N4 (parent decision (a)): `tier_mass_share` stays in the version 2 schema,
-    /// but a rollup is eligible on the frontier alone. This fixture states a share
-    /// no pair of summaries could ever reach — 99 % of the window — and the merge
-    /// is still offered, because merge planning never consults it.
+    /// A rollup is eligible on the frontier alone.
     #[test]
-    fn the_tier_mass_share_is_read_but_never_gates_a_merge() {
-        let mut file: serde_json::Value = serde_json::from_str(include_str!("../settings-v2.json"))
+    fn the_frontier_alone_makes_a_merge_eligible() {
+        let mut file: serde_json::Value = serde_json::from_str(include_str!("../settings-v3.json"))
             .expect("the shipped policy");
         file["frontier_cap"] = serde_json::json!(1);
         file["tier_nudge_tokens"] = serde_json::json!({"t1": 1, "t2": 1, "t3": 1});
@@ -13777,13 +13773,7 @@ mod rollup_identity_tests {
         file["min_growth_ratio"] = serde_json::json!(0.0001);
         file["min_pressure_benefit_tokens"] = serde_json::json!(5_000);
         file["min_pressure_benefit_ratio"] = serde_json::json!(0);
-        file["tier_mass_share"] = serde_json::json!({"t2": 0.99, "t3": null});
         let policy = crate::config::parse(&file.to_string()).expect("the fixture is a policy");
-        assert_eq!(
-            policy.settings.tier_mass_share.t2,
-            Some(crate::settings::Ratio::new(99, 100)),
-            "the share is accepted and held, not dropped on the floor"
-        );
 
         let dir = scratch("mass-share");
         let mut session = plain_session(dir, "ses_mass_share", 400).configured(policy);
@@ -14008,7 +13998,7 @@ mod terminal_kind_tests {
     /// stall check rather than the planner's end of material.
     fn tight() -> crate::config::Config {
         let mut file: serde_json::Value =
-            serde_json::from_str(include_str!("../settings-v2.json")).expect("the shipped policy");
+            serde_json::from_str(include_str!("../settings-v3.json")).expect("the shipped policy");
         file["selection"] = serde_json::json!({"keep_recent": 2, "min_covered": 2, "min_release": 0});
         file["tier_nudge_tokens"] = serde_json::json!({"t1": 1, "t2": 1, "t3": 1});
         file["nudge_growth_tokens"] = serde_json::json!(1);

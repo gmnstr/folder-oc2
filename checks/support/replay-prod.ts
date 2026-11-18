@@ -183,7 +183,7 @@ const AUDIT_STATE = join(arg("base", "") || arg("out", "") || "/dev/shm", `repla
 
 const PLUGIN = arg("plugin", join(ROOT, "plugin", "index.ts"))
 const BIN = arg("bin", join(ROOT, "project", "target", "debug", "acp-oc2d"))
-const SHIPPED_BASE = join(ROOT, "project", "settings-v2.json")
+const SHIPPED_BASE = join(ROOT, "project", "settings-v3.json")
 /** `explicit`: the operator names the shipped file (`options.settingsFile`).
  *  `default`: the operator names nothing — the plugin's own default wiring. */
 const WIRING = arg("wiring", "explicit") as "explicit" | "default"
@@ -1155,7 +1155,7 @@ async function auditConfiguration(mode: string): Promise<never> {
     shippedPolicy = await readSettings(SHIPPED)
   } catch (error) {
     shippedPolicy = null
-    record("config:shipped", false, `the shipped file is not accepted by the plugin's own loader: ${String(error)}`, "loader must accept project/settings-v2.json")
+    record("config:shipped", false, `the shipped file is not accepted by the plugin's own loader: ${String(error)}`, "loader must accept project/settings-v3.json")
   }
   if (shippedPolicy !== null) {
     record(
@@ -1183,7 +1183,7 @@ async function auditConfiguration(mode: string): Promise<never> {
     "config:default",
     fallback.hook && fallbackArgs.length > 0 && fallbackArgs.every((path) => path.length > 0 && realpathSync(path) === realpathSync(SHIPPED)) && fallback.leftBehind === 0,
     `hook ${fallback.hook ? "registered" : "missing"}; daemon argv ${fallback.argv.length === 0 ? "(no daemon)" : fallbackArgs.join(",") || "(no --settings)"}; ${fallback.leftBehind} daemon(s) left; log ${JSON.stringify(probeDigest(fallback.logs))}`,
-    "default wiring resolves project/settings-v2.json through the plugin's own path and passes it to the daemon",
+    "default wiring resolves project/settings-v3.json through the plugin's own path and passes it to the daemon",
   )
 
   if (mode === "daemon-no-settings") {
@@ -1216,9 +1216,9 @@ async function auditConfiguration(mode: string): Promise<never> {
   } else {
     const cases: Array<{ id: string; file: string; want: RegExp; why: string }> = [
       { id: "config:missing-file", file: join(AUDIT_STATE, "does-not-exist.json"), want: /managing nothing:.*(cannot be read|cannot be found|missing|ENOENT)/s, why: "a missing settings file must stop the plugin visibly" },
-      { id: "config:version-1", file: join(AUDIT_STATE, "version-1.json"), want: /managing nothing:.*(version 1 is not supported|not supported)/s, why: "an incompatible settings version must be refused, not ignored" },
+      { id: "config:unsupported-version", file: join(AUDIT_STATE, "unsupported-version.json"), want: /managing nothing:.*not supported/s, why: "an unsupported settings version must be refused, not ignored" },
     ]
-    writeFileSync(join(AUDIT_STATE, "version-1.json"), JSON.stringify({ ...shippedJson, version: 1 }, null, 2))
+    writeFileSync(join(AUDIT_STATE, "unsupported-version.json"), JSON.stringify({ ...shippedJson, version: 4 }, null, 2))
     const { admission_margin: _dropped, ...withoutMargin } = shippedJson
     writeFileSync(join(AUDIT_STATE, "missing-key.json"), JSON.stringify(withoutMargin, null, 2))
     cases.push({ id: "config:missing-key", file: join(AUDIT_STATE, "missing-key.json"), want: /managing nothing:.*is required/s, why: "a settings file missing a policy field must be refused" })

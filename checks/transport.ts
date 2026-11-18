@@ -68,7 +68,7 @@ function check(name: string, ok: boolean, detail = "") {
 // O1: the third argument is the settings file the daemon is always started with.
 // The stub ignores its argv, so the shipped file is passed for realism: a spawn
 // shape that omits `--settings` is not one the shim can produce any more.
-const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
+const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 
 const { Backend } = (await import("../plugin/index.ts")) as {
   Backend: new (bin: string, stateDir: string, settingsFile: string) => {

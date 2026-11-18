@@ -27,7 +27,7 @@ Bun.plugin({
 
 const { handleContext, DaemonError } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 const { readSettings } = await import("../plugin/settings.ts")
-const shipped = await readSettings(`${import.meta.dir}/../project/settings-v2.json`)
+const shipped = await readSettings(`${import.meta.dir}/../project/settings-v3.json`)
 // The shipped policy reserves 8,192 tokens for the answer and 2,048 as margin,
 // which the small fixture window cannot afford; those numbers are exercised in
 // checks/settings.ts and checks/admission.ts.

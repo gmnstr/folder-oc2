@@ -260,7 +260,7 @@ const chatty = (n: number, each: number) =>
   }))
 
 async function withSettings(tag: string, shape: (file: any) => void) {
-  const policy = JSON.parse(await Bun.file(`${import.meta.dir}/../project/settings-v2.json`).text())
+  const policy = JSON.parse(await Bun.file(`${import.meta.dir}/../project/settings-v3.json`).text())
   shape(policy)
   const path = join(dir, `bound-${tag}.json`)
   await Bun.write(path, JSON.stringify(policy, null, 2))

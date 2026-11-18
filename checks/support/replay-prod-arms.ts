@@ -109,13 +109,13 @@ export const MATRIX: ArmSpec[] = [
     name: "config-audit",
     args: ["--audit", "config"],
     expect: "pass",
-    note: "shipped file accepted; explicit and default wiring agree; missing/version-1 files fail visibly",
+    note: "shipped file accepted; explicit and default wiring agree; missing and invalid files fail visibly",
   },
   {
     name: "config-invalid-settings",
     args: ["--audit", "invalid"],
     expect: "pass",
-    note: "negative control: version-1 settings refused visibly, never silently replaced by defaults",
+    note: "negative control: unsupported settings versions are refused visibly",
   },
   {
     name: "config-daemon-no-settings",

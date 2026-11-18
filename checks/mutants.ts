@@ -61,7 +61,7 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     kind: "bun",
     check: "checks/settings.ts",
     expect: "kill",
-    note: "the F-O regression: a version 1 document must be refused as version 1, not as a list of keys",
+    note: "an unsupported version must be refused before its fields are interpreted",
     find: `  const version = field(root, "version", "settings")
   if (version !== SETTINGS_VERSION) {
     throw new Error(

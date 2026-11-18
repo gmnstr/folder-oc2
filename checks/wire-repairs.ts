@@ -33,7 +33,7 @@ Bun.plugin({
 
 const { handleContext, Refusal } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 const { readSettings } = await import("../plugin/settings.ts")
-const shipped = await readSettings(`${import.meta.dir}/../project/settings-v2.json`)
+const shipped = await readSettings(`${import.meta.dir}/../project/settings-v3.json`)
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {

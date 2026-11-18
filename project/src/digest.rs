@@ -24,7 +24,7 @@ use crate::rows;
 /// The ceiling is a policy number, not a constant of this module: the caller reads
 /// `digest_max_tokens` from the settings file and converts it with [`ceiling`]. This
 /// value is only what a daemon started without a settings file uses, and it is the
-/// one `project/settings-v2.json` states. The corpus tests pin it; nothing in the
+/// one `project/settings-v3.json` states. The corpus tests pin it; nothing in the
 /// daemon reads it.
 #[cfg(test)]
 pub const DEFAULT_MAX_TOKENS: u64 = 2_000;

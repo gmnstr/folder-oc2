@@ -43,7 +43,7 @@ try {
   noticeModule = null // the pre-notice tree: every notice assertion below fails, by design
 }
 
-const SHIPPED = join(import.meta.dir, "..", "project", "settings-v2.json")
+const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
 const root = mkdtempSync(join(tmpdir(), "acp-notice-"))
 
 let failures = 0

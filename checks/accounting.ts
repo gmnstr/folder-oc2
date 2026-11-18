@@ -20,7 +20,7 @@ const path = await import("node:path")
 
 const ROOT = path.resolve(import.meta.dir, "..")
 const { readSettings } = await import("../plugin/settings.ts")
-const settings = await readSettings(`${import.meta.dir}/../project/settings-v2.json`)
+const settings = await readSettings(`${import.meta.dir}/../project/settings-v3.json`)
 const BIN = `${ROOT}/project/target/debug/acp-oc2d`
 const LIMIT = 20
 
@@ -74,7 +74,7 @@ function sizeOf(messages: ReadonlyArray<unknown>) {
 // (project/src/rows.rs:302-319), so a fold stops in front of it.
 //
 // R31: the shipped policy stands a proposal down below its growth floor
-// (`nudge_growth_tokens` / `min_growth_floor` 8000, project/settings-v2.json:6-7,
+// (`nudge_growth_tokens` / `min_growth_floor` 8000, project/settings-v3.json:6-7,
 // read at project/src/main.rs:3266-3274), so the run the fold takes has to be
 // material: four readable rows of ~12 KB each, about 48 KB and ~15 000 tokens by
 // the daemon's estimate. The prose differs per row, so nothing can collapse it.
@@ -233,7 +233,7 @@ if (!fresh.ok) console.log("skip  block (1): the daemon binary is older than pro
  * `settingsPath` is required, not decoration: the daemon keeps no compiled policy
  * to fall back on (O1/N5 — a bare start is refused), so every spawn names the file
  * whose numbers it runs. The shipped file states `keep_recent: 3`
- * (project/settings-v2.json:14, asserted at project/src/config.rs:804); a policy
+ * (project/settings-v3.json:14, asserted at project/src/config.rs:804); a policy
  * divergence is exercised by pointing `--settings` at a different file, never by
  * leaving the flag out. */
 function openDaemon(dir: string, settingsPath: string) {
@@ -274,7 +274,7 @@ if (fresh.ok) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-oc2-accounting-"))
   // R30: run the shipped policy. keep_recent: 3 lets the over-target turn offer a
   // fold; the control below runs the same rows with keep_recent: 8 and stops instead.
-  const { child, call } = openDaemon(dir, `${import.meta.dir}/../project/settings-v2.json`)
+  const { child, call } = openDaemon(dir, `${import.meta.dir}/../project/settings-v3.json`)
   const sync = (extra: Record<string, unknown> = {}) =>
     call({ version: 2, verb: "sync", session: SESSION, target_tokens: LIMIT, deficit: 0, rows, ...extra })
 
@@ -501,7 +501,7 @@ if (fresh.ok) {
   // difference from the run above is the knob, not the presence of a file.
   const divergent = path.join(dir, "settings-keep-recent-8.json")
   {
-    const shipped = JSON.parse(await fs.readFile(`${import.meta.dir}/../project/settings-v2.json`, "utf8"))
+    const shipped = JSON.parse(await fs.readFile(`${import.meta.dir}/../project/settings-v3.json`, "utf8"))
     shipped.selection = { ...shipped.selection, keep_recent: 8 }
     await fs.writeFile(divergent, `${JSON.stringify(shipped, null, 2)}\n`)
   }

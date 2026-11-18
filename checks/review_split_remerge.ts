@@ -446,7 +446,7 @@ check("and the recovered daemon still offers no merge", !isRollup(recovered.fold
     },
     // The shim reads the policy before it will talk to a daemon, and the shipped
     // file is the one every other check hands it (checks/settings.ts pins it).
-    settings: await readSettings(`${import.meta.dir}/../project/settings-v2.json`),
+    settings: await readSettings(`${import.meta.dir}/../project/settings-v3.json`),
     // Under v2 the shim admits on its own count of the array it dispatches (the
     // daemon's `state` is advisory), so the window this fixture states is what
     // makes the turn over budget, exactly as it does in production.

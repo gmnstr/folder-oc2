@@ -4,7 +4,7 @@
  * The daemon loads the same file (`project/src/config.rs`) and refuses to start
  * on anything it does not understand. The shim needs a subset of those numbers to
  * run the convergence loop and the admission gate, so it reads the same file with
- * the same rules: flat, `version: 2`, every key required, unknown keys refused,
+ * the same rules: flat, `version: 3`, every key required, unknown keys refused,
  * no defaults in code.
  *
  * "The same rules" is a contract, not a coincidence: `checks/settings.ts` asserts
@@ -18,7 +18,7 @@
  */
 import { readFile } from "node:fs/promises"
 
-export const SETTINGS_VERSION = 2
+export const SETTINGS_VERSION = 3
 
 export type ModelKind = "bounded" | "validated" | "unbounded"
 
@@ -31,7 +31,7 @@ export interface ModelPolicy {
 }
 
 export interface Settings {
-  readonly version: 2
+  readonly version: 3
   readonly leaf_bound_divisor: number
   readonly rollup_bound_divisor: number
   readonly frontier_cap: number
@@ -39,7 +39,6 @@ export interface Settings {
   readonly min_growth_floor: number
   readonly min_growth_ratio: number
   readonly tier_nudge_tokens: { readonly t1: number; readonly t2: number; readonly t3: number }
-  readonly tier_mass_share: { readonly t2: number; readonly t3: number | null }
   readonly max_context_pressure: number
   readonly min_pressure_benefit_tokens: number
   readonly min_pressure_benefit_ratio: number
@@ -128,7 +127,6 @@ const TOP_KEYS = [
   "summary_max_tokens",
   "summary_prompt_chars",
   "summary_row_chars",
-  "tier_mass_share",
   "tier_nudge_tokens",
   "turn_work_budget_ms",
   "version",
@@ -153,7 +151,7 @@ function only(value: Record<string, unknown>, keys: ReadonlyArray<string>, at: s
 }
 
 function field(value: Record<string, unknown>, name: string, at: string): unknown {
-  if (!(name in value)) fail(`${at}.${name}`, "is required; version 2 has no defaults")
+  if (!(name in value)) fail(`${at}.${name}`, "is required; version 3 has no defaults")
   return value[name]
 }
 
@@ -225,9 +223,8 @@ function models(value: unknown, at: string): Readonly<Record<string, ModelPolicy
  * refuse to start with; there is no partial or defaulted result. */
 export function parseSettings(value: unknown): Settings {
   const root = object(value, "settings")
-  // The version is decided first, exactly as the daemon does (project/src/config.rs:308-319).
-  // A version 1 document is a different shape, and its one useful refusal is that
-  // it is version 1 — not a list of keys it was never written to carry.
+  // The version is decided first, exactly as the daemon does (project/src/config.rs:308-319):
+  // a document of any other version is refused whole, never key by key. — not a list of keys it was never written to carry.
   const version = field(root, "version", "settings")
   if (version !== SETTINGS_VERSION) {
     throw new Error(
@@ -242,16 +239,13 @@ export function parseSettings(value: unknown): Settings {
 
   const tierNudge = object(field(root, "tier_nudge_tokens", "settings"), "settings.tier_nudge_tokens")
   only(tierNudge, ["t1", "t2", "t3"], "settings.tier_nudge_tokens")
-  const tierMass = object(field(root, "tier_mass_share", "settings"), "settings.tier_mass_share")
-  only(tierMass, ["t2", "t3"], "settings.tier_mass_share")
   const selection = object(field(root, "selection", "settings"), "settings.selection")
   only(selection, ["keep_recent", "min_covered", "min_release"], "settings.selection")
-  // The floors are v1's and survive v2: the last rows are what the request is
+  // Each floor is two: the last rows are what the request is
   // about, and a one-row span releases nothing.
   const keepRecent = count(selection, "keep_recent", "settings.selection", 2)
   const minCovered = count(selection, "min_covered", "settings.selection", 2)
 
-  const t3 = field(tierMass, "t3", "settings.tier_mass_share")
   const sizeGate = field(root, "size_gate", "settings")
   if (sizeGate !== "estimate" && sizeGate !== "upper_bound") {
     fail("settings.size_gate", 'must be "estimate" or "upper_bound"')
@@ -264,7 +258,7 @@ export function parseSettings(value: unknown): Settings {
   }
 
   return {
-    version: 2,
+    version: 3,
     leaf_bound_divisor: divisors("leaf_bound_divisor"),
     rollup_bound_divisor: divisors("rollup_bound_divisor"),
     frontier_cap: tokens("frontier_cap"),
@@ -275,10 +269,6 @@ export function parseSettings(value: unknown): Settings {
       t1: count(tierNudge, "t1", "settings.tier_nudge_tokens"),
       t2: count(tierNudge, "t2", "settings.tier_nudge_tokens"),
       t3: count(tierNudge, "t3", "settings.tier_nudge_tokens"),
-    },
-    tier_mass_share: {
-      t2: number(tierMass, "t2", "settings.tier_mass_share", share),
-      t3: t3 === null ? null : number(tierMass, "t3", "settings.tier_mass_share", share),
     },
     max_context_pressure: rate("max_context_pressure", share),
     min_pressure_benefit_tokens: tokens("min_pressure_benefit_tokens"),

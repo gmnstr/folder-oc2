@@ -64,7 +64,7 @@ function check(name: string, ok: boolean, detail = "") {
   }
 }
 
-const shipped = JSON.parse(readFileSync(`${import.meta.dir}/../project/settings-v2.json`, "utf8"))
+const shipped = JSON.parse(readFileSync(`${import.meta.dir}/../project/settings-v3.json`, "utf8"))
 const tuned = {
   ...shipped,
   nudge_growth_tokens: 1,

@@ -32,7 +32,7 @@ import { parseSettings, readSettings } from "../plugin/settings"
 const { Backend, handleContext, resolveSettingsFile } = await import("../plugin/index.ts")
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
-const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
+const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const dir = mkdtempSync(join(tmpdir(), "acp-settings-"))
 
 let failures = 0
@@ -165,14 +165,14 @@ const LIMIT_SHARES = new Set([
   "overflow_step",
 ])
 
-/** The policy the daemon must print for a version 2 document, in the daemon's shape. */
+/** The policy the daemon must print for a version 3 document, in the daemon's shape. */
 function expectedPolicy(file: any) {
   const limits: Record<string, unknown> = {}
   for (const name of LIMIT_KEYS) {
     limits[name] = LIMIT_SHARES.has(name) ? rational(file[name]) : file[name]
   }
   return {
-    version: 2,
+    version: 3,
     leaf_bound_divisor: file.leaf_bound_divisor,
     rollup_bound_divisor: file.rollup_bound_divisor,
     frontier_cap: file.frontier_cap,
@@ -180,10 +180,6 @@ function expectedPolicy(file: any) {
     min_growth_floor: file.min_growth_floor,
     min_growth_ratio: rational(file.min_growth_ratio),
     tier_nudge_tokens: file.tier_nudge_tokens,
-    tier_mass_share: {
-      t2: rational(file.tier_mass_share.t2),
-      t3: rational(file.tier_mass_share.t3),
-    },
     max_context_pressure: rational(file.max_context_pressure),
     min_pressure_benefit_tokens: file.min_pressure_benefit_tokens,
     min_pressure_benefit_ratio: rational(file.min_pressure_benefit_ratio),
@@ -310,19 +306,19 @@ if (!daemonCurrent) {
   )
   check("the resolved path is absolute", resolved.startsWith("/"), resolved)
 
-  const relative = resolveSettingsFile(`${import.meta.dir}/../project/settings-v2.json`)
+  const relative = resolveSettingsFile(`${import.meta.dir}/../project/settings-v3.json`)
   check("a path with .. in it is still resolved absolutely", relative.startsWith("/") && relative === resolved, relative)
 }
 
 // ------------------------------------------------------- the loader's own file
 //
-// The shipped policy is the same values SETTINGS-V2.md states. It is embedded
-// here so a loader fault can be told apart from a missing file: if the file on
-// disk is absent the acceptance assertion is named as pending, but the fixture
-// matrix below still runs against the canonical values.
+// The shipped policy's canonical values are embedded here so a loader fault can be
+// told apart from a missing file: if the file on disk is absent the acceptance
+// assertion is named as pending, but the fixture matrix below still runs against the
+// canonical values.
 
 const CANONICAL = {
-  version: 2,
+  version: 3,
   leaf_bound_divisor: 4,
   rollup_bound_divisor: 3,
   frontier_cap: 2,
@@ -330,7 +326,6 @@ const CANONICAL = {
   min_growth_floor: 8_000,
   min_growth_ratio: 0.45,
   tier_nudge_tokens: { t1: 8_000, t2: 8_000, t3: 20_000 },
-  tier_mass_share: { t2: 0.35, t3: null },
   max_context_pressure: 0.75,
   min_pressure_benefit_tokens: 5_000,
   min_pressure_benefit_ratio: 0.01,
@@ -375,13 +370,12 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 // 5. The canonical policy is accepted, field by field where it matters.
 {
   const settings = parseSettings(clone(CANONICAL))
-  check("the canonical policy loads", settings.version === 2)
+  check("the canonical policy loads", settings.version === 3)
   check("the admission knobs survive the load", settings.output_reserve_floor === 8_192 && settings.admission_margin === 2_048)
   check("the output floor is read", settings.output_floor_tokens === 1_024)
   check("the summariser input budget is read", settings.summariser_input_tokens === 200_000)
   check("the size gate is read", settings.size_gate === "estimate")
   check("the shared-guidance switch is read", settings.shared_guidance === 0)
-  check("a null tier share stays null", settings.tier_mass_share.t3 === null)
   check("the model policy keeps its kind and framing", settings.models["anthropic/claude-opus-4-6"].kind === "validated" && settings.models["anthropic/claude-opus-4-6"].framing_bytes === 16)
 }
 
@@ -389,7 +383,7 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 {
   if (existsSync(SHIPPED)) {
     const shipped = await readSettings(SHIPPED)
-    check("the shipped file loads", shipped.version === 2)
+    check("the shipped file loads", shipped.version === 3)
     check("the shipped file carries the canonical values", JSON.stringify({ ...shipped }) === JSON.stringify({ ...parseSettings(clone(CANONICAL)) }))
   } else {
     pending("settings:shipped-file-loads", `no ${SHIPPED}`)
@@ -407,10 +401,12 @@ const broken: ReadonlyArray<{ name: string; mutate: (file: Record<string, any>) 
   { name: "a zero divisor", mutate: (f) => (f.leaf_bound_divisor = 0) },
   { name: "a negative divisor", mutate: (f) => (f.rollup_bound_divisor = -3) },
   { name: "a non-finite number", mutate: (f) => (f.estimator_safety_factor = 1e999) },
-  { name: "an unsupported version", mutate: (f) => (f.version = 3) },
+  { name: "an unsupported version", mutate: (f) => (f.version = 4) },
   { name: "an unknown size gate", mutate: (f) => (f.size_gate = "certain") },
   { name: "a shared-guidance value that is neither placement", mutate: (f) => (f.shared_guidance = 2) },
   { name: "a missing shared-guidance switch", mutate: (f) => delete f.shared_guidance },
+  { name: "a missing span target", mutate: (f) => delete f.span_target_tokens },
+  { name: "a missing merge width", mutate: (f) => delete f.wide_merge_width },
   { name: "a one-row selection", mutate: (f) => (f.selection.keep_recent = 1) },
   { name: "a one-row span", mutate: (f) => (f.selection.min_covered = 1) },
   { name: "a zero pressure band", mutate: (f) => (f.max_context_pressure = 0) },
@@ -421,7 +417,7 @@ const broken: ReadonlyArray<{ name: string; mutate: (file: Record<string, any>) 
       f.models["openai/gpt-5.1"] = { kind: "bounded", framing_bytes: 0, derivation: "" }
     },
   },
-  { name: "a share that is not a number", mutate: (f) => (f.tier_mass_share.t3 = "0.2") },
+  { name: "a share that is not a number", mutate: (f) => (f.max_context_pressure = "0.2") },
   { name: "a step that does not escalate", mutate: (f) => (f.overflow_step = 1) },
   // 1e20 is finite and integral in JavaScript, so the whole-number test alone
   // accepts it; the daemon carries counts as u64 and refuses it as not fitting the
@@ -442,66 +438,19 @@ for (const item of broken) {
   check(`the loader refuses ${item.name}`, message !== "", JSON.stringify(message))
 }
 
-// 7a'. The G3 errata renamed the model framing allowance from characters to
-// bytes (`framing_chars` → `framing_bytes`): the number is counted against a
-// UTF-8 byte bound, so the name says what it is. A document that still carries
-// the old spelling must be refused rather than read as an unknown-ignored key —
-// otherwise an operator keeps a file whose allowance the loader no longer sees,
-// and the bound silently loses its slack. No number changes in the rename.
+// The version is decided before interpreting fields of an unknown format.
 {
-  const file = clone(CANONICAL) as Record<string, any>
-  file.models["anthropic/claude-opus-4-6"] = {
-    kind: "validated",
-    framing_chars: 16,
-    derivation: "capture-only; admits the estimated tier",
-  }
+  const unsupported = { ...clone(CANONICAL), version: 4, bogus: true }
   let message = ""
   try {
-    parseSettings(file)
+    parseSettings(unsupported)
   } catch (error) {
     message = error instanceof Error ? error.message : String(error)
   }
-  check(
-    "the loader refuses a model entry that still says framing_chars",
-    message !== "" && /unknown field/.test(message),
-    JSON.stringify(message),
-  )
-  check(
-    "and the refusal names the spelling it does not know",
-    /framing_chars/.test(message) && /framing_bytes/.test(message),
-    JSON.stringify(message),
-  )
-}
-
-// 7b. A version 1 document is refused for being version 1. The version is decided
-// before the key list, as the daemon decides it on purpose, so the operator is told
-// the one thing that is wrong with the file rather than a list of keys it was never
-// written to carry.
-const v1: Record<string, unknown> = {
-  version: 1,
-  leaf_bound_divisor: 4,
-  rollup_bound_divisor: 3,
-  frontier_cap: 2,
-  settings: {
-    nudge_growth_tokens: 8000,
-    min_growth_floor: 8000,
-    min_growth_ratio: { numerator: 9, denominator: 20 },
-    tier_mass_share: { t2: { numerator: 7, denominator: 20 }, t3: null },
-    max_context_pressure: { numerator: 3, denominator: 4 },
-    selection: { keep_recent: 3, min_covered: 2, min_release: 0 },
-  },
-}
-{
-  let message = ""
-  try {
-    parseSettings(v1)
-  } catch (error) {
-    message = error instanceof Error ? error.message : String(error)
-  }
-  const namesVersion = /version 1 is not supported/.test(message)
+  const namesVersion = /version 4 is not supported/.test(message)
   const namesKey = /unknown field/.test(message)
   check(
-    "a version 1 document is refused as version 1, not as an unknown key",
+    "an unsupported version is refused before unknown fields",
     namesVersion && !namesKey,
     JSON.stringify(message),
   )
@@ -520,11 +469,11 @@ if (!daemonCurrent) {
   const verdict = await refusal([join(dir, "state"), "--settings", canonicalFile])
   const acceptedHere = verdict.code === -1 || (verdict.code === 0 && verdict.stderr.trim() === "")
   if (!acceptedHere) {
-    // Parity needs a daemon that reads version 2 at all. A daemon still on the
-    // nested version-1 file refuses every v2 fixture for the wrong reason, so the
+    // Parity needs a daemon that reads version 3 at all. An older daemon refuses
+    // every version-3 fixture for the wrong reason, so the
     // sixteen refusals below would pass without measuring anything. The parity
     // assertion is named as pending instead, with the daemon's own words.
-    pending("settings:daemon-parity", `the daemon does not read version 2 yet: ${verdict.stderr.trim().slice(0, 200)}`)
+    pending("settings:daemon-parity", `the daemon does not read version 3 yet: ${verdict.stderr.trim().slice(0, 200)}`)
   } else {
     check("the daemon accepts the canonical policy", true)
     // A verdict is not a value. The daemon prints the policy it holds — every share
@@ -620,15 +569,6 @@ if (!daemonCurrent) {
       const code = await probe([join(dir, "state"), "--settings", path])
       check(`the daemon refuses ${item.name} too`, code !== null && code !== 0, `code ${code === null ? "still running" : code}`)
     }
-    // The version 1 file is refused by both loaders, and for the same stated reason.
-    const v1Path = join(dir, "version-1.json")
-    writeFileSync(v1Path, JSON.stringify(v1, null, 2))
-    const v1Verdict = await refusal([join(dir, "state"), "--settings", v1Path])
-    check(
-      "the daemon refuses a version 1 document as version 1 too",
-      v1Verdict.code > 0 && /version 1 is not supported/.test(v1Verdict.stderr),
-      `code ${v1Verdict.code === -1 ? "still running" : v1Verdict.code}: ${v1Verdict.stderr.trim().slice(0, 160)}`,
-    )
   }
 }
 

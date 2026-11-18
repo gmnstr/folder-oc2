@@ -38,7 +38,7 @@ const { handleContext, measure, parseSettings } = (await import("../plugin/index
   parseSettings(value: unknown): any
 }
 
-const CANONICAL = JSON.parse(readFileSync(join(import.meta.dir, "..", "project", "settings-v2.json"), "utf8"))
+const CANONICAL = JSON.parse(readFileSync(join(import.meta.dir, "..", "project", "settings-v3.json"), "utf8"))
 
 const KEY = "anthropic/claude-opus-4-6"
 // The live session's shape, shrunk to one model: a 200,000-token window with a

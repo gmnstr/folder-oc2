@@ -135,7 +135,7 @@ type Shim = {
 
 // O1: the shim always starts the daemon with a settings file; the stub child ignores
 // its argv, so the shipped file is passed and only the spawn shape matters here.
-const SHIPPED = join(import.meta.dir, "../project/settings-v2.json")
+const SHIPPED = join(import.meta.dir, "../project/settings-v3.json")
 
 const { Backend } = (await import("../plugin/index.ts")) as {
   Backend: new (bin: string, stateDir: string, settingsFile: string) => Shim

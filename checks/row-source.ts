@@ -34,7 +34,7 @@ Bun.plugin({
 const { handleContext } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 const { applyProjection } = await import("../plugin/projection.ts")
 const { readSettings } = await import("../plugin/settings.ts")
-const shipped = await readSettings(`${import.meta.dir}/../project/settings-v2.json`)
+const shipped = await readSettings(`${import.meta.dir}/../project/settings-v3.json`)
 // The shipped reserve and margin are bigger than this fixture's window; the
 // shipped numbers are exercised in checks/settings.ts and checks/admission.ts.
 const settings = { ...shipped, output_reserve_floor: 0, admission_margin: 0, output_floor_tokens: 1 }

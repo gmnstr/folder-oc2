@@ -25,7 +25,7 @@ Bun.plugin({
 
 const { ACPOpenCode } = await import("../plugin/index.ts")
 
-const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
+const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const dir = mkdtempSync(join(tmpdir(), "acp-state-dir-"))
 const project = join(dir, "project")
 mkdirSync(project, { recursive: true })

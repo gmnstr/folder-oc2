@@ -99,7 +99,7 @@ const module = (await import("../plugin/index.ts")) as any
 const { Backend, handleContext } = module
 const { readSettings } = await import("../plugin/settings.ts")
 
-const SHIPPED = join(import.meta.dir, "..", "project", "settings-v2.json")
+const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
 const settings = await readSettings(SHIPPED)
 
 let failures = 0

@@ -38,7 +38,7 @@ const summaryModelOf: (model: any, variants: any) => any =
   typeof module.summaryModelOf === "function" ? module.summaryModelOf : () => undefined
 const { readSettings } = await import("../plugin/settings.ts")
 
-const SHIPPED = join(import.meta.dir, "..", "project", "settings-v2.json")
+const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
 const root = mkdtempSync(join(tmpdir(), "acp-summodel-"))
 
 let failures = 0

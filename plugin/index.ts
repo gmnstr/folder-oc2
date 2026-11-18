@@ -110,13 +110,13 @@ function resolveStateDir(named: string | undefined, ctx: any): string {
  * same file; the plugin carries the path only, and reads it with the same strictness
  * the daemon does. */
 function defaultSettingsFile(): string {
-  return join(import.meta.dir, "..", "project", "settings-v2.json")
+  return join(import.meta.dir, "..", "project", "settings-v3.json")
 }
 
 /** O1: the one absolute path both sides read.
  *
  * `options.settingsFile` is the operator's override; otherwise the plugin's own
- * shipped `project/settings-v2.json`. The path is resolved against the working
+ * shipped `project/settings-v3.json`. The path is resolved against the working
  * directory, then through `realpath`, so the daemon is spawned with an absolute
  * path that does not depend on the cwd it happens to inherit. `--settings` is
  * mandatory on the daemon side (N5/O1), so a file that cannot be resolved is a
@@ -169,7 +169,7 @@ interface Options {
   stateDir?: string
   /** Model context window, if it cannot be read from the model list. */
   contextLimit?: number
-  /** Versioned settings file. Absent means the shipped `project/settings-v2.json`;
+  /** Versioned settings file. Absent means the shipped `project/settings-v3.json`;
    * either way it is resolved to an absolute real path and passed to the daemon as
    * `--settings`, which the daemon requires (O1). */
   settingsFile?: string
@@ -3612,7 +3612,7 @@ export const ACPOpenCode = Plugin.define({
     // surface but no session hook and no daemon binary. The TUI copy returns before
     // anything is resolved or locked: all it does is read the notices the server
     // copy recorded and show them, so a client machine that has never seen a
-    // `settings-v2.json` still shows the folds its server made.
+    // `settings-v3.json` still shows the folds its server made.
     const chat = chatNotifier(ctx)
     if (chat !== null && typeof ctx?.session?.hook !== "function") {
       let where: string

@@ -16,7 +16,7 @@
 export const DAEMON = `${import.meta.dir}/../project/target/debug/acp-oc2d`
 
 /** The policy file the shipped plugin hands the daemon when the operator names none. */
-export const SHIPPED_SETTINGS = `${import.meta.dir}/../project/settings-v2.json`
+export const SHIPPED_SETTINGS = `${import.meta.dir}/../project/settings-v3.json`
 
 /** `argv` for one daemon: binary, state directory, the settings file it must read,
  * then anything the check adds after it. */

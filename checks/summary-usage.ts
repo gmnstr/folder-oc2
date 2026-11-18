@@ -30,7 +30,7 @@ const module = (await import("../plugin/index.ts")) as any
 const { handleContext, EventLog } = module
 const { readSettings } = await import("../plugin/settings.ts")
 
-const SHIPPED = join(import.meta.dir, "..", "project", "settings-v2.json")
+const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
 const settings = await readSettings(SHIPPED)
 const root = mkdtempSync(join(tmpdir(), "acp-summary-usage-"))
 

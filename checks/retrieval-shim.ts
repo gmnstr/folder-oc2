@@ -40,7 +40,7 @@ const D6_EXPAND =
 const D6_SEARCH =
   "Find where earlier material was condensed. Returns handles and a short location line; use `acp_expand` to read them. Rows already folded into a checkpoint are not matched by search — read that material with `acp_expand` on the checkpoint's handle. Read-only."
 
-const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
+const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const SESSION = "ses_retrieval"
 const PREVIEW_FIXTURE = "x".repeat(400)
 

@@ -569,7 +569,7 @@ const shownIds = (reply: any) =>
   // the digest disabled by a settings file that puts `summary_row_chars` above the
   // row, the same row stays verbatim in the projection and the request stays over
   // budget — nothing is dropped, nothing is shortened without a digest.
-  const settings = JSON.parse(await Bun.file(`${import.meta.dir}/../project/settings-v2.json`).text())
+  const settings = JSON.parse(await Bun.file(`${import.meta.dir}/../project/settings-v3.json`).text())
   settings.summary_row_chars = 100_000
   const settingsFile = join(dir, "digest-off.json")
   await Bun.write(settingsFile, JSON.stringify(settings, null, 2))

@@ -520,17 +520,15 @@ behaviour as a daemon that is not installed.
 The daemon's policy is a versioned JSON file, and there is no compiled fallback: the daemon
 refuses to start without `--settings <path>` and reads the file once, before it accepts a
 request (N5/O1). The shim resolves that path — the plugin option `settingsFile`, or the
-shipped `project/settings-v2.json` — to an absolute real path, fails visibly if it is
+shipped `project/settings-v3.json` — to an absolute real path, fails visibly if it is
 missing or is not a regular file, and passes the same path to the daemon, so both sides
 always run one policy. The daemon's state directory is likewise resolved once at setup to an
 absolute path under the host's project directory (`ctx.directory ?? process.cwd()` plus
 `.acp-oc2`), never a bare name the child would resolve against its own working directory.
 
-The file is version 2, flat, and states every field. There are no partial defaults and no
+The file is version 3, flat, and states every field. There are no partial defaults and no
 named profile: a policy that leaves a number out is refused rather than completed from
-another policy's values, and `version` must be `2`. A version 1 file is refused in its own
-terms — `version 1 is not supported; this build reads version 2` — rather than as a list of
-forty-one keys it does not carry. A missing field, an unknown field, a value of the wrong
+another policy's values, and `version` must be `3`. A missing field, an unknown field, a value of the wrong
 shape, a non-finite number, a zero divisor or cap, a share outside `(0, 1]`, and a
 `keep_recent` or `min_covered` below 2 all stop the daemon at startup with the field named
 on stderr. The plugin logs `managing nothing: <detail>` at setup and leaves context
@@ -542,9 +540,8 @@ timeouts, and `project/src/config.rs` for the daemon's folding. `checks/settings
 asserts that they accept and refuse the same documents, and — through the daemon's
 `--print-settings` diagnostic — that they hold the same values, shares included.
 
-**What the kernel owns.** Nine fields are the kernel's `Settings`, unchanged from version 1
-and unchanged in the kernel itself: `nudge_growth_tokens`, `min_growth_floor`,
-`min_growth_ratio`, `tier_nudge_tokens`, `tier_mass_share`, `max_context_pressure`,
+**What the kernel owns.** These fields feed the kernel's `Settings`: `nudge_growth_tokens`, `min_growth_floor`,
+`min_growth_ratio`, `tier_nudge_tokens`, `max_context_pressure`,
 `min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` and `selection`. Everything else
 in the file is the daemon's own policy: it bounds what the daemon asks a model to write,
 when it asks, how long it waits and what it reserves, and no kernel code reads it.
@@ -555,8 +552,8 @@ kernel decides a band boundary by exact comparison and the nearest double is not
 twentieths. The file may state any decimal; `--print-settings` answers with each share as
 `{ "numerator": 9, "denominator": 20 }`, which is the value the daemon actually compares.
 
-The complete document this build ships is `project/settings-v2.json` — forty-one fields, every
-one of them required. Copy it and change the numbers.
+The complete document this build ships is `project/settings-v3.json` — every field is
+required. Copy it and change the numbers.
 
 | field | decides |
 |---|---|
@@ -564,7 +561,7 @@ one of them required. Copy it and change the numbers.
 | `frontier_cap` | how many frontier blocks the projection keeps in view. This is a merge's whole eligibility rule: once that many blocks stand and two adjacent ones share a tier, the next proposal is a rollup of that pair, whatever the summaries and the leaf floor say |
 | `max_context_pressure` | the share of the window at which a projection is over budget. The band fires *at* the share, where the shipped ceiling fires strictly over three quarters. The shim states `window × share` as the turn's `target_tokens` (never more than the admission budget), so above the band the daemon keeps being asked to fold — the shipped 0.75 on a 1,048,576 window is a 786,432-token target, and 0.1 is 104,858 |
 | `nudge_growth_tokens`, `min_growth_floor`, `min_growth_ratio` | how much the projection must have grown since the last accepted fold before another is worth proposing: the floor is `max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))` |
-| `tier_nudge_tokens`, `tier_mass_share` | the pending mass at a rung that justifies distilling it, and the share of the window it must also be. `null` leaves the share unset. `tier_mass_share` is retained for version 2 schema compatibility and no longer gates a rollup: a merge is eligible on the frontier alone (see below) |
+| `tier_nudge_tokens` | the pending mass at a rung that justifies distilling it; a merge is eligible on the frontier alone (see below) |
 | `min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` | the mass a plan must release inside the band before the model call is spent |
 | `selection` | `keep_recent` tail slots never proposed, `min_covered` rows a span must replace, `min_release` gross tokens a span must release |
 | `protected_recent_tokens`, `protected_min_rows` | the tail the planner never proposes, counted in estimated tokens and in rows |

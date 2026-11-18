@@ -38,7 +38,7 @@ const { handleContext, parseSettings, DaemonError } = (await import("../plugin/i
   DaemonError: new (code: string, detail: string, reply?: Record<string, unknown>) => Error
 }
 
-const CANONICAL = JSON.parse(readFileSync(join(import.meta.dir, "..", "project", "settings-v2.json"), "utf8"))
+const CANONICAL = JSON.parse(readFileSync(join(import.meta.dir, "..", "project", "settings-v3.json"), "utf8"))
 
 const KEY = "anthropic/claude-opus-4-6"
 const SMALL_MODEL = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: 4_000, output: 1_024 } }

@@ -26,7 +26,7 @@ const { handleContext, EventLog, statusOf } = await import("../plugin/index.ts")
 const { EventLog: EventLogOnly } = await import("../plugin/events.ts")
 const { readSettings } = await import("../plugin/settings.ts")
 
-const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
+const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const root = mkdtempSync(join(tmpdir(), "acp-events-"))
 
 let failures = 0
@@ -294,7 +294,7 @@ const text = (body: string) => [{ id: "m1", role: "user", content: [{ type: "tex
   check("status reports the event log beside its own fields", (() => {
     return (
       status.enabled === true &&
-      status.settings === 2 &&
+      status.settings === 3 &&
       Array.isArray(status.windows) &&
       status.windows[0]?.model === "anthropic/claude-opus-4-6" &&
       typeof status.events?.path === "string" &&

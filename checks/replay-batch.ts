@@ -67,7 +67,7 @@
 // The frozen arm is the *frozen pair* when `--frozen-triple <dir>` is given: the
 // pre-change daemon binary, the plugin tree and the settings file that ship today,
 // extracted side by side (`<dir>/acp-oc2d`, `<dir>/plugin/index.ts`,
-// `<dir>/project/settings-v2.json`). Without the flag the frozen arm is the same
+// `<dir>/project/settings-v3.json`). Without the flag the frozen arm is the same
 // build with batching off — a valid comparison, but not the shipped pair, and the
 // table says which one ran.
 
@@ -77,7 +77,7 @@ import { join, resolve } from "node:path"
 
 const ROOT = resolve(import.meta.dir, "..")
 const ENGINE = join(ROOT, "checks", "support", "replay-prod.ts")
-const SHIPPED = join(ROOT, "project", "settings-v2.json")
+const SHIPPED = join(ROOT, "project", "settings-v3.json")
 const BASE = flag("base", join(tmpdir(), `acp-replay-batch-${process.pid}`))
 const INCREMENTAL = flag("incremental-settings", "")
 const INCREMENTAL_BIN = flag("incremental-bin", "")
@@ -88,7 +88,7 @@ mkdirSync(BASE, { recursive: true })
  * file that ships — extracted side by side under one directory. */
 const FROZEN_BIN = TRIPLE ? join(TRIPLE, "acp-oc2d") : join(ROOT, "project", "target", "debug", "acp-oc2d")
 const FROZEN_PLUGIN = TRIPLE ? join(TRIPLE, "plugin", "index.ts") : join(ROOT, "plugin", "index.ts")
-const FROZEN_SETTINGS = TRIPLE ? join(TRIPLE, "project", "settings-v2.json") : SHIPPED
+const FROZEN_SETTINGS = TRIPLE ? join(TRIPLE, "project", "settings-v3.json") : SHIPPED
 
 /** One arm of the prose workload: the shape the report's tables use. The seed is
  *  passed explicitly because the recorded stub basis below is keyed by it. */

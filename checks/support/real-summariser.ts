@@ -5,7 +5,7 @@
 // `REPLAY_SUMMARY_REAL=1`, and then every fold/rollup the plugin asks for is
 // answered by a real model over the OpenAI-compatible gateway the host itself
 // uses (`opencode-go/deepseek-v4.1-flash`). Nothing in `plugin/`, `project/` or
-// `project/settings-v2.json` can reach it; the switch lives in the instrument.
+// `project/settings-v3.json` can reach it; the switch lives in the instrument.
 //
 // What the request carries, and why:
 //   * No `max_tokens`. The plugin's own call (`generateText` in

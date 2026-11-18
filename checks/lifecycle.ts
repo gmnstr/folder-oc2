@@ -25,7 +25,7 @@ Bun.plugin({
 const { ACPOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 
 const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
-const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
+const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const BOUND_MS = 60_000
 const WATCHDOG_MS = 600_000
 type Reply = Record<string, any>
@@ -212,11 +212,11 @@ async function configLeg() {
   const on = await runOnce([join(root, "s-on"), "--settings", settingsFile("on", { ...shipped, compaction: { auto: true } })])
   const plain = await runOnce([join(root, "s-plain"), "--settings", settingsFile("plain", shipped)])
   // A refusal is the whole document being turned away by name, never a silent
-  // ignore: version 2 reads a fixed key list and a key it does not read is a policy
-  // the operator believes is in force and is not (project/src/config.rs:408-421).
+  // ignore: version 3 reads a fixed key list and a key it does not read is a policy
+  // the operator believes is in force and is not (project/src/config.rs:419-431).
   const refusedAsUnknown = (result: { code: number; stderr: string }) =>
-    result.code !== 0 && result.stderr.includes("unknown field `compaction`") && result.stderr.includes("version 2 reads")
-  // A2: the switch settings-v2 would carry is not a policy this build reads, so the
+    result.code !== 0 && result.stderr.includes("unknown field `compaction`") && result.stderr.includes("version 3 reads")
+  // A2: a compaction switch is not a policy this build reads, so the
   // daemon refuses the document whichever way the switch is set. A1 already covers
   // that the shipped file names no such switch; this leg covers the opposite answer.
   check(

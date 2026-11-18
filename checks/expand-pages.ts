@@ -63,7 +63,7 @@ function dead(reason: string): void {
 // `nudge_declined`. This check is about paging, not about when a fold is due, so it runs a
 // purpose-built policy whose gates are one token — stated as an explicit file, never by
 // starting the daemon without one (O1/N5).
-const shipped = JSON.parse(readFileSync(`${import.meta.dir}/../project/settings-v2.json`, "utf8"))
+const shipped = JSON.parse(readFileSync(`${import.meta.dir}/../project/settings-v3.json`, "utf8"))
 const tuned = {
   ...shipped,
   nudge_growth_tokens: 1,

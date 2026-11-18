@@ -38,7 +38,7 @@
 // The file is written to its own directory rather than the check's state directory:
 // several checks assert what the store does and does not contain, and a policy file
 // beside the store would be read as store state.
-const SHIPPED = `${import.meta.dir}/../project/settings-v2.json`
+const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 
 const fs = await import("node:fs")
 const os = await import("node:os")
