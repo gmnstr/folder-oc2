@@ -8,8 +8,8 @@
  * `expand()` directly: the reachability cases take the tool spec that
  * `registerRetrieval` actually registers and call its `execute`, with a handle read
  * off the displayed frame. A regression asserting
- * `checkpointParts().notice.includes("acp_expand")` would pass while the tool
- * refused the handle; these cannot.
+ * `checkpointEnvelope("blk:9", "").includes("acp_expand")` would pass while the
+ * tool refused the handle; these cannot.
  *
  * Stub daemon only: replies are canned frames shaped as the daemon's `expand`
  * reply (`{items, page, pages}`), so the whole file runs without the Rust binary.

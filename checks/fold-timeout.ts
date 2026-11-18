@@ -10,8 +10,10 @@
 //      in flight never starts a second one — it is abandoned, the daemon gets its
 //      abandon, and the turn continues on model-free work exactly as after a
 //      timeout.
-//   2. A timeout never acts on a late answer: the orphan's answer is discarded
-//      without a commit, and it is recorded once, with its duration.
+//   2. A timeout stops the turn waiting and nothing else. The proposal is left
+//      standing for the rest of its lease, and the answer that arrives inside that
+//      lease is committed once, under the token the proposal was minted with. What
+//      a timeout costs is a late turn, not a paid answer.
 //   3. The slot is released when the orphan settles, so the session folds again.
 //
 // What remains impossible, and is not asserted here: reclaiming the orphan itself.
@@ -195,7 +197,7 @@ async function until(ready: () => boolean, cap = 500) {
 }
 
 // ---------------------------------------------------------------------------
-// 1: the timeout abandons the fold, and the late answer is discarded.
+// 1: the timeout stops the turn, and the late answer inside the lease lands.
 // ---------------------------------------------------------------------------
 {
   const summariser = stalled()
@@ -207,33 +209,52 @@ async function until(ready: () => boolean, cap = 500) {
   } finally {
     eyes.restore()
   }
-  check("the stalled fold was abandoned", backend.abandons.includes("f1"), JSON.stringify(backend.abandons))
-  check("the stalled fold committed nothing", backend.commits.length === 0, `${backend.commits.length} commit(s)`)
   check(
-    "the timeout is recorded against the fold",
-    eyes.lines.some((line) => line.includes("the summary model failed") && line.includes("abandoning fold f1")),
+    "the stalled fold is not abandoned: its proposal stands for the lease",
+    backend.abandons.length === 0,
+    JSON.stringify(backend.abandons),
+  )
+  check("the stalled fold committed nothing yet", backend.commits.length === 0, `${backend.commits.length} commit(s)`)
+  check(
+    "the timeout is reported as the turn stopping, not as the fold being given up",
+    eyes.lines.some((line) => line.includes("the summary model failed") && line.includes("stays open for the rest of its lease")),
     eyes.lines.join(" | ").slice(0, 200),
   )
   const events = existsSync(join(stateDir, "plugin-events.jsonl")) ? readFileSync(join(stateDir, "plugin-events.jsonl"), "utf8") : ""
   check("the turn's notice names the reason the fold stopped", events.includes("no-answer"), events.slice(0, 200))
+  check(
+    "the paid call is recorded once, as a timeout",
+    events.split("\n").filter((line) => line.includes('"kind":"usage"')).length === 1 &&
+      events.includes('"outcome":"timeout"'),
+    events.slice(0, 200),
+  )
 
-  const before = eyes.lines.length
   const late = capture()
   try {
     summariser.answer("LATE-ANSWER-TEXT")
-    await Bun.sleep(20)
+    await until(() => backend.commits.length > 0)
   } finally {
     late.restore()
   }
   const lateLines = late.lines
   check(
-    "an answer that arrives after the timeout is recorded as discarded",
-    lateLines.some((line) => line.includes("the summary model answered after") && line.includes("the answer was discarded")),
+    "an answer that arrives inside the lease is landed, not discarded",
+    lateLines.some((line) => line.includes("the summary model answered after") && line.includes("the answer was landed")),
     lateLines.join(" | ").slice(0, 200),
   )
-  check("and it is not committed", backend.commits.length === 0, `${backend.commits.length} commit(s)`)
+  check(
+    "and it is committed once, under the proposal's own token",
+    backend.commits.length === 1 && backend.commits[0].fold === "f1" && backend.commits[0].summary === "LATE-ANSWER-TEXT",
+    JSON.stringify(backend.commits),
+  )
   check("and the shim wrote no other line for it", lateLines.length === 1, `${lateLines.length} line(s)`)
-  check("the fold never reported an answer of its own", !lateLines.some((line) => line.includes("LATE-ANSWER-TEXT")), `${before} earlier line(s)`)
+  check("the landed line never carries the answer's text", !lateLines.some((line) => line.includes("LATE-ANSWER-TEXT")), lateLines.join(" | ").slice(0, 200))
+  const after = existsSync(join(stateDir, "plugin-events.jsonl")) ? readFileSync(join(stateDir, "plugin-events.jsonl"), "utf8") : ""
+  check(
+    "the landing writes no second usage record",
+    after.split("\n").filter((line) => line.includes('"kind":"usage"')).length === 1,
+    after.slice(0, 200),
+  )
 }
 
 // ---------------------------------------------------------------------------

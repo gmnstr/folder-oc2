@@ -8,6 +8,13 @@ publish = false
 name = "acp-oc2d"
 path = "src/main.rs"
 
+[features]
+# Build switch for the measurement arm described at `one_unit_only` in src/main.rs:
+# one unit of a cut span per crossing, so the proposal's unbatched incremental
+# comparison can be run on the same cut points. It is off in every build that does
+# not name the flag, and a default build does not contain the code at all.
+one-unit = []
+
 [dependencies]
 # The kernel crate at the repository root. This adapter consumes it as a path
 # dependency and never modifies it.

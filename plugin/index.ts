@@ -36,7 +36,14 @@
 import { Plugin } from "@opencode/plugin"
 import { realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
-import { applyProjection, checkpointAccount, checkpointEnvelope, checkpointHandle, hasCheckpointEnvelope } from "./projection"
+import {
+  applyProjection,
+  checkpointAccount,
+  checkpointEnvelope,
+  checkpointGuide,
+  checkpointHandle,
+  hasCheckpointEnvelope,
+} from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
 import { readSettings } from "./settings"
 import { chatNotifier, FoldTurn, foldNoticeText, watchNotices } from "./notice"
@@ -191,6 +198,20 @@ export interface SyncReply {
      * exactly it is what made the live pilot write answers that were thrown away
      * (REVIEW-2026-11-13 F2). A daemon that predates the field omits it. */
     readonly summary_target_tokens?: number
+    /** One entry per section this proposal asks its answer for, in prompt order
+     * (`project/src/main.rs:4693-4700`). A batched fold states one entry per
+     * section, each carrying the bound and ask of the rows it stands for; a
+     * single-summary fold states one entry repeating the whole proposal, and a
+     * rollup states none. Only the count is read here, and only to tell the batch
+     * the daemon refused from the single-summary fold it falls back to over the
+     * same rows — `sources` cannot tell them apart, because a batch's sources are
+     * its units' ids in span order and the fallback covers the same rows. */
+    readonly units?: ReadonlyArray<{
+      readonly sources?: ReadonlyArray<string>
+      readonly span?: ReadonlyArray<string>
+      readonly bound_tokens?: number
+      readonly summary_target_tokens?: number
+    }>
     /** The summariser prompt. PROTOCOL-V2.md does not list it; the brief requires
      * the daemon to supply it, and a fold without one cannot be executed. */
     readonly prompt?: string
@@ -1279,24 +1300,57 @@ function preparedKey(sessionID: string, body: string | null): string {
   return `${sessionID}\u0000${text.length}\u0000${Bun.hash(text).toString(16)}`
 }
 
-/** Wrap any summary that arrives without the envelope. The daemon adds it in
- * `report()`; this is the shim's fallback, using the same constant bytes, so a
- * condensed record is never placed as bare model-written text.
+/** Wrap any summary that arrives without the envelope.
+ *
+ * The daemon never renders a projection: it prices the envelope from the same text
+ * (`protocol/checkpoint-envelope.txt`) and bills the bytes. So this is the only
+ * place a block becomes text, and a condensed record is never placed as bare
+ * model-written text.
+ *
+ * `shared` is the policy's `shared_guidance`. At 1 each block carries the head
+ * alone and the retrieval guidance moves out of every envelope into one guide
+ * element placed before the first block — outside all of them, so a projection
+ * states it once however many blocks it has. A projection with no block carries
+ * no guide, and a projection that already carries one is left as it is: running
+ * this twice must not state the guidance twice.
  *
  * Exported because the check has to drive this exact predicate: a copy in the
  * check would pass with this function deleted. */
-export function enveloped(projection: ReadonlyArray<ProjectionEntry>, account?: string): ProjectionEntry[] {
+export function enveloped(
+  projection: ReadonlyArray<ProjectionEntry>,
+  account?: string,
+  shared = false,
+): ProjectionEntry[] {
+  const already = projection.some((entry) => entry.kind === "guidance")
+  const wraps = projection.some(
+    (entry) =>
+      entry.kind === "summary" &&
+      !hasCheckpointEnvelope(typeof entry.text === "string" ? entry.text : "", checkpointHandle(entry.block)),
+  )
+  let guide = shared && !already && wraps
   let placed = false
-  return projection.map((entry) => {
-    if (entry.kind !== "summary") return entry
+  const out: ProjectionEntry[] = []
+  for (const entry of projection) {
+    if (entry.kind !== "summary") {
+      out.push(entry)
+      continue
+    }
+    if (guide) {
+      guide = false
+      out.push({ kind: "guidance", text: checkpointGuide() })
+    }
     const text = typeof entry.text === "string" ? entry.text : ""
-    if (hasCheckpointEnvelope(text, checkpointHandle(entry.block))) return entry
+    if (hasCheckpointEnvelope(text, checkpointHandle(entry.block))) {
+      out.push(entry)
+      continue
+    }
     // The account describes the projection, not one record in it, so it is placed
     // once — under the first summary — rather than repeated under each.
     const line = placed ? undefined : account
     placed = true
-    return { ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text, line) }
-  })
+    out.push({ ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text, line, shared) })
+  }
+  return out
 }
 
 /** How many host rows a projection's summaries stand for.
@@ -1394,6 +1448,18 @@ export function foldCoverage(fold: NonNullable<SyncReply["fold"]>): {
   return { sources, span, key: sources.join(","), count: sources.length }
 }
 
+/** How many sections this proposal divides its one answer into.
+ *
+ * This count is the whole of what the shim knows about batching, and it knows it
+ * only to tell two shapes apart: two or more sections is a batch, exactly one is
+ * the single-summary fold the daemon falls back to over the same rows, and none is
+ * a rollup or a daemon that predates the field — both unbatched. A rollup covering
+ * rows a batch covered would share their key too, so the count has to be read
+ * rather than inferred from the fold's shape elsewhere. */
+function foldSections(fold: NonNullable<SyncReply["fold"]>): number {
+  return fold.units?.length ?? 0
+}
+
 /** One summary model call, while it has not settled.
  *
  * `generateText` has no abort to give it: the runtime's stateless generate builds
@@ -1405,11 +1471,14 @@ export function foldCoverage(fold: NonNullable<SyncReply["fold"]>): {
  * - at most one generation per session is in flight. A second fold proposed while
  *   the first is still running would be a second paid request racing it for the same
  *   journal, so the proposal is abandoned instead (the daemon gets its `abandon`,
- *   and the loop moves on to model-free work, exactly as after a timeout);
- * - the timeout path never acts on a late answer, and a late answer touches no
- *   state. The slot is released as the turn stops waiting, so one hung provider
- *   call cannot end that session's folding; the orphan is said once, as a line
- *   naming the fold and how long the request ran, and then dropped.
+ *   and the loop moves on to model-free work);
+ * - a timeout stops the turn, not the request, and a late answer is landed rather
+ *   than thrown away. The slot is released as the turn stops waiting, so one hung
+ *   provider call cannot end that session's folding; the daemon keeps the proposal
+ *   for its lease (`FOLD_LEASE`, the grace above `summariser_timeout_ms`), and an
+ *   answer that arrives inside it is committed under the token the proposal was
+ *   minted with. Outside the lease the daemon answers `no_fold` or `stale_fold` and
+ *   the late answer is reported as released.
  *
  * Per evaluation of this module, like every other map here: the daemon registry is
  * anchored on `globalThis` because two evaluations must share one child, but a
@@ -1418,7 +1487,9 @@ export function foldCoverage(fold: NonNullable<SyncReply["fold"]>): {
  * The limit this leaves is the orphan itself: after its slot is released it may
  * still be running, so a later fold can overlap a request the shim has already
  * stopped waiting for, and no abort exists to recall it. What that overlap cannot
- * do is write: nothing awaits the orphan, so its answer reaches no commit. */
+ * do is write twice: the late commit carries the token the proposal was minted
+ * with, so the daemon accepts it at most once and refuses it outright once the
+ * proposal is released. */
 interface Generation {
   readonly fold: string
   readonly started: number
@@ -1429,23 +1500,82 @@ interface Generation {
 
 const generations = new Map<string, Generation>()
 
-/** Register the call as this session's one generation, and log its late arrival. */
-function beginGeneration(sessionID: string, fold: string, work: Promise<unknown>): Generation {
+/** Register the call as this session's one generation, and settle it if the turn
+ * had already stopped waiting.
+ *
+ * A settlement the turn is still waiting for is folded by `foldOnce` itself, which
+ * is awaiting `work`; this handler only sees the ones that arrive after the turn
+ * stopped. Those are not discarded any more: the daemon holds the proposal for its
+ * lease, so the ordinary `commit` lands the answer if it still stands, and the log
+ * says which of the two happened. */
+function beginGeneration(deps: ContextDeps, sessionID: string, fold: string, work: Promise<unknown>): Generation {
   const generation: Generation = { fold, started: Date.now(), work, given: false }
   generations.set(sessionID, generation)
-  const settled = () => {
+  const settled = (value: unknown, failed: boolean) => {
     if (generations.get(sessionID) === generation) generations.delete(sessionID)
-    if (generation.given) {
-      // Durations and the fold token only: the answer's text is never on a log line
-      // (REVIEW-2026-11-13 F2), and there is no longer any path that could commit it.
+    if (!generation.given) return
+    // Durations and the fold token only: the answer's text is never on a log line
+    // (REVIEW-2026-11-13 F2).
+    const ms = Date.now() - generation.started
+    if (failed) {
       log(
-        `fold ${generation.fold}: the summary model answered after ${Date.now() - generation.started} ms, ` +
-          `after the fold was abandoned; the answer was discarded`,
+        `fold ${generation.fold}: the summary model failed after ${ms} ms, after the turn stopped waiting; ` +
+          `the proposal stays open for the rest of its lease`,
       )
+      return
     }
+    void landLateAnswer(deps, sessionID, generation.fold, ms, value)
   }
-  work.then(settled, settled)
+  work.then(
+    (value) => settled(value, false),
+    () => settled(undefined, true),
+  )
   return generation
+}
+
+/** Commit a paid answer the turn had already stopped waiting for.
+ *
+ * The daemon keeps a proposal for `FOLD_LEASE` (180 s), the grace above
+ * `summariser_timeout_ms`: an answer that arrives inside it is the summary this
+ * fold paid for, so it is committed under the token the proposal was minted with.
+ * An answer that arrives after the lease lands on a released proposal, and the
+ * daemon's `no_fold`/`stale_fold` is reported as the release it is rather than as
+ * a failure.
+ *
+ * No usage record and no notice here: the call's one record was written when the
+ * turn stopped waiting, and the turn itself is already over. */
+async function landLateAnswer(
+  deps: ContextDeps,
+  sessionID: string,
+  fold: string,
+  ms: number,
+  value: unknown,
+): Promise<void> {
+  const late = typeof (value as any)?.text === "string" ? (value as any).text.trim() : ""
+  if (late.length === 0) {
+    log(`fold ${fold}: the summary model settled after ${ms} ms with no text; there is nothing to land`)
+    return
+  }
+  try {
+    const reply = (await deps.backend.call(
+      { verb: "commit", session: sessionID, fold, summary: late },
+      deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
+    )) as CommitReply
+    if (reply.applied === false) {
+      info(`fold ${fold}: the answer arrived after ${ms} ms and the journal already held it`)
+      return
+    }
+    info(
+      `fold ${fold}: the summary model answered after ${ms} ms, after the turn stopped waiting; ` +
+        `the answer was landed with ${Array.from(late).length} chars`,
+    )
+  } catch (error) {
+    if (isDaemonError(error) && (error.code === "no_fold" || error.code === "stale_fold")) {
+      info(`fold ${fold}: the answer arrived after ${ms} ms, after the proposal was released; the answer was discarded`)
+      return
+    }
+    log(`fold ${fold}: the late answer could not be committed`)
+  }
 }
 
 /** One model fold: ask the model, commit the text, or take the proposal back.
@@ -1484,13 +1614,25 @@ async function foldOnce(
   // only for session-scoped requests (`SessionModelRequest.prepare`), and this call
   // runs no hook. So the answer is measured and reported, never shortened: a
   // summary the daemon accepts must be the summary the model wrote.
+  //
+  // What that leaves unrecorded is the call itself, so one `usage` line is written
+  // per generation from the three places its outcome is known: the answer, the
+  // failure or silence, and the empty answer. `usage` and `costUsd` stay null on it
+  // by construction — the host's contract is `{text: string}` only, so neither a
+  // provider token count nor a price crosses this boundary, and a number invented
+  // here would be a receipt nobody could check.
   const started = Date.now()
   const asked = typeof fold.summary_target_tokens === "number" ? fold.summary_target_tokens : undefined
   const allowed = typeof fold.bound_tokens === "number" ? fold.bound_tokens : undefined
   let text = ""
   let modelMs: number | undefined
+  // Hoisted out of the attempt: a silence or a provider failure is reported from the
+  // catch, and that record still has to name the model that was asked and the size
+  // of the prompt it was asked with.
+  let summaryModel: unknown = model
+  const promptChars = Array.from(prompt).length
   try {
-    const summaryModel = await summariserModel(deps, model)
+    summaryModel = await summariserModel(deps, model)
     // The conversation's start line, written at the paid call rather than at the
     // daemon's proposal to fold: what it says is that a summary model is being
     // asked now, and a proposal that never reaches the model writes nothing.
@@ -1498,7 +1640,8 @@ async function foldOnce(
     // A proposal that arrives while this session's previous call is still running is
     // abandoned rather than asked: the call cannot be cancelled, and two concurrent
     // paid requests over the same journal is the failure this map exists to prevent.
-    // Abandoning is the outcome a timeout has, and it moves the ladder the same way.
+    // Abandoning is the outcome a failed summariser has, and it moves the ladder the
+    // same way.
     if (generations.has(sessionID)) {
       log(
         `an earlier summary model call for this session is still running; abandoning fold ${fold.token} ` +
@@ -1509,6 +1652,7 @@ async function foldOnce(
       return { result: "abandoned", detail: "a summary model call from this session is still running" }
     }
     const generation = beginGeneration(
+      deps,
       sessionID,
       fold.token,
       Promise.resolve(generateText(deps.ctx, prompt, summaryModel)),
@@ -1518,11 +1662,11 @@ async function foldOnce(
       generated = await withTimeout(generation.work, timeoutMs, "the model did not answer")
     } catch (error) {
       // The turn stops waiting; the request does not. Marking it is what makes the
-      // answer that still arrives a stated discard instead of a silent one, and
-      // releasing the slot is what keeps a provider that never answers from ending
-      // this session's folding for good: the orphan is no longer awaited by anything,
-      // so it cannot commit, and a later fold is a second request rather than a
-      // second writer.
+      // answer that still arrives a late landing rather than a discard, and releasing
+      // the slot is what keeps a provider that never answers from ending this
+      // session's folding for good: a later fold is a second request rather than a
+      // second writer. The daemon-side proposal is deliberately left standing — see
+      // `landLateAnswer` — so the answer this call paid for can still be committed.
       generation.given = true
       if (generations.get(sessionID) === generation) generations.delete(sessionID)
       throw error
@@ -1533,7 +1677,6 @@ async function foldOnce(
     // refusal are the same arithmetic on the same text.
     const answered = Array.from(text).length
     const answerTokens = Math.ceil(answered / 4)
-    const promptChars = Array.from(prompt).length
     // `ask` spells out the two numbers only when the daemon sent them: an older
     // daemon sends no target, and a log line must not invent one.
     const ask =
@@ -1554,23 +1697,62 @@ async function foldOnce(
       `fold ${fold.token}: the summary model answered in ${modelMs} ms with ${answered} chars ` +
         `(${answerTokens} tokens) from a ${promptChars}-char prompt${ask}${fit}`,
     )
+    // An empty answer is recorded at the branch below, where the abandonment it causes
+    // is decided; this is the answer the fold was paid for.
+    if (answered > 0) {
+      recordSummaryCall(deps, sessionID, {
+        fold: fold.token,
+        model: summaryModel,
+        promptChars,
+        answerChars: answered,
+        ms: modelMs,
+        outcome: "answered",
+        failure: null,
+      })
+    }
   } catch (error) {
     const failure = classifyFailure(error)
+    // `withTimeout` rejects with exactly this message (index.ts:512-528), which is
+    // the only local way to tell a silence apart from a provider failure. Both stop
+    // the turn, but they are not the same event: a silence is the shim's own bound
+    // expiring on a call it did make, so the daemon keeps the proposal for the rest
+    // of its lease and the answer can still land; a provider failure says nothing
+    // about these rows, so the proposal is abandoned unclassified.
+    const timedOut = error instanceof Error && error.message === `the model did not answer within ${timeoutMs}ms`
     log(
       `the summary model failed (${failure.class}${failure.provider_overflow ? ", context overflow" : ""}); ` +
-        `abandoning fold ${fold.token}`,
+        (timedOut
+          ? `fold ${fold.token} stays open for the rest of its lease and the turn stops waiting`
+          : `abandoning fold ${fold.token}`),
     )
-    await abandonFold(deps, sessionID, fold.token)
-    // `withTimeout` rejects with exactly this message (index.ts:512-528), which is
-    // the only local way to tell a silence apart from a provider failure; both are
-    // stop lines, but they do not say the same thing.
-    const timedOut = error instanceof Error && error.message === `the model did not answer within ${timeoutMs}ms`
+    if (!timedOut) await abandonFold(deps, sessionID, fold.token)
+    recordSummaryCall(deps, sessionID, {
+      fold: fold.token,
+      model: summaryModel,
+      promptChars,
+      answerChars: null,
+      ms: Date.now() - started,
+      outcome: timedOut ? "timeout" : "failed",
+      failure: timedOut ? null : failure.class,
+    })
     notice.stopped(timedOut ? { reason: "no-answer" } : { reason: "failed", failure: failure.class })
     return { result: "abandoned", detail: failure.detail, failure }
   }
   if (text.length === 0) {
     log(`the summary model returned nothing; abandoning fold ${fold.token}`)
-    await abandonFold(deps, sessionID, fold.token)
+    // The model answered and the answer carried no text: that is the one outcome that
+    // positively identifies this proposal's summariser as producing nothing, so it is
+    // the reason the daemon records.
+    await abandonFold(deps, sessionID, fold.token, "empty")
+    recordSummaryCall(deps, sessionID, {
+      fold: fold.token,
+      model: summaryModel,
+      promptChars,
+      answerChars: 0,
+      ms: Date.now() - started,
+      outcome: "empty",
+      failure: null,
+    })
     notice.stopped({ reason: "no-text" })
     return { result: "abandoned", detail: "the summariser returned empty text" }
   }
@@ -1619,16 +1801,76 @@ async function foldOnce(
   }
 }
 
-async function abandonFold(deps: ContextDeps, sessionID: string, token: string): Promise<void> {
+/** Why the shim is taking a proposal back, when it knows.
+ *
+ * The daemon keeps a refusal memory that stands a span down after a second refusal,
+ * and it records into it only for an abandonment that says the summariser produced
+ * nothing for this proposal: `"empty"` for an answer that carried no text. Every
+ * other abandonment is unclassified and travels with no reason at all — a proposal
+ * taken back for cancellation or supersession is not a summary these rows refused,
+ * and the daemon is told nothing it would remember.
+ *
+ * A timeout is deliberately not on this list. The turn stops waiting, the proposal
+ * stays standing for the rest of its lease so the answer that still arrives can be
+ * committed, and a silence is never remembered against the rows. */
+type AbandonReason = "empty"
+
+async function abandonFold(
+  deps: ContextDeps,
+  sessionID: string,
+  token: string,
+  reason?: AbandonReason,
+): Promise<void> {
   try {
     // Same bound as the commit it is undoing — see `foldOnce`.
     await deps.backend.call(
-      { verb: "abandon", session: sessionID, fold: token },
+      { verb: "abandon", session: sessionID, fold: token, ...(reason === undefined ? {} : { reason }) },
       deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
     )
   } catch {
     log("abandon failed")
   }
+}
+
+/** One line per paid summariser call, written where its outcome is known.
+ *
+ * Sizes, durations and a class only: never the prompt, the answer, a row, a handle,
+ * an error body or a path. `usage` and `costUsd` are reserved and stay null because
+ * the host's generate contract is `{ text: string }` only
+ * (`ExperimentalGenerateTextOutput`, `@opencode/client` 2.2.5 `api.d.ts:1835-1841`):
+ * a provider token count and a price never cross this boundary, and a number
+ * invented here would be a receipt nobody could check. */
+function recordSummaryCall(
+  deps: ContextDeps,
+  sessionID: string,
+  call: {
+    fold: string
+    model: unknown
+    promptChars: number
+    answerChars: number | null
+    ms: number
+    outcome: "answered" | "empty" | "failed" | "timeout"
+    failure: string | null
+  },
+): void {
+  const ref = call.model as { providerID?: unknown; id?: unknown; variant?: unknown } | undefined
+  const provider = typeof ref?.providerID === "string" ? ref.providerID : ""
+  const id = typeof ref?.id === "string" ? ref.id : ""
+  deps.events?.append("usage", sessionID, {
+    call: "summary",
+    fold: call.fold,
+    // The model actually asked, after `summariserModel`'s variant downgrade.
+    model: provider !== "" && id !== "" ? `${provider}/${id}` : id !== "" ? id : provider,
+    variant: typeof ref?.variant === "string" ? ref.variant : null,
+    promptChars: call.promptChars,
+    answerChars: call.answerChars,
+    answerTokens: call.answerChars === null ? null : Math.ceil(call.answerChars / 4),
+    ms: call.ms,
+    outcome: call.outcome,
+    failure: call.failure,
+    usage: null,
+    costUsd: null,
+  })
 }
 
 /** What the daemon means when it declines to move.
@@ -2232,9 +2474,34 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
    * taken — both reported as they arrived, neither interpreted here. */
   let offer: ReadonlyArray<Record<string, unknown>> = []
   let digests: string[] = []
-  /** Spans the summariser already failed on this attempt: a failure is not a
-   * retry licence, so the same span is not proposed to it twice in one turn. */
-  const tried = new Set<string>()
+  /** Spans the summariser already spent a move on this attempt, how many sections
+   * the proposal that spent each one asked its answer for, and whether that attempt
+   * failed: a failure is not a retry licence, so the same span is not proposed to it
+   * twice in one turn.
+   *
+   * The one exception is the daemon's, not a retry of this hook's. A refused batch
+   * falls back to exactly the single-summary fold the frozen daemon offers over the
+   * same rows (`project/src/main.rs:4241-4313`), and a batch's `sources` are its
+   * units' ids in span order, so the fallback carries the very key the batch spent.
+   * A guard that refused it by key alone would make the daemon's fallback
+   * unreachable in every turn this hook drives, and the span would then never be
+   * stood down either, because the single fold is the answer that is recorded. So
+   * the value is what spent the key, and `mayTake` admits that one transition. */
+  const tried = new Map<string, { readonly sections: number; readonly failed: boolean }>()
+  /** Whether the fold a reply offers may be taken. A batch that FAILED may hand its
+   * key to the daemon's single-summary fallback once; the retake is recorded under
+   * the one-section count its own offer carried, so a further single offer — or a
+   * re-cut batch — meets a spent key and is refused exactly as before.
+   *
+   * A batch that committed is progress, not a licence. The rows it stood for are no
+   * longer rows a further fold would replace, so an offer over the same key after it
+   * is a stale re-proposal: taking it would buy a model call for a commit the daemon
+   * must refuse, and every other repeat of a committed key is refused here already. */
+  const mayTake = (key: string, sections: number): boolean => {
+    const spent = tried.get(key)
+    if (spent === undefined) return true
+    return spent.failed && spent.sections >= 2 && sections <= 1
+  }
   /** C5: a failed model move does not end the turn by itself — one model-free move
    * may still be taken. This flag exempts the move that follows each failed model
    * move from the budget check, and is consumed by the iteration that uses it.
@@ -2260,7 +2527,12 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     const coverage = foldCoverage(fold)
     const span = coverage.sources
     folds++
-    tried.add(coverage.key)
+    // What spent the key, not merely that it was spent: `mayTake` compares the
+    // section count and whether the attempt failed. The entry starts as a spend whose
+    // attempt has not failed yet — an attempt in flight is spent either way, and the
+    // abandoned arm below is what re-files it as the failure the fallback is owed to.
+    const sections = foldSections(fold)
+    tried.set(coverage.key, { sections, failed: false })
     const outcome = await foldOnce(deps, sessionID, fold, event?.model, settings.summariser_timeout_ms, notice)
     if (outcome.result === "unresolved") {
       // C5 (c): the commit may be durable and may not be. The record is what makes
@@ -2282,9 +2554,12 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     }
     if (outcome.result === "committed") commits++
     if (outcome.result === "abandoned") {
-      // The summariser failed, timed out or wrote nothing. That is not the end of the
-      // turn: one model-free move may still be taken before the budget stops it, so
-      // that single iteration is exempt from the budget check.
+      // The summariser failed, timed out, wrote nothing or had its answer refused.
+      // That is not the end of the turn: one model-free move may still be taken
+      // before the budget stops it, so that single iteration is exempt from the
+      // budget check. It also re-files the key as failed, which is the only state in
+      // which `mayTake` hands a spent key to the daemon's single-summary fallback.
+      tried.set(coverage.key, { sections, failed: true })
       grace = true
       if (outcome.failure !== undefined) lastFailure = outcome.failure
     }
@@ -2516,20 +2791,26 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
      * the account itself: it is what the provider will bill, not what the rows
      * weighed before either was written. */
     const accounted = (projection: ReadonlyArray<ProjectionEntry>): ProjectionEntry[] => {
-      const bare = enveloped(projection)
+      // `shared_guidance` is a presentation: the guide is one entry of the placed
+      // array, so it is counted by measuring that array, not by a second formula.
+      const shared = settings.shared_guidance === 1
+      const bare = enveloped(projection, undefined, shared)
       if (commits === 0) return bare
       const probe = applyProjection(messages, bare)
       if (probe === (messages as unknown)) return bare
-      const rows = coveredRowsOf(projection) || messages.length - probe.length
+      // A guide is not a folded row, and the length delta cannot tell an entry this
+      // function added from a row the fold removed: subtract the ones it added.
+      const added = bare.length - projection.length
+      const rows = coveredRowsOf(projection) || messages.length - probe.length + added
       const before = count(messages).est
       // The account is itself billed, so a single measurement under-reports the
       // array it describes by its own length. Measure once, then state the estimate
       // of the array *with* that line — two passes, and the second is stable because
       // replacing `283` with `306` does not change the line's length.
       const first = checkpointAccount({ rows, before, after: count(probe).est })
-      const placed = applyProjection(messages, enveloped(projection, first))
+      const placed = applyProjection(messages, enveloped(projection, first, shared))
       const after = placed === (messages as unknown) ? count(probe).est : count(placed).est
-      return enveloped(projection, checkpointAccount({ rows, before, after }))
+      return enveloped(projection, checkpointAccount({ rows, before, after }), shared)
     }
 
     const entries = accounted(Array.isArray(reply.projection) ? reply.projection : [])
@@ -2672,9 +2953,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           const coverage = foldCoverage(reply.fold)
           const span = coverage.sources
           const spanKey = coverage.key
-          if (!tried.has(spanKey)) {
+          const sections = foldSections(reply.fold)
+          if (mayTake(spanKey, sections)) {
             folds++
-            tried.add(spanKey)
+            tried.set(spanKey, { sections, failed: false })
             const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms, notice)
             if (outcome.result === "unresolved") {
               lost.set(sessionID, {
@@ -2762,7 +3044,12 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
               finalCount = settledCount
               accepted = settledOk
             }
-            if (outcome.result === "abandoned" && outcome.failure !== undefined) lastFailure = outcome.failure
+            if (outcome.result === "abandoned") {
+              // A failed attempt, re-filed so the daemon's single-summary fallback is
+              // the one repeat `mayTake` still admits over this key.
+              tried.set(spanKey, { sections, failed: true })
+              if (outcome.failure !== undefined) lastFailure = outcome.failure
+            }
           }
         }
         event.messages = final
@@ -2911,9 +3198,11 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       }
       if (reply.fold !== null && reply.fold !== undefined) {
         const coverage = foldCoverage(reply.fold)
-        if (tried.has(coverage.key)) {
+        if (!mayTake(coverage.key, foldSections(reply.fold))) {
           // C5 (a): the same span, bought and spent once already. Taking it again
-          // would produce the same failure and buy nothing.
+          // would produce the same failure and buy nothing. The one repeat that is
+          // not a retry — the daemon's batch-to-single fallback — is what `mayTake`
+          // admits, and it is admitted once.
           const refusal = new Refusal(
             "over_budget",
             `the answer is ${need} tokens short of its ${settings.output_floor_tokens}-token floor and the only fold the ` +
@@ -2970,9 +3259,11 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       const coverage = foldCoverage(reply.fold)
       const span = coverage.sources
       const spanKey = coverage.key
-      if (tried.has(spanKey)) {
+      if (!mayTake(spanKey, foldSections(reply.fold))) {
         // C5 (a): the turn must not quietly retry a span the summariser already
-        // failed on. Retrying it would produce the same failure and spend the turn.
+        // failed on. Retrying it would produce the same failure and spend the turn;
+        // the daemon's own batch-to-single fallback is the one repeat `mayTake`
+        // admits, and only once per key.
         const refusal = new Refusal(
           "over_budget",
           `the daemon re-proposed the span (${spanKey}) this attempt already spent a move on; a repeated span ` +

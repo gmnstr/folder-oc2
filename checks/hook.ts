@@ -233,7 +233,9 @@ const event = () => ({
   check("a rejected model call abandons its fold", backend.calls[1]?.request?.verb === "abandon" && backend.calls[1]?.request?.fold === "one")
 }
 
-// (c) A model call that never settles is cut off by the summary timeout.
+// (c) A model call that never settles is cut off by the summary timeout — and the
+// proposal is left standing, because a silence says nothing about these rows and the
+// answer may still arrive inside the lease.
 {
   const backend = scripted([{ ok: true, fold: { token: "two", sources: ["msg_a"], id: "two", prompt: "P" } }, { ok: true }])
   const request = deps(backend, () => new Promise(() => {}), 25)
@@ -243,7 +245,11 @@ const event = () => ({
   const elapsed = Date.now() - started
   check("a hung model call is cut off", elapsed < 2_000, `${elapsed}ms`)
   check("a hung model call leaves the messages untouched", ev.messages.length === 2 && ev.messages[0].id === "msg_a")
-  check("a hung model call abandons its fold", backend.calls[1]?.request?.verb === "abandon" && backend.calls[1]?.request?.fold === "two")
+  check(
+    "a hung model call abandons nothing: the proposal stands for its lease",
+    backend.calls.every((call: any) => call.request?.verb !== "abandon"),
+    JSON.stringify(backend.calls.map((call: any) => call.request?.verb)),
+  )
 }
 
 // Empty output is also an abandoned proposal, not a commit.

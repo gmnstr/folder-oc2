@@ -379,6 +379,9 @@ check(
 const mutated = original.split(comparison).join("out[index].at <= out[index - 1].at")
 const controlPath = join(dir, "projection_strict.ts")
 writeFileSync(controlPath, mutated)
+// The renderer imports its text from the generated module beside it, so the copy
+// needs that module too or the import fails before any claim runs.
+writeFileSync(join(dir, "checkpoint-text.ts"), readFileSync(`${import.meta.dir}/../plugin/checkpoint-text.ts`, "utf8"))
 const control = (await import(controlPath)) as { applyProjection: typeof applyProjection }
 const controlled = control.applyProjection(plainRows as any[], clamped as any[]) as any[]
 check(

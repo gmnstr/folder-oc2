@@ -132,8 +132,12 @@ check(
 )
 check(
   "N9: a body cannot open a second envelope",
-  occurrences(rendered, "<conversation-checkpoint") === 1,
-  `${occurrences(rendered, "<conversation-checkpoint")} opening literals`,
+  // The trailing space is the discriminator: the guide element this policy can
+  // hoist out of the envelopes opens `<conversation-checkpoint-guide`, which shares
+  // the prefix but is never a block, and a count that could not tell them apart
+  // would call one guide a second envelope.
+  occurrences(rendered, "<conversation-checkpoint ") === 1,
+  `${occurrences(rendered, "<conversation-checkpoint ")} opening literals`,
 )
 check("N9: the rendered frame is still recognised as an envelope", hasCheckpointEnvelope(rendered, "blk:1"), rendered.slice(0, 120))
 check(

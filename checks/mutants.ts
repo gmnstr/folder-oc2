@@ -214,8 +214,8 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     check: "checks/envelope.ts",
     expect: "kill",
     note: "C4: the summary reaches the model inside the envelope; a passthrough ships model text as if the operator wrote it",
-    find: `    return { ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text, line) }`,
-    replace: `    return { ...entry }`,
+    find: `    out.push({ ...entry, text: checkpointEnvelope(checkpointHandle(entry.block), text, line, shared) })`,
+    replace: `    out.push(entry)`,
   },
   {
     id: "index-account-line-dropped",
@@ -224,7 +224,7 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     check: "checks/accounting.ts",
     expect: "kill",
     note: "N7: the commit turn's model-visible array states what its own projection did; a bare envelope here is the exact regression the 0dd8fd3 accounting oracle missed, so this row proves the corrected byte comparison discriminates instead of agreeing with the product",
-    find: `      return enveloped(projection, checkpointAccount({ rows, before, after }))`,
+    find: `      return enveloped(projection, checkpointAccount({ rows, before, after }), shared)`,
     replace: `      return bare`,
   },
   {
@@ -234,7 +234,7 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     check: "checks/convergence.ts",
     expect: "kill",
     note: "C5 (a): a span the summariser already failed on must not be bought again",
-    find: `      if (tried.has(spanKey)) {`,
+    find: `      if (!mayTake(spanKey, foldSections(reply.fold))) {`,
     replace: `      if (false) {`,
   },
   {

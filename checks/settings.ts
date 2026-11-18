@@ -132,6 +132,8 @@ const LIMIT_KEYS = [
   "protected_min_rows",
   "summary_prompt_chars",
   "summary_row_chars",
+  "span_target_tokens",
+  "wide_merge_width",
   "summary_max_tokens",
   "summary_input_share",
   "summariser_input_tokens",
@@ -152,6 +154,7 @@ const LIMIT_KEYS = [
   "estimator_safety_factor",
   "overflow_step",
   "max_consecutive_overflows",
+  "shared_guidance",
   "size_gate",
   "expand_max_tokens",
 ] as const
@@ -336,6 +339,8 @@ const CANONICAL = {
   protected_min_rows: 4,
   summary_prompt_chars: 120_000,
   summary_row_chars: 40_000,
+  span_target_tokens: 0,
+  wide_merge_width: 1,
   summary_max_tokens: 4_000,
   summary_input_share: 0.75,
   summariser_input_tokens: 200_000,
@@ -356,6 +361,7 @@ const CANONICAL = {
   estimator_safety_factor: 1.05,
   overflow_step: 1.1,
   max_consecutive_overflows: 3,
+  shared_guidance: 0,
   size_gate: "estimate",
   expand_max_tokens: 8_000,
   models: {
@@ -374,6 +380,7 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
   check("the output floor is read", settings.output_floor_tokens === 1_024)
   check("the summariser input budget is read", settings.summariser_input_tokens === 200_000)
   check("the size gate is read", settings.size_gate === "estimate")
+  check("the shared-guidance switch is read", settings.shared_guidance === 0)
   check("a null tier share stays null", settings.tier_mass_share.t3 === null)
   check("the model policy keeps its kind and framing", settings.models["anthropic/claude-opus-4-6"].kind === "validated" && settings.models["anthropic/claude-opus-4-6"].framing_bytes === 16)
 }
@@ -402,6 +409,8 @@ const broken: ReadonlyArray<{ name: string; mutate: (file: Record<string, any>) 
   { name: "a non-finite number", mutate: (f) => (f.estimator_safety_factor = 1e999) },
   { name: "an unsupported version", mutate: (f) => (f.version = 3) },
   { name: "an unknown size gate", mutate: (f) => (f.size_gate = "certain") },
+  { name: "a shared-guidance value that is neither placement", mutate: (f) => (f.shared_guidance = 2) },
+  { name: "a missing shared-guidance switch", mutate: (f) => delete f.shared_guidance },
   { name: "a one-row selection", mutate: (f) => (f.selection.keep_recent = 1) },
   { name: "a one-row span", mutate: (f) => (f.selection.min_covered = 1) },
   { name: "a zero pressure band", mutate: (f) => (f.max_context_pressure = 0) },

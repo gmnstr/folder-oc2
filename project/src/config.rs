@@ -42,7 +42,7 @@
 //! | `settings.selection` | `selection`, unchanged |
 //!
 //! A version 1 file is refused, and refused in its own terms: its `version` line is
-//! the one fact that matters, and a list of forty keys it does not carry would
+//! the one fact that matters, and a list of forty-one keys it does not carry would
 //! obscure it.
 
 use std::collections::BTreeMap;
@@ -56,7 +56,7 @@ use serde_json::Value;
 pub const VERSION: u64 = 2;
 
 /// Every key a version 2 document carries, and the only keys it may carry.
-const ROOT_KEYS: [&str; 40] = [
+const ROOT_KEYS: [&str; 43] = [
     "admission_margin",
     "daemon_request_timeout_ms",
     "digest_max_tokens",
@@ -86,7 +86,9 @@ const ROOT_KEYS: [&str; 40] = [
     "protected_recent_tokens",
     "rollup_bound_divisor",
     "selection",
+    "shared_guidance",
     "size_gate",
+    "span_target_tokens",
     "summariser_input_tokens",
     "summariser_timeout_ms",
     "summary_input_share",
@@ -97,6 +99,7 @@ const ROOT_KEYS: [&str; 40] = [
     "tier_nudge_tokens",
     "turn_work_budget_ms",
     "version",
+    "wide_merge_width",
 ];
 
 /// The policy a daemon runs under: the file, read once, before a request is heard.
@@ -130,6 +133,34 @@ pub struct Limits {
     pub protected_min_rows: usize,
     pub summary_prompt_chars: u64,
     pub summary_row_chars: u64,
+    /// Tokens of history one checkpoint in a batched fold stands for. The planner
+    /// cuts the span it selected into consecutive units of about this size at cut
+    /// points the rows already carry, and asks for one summary per unit in a single
+    /// summariser request, so a fold over a large span leaves several small
+    /// checkpoints instead of one that stood for a quarter of the budget.
+    ///
+    /// `0` turns the cut off: the selected span is proposed as one unit, which is
+    /// what every version 2 file read before this field existed did. The value is a
+    /// target, not a limit — a unit ends at the next completed exchange or turn
+    /// boundary, so a unit may exceed it by the row that crosses it.
+    pub span_target_tokens: u64,
+    /// How many neighbouring summaries one merge proposal may consume.
+    ///
+    /// `1` is the frozen rule: a merge pairs exactly two blocks of one tier, and
+    /// nothing about the behaviour every version 2 file had before this field
+    /// existed changes while this key is at its default. A larger value lets one
+    /// proposal stand a run of adjacent same-tier blocks under a single summary —
+    /// the rollup the pair path makes, with more children — which is the only way
+    /// to retire a standing frontier faster than folding rows adds to it.
+    ///
+    /// The value is a ceiling, not a promise. Above one, selection takes the lowest
+    /// tier first and the oldest run within it, stays inside the rollup bound, and
+    /// takes a narrower run when the wider one does not fit or was already refused;
+    /// it also puts the eager merge back under a positive `span_target_tokens`, so it
+    /// changes when a merge is offered, not only how wide it is. At one the search is
+    /// the frozen pair rule itself, which takes the oldest adjacent pair of one tier
+    /// in row order wherever that pair sits.
+    pub wide_merge_width: usize,
     pub summary_max_tokens: u64,
     pub summary_input_share: Ratio,
     pub summariser_input_tokens: u64,
@@ -150,6 +181,10 @@ pub struct Limits {
     pub estimator_safety_factor: Ratio,
     pub overflow_step: Ratio,
     pub max_consecutive_overflows: usize,
+    /// 0 keeps the retrieval guidance inside every checkpoint envelope; 1 hoists it
+    /// into one element per projection. Presentation only: it changes rendered bytes
+    /// and what the daemon bills for them, never what a fold may cover.
+    pub shared_guidance: bool,
     pub size_gate: SizeGate,
     pub expand_max_tokens: u64,
 }
@@ -249,6 +284,8 @@ impl Config {
                 "protected_min_rows": limits.protected_min_rows,
                 "summary_prompt_chars": limits.summary_prompt_chars,
                 "summary_row_chars": limits.summary_row_chars,
+                "span_target_tokens": limits.span_target_tokens,
+                "wide_merge_width": limits.wide_merge_width,
                 "summary_max_tokens": limits.summary_max_tokens,
                 "summary_input_share": ratio_json(limits.summary_input_share),
                 "summariser_input_tokens": limits.summariser_input_tokens,
@@ -269,6 +306,7 @@ impl Config {
                 "estimator_safety_factor": ratio_json(limits.estimator_safety_factor),
                 "overflow_step": ratio_json(limits.overflow_step),
                 "max_consecutive_overflows": limits.max_consecutive_overflows,
+                "shared_guidance": u64::from(limits.shared_guidance),
                 "size_gate": size_gate,
                 "expand_max_tokens": limits.expand_max_tokens,
             },
@@ -304,7 +342,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
 fn read(value: &Value) -> Result<Config, String> {
     let root = object(value, "settings")?;
     // The version is decided first. A version 1 file is a different document shape,
-    // and its one useful refusal is that it is version 1 — not a list of forty keys
+    // and its one useful refusal is that it is version 1 — not a list of forty-one keys
     // it was never written to carry.
     let version = field(root, "version", "settings")?;
     if exact(version).and_then(|number| number.whole()) != Some(VERSION as i128) {
@@ -350,6 +388,11 @@ fn read(value: &Value) -> Result<Config, String> {
             )?,
             summary_prompt_chars: count(root, "summary_prompt_chars", "settings", 0)?,
             summary_row_chars: count(root, "summary_row_chars", "settings", 0)?,
+            span_target_tokens: count(root, "span_target_tokens", "settings", 0)?,
+            wide_merge_width: usize_of(
+                count(root, "wide_merge_width", "settings", 1)?,
+                "settings.wide_merge_width",
+            )?,
             summary_max_tokens: count(root, "summary_max_tokens", "settings", 1)?,
             summary_input_share: rate(root, "summary_input_share", "settings", Bound::Share)?,
             summariser_input_tokens: count(root, "summariser_input_tokens", "settings", 1)?,
@@ -386,6 +429,7 @@ fn read(value: &Value) -> Result<Config, String> {
                 count(root, "max_consecutive_overflows", "settings", 1)?,
                 "settings.max_consecutive_overflows",
             )?,
+            shared_guidance: shared_guidance(root)?,
             size_gate: size_gate(root)?,
             expand_max_tokens: count(root, "expand_max_tokens", "settings", 1)?,
         },
@@ -536,6 +580,14 @@ fn size_gate(root: &Object) -> Result<SizeGate, String> {
         Some("estimate") => Ok(SizeGate::Estimate),
         Some("upper_bound") => Ok(SizeGate::UpperBound),
         _ => Err("`settings.size_gate` must be \"estimate\" or \"upper_bound\"".to_string()),
+    }
+}
+
+fn shared_guidance(root: &Object) -> Result<bool, String> {
+    match field(root, "shared_guidance", "settings")? {
+        Value::Number(number) if number.as_u64() == Some(0) => Ok(false),
+        Value::Number(number) if number.as_u64() == Some(1) => Ok(true),
+        _ => Err("`settings.shared_guidance` must be 0 or 1".to_string()),
     }
 }
 
@@ -806,6 +858,8 @@ mod config_tests {
         assert_eq!(limits.protected_min_rows, 4);
         assert_eq!(limits.summary_prompt_chars, 120_000);
         assert_eq!(limits.summary_row_chars, 40_000);
+        assert_eq!(limits.span_target_tokens, 0);
+        assert_eq!(limits.wide_merge_width, 1);
         assert_eq!(limits.summary_max_tokens, 4_000);
         assert_eq!(limits.summary_input_share, Ratio::new(75, 100));
         assert_eq!(limits.summariser_input_tokens, 200_000);
@@ -1070,6 +1124,22 @@ mod config_tests {
         assert_eq!(
             error, "`settings.size_gate` must be \"estimate\" or \"upper_bound\""
         );
+    }
+
+    #[test]
+    fn the_shared_guidance_switch_names_one_of_two_placements() {
+        let mut value = shipped();
+        assert!(!read_value(&value).expect("the shipped file").limits.shared_guidance);
+
+        value["shared_guidance"] = serde_json::json!(1);
+        let config = read_value(&value).expect("the hoisted placement is a stated policy");
+        assert!(config.limits.shared_guidance);
+
+        for bad in [serde_json::json!(2), serde_json::json!(true), serde_json::json!("1")] {
+            value["shared_guidance"] = bad;
+            let error = read_value(&value).expect_err("an invented placement is refused");
+            assert_eq!(error, "`settings.shared_guidance` must be 0 or 1");
+        }
     }
 
     #[test]

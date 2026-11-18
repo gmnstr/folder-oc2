@@ -48,6 +48,16 @@ export interface Settings {
   readonly protected_min_rows: number
   readonly summary_prompt_chars: number
   readonly summary_row_chars: number
+  /** Tokens of history one checkpoint in a batched fold stands for; 0 proposes the
+   * selected span as a single unit, which is the unbatched behaviour. */
+  readonly span_target_tokens: number
+  /** The most neighbouring blocks one merge proposal may consume; 1 is the frozen
+   * pair rule, run as its own search (oldest adjacent equal-tier pair in row order).
+   * Above 1 a merge takes a run of equally-tiered neighbours inside the rollup bound,
+   * lowest tier and oldest run first, and a refused width retries one narrower before
+   * standing down; above 1 also reinstates the eager merge under a positive
+   * `span_target_tokens`, so it changes fold scheduling and not only merge width. */
+  readonly wide_merge_width: number
   readonly summary_max_tokens: number
   readonly summary_input_share: number
   /** Validated only. The daemon bounds the summariser prompt with it. */
@@ -70,6 +80,10 @@ export interface Settings {
   readonly estimator_safety_factor: number
   readonly overflow_step: number
   readonly max_consecutive_overflows: number
+  /** 0 is the per-block envelope this build shipped with, guidance and all. 1 hoists
+   * the retrieval guidance out of every envelope and into one element per projection.
+   * A presentation choice: it changes rendered bytes, not what a fold may cover. */
+  readonly shared_guidance: number
   readonly size_gate: "estimate" | "upper_bound"
   readonly expand_max_tokens: number
   readonly models: Readonly<Record<string, ModelPolicy>>
@@ -105,7 +119,9 @@ const TOP_KEYS = [
   "protected_recent_tokens",
   "rollup_bound_divisor",
   "selection",
+  "shared_guidance",
   "size_gate",
+  "span_target_tokens",
   "summariser_input_tokens",
   "summariser_timeout_ms",
   "summary_input_share",
@@ -116,6 +132,7 @@ const TOP_KEYS = [
   "tier_nudge_tokens",
   "turn_work_budget_ms",
   "version",
+  "wide_merge_width",
 ] as const
 
 function fail(at: string, what: string): never {
@@ -239,6 +256,12 @@ export function parseSettings(value: unknown): Settings {
   if (sizeGate !== "estimate" && sizeGate !== "upper_bound") {
     fail("settings.size_gate", 'must be "estimate" or "upper_bound"')
   }
+  // A switch between two fixed presentations, not a measurement: anything else is a
+  // value nobody defined, and guessing which one was meant would change bytes.
+  const sharedGuidance = field(root, "shared_guidance", "settings")
+  if (sharedGuidance !== 0 && sharedGuidance !== 1) {
+    fail("settings.shared_guidance", 'must be 0 or 1: it selects a presentation, not a quantity')
+  }
 
   return {
     version: 2,
@@ -269,6 +292,8 @@ export function parseSettings(value: unknown): Settings {
     protected_min_rows: tokens("protected_min_rows", 1),
     summary_prompt_chars: tokens("summary_prompt_chars"),
     summary_row_chars: tokens("summary_row_chars"),
+    span_target_tokens: tokens("span_target_tokens"),
+    wide_merge_width: tokens("wide_merge_width", 1),
     summary_max_tokens: tokens("summary_max_tokens", 1),
     summary_input_share: rate("summary_input_share", share),
     summariser_input_tokens: tokens("summariser_input_tokens", 1),
@@ -289,6 +314,7 @@ export function parseSettings(value: unknown): Settings {
     estimator_safety_factor: rate("estimator_safety_factor", (n) => atLeast(1)(n)),
     overflow_step: rate("overflow_step", (n) => (n > 1 ? null : "must be greater than one: a step that does not escalate cannot")),
     max_consecutive_overflows: tokens("max_consecutive_overflows", 1),
+    shared_guidance: sharedGuidance,
     size_gate: sizeGate,
     expand_max_tokens: tokens("expand_max_tokens", 1),
     models: models(field(root, "models", "settings"), "settings.models"),

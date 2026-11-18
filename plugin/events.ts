@@ -22,7 +22,18 @@ import { join, resolve } from "node:path"
  * host array was dispatched untended and nothing about the turn was folded, measured
  * or reconciled. Recording it as `admission` would put a turn the daemon never saw in
  * the same column as the turns it decided. */
-export type EventKind = "admission" | "refusal" | "calibration" | "size_gate" | "resync" | "unmanaged" | "notice"
+/** `usage` is the one kind that records a paid call rather than a decision: one line
+ * per summariser generation, written where the outcome is known, with sizes and
+ * durations only — the prompt and the summary never reach it. */
+export type EventKind =
+  | "admission"
+  | "refusal"
+  | "calibration"
+  | "size_gate"
+  | "resync"
+  | "unmanaged"
+  | "notice"
+  | "usage"
 
 export interface EventStatus {
   /** Absolute path of the file this writer appends to. */

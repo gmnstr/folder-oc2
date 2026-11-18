@@ -178,7 +178,10 @@ const { applyProjection, enveloped, handleContext, measure, overheadOf } = (awai
 //   2. the projection      — the same array before that envelope exists;
 //   3. the daemon's estimate — priced per item from the raw stored rows, with a
 //      summary billed as envelope + body (`summary_tokens`,
-//      project/src/main.rs:4688). Advisory only (R8): the shim bills what it sends.
+//      project/src/main.rs:6774). Advisory only (R8): the shim bills what it sends.
+//      The envelope it prices is the same text the shim renders
+//      (`protocol/checkpoint-envelope.txt`), and at `shared_guidance: 1` the
+//      retrieval guidance is billed once per projection as `guidance_tokens`.
 //
 // This block used to compare (3) with (2) and call the difference a budget. On
 // these fixtures the daemon says 114 and the shim's pre-envelope array is 102, and

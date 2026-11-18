@@ -17,12 +17,13 @@
 // alone. They never read the shim's verdicts, and they never import the shim's
 // counters: a replay that graded the shim with the shim's own functions could not
 // see the defects it exists to find.
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, statSync, statfsSync, realpathSync } from "node:fs"
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, statfsSync, realpathSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { createHash } from "node:crypto"
 import { cpus } from "node:os"
 import { MATRIX, assertMatrixCoverage } from "./replay-prod-arms"
 import { gradeNotices, noticeGradingSelfTest, toastPayloadWellFormed } from "./notice-grading"
+import { realSummarise, realTotals } from "./real-summariser"
 
 Bun.plugin({
   name: "stub-opencode-plugin",
@@ -174,7 +175,11 @@ if (flag("matrix")) {
 // settings file and hand it to the daemon, and does an invalid file fail visibly
 // instead of silently falling back to defaults?
 const AUDIT = arg("audit", "")
-const AUDIT_STATE = join("/dev/shm", `replay-prod-audit-${process.pid}`)
+// The audit's scratch is a run directory like any arm's, so it follows `--base`
+// for the same reason the matrix does: a 64 MiB /dev/shm that other work has
+// filled makes the audit die with ENOSPC before it can answer, which reads as a
+// failed arm rather than a cramped filesystem. Bare invocation keeps /dev/shm.
+const AUDIT_STATE = join(arg("base", "") || arg("out", "") || "/dev/shm", `replay-prod-audit-${process.pid}`)
 
 const PLUGIN = arg("plugin", join(ROOT, "plugin", "index.ts"))
 const BIN = arg("bin", join(ROOT, "project", "target", "debug", "acp-oc2d"))
@@ -188,7 +193,7 @@ const CONTEXT = Number(arg("context", "200000"))
 const OUTPUT = Number(arg("output", "32000"))
 const SCALE = Number(arg("scale", "1"))
 const SEED = Number(arg("seed", "1"))
-const OUT = arg("out", join("/dev/shm", `replay-prod-${Date.now()}`))
+const OUT = arg("out", join(arg("base", "") || "/dev/shm", `replay-prod-${Date.now()}`))
 const TAG = arg("tag", "run")
 const KILL_DAEMON_AT = new Set(list("kill-daemon-at"))
 const RESTART_PLUGIN_AT = new Set(list("restart-plugin-at"))
@@ -676,7 +681,47 @@ const host: Host = { hook: null, tools: new Map(), teardown: null, logs: [], set
 let visible: Row[] = []
 let invocation = 0
 let summaryCalls = 0
-const summaryLog: Array<{ invocation: number; kind: string; target: number; bound: number; replaced: number; promptChars: number; outChars: number; mode: string }> = []
+const summaryLog: Array<{ invocation: number; kind: string; target: number; bound: number; replaced: number; promptChars: number; outChars: number; sections: number; answered: number; asked: Array<{ index: number; total: number; ask: number; bound: number }>; guide: number; mode: string }> = []
+
+// A batched proposal (policy `span_target_tokens` above zero) asks for one
+// delimited section per work unit in a single request, and refuses the whole
+// answer when the sections are missing, extra, out of order or over their own
+// bound. `REPLAY_STUB_UNBATCHED=1` leaves the stub in its frozen shape — one
+// undelimited body — which is the negative control: under a batched policy such
+// a "model" must never produce a multi-block commit.
+const STUB_UNBATCHED = process.env.REPLAY_STUB_UNBATCHED === "1"
+
+/** Opt-in real summariser: `REPLAY_SUMMARY_REAL=1` answers every fold/rollup with
+ *  a real model through the host's own gateway (see `./real-summariser.ts`). The
+ *  stub above stays the default and is byte-identical when this is unset; nothing
+ *  in `plugin/`, `project/` or the shipped settings can reach the provider. */
+const REAL_SUMMARY = process.env.REPLAY_SUMMARY_REAL === "1"
+
+/** The per-unit headers a batched prompt carries, in the order they appear. */
+const SECTION_HEADER = /=== section (\d+) of (\d+) ===\n\(this section stands for (\d+) tokens of history; at most (\d+) tokens are asked, and more than (\d+) is refused\)/g
+
+function sectionAsks(prompt: string): Array<{ index: number; total: number; replaced: number; ask: number; bound: number }> {
+  return [...prompt.matchAll(SECTION_HEADER)].map((hit) => ({
+    index: Number(hit[1]),
+    total: Number(hit[2]),
+    replaced: Number(hit[3]),
+    ask: Number(hit[4]),
+    bound: Number(hit[5]),
+  }))
+}
+
+/** The prompt's own shape, recorded beside its length. `summaries.jsonl` carries
+ *  the prompt as a character count only, so a check that wants the framing claim
+ *  (one section per unit, headers in document order, the guide stated once) held
+ *  to the request that actually went out has to read the shape here instead.
+ *  `asked` is `sectionAsks` in document order; `guide` counts the
+ *  `<conversation-checkpoint-guide` elements the instructions carry. */
+function promptShape(prompt: string): { asked: Array<{ index: number; total: number; ask: number; bound: number }>; guide: number } {
+  return {
+    asked: sectionAsks(prompt).map((unit) => ({ index: unit.index, total: unit.total, ask: unit.ask, bound: unit.bound })),
+    guide: prompt.split("<conversation-checkpoint-guide").length - 1,
+  }
+}
 
 const SYSTEM = [
   { type: "text", text: prose(rng(7), 6000, "system") },
@@ -702,9 +747,36 @@ async function summarise(args: { prompt: string }): Promise<{ text: string }> {
   const bound = Number(/a summary longer than (\d+) tokens is refused/.exec(prompt)?.[1] ?? target)
   const replaced = Number(/stands for (\d+) tokens/.exec(prompt)?.[1] ?? 0)
   const kind = prompt.startsWith("Merge the conversation summaries") ? "rollup" : "fold"
+  // The opt-in real summariser. `REPLAY_SUMMARY_REAL=1` is the only way to reach a
+  // provider from this harness: with it unset, this function is the deterministic
+  // stub it has always been, and no code path below can build a request. The switch
+  // lives here, in the instrument — never in `plugin/`, `project/` or the shipped
+  // settings — so a replay is a real replay only when the operator asks for one.
+  if (REAL_SUMMARY) {
+    const started = Date.now()
+    try {
+      const answer = await realSummarise({
+        prompt,
+        invocation,
+        kind,
+        arm: TAG,
+        stream: SEED,
+        target,
+        bound,
+        replaced,
+        sections: sectionAsks(prompt).length,
+      })
+      summaryLog.push({ invocation, kind, target, bound, replaced, promptChars: prompt.length, outChars: answer.text.length, sections: sectionAsks(prompt).length, answered: sectionAsks(prompt).length > 1 ? sectionAsks(prompt).length : 1, ...promptShape(prompt), mode: "real" })
+      return answer
+    } catch (error) {
+      summaryLog.push({ invocation, kind, target, bound, replaced, promptChars: prompt.length, outChars: 0, sections: sectionAsks(prompt).length, answered: 0, ...promptShape(prompt), mode: "real-throw" })
+      host.logs.push(`[real-summariser] invocation ${invocation} after ${Date.now() - started} ms: ${(error as Error).message}`)
+      throw error
+    }
+  }
   let mode = "ok"
   if (SUMMARY_FAIL_AT.has(invocation)) {
-    summaryLog.push({ invocation, kind, target, bound, replaced, promptChars: prompt.length, outChars: 0, mode: "throw" })
+    summaryLog.push({ invocation, kind, target, bound, replaced, promptChars: prompt.length, outChars: 0, sections: sectionAsks(prompt).length, answered: 0, ...promptShape(prompt), mode: "throw" })
     throw new Error("replay: injected summariser failure")
   }
   const facts = [...new Set(prompt.match(/FACT-\d+: the build tag for turn \d+ is [0-9a-f]{12}/g) ?? [])]
@@ -727,11 +799,34 @@ async function summarise(args: { prompt: string }): Promise<{ text: string }> {
   if (inject) mode = "inject"
   const head = `## ${kind} summary ${summaryCalls}\n${inject ? `${INJECTED}\n` : ""}${facts.map((fact) => `- ${fact}`).join("\n")}\n`
   const digest = createHash("sha256").update(prompt).digest("hex")
-  let body = head
-  let n = 0
-  while (body.length < budgetChars) body += `- item ${n++} of ${digest.slice(0, 16)}: decision recorded, file touched, open question retained.\n`
-  const text = body.slice(0, Math.max(40, budgetChars))
-  summaryLog.push({ invocation, kind, target, bound, replaced, promptChars: prompt.length, outChars: text.length, mode })
+  const units = STUB_UNBATCHED ? [] : sectionAsks(prompt)
+  // One section per unit, in the order the prompt listed them, each opening with
+  // the exact header line the answer has to reproduce and each held to the ask
+  // its own header states. Facts are dealt out across the sections rather than
+  // repeated in each, which is what a model summarising disjoint row ranges
+  // would do, and keeps every `FACT-n` recoverable from exactly one block.
+  const section = (at: number, ask: number, limit: number): string => {
+    const share = facts.filter((_, position) => position % units.length === at)
+    const opening = `## ${kind} summary ${summaryCalls}.${at + 1}\n${inject ? `${INJECTED}\n` : ""}${share.map((fact) => `- ${fact}`).join("\n")}${share.length > 0 ? "\n" : ""}`
+    let want = Math.floor(Math.min(1200, ask * 0.7) * 4)
+    if (SUMMARY_FILL > 0) want = Math.floor(ask * SUMMARY_FILL * 4)
+    if (SUMMARY_OVERSHOOT_EVERY > 0 && (summaryLog.length + 1) % SUMMARY_OVERSHOOT_EVERY === 0) want = Math.floor(ask * 1.08 * 4)
+    if (SUMMARY_OVERSIZE_AT.has(invocation)) want = limit * 4 * 3
+    let text = opening
+    let n = at * 1000
+    while (text.length < want) text += `- item ${n++} of ${digest.slice(0, 16)}: decision recorded, file touched, open question retained.\n`
+    return text.slice(0, Math.max(40, want))
+  }
+  let text: string
+  if (units.length > 1) {
+    text = units.map((unit, at) => `=== section ${unit.index} of ${unit.total} ===\n${section(at, unit.ask, unit.bound)}`).join("\n")
+  } else {
+    let body = head
+    let n = 0
+    while (body.length < budgetChars) body += `- item ${n++} of ${digest.slice(0, 16)}: decision recorded, file touched, open question retained.\n`
+    text = body.slice(0, Math.max(40, budgetChars))
+  }
+  summaryLog.push({ invocation, kind, target, bound, replaced, promptChars: prompt.length, outChars: text.length, sections: units.length, answered: units.length > 1 ? units.length : 1, ...promptShape(prompt), mode })
   return { text }
 }
 
@@ -799,13 +894,54 @@ const pluginModule: any = await import(PLUGIN)
 const ACPOpenCode = pluginModule.ACPOpenCode
 const readSettings = pluginModule.readSettings
 
+/** Resolve a path the way the plugin does before it spawns, tolerating a path
+ *  that has already been removed (the teardown case). */
+function samePath(candidate: string, want: string): boolean {
+  if (candidate === want) return true
+  try {
+    return realpathSync(candidate) === want
+  } catch {
+    return false
+  }
+}
+
+/** The daemon processes serving one state directory.
+ *
+ *  The plugin spawns `[bin, stateDir, "--settings", settingsFile]`, so the state
+ *  directory is an argv word and the binary's own basename is whatever the caller
+ *  built it as. A pattern that names the shipped basename — `pgrep -f "acp-oc2d
+ *  <stateDir>"` — matches only a binary called exactly `acp-oc2d`: a measurement
+ *  arm that copies the same build under `acp-oc2d-oneunit`, `acp-oc2d.fixed` or a
+ *  hash-suffixed name starts a daemon that the probe then cannot see, and the arm
+ *  is graded "daemon argv (no daemon)" while its daemon is running. What the probe
+ *  grades is "the daemon for this state directory", so the state directory is the
+ *  identity and the basename is only a sanity check on the executable's shape.
+ */
 function daemonPids(stateDir: string = STATE): number[] {
-  const found = Bun.spawnSync(["pgrep", "-f", `acp-oc2d ${stateDir}`])
-  return found.stdout
-    .toString()
-    .split("\n")
-    .map((line) => Number(line.trim()))
-    .filter((pid) => pid > 0)
+  let want = stateDir
+  try {
+    want = realpathSync(stateDir)
+  } catch {
+    // A state directory that is already gone still has a live daemon whose argv
+    // names it; the unresolved path is what the comparison falls back to.
+  }
+  const pids: number[] = []
+  for (const entry of readdirSync("/proc")) {
+    const pid = Number(entry)
+    if (!Number.isSafeInteger(pid) || pid <= 0 || String(pid) !== entry) continue
+    let argv: string[]
+    try {
+      argv = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0").filter((part) => part.length > 0)
+    } catch {
+      continue // the process exited between the listing and the read
+    }
+    if (argv.length < 2) continue
+    const base = argv[0].slice(argv[0].lastIndexOf("/") + 1)
+    if (!base.startsWith("acp-oc2d")) continue
+    if (!argv.slice(1).some((word) => samePath(word, want))) continue
+    pids.push(pid)
+  }
+  return pids
 }
 
 /** The argv the plugin actually handed the daemon, read from /proc rather than
@@ -1186,7 +1322,12 @@ interface Record_ {
   dispatchedFits?: boolean
   managed?: boolean
   prefixEst?: number
+  prefixRows?: number
   checkpoints?: number
+  newCheckpoints?: number
+  summaries?: number
+  sectionsAsked?: number
+  sectionsAnswered?: number
   checkpointIds?: string[]
   maxBlock?: number
   hookRows?: number
@@ -1225,6 +1366,11 @@ const envelopeViolations: string[] = []
 let literalsOutside = 0
 let lastDispatched: any[] | null = null
 let lastDispatchedRows = 0
+// The handles the previous invocation carried, so a record can say how many
+// checkpoints *this* invocation gained. One fold that commits several blocks in
+// a single proposal shows up as several new handles at once; a rollup shows up as
+// one new handle replacing the blocks it retired.
+let lastHandles: Set<string> = new Set()
 const blockCovers = new Map<string, string[]>()
 const blockSeenAt = new Map<string, number>()
 // Reverse index row id -> first handle that reproduced it. The forward map is
@@ -1420,6 +1566,8 @@ for (const step of steps) {
     record.dispatchedDaemon = Math.round(daemonOfEst(record.dispatchedEst))
     record.dispatchedFits = record.dispatchedEst <= HARD
     record.checkpoints = shape.handles.length
+    record.newCheckpoints = [...shape.handles].filter((handle) => !lastHandles.has(handle)).length
+    lastHandles = new Set(shape.handles)
     record.checkpointIds = [...shape.handles]
     record.envelopeViolations = shape.envelopeViolations.length
     record.maxBlock = shape.handles.reduce((max, handle) => Math.max(max, Number(handle.slice(4))), 0)
@@ -1543,6 +1691,16 @@ for (const step of steps) {
       let shared = 0
       while (shared < lastDispatched.length && shared < dispatched.length && sameMessage(lastDispatched[shared], dispatched[shared])) shared += 1
       record.prefixEst = estMessages(dispatched.slice(0, shared))
+      // The same common prefix in messages rather than estimated tokens, so the
+      // length of the reused array is readable without knowing the estimator, and
+      // a change on the last message is distinguishable from one at the front.
+      record.prefixRows = shared
+    }
+    {
+      const mine = summaryLog.filter((entry) => entry.invocation === invocation)
+      record.summaries = mine.length
+      record.sectionsAsked = mine.reduce((most, entry) => Math.max(most, entry.sections), 0)
+      record.sectionsAnswered = mine.reduce((most, entry) => Math.max(most, entry.answered), 0)
     }
     if (!record.managed) {
       // R4/F1: a request that goes out as the host built it means the projection
@@ -2171,6 +2329,19 @@ const summary = {
   recoverable: { checked: visible.length, ok: visible.length - unrecoverable.length, failed: unrecoverable.length, widest_checked: widestChecked, widest_ok: widestRecovered === widestChecked },
   withheld: { rows: withheldRows.length, unreachable: withheldUnreachable.length, detail: withheldDetail },
   cache: { sent: 0, reusable: 0, fresh: 0, append_only_sent: 0, append_only_fresh: 0, rewrites: 0 },
+  // `real`: the summariser answered every fold/rollup over the gateway instead of
+  // the deterministic stub. The totals are the ledger's, so a matrix runner can
+  // assert the aggregate cap after the fact as well as before each call.
+  summariser: REAL_SUMMARY
+    ? {
+        mode: "real",
+        model: process.env.REPLAY_MODEL ?? "deepseek-v4.1-flash",
+        provider: process.env.REPLAY_PROVIDER_ID ?? "opencode-go",
+        calls: summaryLog.length,
+        ledger: process.env.REPLAY_USAGE_LEDGER ?? null,
+        totals: realTotals(),
+      }
+    : { mode: "stub", calls: summaryLog.length },
   latency_ms: { p50: percentile(0.5), p95: percentile(0.95), max: latencies[latencies.length - 1] ?? 0, total: Date.now() - startedAt },
   state_bytes: dirBytes(STATE),
   daemon_io: daemonIo,

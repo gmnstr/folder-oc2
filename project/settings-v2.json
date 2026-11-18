@@ -16,6 +16,8 @@
   "protected_min_rows": 4,
   "summary_prompt_chars": 120000,
   "summary_row_chars": 40000,
+  "span_target_tokens": 0,
+  "wide_merge_width": 1,
   "summary_max_tokens": 4000,
   "summary_input_share": 0.75,
   "summariser_input_tokens": 200000,
@@ -36,6 +38,7 @@
   "estimator_safety_factor": 1.05,
   "overflow_step": 1.1,
   "max_consecutive_overflows": 3,
+  "shared_guidance": 0,
   "size_gate": "estimate",
   "expand_max_tokens": 8000,
   "models": {
