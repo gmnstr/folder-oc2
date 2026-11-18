@@ -3611,6 +3611,12 @@ impl Session {
     /// the facts that turn the file's rows into `now` are appended, and nothing is
     /// written when the file already stands for them. A torn final line is closed
     /// before those facts are appended, so a crash mid-write cannot swallow them.
+    ///
+    /// Only tests call this. Production writes through `held_write_mirrored`, which
+    /// keeps the file's contents between calls; it has to produce exactly the facts
+    /// and whole-file bodies pinned here, and `ACP_OC2_PROTO_VERIFY` re-reads the
+    /// file to check that it does.
+    #[cfg(test)]
     fn held_write(path: &Path, now: &[(String, String)]) -> Result<(), Failure> {
         let existing = std::fs::read_to_string(path).unwrap_or_default();
         let is_log = existing.trim_start().starts_with('{');
