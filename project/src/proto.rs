@@ -233,25 +233,6 @@ impl RawCache {
         out
     }
 
-    pub fn strings(&mut self, raws: &[&serde_json::Value], serialise: impl Fn(&serde_json::Value) -> String) -> Vec<String> {
-        let mut out = Vec::with_capacity(raws.len());
-        for (index, raw) in raws.iter().enumerate() {
-            match self.entries.get(index) {
-                Some((value, text)) if value == *raw => out.push(text.clone()),
-                _ => {
-                    let text = serialise(raw);
-                    if index < self.entries.len() {
-                        self.entries[index] = ((*raw).clone(), text.clone());
-                    } else {
-                        self.entries.push(((*raw).clone(), text.clone()));
-                    }
-                    out.push(text);
-                }
-            }
-        }
-        self.entries.truncate(raws.len());
-        out
-    }
 }
 
 #[cfg(test)]
