@@ -55,7 +55,10 @@ import {
   attribution,
   calibrationOf,
   classifyFailure,
-  countRequest,
+  countRequestWithBody,
+  codePointLength,
+  joinedSizes,
+  PROTO_VERIFY,
   decideSize,
   estimateChars,
   inputBudget,
@@ -353,13 +356,22 @@ export function measure(messages: ReadonlyArray<unknown>): Measurement {
     // the engine's `TypeError`. Every caller then has one error to recognise.
     throw new Unmeasurable(`the message list cannot be serialised: ${error instanceof Error ? error.message : String(error)}`)
   }
-  const chars = Array.from(text ?? "").length
+  const chars = codePointLength(text ?? "")
   return { chars, tokens: Math.ceil(chars / 4), messages: messages.length }
+}
+
+/** `measure` over an array whose `JSON.stringify` text the caller already holds. */
+function measureWithBody(messages: ReadonlyArray<unknown>, body: string | undefined, parts?: ReadonlyArray<string>): Measurement {
+  if (body === undefined) return measure(messages)
+  const chars = parts !== undefined ? joinedSizes(parts).points : codePointLength(body)
+  const result = { chars, tokens: Math.ceil(chars / 4), messages: messages.length }
+  if (PROTO_VERIFY && JSON.stringify(measure(messages)) !== JSON.stringify(result)) throw new Error("proto: measure drifted")
+  return result
 }
 
 function charsOf(value: unknown): number {
   if (value === undefined || value === null) return 0
-  return Array.from(JSON.stringify(value) ?? "").length
+  return codePointLength(JSON.stringify(value) ?? "")
 }
 
 export interface Overhead {
@@ -599,6 +611,64 @@ const ESCALATION_SETTLE_MS = 20
  * Every request is stamped `version: 2` here, once, so no caller can forget it; a
  * reply that does not carry `version: 2` means the daemon is not the one this shim
  * speaks to, and the child is dropped for the rest of the plugin's life. */
+/** I1: per backend (one daemon lifetime) and session, the row texts the daemon kept. */
+interface RowsBase {
+  readonly token: string
+  readonly texts: ReadonlyArray<string>
+}
+const rowsBases = new WeakMap<object, Map<string, RowsBase>>()
+
+/** The longest prefix of `texts` the daemon is known to hold, with the token naming it. */
+function baseFor(backend: object, sessionID: string, texts: ReadonlyArray<string>): { token: string; count: number } | undefined {
+  const kept = rowsBases.get(backend)?.get(sessionID)
+  if (kept === undefined) return undefined
+  const limit = Math.min(kept.texts.length, texts.length)
+  let count = 0
+  while (count < limit && kept.texts[count] === texts[count]) count++
+  return count > 0 ? { token: kept.token, count } : undefined
+}
+
+function rememberBase(backend: object, sessionID: string, stated: unknown, texts: ReadonlyArray<string> | undefined): void {
+  const token = (stated as { token?: unknown } | null | undefined)?.token
+  const count = (stated as { count?: unknown } | null | undefined)?.count
+  let sessions = rowsBases.get(backend)
+  if (typeof token !== "string" || texts === undefined || count !== texts.length) {
+    sessions?.delete(sessionID)
+    return
+  }
+  if (sessions === undefined) {
+    sessions = new Map()
+    rowsBases.set(backend, sessions)
+  }
+  sessions.set(sessionID, { token, texts })
+}
+
+function forgetBase(backend: object, sessionID: string): void {
+  rowsBases.get(backend)?.delete(sessionID)
+}
+
+/** Perf prototype: a request may carry its `rows` already serialised. */
+const PREBUILT_ROWS = Symbol("acp-oc2.rows-text")
+
+/** `JSON.stringify({ version: 2, ...request })` when the rows text is attached and
+ * `rows` is a plain own property; `undefined` sends the caller to the original path. */
+function prebuiltLine(request: unknown): string | undefined {
+  if (request === null || typeof request !== "object") return undefined
+  const rowsText = (request as Record<symbol, unknown>)[PREBUILT_ROWS]
+  if (typeof rowsText !== "string") return undefined
+  const parts: string[] = []
+  for (const [key, value] of Object.entries({ version: 2, ...(request as Record<string, unknown>) })) {
+    if (key === "rows") {
+      parts.push(`"rows":${rowsText}`)
+      continue
+    }
+    const text = JSON.stringify(value)
+    if (text === undefined) continue
+    parts.push(`${JSON.stringify(key)}:${text}`)
+  }
+  return `{${parts.join(",")}}`
+}
+
 export class Backend {
   private process: Child | null = null
   /** The retirement of a dropped child: it may still be alive, and while it is it may
@@ -701,7 +771,8 @@ export class Backend {
     const process = this.process
     const stdin = process?.stdin
     if (!process || !stdin) throw new Error("the backend did not start")
-    const line = JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })
+    const line = prebuiltLine(request) ?? JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })
+    if (PROTO_VERIFY && line !== JSON.stringify({ version: 2, ...(request as Record<string, unknown>) })) throw new Error("proto: request line drifted")
     const parsed = (await this.exchange(process, stdin, line, timeoutMs)) as {
       version?: unknown
       ok?: unknown
@@ -2130,9 +2201,67 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   deps.calibration?.set(key, calibration)
   // The refusal for a list that will not measure is `unmeasurable` above: one cause,
   // one reason code, whichever arm reaches it first.
+  // Perf prototype: every counter in this hook reads one serialisation per array.
+  // Arrays are not mutated inside the hook, and the map dies with it.
+  const bodies = new Map<unknown, string | undefined>()
+  // The host array is serialised message by message, so the same text also
+  // carries the sync request's rows (`rowsText` below).
+  let messageTexts: string[] | undefined
+  // P2: each array's per-element text, and each host message's text by identity.
+  const partsOf = new Map<unknown, string[]>()
+  let hostText: Map<unknown, string> | undefined
+  const bodyOf = (array: unknown): string | undefined => {
+    if (bodies.has(array)) return bodies.get(array)
+    let text: string | undefined
+    if (array === messages && messages.every((message) => message !== null && typeof message === "object" && !Array.isArray(message))) {
+      try {
+        const texts = messages.map((message) => JSON.stringify(message) as string | undefined)
+        if (texts.every((entry) => typeof entry === "string")) {
+          messageTexts = texts as string[]
+          text = "[" + messageTexts.join(",") + "]"
+          partsOf.set(array, messageTexts)
+          hostText = new Map(messages.map((message, at) => [message, (messageTexts as string[])[at]]))
+          if (PROTO_VERIFY && text !== JSON.stringify(messages)) throw new Error("proto: joined body drifted")
+          bodies.set(array, text)
+          return text
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("proto:")) throw error
+      }
+    }
+    if (hostText !== undefined && Array.isArray(array) && Object.getPrototypeOf(array) === Array.prototype) {
+      try {
+        const known = hostText
+        const parts = array.map((entry) =>
+          entry !== null && typeof entry === "object" && !Array.isArray(entry)
+            ? (known.get(entry) ?? (JSON.stringify(entry) as string | undefined))
+            : undefined,
+        )
+        if (parts.every((part) => typeof part === "string")) {
+          text = "[" + parts.join(",") + "]"
+          if (PROTO_VERIFY && text !== JSON.stringify(array)) throw new Error("proto: joined array drifted")
+          partsOf.set(array, parts as string[])
+          bodies.set(array, text)
+          return text
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("proto:")) throw error
+      }
+    }
+    if (Array.isArray(array)) {
+      try {
+        text = JSON.stringify(array)
+      } catch {
+        text = undefined
+      }
+    }
+    bodies.set(array, text)
+    return text
+  }
   const count = (array: unknown): Counter => {
     try {
-      return countRequest(array, { kind, ratio: calibration.ratio, framingBytes })
+      const body = bodyOf(array)
+      return countRequestWithBody(array, { kind, ratio: calibration.ratio, framingBytes }, body, partsOf.get(array))
     } catch (error) {
       if (!(error instanceof Unmeasurable)) throw error
       return unmeasurable(error.detail)
@@ -2310,7 +2439,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         ? measured
         : (() => {
             try {
-              return measure(array).tokens
+              return measureWithBody(array, bodyOf(array), partsOf.get(array)).tokens
             } catch {
               return 0
             }
@@ -2333,7 +2462,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   // (`Session::pressure_reached`), so this is both about the field staying true to
   // the array it travels with and about a size the daemon acts on: a request over
   // the target is pressured even when the daemon's projection sits under the band.
-  const body = serialiseBody(messages)
+  const body = bodies.has(messages) && bodyOf(messages) !== undefined ? (bodyOf(messages) as string) : serialiseBody(messages)
+  if (PROTO_VERIFY && body !== serialiseBody(messages)) throw new Error("proto: body drifted")
   const identity = contentIdentity(messages, body)
   const served = deps.measured?.get(sessionID)
   const serveFresh =
@@ -2342,7 +2472,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   const record = (sent: ReadonlyArray<Message>): void => {
     if (deps.measured === undefined) return
     try {
-      deps.measured.set(sessionID, { ...measure(sent), overhead: overhead.chars, idless: carried, ids: identity })
+      deps.measured.set(sessionID, { ...measureWithBody(sent, bodyOf(sent), partsOf.get(sent)), overhead: overhead.chars, idless: carried, ids: identity })
     } catch {
       // An array the measurement cannot walk is not a measurement; leaving the
       // previous entry would be worse than having none.
@@ -2406,6 +2536,24 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   // ctx.session.context() can omit or re-id rows the host request still carries,
   // which leaves a summary anchor unplaceable and refuses the whole projection.
   const rows = rowsOf(messages)
+  // Perf prototype: `{"id","type","raw"}` per row, with `raw` the message's own
+  // serialisation, joined once; only when every message is an object, so the row
+  // text is byte-identical to what `JSON.stringify` writes for `rowsOf`.
+  let rowsText: string | undefined
+  let rowTexts: string[] | undefined
+  if (messages.every((message) => message !== null && typeof message === "object")) {
+    try {
+      const texts = messageTexts ?? messages.map((message) => JSON.stringify(message) as string)
+      rowTexts = rows.map((row, at) => `{"id":${JSON.stringify(row.id)},"type":${JSON.stringify(row.type)},"raw":${texts[at]}}`)
+      rowsText = "[" + rowTexts.join(",") + "]"
+      if (rows.some((row, at) => row.raw !== messages[at] || typeof texts[at] !== "string")) {
+        rowsText = undefined
+        rowTexts = undefined
+      }
+    } catch {
+      rowsText = undefined
+    }
+  }
   if (rows.length === 0) {
     // C5: an empty history gives the daemon nothing to fold, so no sync is sent —
     // but the host's own array can still be larger than the window, and no other
@@ -2593,6 +2741,19 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     }
 
     const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
+    // I1: name the prefix the daemon already holds, when this shim can show it is
+    // byte-identical to what it sent, and send only the rows after it.
+    let prebuilt = rowsText
+    if (rowTexts !== undefined) {
+      request.want_base = true
+      const base = baseFor(deps.backend, sessionID, rowTexts)
+      if (base !== undefined) {
+        request.base = { token: base.token, count: base.count }
+        request.rows = rows.slice(base.count)
+        prebuilt = "[" + rowTexts.slice(base.count).join(",") + "]"
+      }
+    }
+    if (prebuilt !== undefined) Object.defineProperty(request, PREBUILT_ROWS, { value: prebuilt, enumerable: false, configurable: true })
     // F1/O5: no held prefix is claimed, because this hook always sends the complete
     // row list. The daemon reads a claimed prefix as rows it must *prepend* to the
     // ones it is given (`project/src/main.rs:655-695`), so claiming one made every
@@ -2616,7 +2777,18 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     let reply: SyncReply
     try {
       try {
-        reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+        try {
+          reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+        } catch (error) {
+          // I1: the daemon no longer keeps the rows `base` named (a restart, an
+          // eviction): the same request goes again with every row, as a full sync.
+          if (request.base === undefined || !isDaemonError(error) || error.code !== "resync") throw error
+          forgetBase(deps.backend, sessionID)
+          delete request.base
+          request.rows = rows
+          if (rowsText !== undefined) Object.defineProperty(request, PREBUILT_ROWS, { value: rowsText, enumerable: false, configurable: true })
+          reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+        }
       } catch (error) {
         if (!isDaemonError(error) || error.code !== "resync") throw error
         // C10/R11: the daemon's prefix and the one this shim echoed disagree. That is
@@ -2636,6 +2808,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         )
         reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
       }
+      rememberBase(deps.backend, sessionID, (reply as { rows_base?: unknown }).rows_base, rowTexts)
       // The daemon states what it now holds; the next sync echoes exactly this.
       const pair = heldOf(reply)
       if (pair !== undefined) deps.held?.set(sessionID, pair)

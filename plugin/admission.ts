@@ -192,7 +192,7 @@ function serialise(messages: unknown): string {
  * measure the same characters the counters do, or a base64 image would look like
  * a megabyte of prose and shrink the target to nothing. */
 export function measuredChars(messages: unknown): number {
-  return Array.from(stripMedia(messages).text).length
+  return codePointLength(stripMedia(messages).text)
 }
 
 /** Flat cost of one media part the plan prices (C6.6).
@@ -347,6 +347,7 @@ interface Sizes {
 }
 
 function sizes(text: string): Sizes {
+  if (!PROTO_VERIFY) return sizesFast(text)
   let ascii = 0
   for (const char of text) {
     if (char.codePointAt(0)! < 0x80) ascii++
@@ -366,6 +367,147 @@ function ratioOf(ratio: number): number {
  * schemas are measured this way, so they can be subtracted from the budget. */
 export function estimateChars(chars: number, ratio: number): number {
   return Math.ceil(Math.max(0, chars) * ratioOf(ratio))
+}
+
+/** Perf prototype: `ACP_OC2_PROTO_VERIFY=1` re-runs the original computation and throws on drift. */
+export const PROTO_VERIFY = typeof process !== "undefined" && process.env?.ACP_OC2_PROTO_VERIFY !== undefined
+
+/** UTF-8 byte length and code points below U+0080, in one pass over UTF-16 units.
+ * Equal to the `for…of` + `TextEncoder` pair it replaces for every string: a valid
+ * surrogate pair is one 4-byte code point, and a lone surrogate is one code point
+ * that `TextEncoder` writes as U+FFFD (3 bytes). */
+function sizesFast(text: string): Sizes {
+  let ascii = 0
+  let bytes = 0
+  const n = text.length
+  for (let i = 0; i < n; i++) {
+    const c = text.charCodeAt(i)
+    if (c < 0x80) {
+      ascii++
+      bytes += 1
+    } else if (c < 0x800) {
+      bytes += 2
+    } else if (c >= 0xd800 && c <= 0xdbff && i + 1 < n && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      bytes += 4
+      i++
+    } else {
+      bytes += 3
+    }
+  }
+  return { ascii, nonAsciiBytes: bytes - ascii, bytes }
+}
+
+/** Code points in `text`: what `Array.from(text).length` counts, without the array. */
+export function codePointLength(text: string): number {
+  let pairs = 0
+  const n = text.length
+  for (let i = 0; i + 1 < n; i++) {
+    const c = text.charCodeAt(i)
+    if (c >= 0xd800 && c <= 0xdbff && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      pairs++
+      i++
+    }
+  }
+  return n - pairs
+}
+
+/** Whether `stripMedia`'s copy of `value` serialises to exactly `JSON.stringify(value)`:
+ * only plain objects and arrays of JSON primitives, no `toJSON`, no cycle, and no
+ * part `mediaKind` would elide or tally. Anything else takes the original path. */
+function plainWithoutMedia(value: unknown, depth = 0): boolean {
+  if (value === null) return true
+  const type = typeof value
+  if (type === "string" || type === "boolean") return true
+  if (type === "number") return true
+  if (type !== "object") return false
+  if (depth > 512) return false
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) return false
+    for (let i = 0; i < value.length; i++) {
+      if (!(i in value)) return false
+      if (!plainWithoutMedia(value[i], depth + 1)) return false
+    }
+    return true
+  }
+  const proto = Object.getPrototypeOf(value)
+  if (proto !== Object.prototype && proto !== null) return false
+  const record = value as Record<string, unknown>
+  if ("toJSON" in record) return false
+  if (mediaKind(record) !== null) return false
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) return false
+    if (!plainWithoutMedia(record[key], depth + 1)) return false
+  }
+  return true
+}
+
+/** UTF-8 bytes, ASCII code units and code points of one text. */
+export interface TextSizes {
+  readonly ascii: number
+  readonly bytes: number
+  readonly points: number
+}
+
+/** Per-text memo. Message texts recur on every turn; a session's worth is a few
+ * thousand entries, and the map is dropped whole if it ever grows past the bound. */
+const SIZE_MEMO_LIMIT = 50_000
+/** The keys are the message texts themselves, so the entry count alone does not
+ * bound memory: a byte budget (UTF-16 code units held as keys) bounds it too, and a
+ * text larger than a quarter of the budget is measured but not remembered. */
+const SIZE_MEMO_CHARS = 32 * 1024 * 1024
+const sizeMemo = new Map<string, TextSizes>()
+let sizeMemoChars = 0
+
+export function textSizes(text: string): TextSizes {
+  const known = sizeMemo.get(text)
+  if (known !== undefined) return known
+  const measured = sizesFast(text)
+  const sizes = { ascii: measured.ascii, bytes: measured.bytes, points: codePointLength(text) }
+  if (text.length > SIZE_MEMO_CHARS / 4) return sizes
+  if (sizeMemo.size >= SIZE_MEMO_LIMIT || sizeMemoChars + text.length > SIZE_MEMO_CHARS) {
+    sizeMemo.clear()
+    sizeMemoChars = 0
+  }
+  sizeMemo.set(text, sizes)
+  sizeMemoChars += text.length
+  return sizes
+}
+
+/** The sizes of `"[" + parts.join(",") + "]"` from the sizes of its parts. */
+export function joinedSizes(parts: ReadonlyArray<string>): TextSizes {
+  const separators = parts.length === 0 ? 2 : parts.length + 1
+  let ascii = separators
+  let bytes = separators
+  let points = separators
+  for (const part of parts) {
+    const sizes = textSizes(part)
+    ascii += sizes.ascii
+    bytes += sizes.bytes
+    points += sizes.points
+  }
+  return { ascii, bytes, points }
+}
+
+/** `countRequest` for an array whose `JSON.stringify` text the caller already holds. */
+export function countRequestWithBody(
+  messages: unknown,
+  options: CountOptions,
+  body: string | undefined,
+  parts?: ReadonlyArray<string>,
+): Counter {
+  if (body === undefined || !plainWithoutMedia(messages)) return countRequest(messages, options)
+  const joined = parts !== undefined ? joinedSizes(parts) : undefined
+  const measured = joined !== undefined ? { ascii: joined.ascii, nonAsciiBytes: joined.bytes - joined.ascii, bytes: joined.bytes } : sizesFast(body)
+  const est = Math.ceil(measured.ascii * ratioOf(options.ratio) + measured.nonAsciiBytes)
+  const upper = measured.bytes + Math.max(0, options.framingBytes ?? 0)
+  const counter: Counter = { upper, est, kind: options.kind }
+  if (PROTO_VERIFY) {
+    const expected = countRequest(messages, options)
+    if (JSON.stringify(expected) !== JSON.stringify(counter)) {
+      throw new Error(`proto: countRequest drifted ${JSON.stringify(expected)} vs ${JSON.stringify(counter)}`)
+    }
+  }
+  return counter
 }
 
 export function countRequest(messages: unknown, options: CountOptions): Counter {

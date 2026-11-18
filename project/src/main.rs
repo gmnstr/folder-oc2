@@ -71,6 +71,7 @@ mod config;
 // The digest is the model-free leaf move: `digest_oversized` reaches it from
 // `structure()` when a row is larger than a summary prompt should carry.
 mod digest;
+mod proto;
 mod rows;
 
 /// The protocol version this build speaks. Every reply states it, and a request
@@ -668,6 +669,40 @@ impl Daemon {
         // then sends everything, which always converges. The kernel's binding check
         // stays the judge of whether the resulting history matches the journal.
         let mut rows = Vec::new();
+        // I1: `base` names a prefix of the rows this daemon kept from the previous
+        // `want_base` sync of this session. Only an exact token and a count within
+        // that list are honoured; anything else is `resync`, which the shim answers
+        // by sending every row. The list is taken either way, so a token is good once.
+        let wants_base = req.get("want_base").and_then(|value| value.as_bool()).unwrap_or(false);
+        let kept = session.rows_base.take();
+        let mut known_prefix = 0usize;
+        if let Some(base) = req.get("base") {
+            if req.get("held").is_some() {
+                return Err(Failure::new("bad_request", "a sync names either `held` or `base`, not both"));
+            }
+            let token = base.get("token").and_then(|value| value.as_str()).unwrap_or("");
+            let count = base.get("count").and_then(|value| value.as_u64());
+            match (kept, count) {
+                (Some((held_token, mut held_rows)), Some(count))
+                    if held_token == token && (count as usize) <= held_rows.len() =>
+                {
+                    held_rows.truncate(count as usize);
+                    known_prefix = held_rows.len();
+                    rows = held_rows;
+                }
+                _ => {
+                    return Ok(serde_json::json!({
+                        "ok": false,
+                        "resync": true,
+                        "error": {
+                            "code": "resync",
+                            "detail": "the rows `base` names are not the ones this daemon kept; send every row again",
+                        },
+                    }));
+                }
+            }
+        }
+        session.known_prefix = known_prefix;
         if let Some(held) = req.get("held") {
             let claimed = held.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let stated = held.get("digest").and_then(|v| v.as_str()).unwrap_or("");
@@ -772,6 +807,13 @@ impl Daemon {
             if let Some(object) = reply.as_object_mut() {
                 object.insert("reconciliation".to_string(), reconciliation);
             }
+        }
+        if wants_base {
+            let token = proto::rows_token();
+            if let Some(object) = reply.as_object_mut() {
+                object.insert("rows_base".into(), serde_json::json!({ "token": token, "count": rows.len() }));
+            }
+            session.rows_base = Some((token, rows));
         }
         Ok(reply)
     }
@@ -1337,6 +1379,25 @@ struct Session {
     /// opens, then advanced by each append, so the ordinary sync path never reads
     /// the file it is about to extend. See [`LineageLog`].
     lineage: RefCell<Option<LineageLog>>,
+    /// Perf prototype: resumable digest of the held prefix (see `proto.rs`).
+    held_digest: RefCell<proto::PrefixDigest>,
+    /// Perf prototype: what the held-row file states, trusted only under its stamp.
+    held_mirror: RefCell<Option<proto::HeldMirror>>,
+    /// Perf prototype: `raw_json` of the rows the last reconcile saw.
+    raw_cache: RefCell<proto::RawCache>,
+    /// Perf prototype: journal size right after the last checkpoint.
+    last_compacted: Option<u64>,
+    /// Perf prototype (I1): the rows the last successful `want_base` sync planned over.
+    rows_base: Option<(String, Vec<Row>)>,
+    /// Perf prototype (I1): leading rows of this sync known identical to the last one.
+    known_prefix: usize,
+    /// F1: the next lineage append skips its flush (append-only sync path).
+    lineage_defer: std::cell::Cell<bool>,
+    /// F1: the lineage has appended bytes that are not yet flushed.
+    lineage_dirty: std::cell::Cell<bool>,
+    /// Test only: the lineage bytes that are durable as of the last flush.
+    #[cfg(test)]
+    durable_lineage: std::cell::RefCell<Option<Vec<u8>>>,
 }
 
 /// How many covered sets are remembered for one history before the daemon stops
@@ -1917,6 +1978,16 @@ impl Session {
             seen: None,
             overhead: 0,
             lineage: RefCell::new(None),
+            held_digest: RefCell::new(proto::PrefixDigest::default()),
+            held_mirror: RefCell::new(None),
+            raw_cache: RefCell::new(proto::RawCache::default()),
+            last_compacted: None,
+            rows_base: None,
+            known_prefix: 0,
+            lineage_defer: std::cell::Cell::new(false),
+            lineage_dirty: std::cell::Cell::new(false),
+            #[cfg(test)]
+            durable_lineage: std::cell::RefCell::new(None),
         }
     }
 
@@ -2516,6 +2587,8 @@ impl Session {
         // preamble-only file behind if the process dies before the first pair is
         // appended, and neither half of that file can be read back afterwards.
         write_atomic(&self.lineage_path(), Lineage::of(history, self.next_id, &self.suppressed, &self.obligations, self.growth).to_json().as_bytes())?;
+        #[cfg(test)]
+        note_durable(&self.durable_lineage, &self.lineage_path());
         write_store(&self.meta_path(), store)?;
         let host = DurableHost::bootstrap(&path, store, history.clone(), incarnation)
             .map_err(|e| Failure::new("bootstrap", &format!("{e:?}")))?;
@@ -2781,6 +2854,9 @@ impl Session {
             text.push_str(&lineage_base_record(&target));
             text.push('\n');
             write_atomic(&path, text.as_bytes())?;
+            self.lineage_dirty.set(false);
+        #[cfg(test)]
+        note_durable(&self.durable_lineage, &lineage_durable_path(&self.dir, &self.name));
             let bytes = text.len() as u64;
             drop(known);
             self.lineage
@@ -2805,9 +2881,16 @@ impl Session {
         })?;
         // The newline is the commit marker, so the record is durable only after a
         // synchronous write that returned. A reader discards a last line without one.
-        file.sync_data().map_err(|error| {
-            failure(format!("lineage {} cannot be flushed: {error}", path.display()))
-        })?;
+        if self.lineage_defer.get() {
+            self.lineage_dirty.set(true);
+        } else {
+            file.sync_data().map_err(|error| {
+                failure(format!("lineage {} cannot be flushed: {error}", path.display()))
+            })?;
+            self.lineage_dirty.set(false);
+        #[cfg(test)]
+        note_durable(&self.durable_lineage, &lineage_durable_path(&self.dir, &self.name));
+        }
         drop(file);
         self.lineage
             .replace(Some(LineageLog { state: target, records, bytes, log: true }));
@@ -2817,6 +2900,24 @@ impl Session {
     /// Rewrite the log as a header, the current state and one base record — the only
     /// whole-file write the ordinary path does not make. Called at a journal
     /// checkpoint, never per step, and immediately on a reset.
+    /// F1: make every deferred lineage append durable before a journal write.
+    fn flush_lineage(&self) -> Result<(), Failure> {
+        if !self.lineage_dirty.get() {
+            return Ok(());
+        }
+        let path = self.lineage_path();
+        let file = fs::OpenOptions::new().append(true).open(&path).map_err(|error| {
+            Failure::new("lineage", &format!("lineage {} cannot be opened to flush: {error}", path.display()))
+        })?;
+        file.sync_data().map_err(|error| {
+            Failure::new("lineage", &format!("lineage {} cannot be flushed: {error}", path.display()))
+        })?;
+        self.lineage_dirty.set(false);
+        #[cfg(test)]
+        note_durable(&self.durable_lineage, &lineage_durable_path(&self.dir, &self.name));
+        Ok(())
+    }
+
     fn compact_lineage(&self) -> Result<(), Failure> {
         let host = self
             .host
@@ -2846,6 +2947,9 @@ impl Session {
         text.push_str(&lineage_base_record(&current));
         text.push('\n');
         write_atomic(&path, text.as_bytes())?;
+        self.lineage_dirty.set(false);
+        #[cfg(test)]
+        note_durable(&self.durable_lineage, &lineage_durable_path(&self.dir, &self.name));
         let bytes = text.len() as u64;
         self.lineage
             .replace(Some(LineageLog { state: current, records: 2, bytes, log: true }));
@@ -3016,6 +3120,23 @@ impl Session {
     /// already has, and a hash over their ids and stored bytes in order. The shim
     /// computes the same thing over the rows it believes the daemon holds.
     fn held_prefix(&self, upto: usize) -> Result<(usize, String), Failure> {
+        if let Some(host) = &self.host {
+            let history = host.history.items();
+            let digest = self
+                .held_digest
+                .borrow_mut()
+                .digest(history.iter().take(upto).map(|message| message.content.as_str()));
+            if proto::verify() {
+                let expected = self.held_prefix_original(upto)?;
+                assert_eq!(expected, (history.len(), digest.clone()), "proto: held_prefix drifted");
+            }
+            return Ok((history.len(), digest));
+        }
+        self.held_prefix_original(upto)
+    }
+
+    /// The pre-prototype computation, kept for the closed-host path and for verification.
+    fn held_prefix_original(&self, upto: usize) -> Result<(usize, String), Failure> {
         let items = self.held_items()?;
         let mut text = String::new();
         for (id, content) in items.iter().take(upto) {
@@ -3315,13 +3436,137 @@ impl Session {
         let Some(host) = &self.host else {
             return Ok(());
         };
-        let now: Vec<(String, String)> = host
-            .history
-            .items()
-            .iter()
-            .map(|item| (id_of(&item.content), item.content.clone()))
-            .collect();
-        Session::held_write(&self.held_path(), &now)
+        self.held_write_mirrored(&self.held_path(), host.history.items())
+    }
+
+    /// `held_write` with the file's contents remembered between calls.
+    ///
+    /// The original re-read and re-parsed the whole log on every sync to diff it
+    /// against the rows held now, and serialised the whole row set to size the
+    /// compaction test. Here the replayed rows, the declared version and the byte
+    /// length are kept in memory under the file's stamp, so an unchanged file is not
+    /// read; any other stamp (another writer, a rename, a failed write) re-reads it
+    /// exactly as before. The facts and whole-file bodies written are the same bytes
+    /// the original writes for the same file and rows.
+    fn held_write_mirrored(&self, path: &Path, items: &[Message]) -> Result<(), Failure> {
+        let build_now = || -> Vec<(String, String)> {
+            items.iter().map(|item| (id_of(&item.content), item.content.clone())).collect()
+        };
+        let current = proto::stamp(path);
+        let mut slot = self.held_mirror.borrow_mut();
+        let trusted = matches!((slot.as_ref(), current), (Some(mirror), Some(now)) if mirror.stamp == Some(now));
+        if !trusted {
+            *slot = None;
+            let existing = std::fs::read_to_string(path).unwrap_or_default();
+            let declared = Session::held_declared_version(&existing);
+            Session::held_refuse_newer(declared)?;
+            let disk = Session::held_replay(&existing).unwrap_or_default();
+            *slot = Some(proto::HeldMirror {
+                stamp: current,
+                is_log: existing.trim_start().starts_with('{'),
+                declared,
+                ends_nl: existing.is_empty() || existing.ends_with('\n'),
+                existing_len: existing.len(),
+                disk,
+            });
+        }
+        let Some(mirror) = slot.as_mut() else {
+            return Err(Failure::new("internal", "the held-row mirror is missing after a read"));
+        };
+        Session::held_refuse_newer(mirror.declared)?;
+        let upgrade = matches!(mirror.declared, Some(version) if version < HELD_VERSION);
+        let same = mirror.disk.len() == items.len()
+            && mirror
+                .disk
+                .iter()
+                .zip(items)
+                .all(|((id, content), item)| content == &item.content && id == proto::id_ref(&item.content));
+        // `held_oversized` is `existing > max(HELD_COMPACT_BYTES, 4 * snapshot)`, so the
+        // snapshot only has to be built once the file is past the fixed threshold.
+        let oversized = mirror.existing_len > HELD_COMPACT_BYTES
+            && Session::held_oversized(mirror.existing_len, Session::held_snapshot(&build_now()).len());
+        if mirror.is_log && !upgrade && !oversized && same {
+            drop(slot);
+            self.held_verify(path, items);
+            return Ok(());
+        }
+        let now = build_now();
+        if !mirror.is_log || upgrade || oversized {
+            let snapshot = Session::held_snapshot(&now);
+            let whole = format!("{HELD_HEADER}\n{snapshot}");
+            if let Err(error) = write_atomic(path, whole.as_bytes()) {
+                *slot = None;
+                return Err(Failure::new(
+                    "held_record",
+                    &format!("the held-row log could not be written: {}", error.detail),
+                ));
+            }
+            *slot = Some(proto::HeldMirror {
+                stamp: proto::stamp(path),
+                is_log: whole.trim_start().starts_with('{'),
+                declared: Session::held_declared_version(&whole),
+                ends_nl: whole.is_empty() || whole.ends_with('\n'),
+                existing_len: whole.len(),
+                disk: Session::held_replay(&whole).unwrap_or_default(),
+            });
+            drop(slot);
+            self.held_verify(path, items);
+            return Ok(());
+        }
+        let facts = Session::held_facts(&mirror.disk, &now);
+        if facts.is_empty() {
+            drop(slot);
+            self.held_verify(path, items);
+            return Ok(());
+        }
+        let body = if mirror.existing_len == 0 || mirror.ends_nl { facts } else { format!("\n{facts}") };
+        let mut file = match fs::OpenOptions::new().create(true).append(true).open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                *slot = None;
+                return Err(Failure::new(
+                    "held_record",
+                    &format!("the held-row log could not be opened: {error}"),
+                ));
+            }
+        };
+        if let Err(error) = file.write_all(body.as_bytes()) {
+            *slot = None;
+            return Err(Failure::new(
+                "held_record",
+                &format!("the held-row log could not be written: {error}"),
+            ));
+        }
+        drop(file);
+        // `held_facts` states `keep` for the common prefix and appends the rest, so
+        // the file now replays to exactly `now`; a torn line closed by the leading
+        // newline was already skipped by the replay `disk` came from.
+        mirror.existing_len += body.len();
+        mirror.ends_nl = body.ends_with('\n');
+        mirror.disk = now;
+        mirror.stamp = proto::stamp(path);
+        drop(slot);
+        self.held_verify(path, items);
+        Ok(())
+    }
+
+    /// `ACP_OC2_PROTO_VERIFY`: the mirror must say what a fresh read of the file says.
+    fn held_verify(&self, path: &Path, items: &[Message]) {
+        if !proto::verify() {
+            return;
+        }
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let slot = self.held_mirror.borrow();
+        let mirror = slot.as_ref().expect("proto: held mirror missing");
+        let now: Vec<(String, String)> =
+            items.iter().map(|item| (id_of(&item.content), item.content.clone())).collect();
+        assert_eq!(Session::held_replay(&text).unwrap_or_default(), now, "proto: held file does not replay to the rows held");
+        assert_eq!(mirror.disk, now, "proto: held mirror rows drifted");
+        assert_eq!(mirror.existing_len, text.len(), "proto: held mirror length drifted");
+        assert_eq!(mirror.ends_nl, text.is_empty() || text.ends_with('\n'), "proto: held mirror newline drifted");
+        assert_eq!(mirror.declared, Session::held_declared_version(&text), "proto: held mirror version drifted");
+        assert_eq!(mirror.is_log, text.trim_start().starts_with('{'), "proto: held mirror shape drifted");
+        assert_eq!(mirror.stamp, proto::stamp(path), "proto: held mirror stamp drifted");
     }
 
     /// The highest format version a held-row file declares.
@@ -3493,6 +3738,7 @@ impl Session {
     /// dropped, and the kernel invalidates exactly the blocks bound to changed
     /// sources. Nothing here retires a journal.
     fn reconcile(&mut self, rows: &[Row]) -> Result<Option<serde_json::Value>, Failure> {
+        let lineage_path = self.lineage_path();
         // Paths are resolved before the host is borrowed: the marker and the lineage
         // are written while the kernel history is being changed, and the borrow of
         // the host lasts most of this function.
@@ -3507,8 +3753,16 @@ impl Session {
         // Rows are compared as the bytes OC2 holds, not as a rendering of them. The
         // shim no longer clips a tool result at 4 000 characters or drops reasoning,
         // so a change past the old cap is drift like any other change.
-        let incoming: Vec<(String, String)> =
-            rows.iter().map(|row| (row.id.clone(), raw_json(&row.raw))).collect();
+        let incoming: Vec<(String, String)> = {
+            let raws: Vec<&serde_json::Value> = rows.iter().map(|row| &row.raw).collect();
+            let texts = self.raw_cache.borrow_mut().strings_known(&raws, self.known_prefix, raw_json);
+            if proto::verify() {
+                for (row, text) in rows.iter().zip(&texts) {
+                    assert_eq!(&raw_json(&row.raw), text, "proto: raw cache drifted");
+                }
+            }
+            rows.iter().zip(texts).map(|(row, text)| (row.id.clone(), text)).collect()
+        };
         // A marker from an unfinished rewrite means the history in memory may not be
         // the one the journal holds: the rows have to go through the rewrite path
         // again, because that is the path that records the state they describe.
@@ -3544,7 +3798,10 @@ impl Session {
             for row in &rows[current.len()..] {
                 self.ids.push(row.id.clone());
             }
-            return self.write_lineage().map(|()| None);
+            self.lineage_defer.set(true);
+            let written = self.write_lineage();
+            self.lineage_defer.set(false);
+            return written.map(|()| None);
         }
 
         // Carry every identity the kernel already knows, under its current text.
@@ -3590,6 +3847,15 @@ impl Session {
         // Durable before the first change: if the process dies between here and the
         // lineage write, the next sync has to treat these rows as a rewrite rather
         // than as an append whose bytes it never bound.
+        if self.lineage_dirty.get() {
+            let file = fs::OpenOptions::new().append(true).open(&lineage_path)
+                .and_then(|file| file.sync_data().map(|()| file))
+                .map_err(|error| Failure::new("lineage", &format!("lineage {} cannot be flushed: {error}", lineage_path.display())))?;
+            drop(file);
+            self.lineage_dirty.set(false);
+        #[cfg(test)]
+        note_durable(&self.durable_lineage, &lineage_durable_path(&self.dir, &self.name));
+        }
         write_atomic(&inflight_path, inflight_body().as_bytes())?;
         host.history.rewrite(&authored).map_err(|e| Failure::new("rewrite", &format!("{e:?}")))?;
         // Ids the rewrite minted are spent whether or not its state is ever recorded,
@@ -5058,6 +5324,7 @@ impl Session {
     }
 
     fn digest_row(&mut self, index: usize) -> Result<serde_json::Value, Failure> {
+        self.flush_lineage()?;
         // Burned before anything is prepared, for the reason every other move
         // burns its id early: a reused id after a lagging floor is `TokenReused`.
         let proposal = self.next_proposal;
@@ -5260,6 +5527,7 @@ impl Session {
         Ok((shown, body))
     }
     fn commit(&mut self, summary: &str, proposal: &str) -> Result<serde_json::Value, Failure> {
+        self.flush_lineage()?;
         let text = summary.trim();
         self.expire_pending();
         let pending = self.pending.clone().ok_or_else(|| Failure::new("no_fold", "no fold is pending"))?;
@@ -5813,6 +6081,7 @@ impl Session {
     /// made under, so neither returns until the host's rows change. A merge that
     /// lands inside the bound is a legal state no split will touch.
     fn split_rollup(&mut self, limit: u64, policy: &Policy) -> Result<Option<serde_json::Value>, Failure> {
+        self.flush_lineage()?;
         let target = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
             let withheld = self.obligations.rows(&host.history);
@@ -6038,7 +6307,11 @@ impl Session {
         // enough that the count is never reached. Neither is a policy input: both
         // only decide when a rewrite that reclaims bytes is worth its own write.
         let bytes = fs::metadata(self.journal_path()).map(|meta| meta.len()).unwrap_or(0);
-        if self.commits_since_compact < COMPACT_EVERY && bytes < COMPACT_BYTES {
+        let byte_trigger = match (proto::compact_ratio(), self.last_compacted) {
+            (Some(ratio), Some(base)) => COMPACT_BYTES.max(base.saturating_mul(ratio)),
+            _ => COMPACT_BYTES,
+        };
+        if self.commits_since_compact < COMPACT_EVERY && bytes < byte_trigger {
             return;
         }
         // A journal below this size holds a handful of states, so a rewrite would
@@ -6053,6 +6326,7 @@ impl Session {
         match host.compact() {
             Ok(done) => {
                 self.commits_since_compact = 0;
+                self.last_compacted = Some(done.bytes_after as u64);
                 self.compaction = Some(serde_json::json!({
                     "bytes_before": done.bytes_before,
                     "bytes_after": done.bytes_after,
@@ -15775,5 +16049,307 @@ mod held_file_tests {
             HELD_VERSION + 1
         );
         assert_eq!(Session::held_declared_version(&older), Some(2));
+    }
+}
+
+#[cfg(test)]
+fn lineage_durable_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.lineage"))
+}
+
+#[cfg(test)]
+fn note_durable(cell: &std::cell::RefCell<Option<Vec<u8>>>, path: &Path) {
+    cell.replace(fs::read(path).ok());
+}
+
+#[cfg(test)]
+mod f1_powercut_tests {
+    use super::*;
+
+    /// `FAULT_FLOOR` is a process-wide one-shot: any commit running in parallel would
+    /// consume it. Every test in this module therefore runs one at a time.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-powercut-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    fn material(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(30 + i % 7)),
+                }),
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Sync(usize),
+        CommitIfOffered,
+    }
+
+    /// Syncs that grow the host's rows two or three at a time, with every offered
+    /// fold committed: append-only syncs (deferred flush) interleave with commits
+    /// (flush, then journal), which is the shape F1 changes.
+    fn script() -> Vec<Step> {
+        let mut steps = vec![Step::Sync(4)];
+        let mut n = 4;
+        while n < 40 {
+            n += if n % 2 == 0 { 3 } else { 2 };
+            steps.push(Step::Sync(n.min(40)));
+            steps.push(Step::CommitIfOffered);
+        }
+        steps
+    }
+
+
+    struct Run {
+        session: Session,
+        offered: Option<String>,
+        host_rows: usize,
+    }
+
+    fn step(run: &mut Run, all: &[Row], step: Step) {
+        match step {
+            Step::Sync(n) => {
+                let reply = run.session.sync(&all[..n], None, None).unwrap_or_else(|f| panic!("sync {n}: {f:?}"));
+                run.host_rows = n;
+                run.offered = reply
+                    .get("fold")
+                    .and_then(|fold| fold.get("token"))
+                    .and_then(|token| token.as_str())
+                    .map(str::to_string);
+            }
+            Step::CommitIfOffered => {
+                if let Some(token) = run.offered.take() {
+                    run.session.commit("the rows in order", &token).unwrap_or_else(|f| panic!("commit: {f:?}"));
+                }
+            }
+        }
+    }
+
+    fn live(session: &Session) -> Vec<(String, String)> {
+        session
+            .host
+            .as_ref()
+            .expect("open")
+            .history
+            .items()
+            .iter()
+            .map(|item| (id_of(&item.content), item.content.clone()))
+            .collect()
+    }
+
+    /// The host rows as the daemon stores them, for (id, content) comparison
+    /// independent of folds.
+    fn host_ids(session: &Session) -> Vec<String> {
+        live(session).into_iter().map(|(id, _)| id).filter(|id| !id.is_empty()).collect()
+    }
+
+    fn held_cuts(text: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut cuts = vec![("full".to_string(), text.to_vec())];
+        let lines: Vec<usize> = text.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| i + 1).collect();
+        if let Some(&header) = lines.first() {
+            cuts.push(("header-only".into(), text[..header].to_vec()));
+        }
+        if lines.len() >= 2 {
+            let prev = lines[lines.len() - 2];
+            let last = lines[lines.len() - 1];
+            cuts.push(("last-line-dropped".into(), text[..prev].to_vec()));
+            cuts.push(("last-line-torn".into(), text[..(prev + (last - prev) / 2)].to_vec()));
+        }
+        cuts
+    }
+
+    #[test]
+    fn a_power_cut_after_any_step_recovers_to_the_uncrashed_history_tight() {
+        let _serial = serial();
+        powercut(1500, 2);
+    }
+
+    #[test]
+    fn a_power_cut_after_any_step_recovers_to_the_uncrashed_history_loose() {
+        let _serial = serial();
+        powercut(6000, 6);
+    }
+
+    /// The window F1's flush-before-journal rule exists for: deferred appends are
+    /// pending, a commit writes the journal (whose binding includes those rows), and
+    /// the power fails before the commit's own lineage write. `ACP_OC2_FAULT=floor`
+    /// stops the commit at exactly that point (after `apply`, before `write_lineage`).
+    #[test]
+    fn a_power_cut_inside_a_commit_after_the_journal_write_recovers() {
+        let _serial = serial();
+        let all = material(40);
+        let steps = script();
+        let limit = 6000;
+        let mut cases = 0;
+        for (at, s) in steps.iter().enumerate() {
+            if !matches!(s, Step::CommitIfOffered) {
+                continue;
+            }
+            let dir = scratch(&format!("mid{at}"));
+            let mut run = Run { session: plain_session(dir.clone(), "ses_pc", limit), offered: None, host_rows: 0 };
+            for &s in &steps[..at] {
+                step(&mut run, &all, s);
+            }
+            let Some(token) = run.offered.take() else {
+                let _ = fs::remove_dir_all(&dir);
+                continue;
+            };
+            if !run.session.lineage_dirty.get() {
+                let _ = fs::remove_dir_all(&dir);
+                continue;
+            }
+            let host_rows = run.host_rows;
+            let truth: Vec<String> = live(&run.session).into_iter().map(|(id, _)| id).filter(|id| !id.is_empty()).collect();
+            let journal_before = fs::metadata(dir.join("ses_pc.journal")).map(|m| m.len()).unwrap_or(0);
+            // Arm the one-shot fault (arming reads the environment once; then set the flag).
+            let _ = fault_once(&FAULT_GAP);
+            FAULT_FLOOR.store(true, Ordering::SeqCst);
+            let failed = run.session.commit("the rows in order", &token);
+            FAULT_FLOOR.store(false, Ordering::SeqCst);
+            assert!(failed.is_err(), "the floor fault stops the commit");
+            let journal_after = fs::metadata(dir.join("ses_pc.journal")).map(|m| m.len()).unwrap_or(0);
+            assert!(journal_after > journal_before, "the journal was written before the fault ({journal_before} -> {journal_after})");
+            let lineage_path = run.session.lineage_path();
+            let durable = if run.session.lineage_dirty.get() {
+                run.session.durable_lineage.borrow().clone().expect("durable image")
+            } else {
+                fs::read(&lineage_path).expect("lineage")
+            };
+            drop(run);
+            fs::write(&lineage_path, &durable).expect("durable lineage image");
+
+            let mut again = Run { session: plain_session(dir.clone(), "ses_pc", limit), offered: None, host_rows: 0 };
+            step(&mut again, &all, Step::Sync(host_rows));
+            assert_eq!(host_ids(&again.session), truth, "commit step {at}: the reopened session holds the host's rows");
+            for &s in &steps[at + 1..] {
+                step(&mut again, &all, s);
+            }
+            drop(again);
+            let _ = fs::remove_dir_all(&dir);
+            cases += 1;
+        }
+        eprintln!("powercut mid-commit: {cases} cases");
+        assert!(cases >= 1, "at least one commit ran with deferred appends pending");
+    }
+
+    fn powercut(limit: u64, min_deferred: usize) {
+        let all = material(40);
+        let steps = script();
+
+        // Control: the script with no crash.
+        let control_dir = scratch(&format!("control{limit}"));
+        let mut control = Run { session: plain_session(control_dir.clone(), "ses_pc", limit), offered: None, host_rows: 0 };
+        let mut commits = 0;
+        let mut deferred_points = 0;
+        for &s in &steps {
+            if matches!(s, Step::CommitIfOffered) && control.offered.is_some() {
+                commits += 1;
+            }
+            step(&mut control, &all, s);
+            if control.session.lineage_dirty.get() {
+                deferred_points += 1;
+            }
+        }
+        let expected = host_ids(&control.session);
+        drop(control);
+        assert!(commits >= 2, "the script must commit folds to exercise the flush-before-journal rule ({commits})");
+        assert!(deferred_points >= min_deferred, "the script must leave deferred appends to lose ({deferred_points})");
+
+        let mut cases = 0;
+        let mut lost_bytes_total = 0usize;
+        for crash_after in 0..steps.len() {
+            // Find which held cuts this crash point offers (run once to see the file).
+            let probe_dir = scratch(&format!("probe{limit}"));
+            let mut probe = Run { session: plain_session(probe_dir.clone(), "ses_pc", limit), offered: None, host_rows: 0 };
+            for &s in &steps[..=crash_after] {
+                step(&mut probe, &all, s);
+            }
+            let held_text = fs::read(probe.session.held_path()).unwrap_or_default();
+            let cut_names: Vec<String> = held_cuts(&held_text).into_iter().map(|(name, _)| name).collect();
+            drop(probe);
+            let _ = fs::remove_dir_all(&probe_dir);
+
+            for cut_name in cut_names {
+                let dir = scratch(&format!("{limit}c{crash_after}-{cut_name}"));
+                let mut run = Run { session: plain_session(dir.clone(), "ses_pc", limit), offered: None, host_rows: 0 };
+                for &s in &steps[..=crash_after] {
+                    step(&mut run, &all, s);
+                }
+                let host_rows = run.host_rows;
+                let truth: Vec<(String, String)> = live(&run.session);
+                let claim = run.session.held_prefix(usize::MAX).expect("held prefix");
+                let lineage_path = run.session.lineage_path();
+                let held_path = run.session.held_path();
+                let dirty = run.session.lineage_dirty.get();
+                let durable = if dirty {
+                    run.session.durable_lineage.borrow().clone().expect("a durable image was recorded")
+                } else {
+                    fs::read(&lineage_path).expect("lineage")
+                };
+                let held_text = fs::read(&held_path).unwrap_or_default();
+                let held_cut = held_cuts(&held_text).into_iter().find(|(name, _)| *name == cut_name).expect("cut").1;
+                // Power cut: nothing past the last flush survives; the process is gone.
+                let current_len = fs::metadata(&lineage_path).map(|m| m.len() as usize).unwrap_or(0);
+                lost_bytes_total += current_len.saturating_sub(durable.len());
+                // The process is gone; whatever its drop writes is overwritten below.
+                drop(run);
+                fs::write(&lineage_path, &durable).expect("durable lineage image");
+                fs::write(&held_path, &held_cut).expect("held log cut");
+
+                // (4) a pre-crash held pair is either refused or names exactly the true rows.
+                let cold = plain_session(dir.clone(), "ses_pc", limit);
+                let (count, digest) = cold.held_prefix(claim.0).expect("held prefix after the cut");
+                if count >= claim.0 && digest == claim.1 {
+                    let rows = cold.held_rows(claim.0).expect("held rows");
+                    let stored: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+                    let true_ids: Vec<String> = truth.iter().map(|(id, _)| id.clone()).collect();
+                    assert_eq!(stored, true_ids, "crash after step {crash_after} ({cut_name}): a matching held pair names other rows");
+                }
+                drop(cold);
+
+                // (1)-(3) reopen and sync the host's rows.
+                let mut again = Run { session: plain_session(dir.clone(), "ses_pc", limit), offered: None, host_rows: 0 };
+                step(&mut again, &all, Step::Sync(host_rows));
+                let after = live(&again.session);
+                let replay = {
+                    let text = fs::read_to_string(again.session.lineage_path()).expect("lineage");
+                    lineage_read(&text, &again.session.lineage_path()).expect("lineage replays")
+                };
+                let replayed: Vec<(String, String)> =
+                    replay.state.items.iter().map(|item| (id_of(&item.content), item.content.clone())).collect();
+                assert_eq!(replayed, after, "crash after step {crash_after} ({cut_name}): lineage replays to the history");
+                let truth_ids: Vec<String> = truth.iter().map(|(id, _)| id.clone()).filter(|id| !id.is_empty()).collect();
+                assert_eq!(
+                    host_ids(&again.session),
+                    truth_ids,
+                    "crash after step {crash_after} ({cut_name}): the reopened session holds the host's rows"
+                );
+
+                // (5) finish the script.
+                for &s in &steps[crash_after + 1..] {
+                    step(&mut again, &all, s);
+                }
+                assert_eq!(host_ids(&again.session), expected, "crash after step {crash_after} ({cut_name}): final history");
+                drop(again);
+                let _ = fs::remove_dir_all(&dir);
+                cases += 1;
+            }
+        }
+        eprintln!("powercut limit {limit}: {cases} crash cases over {} steps, {commits} commits, {deferred_points} deferred points, {lost_bytes_total} lineage bytes dropped in total", steps.len());
+        assert!(lost_bytes_total > 0, "at least one case must actually lose deferred lineage bytes");
+        let _ = fs::remove_dir_all(&control_dir);
     }
 }
