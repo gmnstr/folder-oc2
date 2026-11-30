@@ -18,7 +18,7 @@
 // counters: a replay that graded the shim with the shim's own functions could not
 // see the defects it exists to find.
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, statfsSync, realpathSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { isAbsolute, join, resolve } from "node:path"
 import { createHash } from "node:crypto"
 import { cpus } from "node:os"
 import { MATRIX, assertMatrixCoverage } from "./replay-prod-arms"
@@ -264,7 +264,13 @@ mkdirSync(STATE, { recursive: true })
 const PRESSURE = Number(arg("pressure", "0"))
 const SHIPPED = ((): string => {
   const named = arg("settings", "")
-  const base = named.length > 0 ? named : SHIPPED_BASE
+  // A relative `--settings` is resolved against the repository root, not the
+  // process's cwd. Arm args are repo-relative (`checks/fixtures/sweep/*.json`)
+  // and the matrix spawns its children with an inherited cwd, so resolving
+  // against cwd made the same arm pass from the repo root and fail with ENOENT
+  // from anywhere else — a reproducibility defect in the documented command, not
+  // an arm result. Absolute paths are used as given.
+  const base = named.length > 0 ? (isAbsolute(named) ? named : resolve(ROOT, named)) : SHIPPED_BASE
   if (!(PRESSURE > 0)) return base
   const variant = JSON.parse(readFileSync(base, "utf8"))
   variant.max_context_pressure = PRESSURE
@@ -272,8 +278,15 @@ const SHIPPED = ((): string => {
   writeFileSync(path, JSON.stringify(variant, null, 2) + "\n")
   return path
 })()
+/** The policy text this run is graded against, read exactly once.
+ *
+ *  The summary's provenance hash is taken over these same bytes, so the hash
+ *  printed beside a result is provably the hash of the policy the oracle parsed
+ *  — not a second read of a path that could have been replaced in between. */
+const SHIPPED_TEXT = readFileSync(SHIPPED, "utf8")
+const SHIPPED_SHA256 = new Bun.CryptoHasher("sha256").update(SHIPPED_TEXT).digest("hex")
 
-const settings = JSON.parse(readFileSync(SHIPPED, "utf8"))
+const settings = JSON.parse(SHIPPED_TEXT)
 
 let BACKEND = BIN
 if (TAP) {
@@ -555,6 +568,16 @@ const HANDLE = /<conversation-checkpoint source="acp-oc2" handle="(blk:\d+)">/
 const OPEN_LITERAL = "<conversation-checkpoint"
 const CLOSE_LITERAL = "</conversation-checkpoint>"
 
+/** The handle of the checkpoint envelope a row forms, or null. A row is an
+ *  envelope only when it carries no id: an id-bearing row is host content that
+ *  happens to quote a checkpoint. One definition, because `shapeOf` counts
+ *  envelopes and the sweep measures the tail behind the last one, and those two
+ *  numbers have to come from the same rule. */
+function envelopeHandle(message: any, text: string): RegExpExecArray | null {
+  if (typeof message?.id === "string" && message.id.length > 0) return null
+  return HANDLE.exec(text)
+}
+
 interface Shape {
   ok: boolean
   problems: string[]
@@ -594,7 +617,7 @@ function shapeOf(messages: any[]): Shape {
     if (!["system", "user", "assistant", "tool"].includes(message.role)) problems.push(`message ${index} has role ${String(message.role)}`)
     if (!Array.isArray(message.content) || message.content.length === 0) problems.push(`message ${index} has no content`)
     const text = (message.content ?? []).map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n")
-    const found = typeof message.id === "string" && message.id.length > 0 ? null : HANDLE.exec(text)
+    const found = envelopeHandle(message, text)
     if (typeof message.id === "string" && message.id.length > 0) {
       if (seenIds.has(message.id)) problems.push(`row ${message.id} is dispatched twice`)
       seenIds.add(message.id)
@@ -1148,8 +1171,7 @@ async function auditConfiguration(mode: string): Promise<never> {
   }
   mkdirSync(AUDIT_STATE, { recursive: true })
 
-  const shippedText = readFileSync(SHIPPED, "utf8")
-  const shippedJson = JSON.parse(shippedText)
+  const shippedJson = JSON.parse(SHIPPED_TEXT)
   let shippedPolicy: any = null
   try {
     shippedPolicy = await readSettings(SHIPPED)
@@ -1228,7 +1250,7 @@ async function auditConfiguration(mode: string): Promise<never> {
       record(entry.id, visible, `hook ${probe.hook ? "registered" : "missing"}; log ${JSON.stringify(probe.logs.slice(0, 240))}`, entry.why)
     }
     const copyPath = join(AUDIT_STATE, "valid-copy.json")
-    writeFileSync(copyPath, shippedText)
+    writeFileSync(copyPath, SHIPPED_TEXT)
     const copy = await probeSetup("explicit", copyPath, join(AUDIT_STATE, "state-valid-copy"))
     record(
       "config:valid-copy",
@@ -1320,6 +1342,14 @@ interface Record_ {
   dispatched?: number
   dispatchedEst?: number
   dispatchedFits?: boolean
+  /** Estimated tokens of the dispatched rows that follow the last checkpoint
+   *  envelope — the unchanged tail `T_tail` of the cache-break-even formula in
+   *  `2026-11-30-acp-oc2-ledger-context-projections` spec § Cost model. Emitted
+   *  per invocation because the formula is per fold: `R` and `S` are the same
+   *  invocation's `hostEst` and `dispatchedEst`, and the tail behind the newest
+   *  envelope is what a fold cannot shrink. Absent when the dispatch carries no
+   *  envelope, which is also the case where no fold happened. */
+  tailBehindEst?: number
   managed?: boolean
   prefixEst?: number
   prefixRows?: number
@@ -1565,6 +1595,17 @@ for (const step of steps) {
     record.dispatchedEst = estMessages(dispatched)
     record.dispatchedDaemon = Math.round(daemonOfEst(record.dispatchedEst))
     record.dispatchedFits = record.dispatchedEst <= HARD
+    // `T_tail`: what a fold could not shrink. The tail is measured behind the
+    // *newest* envelope, because that is the row the fold just wrote; everything
+    // after it is protected recent work that stays in every later dispatch. It is
+    // the formula's third measured input besides `R` (hostEst) and `S`
+    // (dispatchedEst), so it is emitted rather than recomputed by every reader.
+    let lastEnvelope = -1
+    dispatched.forEach((message, at) => {
+      const text = (message?.content ?? []).map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n")
+      if (envelopeHandle(message, text) !== null) lastEnvelope = at
+    })
+    record.tailBehindEst = lastEnvelope >= 0 ? estMessages(dispatched.slice(lastEnvelope + 1)) : undefined
     record.checkpoints = shape.handles.length
     record.newCheckpoints = [...shape.handles].filter((handle) => !lastHandles.has(handle)).length
     lastHandles = new Set(shape.handles)
@@ -2319,7 +2360,7 @@ const summary = {
   policy: {
     file: SHIPPED,
     daemon_argv: daemonSettings,
-    sha256: new Bun.CryptoHasher("sha256").update(readFileSync(SHIPPED)).digest("hex"),
+    sha256: SHIPPED_SHA256,
     // The whole parsed policy, so the matrix runner can prove that the explicit
     // wiring and the default wiring resolved the same values (C3/N5).
     effective: settings,
