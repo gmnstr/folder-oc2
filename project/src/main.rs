@@ -706,6 +706,7 @@ impl Daemon {
                 req.get("measured"),
                 req.get("overhead"),
                 req.get("deficit"),
+                req.get("evidence"),
             )?
         };
         // N10: the held record is not rewritten here. It used to be — every sync
@@ -1095,6 +1096,162 @@ enum Ingress {
 const DECLINED_STALLED: &str = "stalled_summary_gain";
 const DECLINED_NUDGE: &str = "nudge_declined";
 const DECLINED_BENEFIT: &str = "benefit_below_floor";
+/// A plan existed, released enough, and was still not worth making: the fold's
+/// break-even lifetime is longer than the lifetime the caller's own observations
+/// predict. See [`Session::lifetime_decline`].
+const DECLINED_LIFETIME: &str = "lifetime_below_break_even";
+
+/// The fixed-point scale survival times are carried in: one turn is `1e6`.
+///
+/// The expected lifetime is a quotient of one survival curve by another, so it is
+/// carried as an integer in millionths of a turn and every step of the Kaplan–Meier
+/// product is floored. A floor can only understate the expectation, which is the
+/// safe direction: an understated lifetime defers a fold that would have paid off,
+/// where an overstated one makes a promise about a saving that does not exist.
+const SURVIVAL_MICRO: u128 = 1_000_000;
+
+/// The price of one token on the route the caller's request is billed by.
+///
+/// `cached` is what a token read back from a warm prefix costs (`p_c`) and `write`
+/// is what a token written fresh costs (`p_w`): the two are equal on a two-price
+/// route (`p_w = p_f`), and `write > cached` where the route surcharges cache
+/// creation. Whole numbers in whatever unit the caller is billed in — the gate only
+/// ever compares a ratio, so the unit cancels and the daemon never guesses one.
+///
+/// These are the caller's numbers and nobody else's. There is no tariff anywhere in
+/// this daemon or its settings file, and none is invented here: a route the caller
+/// did not describe is a route whose break-even floor is unknown, and the gate stands
+/// down rather than assuming a price.
+#[derive(Clone, Copy, Debug)]
+struct Prices {
+    cached: u64,
+    write: u64,
+}
+
+/// One observable work seam the caller reports on a `sync`.
+///
+/// A seam is an occasion, not a measurement: the work reached a boundary the caller
+/// can see — a checkpoint was taken, the ledger revision moved — and a reduction
+/// taken at a boundary costs less than one taken in the middle of a step. It is a
+/// new reading beside the caller's stated pressure and the capacity band, never a
+/// replacement for either: the band keeps its own rule at all times.
+#[derive(Clone, Copy, Debug)]
+enum Seam {
+    /// The caller took a checkpoint: a natural point to fold behind.
+    Checkpoint,
+    /// The caller's ledger revision advanced: the state the projection describes
+    /// changed, so the projection is being rebuilt anyway.
+    LedgerRevision,
+}
+
+/// One right-censored observation of how long a checked-out prefix stayed useful,
+/// in calls.
+///
+/// `censored` is the whole point: an observation ends where the session ended or
+/// where a later checkpoint truncated it, and that is a *lower bound* on the lifetime
+/// that would have been observed had the measure kept running. Treating those as
+/// ordinary deaths would pull the expectation down and make every fold look
+/// unaffordable; treating them as complete would do the opposite. They are carried as
+/// censored and the count is reported with the deferral.
+#[derive(Clone, Copy, Debug)]
+struct Observation {
+    turns: u64,
+    censored: bool,
+}
+
+/// The expected useful lifetime the observations support, with the censoring that
+/// produced it.
+///
+/// What a caller states on `sync.evidence` lands in three places on the session —
+/// [`Prices`], a `Vec<Seam>` and one of these — because each is read by a different
+/// decision. The statement is never kept as a whole: an evidence value that states
+/// none of the three takes exactly the path it took before the field existed, since
+/// no price and no history leaves the break-even gate with nothing to decide on and
+/// the reply with no key it did not carry before. That is what makes the addition
+/// backwards compatible rather than a version.
+#[derive(Clone, Copy, Debug)]
+struct Survival {
+    /// Restricted mean survival, in millionths of a turn.
+    micro: u128,
+    censored: u64,
+    observed: u64,
+}
+
+/// The Kaplan–Meier restricted mean of a set of observed lifetimes, or `None` when
+/// there are none.
+///
+/// The spec asks for a stochastic, right-censored survival expectation "rather
+/// than a point estimate of remaining session length, because session termination
+/// and later checkpoints truncate earlier ones". That is this: the product-limit
+/// estimate of the survival curve over the observed turn counts, integrated from
+/// zero to the largest observed turn. A censored observation leaves the risk set
+/// at its own time without counting as a death, so it ends the observation without
+/// ending the lifetime — which is exactly the truncation the spec names.
+fn survival(observations: &[Observation]) -> Option<Survival> {
+    if observations.is_empty() {
+        return None;
+    }
+    let mut sorted = observations.to_vec();
+    sorted.sort_by_key(|observed| observed.turns);
+    let total = sorted.len() as u128;
+    let censored = sorted.iter().filter(|observed| observed.censored).count() as u64;
+    let mut curve: u128 = SURVIVAL_MICRO;
+    let mut expectation: u128 = 0;
+    let mut at = 0usize;
+    let mut last: u64 = 0;
+    while at < sorted.len() {
+        let time = sorted[at].turns;
+        let mut deaths: u128 = 0;
+        let mut next = at;
+        while next < sorted.len() && sorted[next].turns == time {
+            if !sorted[next].censored {
+                deaths += 1;
+            }
+            next += 1;
+        }
+        // The stretch since the previous observed time is lived at the survival the
+        // curve had reached, before this time's events are taken out of it.
+        expectation =
+            expectation.saturating_add(curve.saturating_mul(time.saturating_sub(last) as u128));
+        let risk = total - at as u128;
+        if deaths > 0 && risk > 0 {
+            // Floored, so the curve can only come out at or below the true one.
+            curve = curve.saturating_mul(risk - deaths) / risk;
+        }
+        last = time;
+        at = next;
+    }
+    Some(Survival { micro: expectation, censored, observed: sorted.len() as u64 })
+}
+
+/// Why a fold was deferred for its own economics, in the counts the caller can check.
+///
+/// Published only when the break-even gate alone deferred: a turn that proposed, that
+/// made a structural move, or that deferred for one of the older reasons carries no
+/// `deferred` key, so the key can never contradict the move the reply describes.
+#[derive(Clone, Copy, Debug)]
+struct Deferral {
+    /// Expected useful lifetime, whole turns, floored.
+    expected: u64,
+    /// The lifetime this fold needs before it saves anything, whole turns, ceilinged;
+    /// `None` when the fold cannot shrink the projection at all and no finite
+    /// lifetime would pay for it.
+    needed: Option<u64>,
+    censored: u64,
+    observed: u64,
+}
+
+impl Deferral {
+    fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "reason": DECLINED_LIFETIME,
+            "expected_turns": self.expected,
+            "needed_turns": self.needed,
+            "censored": self.censored,
+            "observed": self.observed,
+        })
+    }
+}
 
 /// The numbers one proposal is decided by, whichever way they were chosen.
 ///
@@ -1326,6 +1483,24 @@ struct Session {
     /// token over its 45 058 budget and has nothing to ask for, so the turn is
     /// refused `over_budget` on a repeated answer.
     overhead: u64,
+    /// The route's prices as the caller stated them on this request, or `None` when
+    /// it stated none or stated no break-even it could pay. Carried, never derived:
+    /// see [`Prices`].
+    prices: Option<Prices>,
+    /// The work seams this turn reported. Per-turn like the three fields above: a
+    /// seam is an occasion, and an occasion that has passed is not pressure on the
+    /// next turn.
+    seams: Vec<Seam>,
+    /// This turn's right-censored lifetime expectation, or `None` when the caller
+    /// stated no history. Also per-turn: the caller restates the history it wants the
+    /// expectation computed over, and a daemon that accumulated them would be
+    /// averaging repeats of the same observation.
+    survival: Option<Survival>,
+    /// Why the break-even gate deferred this turn, if it did. Set only by
+    /// [`Session::lifetime_decline`] on the gate-alone path and cleared at the head of
+    /// every turn, so a reply can never publish a deferral for a turn whose fold it
+    /// dispatched.
+    deferred: Option<Deferral>,
     /// What the lineage file on disk already states. Read once when the session
     /// opens, then advanced by each append, so the ordinary sync path never reads
     /// the file it is about to extend. See [`LineageLog`].
@@ -1928,6 +2103,10 @@ impl Session {
             measured: None,
             seen: None,
             overhead: 0,
+            prices: None,
+            seams: Vec::new(),
+            survival: None,
+            deferred: None,
             lineage: RefCell::new(None),
             held_digest: RefCell::new(proto::PrefixDigest::default()),
             held_mirror: RefCell::new(None),
@@ -2004,17 +2183,53 @@ impl Session {
 
     /// Whether the projection has reached the budget it is held to.
     ///
-    /// Two readings, asked in this order. The caller's own evidence of pressure
-    /// ([`Session::caller_evidence_reached`]) comes first because it counts bytes
-    /// the daemon cannot see, so it is the strongest thing a turn can say about its
-    /// own size. The capacity band ([`Session::over_capacity`]) is the file's own
-    /// rule, applied to the projection the daemon can measure.
+    /// Two readings, asked in this order. The capacity rule — the caller's own
+    /// evidence of pressure ([`Session::caller_evidence_reached`]) first, because it
+    /// counts bytes the daemon cannot see, then the file's own band
+    /// ([`Session::over_capacity`]) — comes first and answers on its own. The work
+    /// seam the caller reported ([`Session::seam_reached`]) is one more reading beside
+    /// those two, never inside either of them.
     ///
-    /// This is the one place an eligibility decision is made. A reason to reduce
-    /// that is neither the caller's statement nor the band — an event, a work seam —
-    /// belongs here as one more reading beside these two, not inside either of them.
+    /// The order is load-bearing twice over. `capacity_reached` is exactly the
+    /// expression this function used to be, so a caller that reports nothing new gets
+    /// the same answer from the same short-circuit as before. And a seam can only ever
+    /// *add* an occasion to fold: it is asked last, and it is never asked to justify
+    /// suppressing a fold the band demanded, because the band's answer has already
+    /// returned by then.
+    ///
+    /// This is the one place an eligibility decision is made (see
+    /// [`Session::capacity_reached`] for the capacity policy itself).
     fn pressure_reached(&self, tokens: u64) -> bool {
+        self.capacity_reached(tokens) || self.seam_reached()
+    }
+
+    /// The capacity policy: the band and the caller's stated pressure, unchanged.
+    ///
+    /// This is the mandatory, unconditional fallback the spec keeps "active at all
+    /// times", split out from [`Session::pressure_reached`] so that everything which
+    /// needs to know whether capacity fired — most importantly the break-even gate in
+    /// [`Session::lifetime_decline`], which must stand down when it did — can ask the
+    /// capacity question without the seam reading attached. Its body is exactly the
+    /// expression `pressure_reached` had before the seam existed, order and
+    /// short-circuit preserved.
+    fn capacity_reached(&self, tokens: u64) -> bool {
         self.caller_evidence_reached() || self.over_capacity(tokens)
+    }
+
+    /// Whether the caller reported a work seam on this turn.
+    ///
+    /// A seam is an occasion the caller can see and the daemon cannot: a checkpoint
+    /// was taken, or the ledger revision advanced, and a reduction taken at that
+    /// boundary costs the caller less than one taken mid-step. It is a reason to
+    /// reduce that is neither the caller's statement of size nor the band, and it is
+    /// exactly what this function's sibling doc invited here.
+    ///
+    /// It is a *permission*, not a mandate, and that asymmetry is the whole of its
+    /// safety: the band still fires on its own always, and a seam only adds the
+    /// occasions on which the daemon will look for a fold early. Nothing that the
+    /// band demanded can be withheld because a seam was absent.
+    fn seam_reached(&self) -> bool {
+        !self.seams.is_empty()
     }
 
     /// Whether the caller has stated that what it dispatched was over its target.
@@ -2280,7 +2495,125 @@ impl Session {
         measured: Option<&serde_json::Value>,
         overhead: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, Failure> {
-        self.sync_turn(rows, measured, overhead, None, true)
+        self.sync_turn(rows, measured, overhead, None, None, true)
+    }
+
+    /// Read everything this turn's request states about pressure and about the
+    /// economics of relieving it, replacing every slot rather than merging into it.
+    ///
+    /// N12: `measured` and `deficit` used to be read into `let _ = …` and discarded,
+    /// which is what made the shim's "sync again with the measured deficit" loop
+    /// return the same answer for ever. They are kept now as the caller's own
+    /// evidence about the request it dispatched: `measured.tokens` is its count of
+    /// that request, `overhead.chars` the non-row bytes it adds, which the daemon
+    /// reads in its own `chars/4` basis. Neither restates `target_tokens`.
+    ///
+    /// `evidence` is the T7 addition and is entirely optional. It carries the route's
+    /// two prices, the work seams this turn observed, and the right-censored history
+    /// of how long a checked-out prefix stayed useful. A request that omits it — every
+    /// caller written before this field existed, and every caller that has no price to
+    /// state — leaves all three slots empty, and an empty slot makes the break-even
+    /// gate stand down rather than guess. That is the whole of the backwards
+    /// compatibility: absent evidence is not defaulted to a number, it is absent.
+    ///
+    /// Malformed evidence is a refusal, not a silent skip: a caller that states a
+    /// price or an event the daemon does not understand has a bug on its side of the
+    /// wire, and answering the turn as if it had stated nothing would hide it.
+    fn observe_evidence(
+        &mut self,
+        measured: Option<&serde_json::Value>,
+        overhead: Option<&serde_json::Value>,
+        deficit: Option<&serde_json::Value>,
+        evidence: Option<&serde_json::Value>,
+    ) -> Result<(), Failure> {
+        self.deficit = deficit.and_then(|value| value.as_u64()).unwrap_or(0);
+        self.measured = measured
+            .and_then(|value| value.get("tokens"))
+            .and_then(|value| value.as_u64());
+        self.overhead = overhead
+            .and_then(|value| value.get("chars"))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0)
+            / 4;
+        self.prices = None;
+        self.seams.clear();
+        self.survival = None;
+        self.deferred = None;
+        let Some(evidence) = evidence else {
+            return Ok(());
+        };
+        let object = evidence
+            .as_object()
+            .ok_or_else(|| Failure::new("bad_request", "evidence must be an object"))?;
+        if let Some(route) = object.get("route") {
+            let route = route
+                .as_object()
+                .ok_or_else(|| Failure::new("bad_request", "evidence.route must be an object"))?;
+            let price = |name: &str| -> Result<u64, Failure> {
+                let value = route
+                    .get(name)
+                    .and_then(|value| value.as_u64())
+                    .ok_or_else(|| Failure::new("bad_request", &format!("evidence.route.{name} must be a whole number of units")))?;
+                if value == 0 {
+                    return Err(Failure::new(
+                        "bad_request",
+                        &format!("evidence.route.{name} must be positive"),
+                    ));
+                }
+                Ok(value)
+            };
+            // Both prices or neither: a route described by one number is not the route
+            // the caller is billed by, and the ratio between them is the whole input.
+            self.prices = Some(Prices { cached: price("cached")?, write: price("write")? });
+        }
+        if let Some(events) = object.get("events") {
+            let events = events
+                .as_array()
+                .ok_or_else(|| Failure::new("bad_request", "evidence.events must be an array"))?;
+            for event in events {
+                let kind = event
+                    .get("kind")
+                    .and_then(|value| value.as_str())
+                    .ok_or_else(|| Failure::new("bad_request", "each evidence.events entry needs a string kind"))?;
+                self.seams.push(match kind {
+                    "checkpoint" => Seam::Checkpoint,
+                    "ledger_revision" => Seam::LedgerRevision,
+                    other => {
+                        return Err(Failure::new(
+                            "bad_request",
+                            &format!("unknown evidence.events kind `{other}`; expected `checkpoint` or `ledger_revision`"),
+                        ))
+                    }
+                });
+            }
+        }
+        if let Some(lifetime) = object.get("lifetime") {
+            let lifetime = lifetime
+                .as_object()
+                .ok_or_else(|| Failure::new("bad_request", "evidence.lifetime must be an object"))?;
+            let observed = lifetime
+                .get("observed")
+                .and_then(|value| value.as_array())
+                .ok_or_else(|| Failure::new("bad_request", "evidence.lifetime.observed must be an array"))?;
+            let mut observations = Vec::with_capacity(observed.len());
+            for entry in observed {
+                let turns = entry
+                    .get("turns")
+                    .and_then(|value| value.as_u64())
+                    .ok_or_else(|| Failure::new("bad_request", "each evidence.lifetime.observed entry needs a whole number of turns"))?;
+                // `censored` is required, not defaulted: whether an observation ended
+                // because the prefix stopped being useful or because the measure
+                // stopped is the one thing the estimate cannot infer, and a caller
+                // that is silent about it would have its silence read as a death.
+                let censored = entry
+                    .get("censored")
+                    .and_then(|value| value.as_bool())
+                    .ok_or_else(|| Failure::new("bad_request", "each evidence.lifetime.observed entry must state `censored` as a boolean"))?;
+                observations.push(Observation { turns, censored });
+            }
+            self.survival = survival(&observations);
+        }
+        Ok(())
     }
 
     /// A sync that also carries the caller's `deficit` — how far the request it
@@ -2296,8 +2629,9 @@ impl Session {
         measured: Option<&serde_json::Value>,
         overhead: Option<&serde_json::Value>,
         deficit: Option<&serde_json::Value>,
+        evidence: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, Failure> {
-        self.sync_turn(rows, measured, overhead, deficit, true)
+        self.sync_turn(rows, measured, overhead, deficit, evidence, true)
     }
 
     /// The sync a shim sends while it carries a `fold_token`: reconcile, report
@@ -2312,7 +2646,7 @@ impl Session {
     /// reply to a lost-commit question that also proposed or committed would be a
     /// move planned against a state the shim never saw.
     fn sync_reconciling(&mut self, rows: &[Row]) -> Result<serde_json::Value, Failure> {
-        self.sync_turn(rows, None, None, None, false)
+        self.sync_turn(rows, None, None, None, None, false)
     }
 
     fn sync_turn(
@@ -2321,6 +2655,7 @@ impl Session {
         measured: Option<&serde_json::Value>,
         overhead: Option<&serde_json::Value>,
         deficit: Option<&serde_json::Value>,
+        evidence: Option<&serde_json::Value>,
         moves_allowed: bool,
     ) -> Result<serde_json::Value, Failure> {
         self.ensure_open(rows)?;
@@ -2344,22 +2679,13 @@ impl Session {
         // revision: a size measured against a history that was rewritten since is a
         // size of a request that no longer exists, and the revision stamp drops it.
         //
-        // N12: these two fields used to be read into `let _ = …` and discarded,
-        // which is what made the shim's "sync again with the measured deficit"
-        // loop return the same answer for ever. They are kept now as the caller's
-        // own evidence about the request it dispatched: `measured.tokens` is its
-        // count of that request, `overhead.chars` the non-row bytes it adds, which
-        // the daemon reads in its own `chars/4` basis. Both are only consulted by
-        // `pressure_reached`; neither restates `target_tokens`.
-        self.deficit = deficit.and_then(|value| value.as_u64()).unwrap_or(0);
-        self.measured = measured
-            .and_then(|value| value.get("tokens"))
-            .and_then(|value| value.as_u64());
-        self.overhead = overhead
-            .and_then(|value| value.get("chars"))
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0)
-            / 4;
+        // Everything the caller states about pressure and about the economics of
+        // reducing it arrives through this one door, so there is one place a turn's
+        // evidence is read and one place it is cleared. An evidence field a caller
+        // does not send leaves its slot empty, which is exactly the state a daemon
+        // that never heard of the field is in — that is what makes the extension
+        // backwards compatible.
+        self.observe_evidence(measured, overhead, deficit, evidence)?;
         let rewrite = self.reconcile(rows)?;
         // Structural moves that need no text happen before the projection is read,
         // so the report describes the state the request will actually be built
@@ -2493,6 +2819,17 @@ impl Session {
                         "reason": "the journal and the lineage agree: the rewrite the marker announced is already recorded",
                     }),
                 );
+            }
+            // The break-even gate stood the fold down, and the caller can see the
+            // arithmetic that did it. Written only by [`Session::lifetime_decline`],
+            // which is reached only after the token floors above have already
+            // admitted the plan and only when capacity did not fire — so this key
+            // never accompanies a proposed fold, never stands in for a
+            // `nudge_declined`/`benefit_below_floor` verdict, and never contradicts
+            // the mandatory capacity fallback. `expected_turns` and `needed_turns`
+            // are the two numbers whose comparison is `L < L*`.
+            if let Some(deferral) = self.deferred.take() {
+                object.insert("deferred".into(), deferral.to_json());
             }
         }
         self.seen = Some(tokens);
@@ -4896,6 +5233,114 @@ impl Session {
         None
     }
 
+    /// Why this fold does not pay for itself over the lifetime the caller's own
+    /// observations predict, or `None` when it does (or when the question cannot be
+    /// asked).
+    ///
+    /// The spec's input-only break-even floor is
+    ///
+    /// ```text
+    /// L* = ((S + T_tail) / (R − S)) · ((p_w − p_c) / p_c)
+    /// ```
+    ///
+    /// for replacing `R` tokens with `S` ahead of an unchanged tail `T_tail`: a fold
+    /// pays back over `L` calls when `ΔC_in = L(R − S)p_c − (S + T_tail)(p_w − p_c)`
+    /// is non-negative. The three inputs are read, never estimated:
+    ///
+    /// - `R` is `tokens`, the projection size this turn measured before any fold
+    ///   (the same number [`Session::over_capacity`] and the release cap use);
+    /// - `S` is `bound`, the ceiling the candidate's own summary may occupy, already
+    ///   computed by the planning loop and already promised to the caller;
+    /// - `T_tail` is the protected tail the planner refuses to fold — the protected
+    ///   recent rows plus the output floor of the smallest coverable span — the same
+    ///   number that caps the release above.
+    ///
+    /// The comparison is made by cross-multiplication in `u128` and never by
+    /// dividing, so `R <= S` — a fold that cannot shrink the projection at all — is a
+    /// zero left side rather than a division by zero, and an unprofitable route
+    /// (`p_w <= p_c`, where the ratio is zero or negative) is an all-zero right side
+    /// rather than a sign error: such a route can only admit.
+    ///
+    /// The gate stands down entirely when the capacity rule fired
+    /// ([`Session::capacity_reached`]). The spec keeps capacity "active at all times"
+    /// and makes event-driven eligibility supplement it "rather than replacing it", so
+    /// a fold the band demands is never withheld for its economics: the band's judge
+    /// is the window, not the wallet. It also stands down when the caller stated no
+    /// price, no lifetime history, or no seam — an unknown route is not a route with
+    /// assumed prices.
+    fn lifetime_decline(&self, tokens: u64, bound: u64, protected: u64) -> Option<Deferral> {
+        if self.capacity_reached(tokens) {
+            return None;
+        }
+        let prices = self.prices?;
+        let survival = self.survival?;
+        let tail = bound.saturating_add(protected);
+        let released = tokens.saturating_sub(bound);
+        let surcharge = prices.write.saturating_sub(prices.cached);
+        if surcharge == 0 {
+            // Nothing extra to pay for writing the projection fresh (`p_w == p_c`, every
+            // two-price route): no finite lifetime makes this fold unaffordable, so it is
+            // not this gate's to refuse.
+            return None;
+        }
+        // A fold that releases nothing (`R <= S`) saves nothing and still pays the
+        // surcharge, so its break-even lifetime is infinite. It is deferred with no
+        // finite `needed_turns` rather than divided into: `L*` has no value here, and
+        // the cross-multiplied test below never needs one — a zero left side loses to
+        // any positive right side.
+        //
+        // `L*` in millionths of a turn, for the reply's `needed_turns`.
+        let needed_micro = if released == 0 {
+            None
+        } else {
+            u128::from(tail)
+                .checked_mul(u128::from(surcharge))
+                .and_then(|cost| cost.checked_mul(SURVIVAL_MICRO))
+                .and_then(|cost| {
+                    u128::from(released)
+                        .checked_mul(u128::from(prices.cached))
+                        .map(|paid| cost.div_ceil(paid.max(1)))
+                })
+        };
+        // The admission test, cross-multiplied rather than divided:
+        //   L̂·(R − S)·p_c  >=  (S + T_tail)·(p_w − p_c)
+        // The left factor is `L̂`, the *expected* lifetime the caller's own
+        // observations support (`survival.micro`), never `L*` the floor: the floor is
+        // what this same inequality is equal to when solved for it, so putting `L*`
+        // on the left would turn the test into an identity that admits anything.
+        // Both sides stay in `u128` and neither is ever divided, so `R <= S` leaves a
+        // zero left side (ineligible) instead of a division by zero, and `p_w <= p_c`
+        // leaves a zero right side (always admissible) instead of a negative one.
+        //
+        // `survival.micro` counts millionths of a turn, so the right side is scaled by
+        // the same constant. Without that the one-off surcharge would be compared
+        // against a saving a million times too small and almost every fold would be
+        // deferred; the two sides therefore carry the same unit, and `L̂ >= L*` is
+        // exactly what this inequality says once `needed_micro` is divided back down.
+        let paid = u128::from(survival.micro)
+            .checked_mul(u128::from(released))
+            .and_then(|saving| saving.checked_mul(u128::from(prices.cached)));
+        let cost = u128::from(tail)
+            .checked_mul(u128::from(surcharge))
+            .and_then(|cost| cost.checked_mul(SURVIVAL_MICRO));
+        let deferral = Deferral {
+            expected: (survival.micro / SURVIVAL_MICRO).min(u128::from(u64::MAX)) as u64,
+            // A product that leaves `u128` is a fold whose sum no turn count the wire
+            // can carry pays back; reporting saturation is honest and deferring is the
+            // only direction that cannot spend a model call on it. The estimate is
+            // floored everywhere else precisely so that an error can only understate
+            // the saving.
+            needed: needed_micro
+                .map(|needed| u64::try_from(needed.div_ceil(SURVIVAL_MICRO)).unwrap_or(u64::MAX)),
+            censored: survival.censored,
+            observed: survival.observed,
+        };
+        match (paid, cost) {
+            (Some(paid), Some(cost)) if paid >= cost => None,
+            _ => Some(deferral),
+        }
+    }
+
     /// How many tokens this proposal should ask its summariser to write.
     ///
     /// The bound is the acceptance limit; the ask is smaller (see
@@ -5271,6 +5716,46 @@ impl Session {
         } else {
             units.iter().map(|unit| unit.target).sum()
         };
+        // The break-even lifetime gate.
+        //
+        // Everything above asked whether this fold is worth a model call in
+        // *tokens*: does it release the nudge floor, does it release the pressure
+        // floor. This asks the question those floors cannot — whether the fold
+        // pays for itself in *money* before the session ends. Replacing `R` tokens
+        // with `S` ahead of an unchanged tail `T_tail` costs `(S + T_tail)(p_w −
+        // p_c)` once, the surcharge on writing the shorter projection fresh, and
+        // saves `L(R − S)p_c` over the `L` further calls the session actually
+        // holds. The break-even lifetime is
+        //
+        //   L* = ((S + T_tail) / (R − S)) · ((p_w − p_c) / p_c)
+        //
+        // and a caller whose turn counts say the session will not live that long
+        // has told us the fold spends more than it saves. A small fold ahead of a
+        // large protected tail is exactly that case: `T_tail` is most of the sum,
+        // so `L*` is large while `R − S` is small.
+        //
+        // The three inputs are read, never estimated: `R = tokens`, the projection
+        // this turn answered with; `S = bound`, the ceiling the planning pass
+        // already fixed for the answer; `T_tail = protected`, the recent tail plus
+        // the output floor the policy already computed above. A caller that states
+        // no prices or no lifetime leaves the gate with nothing to decide on, and
+        // it stands down — silence is not evidence of a short session.
+        //
+        // A rollup is exempt. Bounding the frontier is its own justification
+        // (`plan_decline` says the same, and returns before any floor question),
+        // and a cost gate that could suppress it would let a cheap route leave the
+        // frontier unbounded forever.
+        if matches!(plan, Plan::Fold { .. }) {
+            if let Some(deferral) = self.lifetime_decline(tokens, bound, protected) {
+                // Recorded, not returned: `sync_turn` publishes it as `deferred`
+                // beside a `terminal` that names the same reason, so a caller sees
+                // one story and not two. `capacity_reached` inside the gate means a
+                // turn the fallback fires on never reaches this line.
+                self.deferred = Some(deferral);
+                self.fold_state = FoldState::Declined(DECLINED_LIFETIME);
+                return Ok(None);
+            }
+        }
         // A proposal that already stands is not replaced: the plugin may still be
         // waiting on it — in flight, or inside the lease that follows a turn which
         // stopped waiting — and its token is the one a paid answer can still be
@@ -11136,7 +11621,7 @@ mod configured_tests {
         let mut pressed = plain_session(scratch("deficit-pressed"), "ses_pressed", 4000)
             .configured(parse(&banded()));
         let pressed_reply = pressed
-            .sync_with(&rows, None, None, Some(&serde_json::json!(512)))
+            .sync_with(&rows, None, None, Some(&serde_json::json!(512)), None)
             .expect("pressured sync");
         assert!(
             !pressed_reply["fold"].is_null(),
@@ -11163,6 +11648,7 @@ mod configured_tests {
                 &rows,
                 Some(&serde_json::json!({"chars": 19000, "tokens": 4750, "messages": 12})),
                 Some(&serde_json::json!({"chars": 400, "system": 120, "tools": 280})),
+                None,
                 None,
             )
             .expect("measured sync");
@@ -11239,6 +11725,291 @@ mod configured_tests {
         assert!(
             !session.leaf_refusals.exhausted(marks, &covered),
             "two silences are latency, not two refused summaries; the span stays offerable"
+        );
+    }
+
+    /// The expected lifetime is the restricted mean of the observations the caller
+    /// stated, with censoring carried rather than read as a death.
+    #[test]
+    fn the_expected_lifetime_is_a_censored_survival_expectation() {
+        assert!(survival(&[]).is_none(), "no observations support no expectation");
+
+        let alone = survival(&[Observation { turns: 5, censored: false }]).expect("one death");
+        assert_eq!(alone.micro, 5 * SURVIVAL_MICRO, "one prefix was useful for five turns");
+        assert_eq!(
+            (alone.observed, alone.censored),
+            (1, 0),
+            "a prefix whose usefulness ended was fully observed"
+        );
+
+        // One prefix died at four turns; the other was still useful when the measure
+        // stopped at twenty. The second is right-censored: it says "at least twenty",
+        // not "exactly twenty", and it must leave the risk set without counting as a
+        // death. Counting it as one would put the curve at zero after four turns and
+        // report a lifetime of four.
+        let observed = [
+            Observation { turns: 4, censored: false },
+            Observation { turns: 20, censored: true },
+        ];
+        let censored = survival(&observed).expect("two observations");
+        assert_eq!(
+            (censored.observed, censored.censored),
+            (2, 1),
+            "one of the two observations ended with the measure, not with the prefix"
+        );
+        assert_eq!(
+            censored.micro, 12 * SURVIVAL_MICRO,
+            "four turns at the full curve, then sixteen at the half that survived: {censored:?}"
+        );
+        // Censoring moves the estimate only when it happens *before* a later death,
+        // because what a death is measured against is the risk set still standing at
+        // that time. Here the prefix censored at four turns is still at risk at twenty,
+        // so the death at twenty is one death in a risk set of one and the curve never
+        // falls before it. Read as a death instead, it halves the curve after four
+        // turns and reports a lifetime of twelve.
+        let early_censored = [
+            Observation { turns: 4, censored: true },
+            Observation { turns: 20, censored: false },
+        ];
+        let held = survival(&early_censored).expect("two observations");
+        assert_eq!(
+            (held.observed, held.censored),
+            (2, 1),
+            "one observation ended with the measure before either prefix failed"
+        );
+        assert_eq!(
+            held.micro, 20 * SURVIVAL_MICRO,
+            "four turns at the full curve, then sixteen more: {held:?}"
+        );
+        assert_eq!(
+            survival(&[
+                Observation { turns: 4, censored: false },
+                Observation { turns: 20, censored: false },
+            ])
+            .expect("two deaths")
+            .micro,
+            12 * SURVIVAL_MICRO,
+            "a censored observation read as a death halves the curve too early and \
+             understates the lifetime"
+        );
+    }
+
+    /// The gate compares the caller's expected lifetime with the break-even floor, and
+    /// the two sides of that comparison meet between seven and eight turns here. The
+    /// left side is `survival.micro`, the expectation the observations support; `L*` is
+    /// only ever the right side, solved for — it is never multiplied back out and then
+    /// compared with itself, which would admit anything at all (parent constraint 1).
+    #[test]
+    fn the_expected_lifetime_is_compared_with_the_break_even_floor() {
+        let mut session = plain_session(scratch("lifetime-floor"), "ses_floor", 4000)
+            .configured(parse(&banded()));
+        session.prices = Some(Prices { cached: 1, write: 6 });
+        // `R = 3000`, `S = 1000`, `T_tail = 2000`: the fold releases 2000 tokens in
+        // front of a 3000-token tail and pays a five-unit surcharge on each of them, so
+        //   L* = ((1000 + 2000) / (3000 - 1000)) x ((6 - 1) / 1) = 1.5 x 5 = 7.5 turns.
+        assert!(
+            !session.capacity_reached(3000),
+            "the capacity fallback must not be what decides these turns"
+        );
+
+        session.survival = survival(&[Observation { turns: 7, censored: false }]);
+        let deferred = session
+            .lifetime_decline(3000, 1000, 2000)
+            .expect("seven turns is below the 7.5 this fold needs");
+        assert_eq!(deferred.expected, 7, "the expectation the observations support");
+        assert_eq!(deferred.needed, Some(8), "7.5 turns, ceilinged to a whole turn");
+        assert_eq!(
+            (deferred.observed, deferred.censored),
+            (1, 0),
+            "and the counts that produced it travel with it"
+        );
+
+        // The same fold, the same prices, one turn of lifetime more: the expectation
+        // clears the floor and the gate admits.
+        session.survival = survival(&[Observation { turns: 8, censored: false }]);
+        assert!(
+            session.lifetime_decline(3000, 1000, 2000).is_none(),
+            "eight turns clears the 7.5 the fold needs"
+        );
+    }
+
+    /// A fold that does not shrink the projection saves nothing and still pays the
+    /// surcharge, so its break-even lifetime is infinite. It is deferred with no finite
+    /// `needed_turns`, and the cross-multiplied test reaches that answer without ever
+    /// dividing by `R - S`.
+    #[test]
+    fn a_fold_that_releases_nothing_is_deferred_without_dividing() {
+        let mut session = plain_session(scratch("lifetime-release"), "ses_release", 4000)
+            .configured(parse(&banded()));
+        session.prices = Some(Prices { cached: 1, write: 6 });
+        session.survival = survival(&[Observation { turns: 1000, censored: false }]);
+        let deferred = session
+            .lifetime_decline(1000, 1000, 2000)
+            .expect("no release means no lifetime pays for the write");
+        assert_eq!(deferred.expected, 1000);
+        assert_eq!(deferred.needed, None, "no finite turn count clears an infinite floor");
+        // `S > R` is the same case by saturation: an answer wider than the projection it
+        // replaces releases nothing either.
+        let wider = session
+            .lifetime_decline(1000, 4000, 0)
+            .expect("a bound above the projection releases nothing");
+        assert_eq!(wider.needed, None);
+        assert_eq!(wider.expected, 1000);
+    }
+
+    /// Where `p_w = p_c` there is nothing to amortise: no surcharge, no floor, no
+    /// deferral. This is the two-price route, and it is decided before any division.
+    #[test]
+    fn a_two_price_route_never_defers_a_fold() {
+        let mut session = plain_session(scratch("lifetime-two-price"), "ses_two", 4000)
+            .configured(parse(&banded()));
+        session.prices = Some(Prices { cached: 3, write: 3 });
+        session.survival = survival(&[Observation { turns: 1, censored: false }]);
+        assert!(
+            session.lifetime_decline(3000, 1000, 2000).is_none(),
+            "p_w = p_c leaves nothing for a lifetime to pay off"
+        );
+        // A cheap write is the same case: the surcharge saturates to zero, and a
+        // negative ratio is never allowed to make the comparison ask for a lifetime.
+        session.prices = Some(Prices { cached: 9, write: 2 });
+        assert!(session.lifetime_decline(3000, 1000, 2000).is_none());
+    }
+
+    /// Evidence at the edge of what `u64` and `u128` can carry is deferred, not panicked
+    /// on: a product that leaves `u128` is a fold no turn count the wire can state pays
+    /// back, and deferring is the direction that cannot spend a model call.
+    #[test]
+    fn extreme_evidence_defers_rather_than_overflowing() {
+        let mut session = plain_session(scratch("lifetime-extreme"), "ses_extreme", u64::MAX)
+            .configured(parse(&banded()));
+        session.prices = Some(Prices { cached: 1, write: u64::MAX });
+        session.survival = survival(&[Observation { turns: u64::MAX, censored: false }]);
+        // The counts stay under `fold_start()`, which on a maximal window is
+        // `u64::MAX / 4`: the capacity fallback is *not* what answers here, the
+        // comparison is. Each side is a product the wire's own numbers can state and
+        // `u128` still cannot hold.
+        let tokens = 4_000_000_000_000_000_000u64;
+        assert!(
+            !session.capacity_reached(tokens),
+            "the token counts below are chosen to stay inside the band"
+        );
+        let deferred = session
+            .lifetime_decline(tokens, 1_000_000_000_000_000_000, 1_000_000_000_000_000_000)
+            .expect("a product outside u128 cannot be paid back");
+        assert_eq!(
+            deferred.expected, u64::MAX,
+            "the expectation saturates at what the wire can carry"
+        );
+        assert_eq!(
+            deferred.needed, None,
+            "and a floor outside u128 is reported as unpayable rather than wrapped"
+        );
+    }
+
+    /// A work seam is an occasion, and the gate is what decides whether the occasion is
+    /// worth taking. Both directions are exhibited at identical settings, and the
+    /// capacity fallback admits the same fold while the gate is deferring it.
+    #[test]
+    fn a_work_seam_makes_a_fold_due_and_the_gate_decides_its_economics() {
+        let rows = sizable(11);
+
+        // No seam, no stated pressure: the band waits, exactly as it does without any
+        // of this evidence (see `a_deficit_the_caller_states_is_pressure_the_daemon_acts_on`).
+        let mut quiet = plain_session(scratch("seam-quiet"), "ses_quiet", 4000)
+            .configured(parse(&banded()));
+        let quiet_reply = quiet.sync(&rows, None, None).expect("quiet sync");
+        assert!(
+            quiet_reply["fold"].is_null(),
+            "without a seam the same history is not due: {quiet_reply}"
+        );
+
+        // A checkpoint makes the same fold due: an occasion the caller can see and the
+        // daemon cannot.
+        let seam = serde_json::json!({ "events": [{ "kind": "checkpoint" }] });
+        let mut seamed = plain_session(scratch("seam-checkpoint"), "ses_seam", 4000)
+            .configured(parse(&banded()));
+        let seamed_reply = seamed
+            .sync_with(&rows, None, None, None, Some(&seam))
+            .expect("seamed sync");
+        assert!(
+            !seamed_reply["fold"].is_null(),
+            "a seam makes a fold due that the band alone does not: {seamed_reply}"
+        );
+        assert!(
+            seamed_reply.get("deferred").is_none(),
+            "a turn that stated no prices claims no deferral: {seamed_reply}"
+        );
+
+        // The same seam with a route and a short history: the fold is due and the gate
+        // refuses it for its own economics, publishing why in the caller's own counts.
+        let evidence = serde_json::json!({
+            "route": { "cached": 1, "write": 6 },
+            "events": [{ "kind": "checkpoint" }],
+            "lifetime": { "observed": [{ "turns": 1, "censored": false }] },
+        });
+        let mut poor = plain_session(scratch("seam-poor"), "ses_poor", 4000)
+            .configured(parse(&banded()));
+        let poor_reply = poor
+            .sync_with(&rows, None, None, None, Some(&evidence))
+            .expect("deferred sync");
+        assert!(
+            poor_reply["fold"].is_null(),
+            "the gate defers the fold the seam made due: {poor_reply}"
+        );
+        // The projection this turn is 1870 tokens against a 4000-token target, so the
+        // reply's `terminal` is `{"kind":"within"}` and carries no certificate at all —
+        // the certificate branch is only reached when the projection is over target. The
+        // proof that the gate stayed shut is the `deferred` key, which is published only
+        // on the gate-alone path and never beside a dispatched reduction.
+        let deferred = &poor_reply["deferred"];
+        assert_eq!(
+            deferred["reason"].as_str(),
+            Some(DECLINED_LIFETIME),
+            "the reply names the gate that stayed shut: {poor_reply}"
+        );
+        assert_eq!(
+            deferred["observed"].as_u64(),
+            Some(1),
+            "one observation produced the expectation: {poor_reply}"
+        );
+        assert_eq!(
+            deferred["censored"].as_u64(),
+            Some(0),
+            "and none of it was censored: {poor_reply}"
+        );
+        assert!(
+            deferred["needed_turns"].as_u64().unwrap_or(0) > deferred["expected_turns"].as_u64().unwrap_or(0),
+            "the fold needs more turns than the caller's history supports: {poor_reply}"
+        );
+        assert_eq!(
+            poor_reply["state"].as_str(),
+            Some("within"),
+            "a deferred fold never restates what the window is measured against: {poor_reply}"
+        );
+
+        // The same turn with the caller stating a deficit: capacity fires, the gate
+        // stands down, and the reduction is dispatched. The fallback is not conditional
+        // on the economics.
+        let mut pressed = plain_session(scratch("seam-pressed"), "ses_pressed2", 4000)
+            .configured(parse(&banded()));
+        let pressed_reply = pressed
+            .sync_with(&rows, None, None, Some(&serde_json::json!(512)), Some(&evidence))
+            .expect("pressed sync");
+        assert!(
+            !pressed_reply["fold"].is_null(),
+            "capacity admits the fold the gate would defer: {pressed_reply}"
+        );
+        assert!(
+            pressed_reply.get("deferred").is_none(),
+            "a dispatched reduction is never also reported as deferred: {pressed_reply}"
+        );
+
+        // The deferral is this turn's, not a memory: a later turn that states no
+        // evidence carries no `deferred` key at all (parent constraint 2).
+        let later = poor.sync(&rows, None, None).expect("later sync");
+        assert!(
+            later.get("deferred").is_none(),
+            "a turn that states no evidence carries no deferral: {later}"
         );
     }
 }
