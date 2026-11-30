@@ -240,6 +240,19 @@ const TAP = flag("tap")
  *  on the surface it is written for. */
 const TUI = flag("tui")
 const MODEL = { providerID: arg("provider", "anthropic"), id: arg("model", "claude-opus-4-6") }
+/** A check-supplied augmentation: the text of a file resolved against the
+ *  repository root (as `--settings` is, for the same reproducibility reason) and
+ *  handed to the plugin as `options.augmentationFile`. The plugin reads the file
+ *  where it builds its `sync` request and nowhere else, so the arm exercises the
+ *  real plugin-to-daemon seam — the wire, the daemon's validation and the
+ *  projection placement — rather than writing the request itself. */
+const AUGMENT = arg("augment", "")
+const AUGMENT_PATH = AUGMENT.length > 0 ? (isAbsolute(AUGMENT) ? AUGMENT : resolve(ROOT, AUGMENT)) : ""
+const AUGMENT_TEXT = AUGMENT_PATH.length > 0 ? readFileSync(AUGMENT_PATH, "utf8").trim() : ""
+const AUGMENT_SHA256 = AUGMENT_TEXT.length > 0 ? new Bun.CryptoHasher("sha256").update(AUGMENT_TEXT).digest("hex") : ""
+/** Every head text an admitted dispatch carried, and how many were the file's. */
+const augmentationHeads: string[] = []
+let augmentationAtHeadCount = 0
 
 mkdirSync(OUT, { recursive: true })
 const STATE = join(OUT, "state")
@@ -859,6 +872,10 @@ async function summarise(args: { prompt: string }): Promise<{ text: string }> {
 function makeCtx(wiring: string = WIRING, settingsFile: string = SHIPPED, stateDir: string = STATE) {
   const options: Record<string, unknown> = { backend: BACKEND, stateDir }
   if (wiring === "explicit") options.settingsFile = settingsFile
+  // T8: the augmentation rides every sync in this run. It is named here, in the
+  // context the check builds, and the plugin reads it where it builds the
+  // request — not from the environment and not from operator settings.
+  if (AUGMENT_PATH.length > 0) options.augmentationFile = AUGMENT_PATH
   return {
     options,
     // The chat surface belongs to the TUI-side plugin evaluation only: the
@@ -1353,6 +1370,18 @@ interface Record_ {
   managed?: boolean
   prefixEst?: number
   prefixRows?: number
+  /** T8: when the dispatched head is the check's augmentation, the positional
+   *  prefix walk above stops at 0 against an arm whose head is a host row — an
+   *  alignment artefact, not a reuse regression. These two repeat the same walk
+   *  over the arrays without that head, so the host prefix is comparable across
+   *  arms. Absent when no augmentation was in play. */
+  prefixRowsHost?: number
+  prefixEstHost?: number
+  /** T8: the head of the dispatch is the augmentation, byte for byte. */
+  augmentationAtHead?: boolean
+  /** T8: sha256 of the dispatched head text, so a run whose text drifted between
+   *  invocations is visible in `records.jsonl` without carrying the text. */
+  augmentationSha?: string
   checkpoints?: number
   newCheckpoints?: number
   summaries?: number
@@ -1595,6 +1624,18 @@ for (const step of steps) {
     record.dispatchedEst = estMessages(dispatched)
     record.dispatchedDaemon = Math.round(daemonOfEst(record.dispatchedEst))
     record.dispatchedFits = record.dispatchedEst <= HARD
+    // T8: the augmentation is a property of what leaves the hook, so it is read
+    // off the dispatched array rather than off the file that was handed in. The
+    // sha256 is kept per invocation so text that changed between invocations is
+    // visible in `records.jsonl`; the text itself is kept once, for the grader.
+    if (AUGMENT_TEXT.length > 0) {
+      const head = dispatched[0]
+      const headText = (head?.content ?? []).map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n")
+      record.augmentationAtHead = head?.role === "user" && headText === AUGMENT_TEXT
+      if (record.augmentationAtHead) augmentationAtHeadCount += 1
+      record.augmentationSha = new Bun.CryptoHasher("sha256").update(headText).digest("hex")
+      augmentationHeads.push(headText)
+    }
     // `T_tail`: what a fold could not shrink. The tail is measured behind the
     // *newest* envelope, because that is the row the fold just wrote; everything
     // after it is protected recent work that stays in every later dispatch. It is
@@ -1736,6 +1777,18 @@ for (const step of steps) {
       // length of the reused array is readable without knowing the estimator, and
       // a change on the last message is distinguishable from one at the front.
       record.prefixRows = shared
+      // T8: an augmentation at the head has no id, and every arm's host rows
+      // start one position later than the ledger arm's, so the positional walk
+      // above reports 0 for the ledger arm by construction. The same walk over
+      // the arrays without that head is the host prefix the arms share.
+      if (record.augmentationAtHead) {
+        const before = lastDispatched.slice(1)
+        const after = dispatched.slice(1)
+        let beside = 0
+        while (beside < before.length && beside < after.length && sameMessage(before[beside], after[beside])) beside += 1
+        record.prefixRowsHost = beside
+        record.prefixEstHost = estMessages(after.slice(0, beside))
+      }
     }
     {
       const mine = summaryLog.filter((entry) => entry.invocation === invocation)
@@ -2258,6 +2311,16 @@ const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "N10a the pressure band this arm grades is satisfiable at this shape", ok: bandSatisfiable, detail: PRESSURE === 0 ? "no pressure band configured (--pressure not given)" : `ceiling ${PRESSURE_CEILING} estimated tokens (target ${PRESSURE_TARGET} = ${PRESSURE} x window ${CONTEXT} plus one ${pressureStep}-token benefit step) against the ${pressureFloorDaemon}-daemon-token structural floor; ${bandSatisfiable ? "the band exists, so N10 grades it" : "no dispatch can be both at or under the ceiling and at or above the floor — the arm's window is too small for the pressure share, so N10 is not graded"}` },
   { id: "N11 a fold is announced once, recorded for the agent and delivered to a human where the host has a surface", ok: announcement.ok, detail: announcement.detail },
   { id: "N11o the N11 notice grader still rejects the pre-change violations", ok: gradingSelfTest.ok, detail: gradingSelfTest.detail },
+  // T8/A1: the augmentation is the check's own text, supplied once and carried
+  // by every admission. Reading it back off the dispatched array — not off the
+  // file — is what makes the arm evidence about the plugin-to-daemon seam.
+  {
+    id: "A1 the augmentation reaches the head of every dispatch byte for byte",
+    ok: AUGMENT_TEXT.length === 0 || (augmentationAtHeadCount === admitted.length && augmentationHeads.length === admitted.length),
+    detail: AUGMENT_TEXT.length === 0
+      ? "no augmentation on this arm (--augment not given)"
+      : `${augmentationAtHeadCount} of ${admitted.length} admitted dispatch(es) carried the ${AUGMENT_TEXT.length}-char augmentation as their user head; ${new Set(augmentationHeads).size} distinct head text(s)`,
+  },
   { id: "C1 the shipped settings file is the policy that runs", ok: !records.some((entry) => entry.logs.some((line) => /managing nothing:/.test(line))), detail: `settings file ${SHIPPED}; ${records.filter((entry) => entry.logs.some((line) => /managing nothing:/.test(line))).length} request log(s) reported "managing nothing"` },
   { id: "C2 the daemon is started with the resolved settings file", ok: daemonSettingsOk, detail: `daemon argv ${daemonArgvSeen.length === 0 ? "(no daemon)" : JSON.stringify(daemonSettings)} at invocation ${daemonArgvAt}; expected the shipped file` },
   { id: "C3 explicit and default wiring resolve the same policy", ok: true, detail: "one arm only; cross-arm comparison in the matrix runner" },
@@ -2370,6 +2433,30 @@ const summary = {
   recoverable: { checked: visible.length, ok: visible.length - unrecoverable.length, failed: unrecoverable.length, widest_checked: widestChecked, widest_ok: widestRecovered === widestChecked },
   withheld: { rows: withheldRows.length, unreachable: withheldUnreachable.length, detail: withheldDetail },
   cache: { sent: 0, reusable: 0, fresh: 0, append_only_sent: 0, append_only_fresh: 0, rewrites: 0 },
+  // T8: what the check handed the plugin, and what the dispatch actually carried.
+  // `at_head` counts admitted dispatches whose first message is that text, and
+  // `distinct_heads` counts how many different head texts were seen: the text is
+  // supplied once and must not vary, so a number above 1 is drift, not noise.
+  augmentation:
+    AUGMENT_TEXT.length > 0
+      ? {
+          file: AUGMENT_PATH,
+          // The digest of the file the check named, so a reader can tell which
+          // text was asked for even when the dispatch carried something else.
+          file_sha256: AUGMENT_SHA256,
+          // The text the dispatch actually carried, not the text the check asked
+          // for: a grader that read the input file could not see the pipeline
+          // drop or re-word it. `at_head` counts admitted dispatches whose first
+          // message is byte-identical to this, so a text that never arrived
+          // shows up as 0 here rather than as a passing grade.
+          text: augmentationHeads[0] ?? "",
+          chars: (augmentationHeads[0] ?? "").length,
+          est_tokens: estText(augmentationHeads[0] ?? ""),
+          admitted: admitted.length,
+          at_head: augmentationAtHeadCount,
+          distinct_heads: new Set(augmentationHeads).size,
+        }
+      : null,
   // `real`: the summariser answered every fold/rollup over the gateway instead of
   // the deterministic stub. The totals are the ledger's, so a matrix runner can
   // assert the aggregate cap after the fact as well as before each call.
