@@ -662,90 +662,26 @@ impl Daemon {
             }
         }
         // C10a: a shim may send only the rows that are new or changed, naming the
-        // prefix it believes the daemon already holds. The prefix is verified here
+        // prefix it believes the daemon already holds. The prefix is verified there
         // and the plan is made over `held prefix ++ sent rows`, so full and
         // incremental syncs plan over the same history. A mismatch is answered
         // with the prefix the daemon actually holds and `resync: true`; the shim
         // then sends everything, which always converges. The kernel's binding check
         // stays the judge of whether the resulting history matches the journal.
-        let mut rows = Vec::new();
-        // I1: `base` names a prefix of the rows this daemon kept from the previous
-        // `want_base` sync of this session. Only an exact token and a count within
-        // that list are honoured; anything else is `resync`, which the shim answers
-        // by sending every row. The list is taken either way, so a token is good once.
+        //
+        // Which of `base`, `held` and `rows` this request names — and the resync
+        // reply two of them can answer with instead of rows — is
+        // [`Session::ingest_rows`]'s. Everything below is the same for every
+        // ingress: the same turn, the same pricing, the same reconciliation.
+        //
+        // I1: `want_base` asks for the row list to be kept, so the next sync can
+        // name it as `base`. It is read here because the insertion below owns it,
+        // and the list itself is taken by the ingress, which is the only reader.
         let wants_base = req.get("want_base").and_then(|value| value.as_bool()).unwrap_or(false);
-        let kept = session.rows_base.take();
-        let mut known_prefix = 0usize;
-        if let Some(base) = req.get("base") {
-            if req.get("held").is_some() {
-                return Err(Failure::new("bad_request", "a sync names either `held` or `base`, not both"));
-            }
-            let token = base.get("token").and_then(|value| value.as_str()).unwrap_or("");
-            let count = base.get("count").and_then(|value| value.as_u64());
-            match (kept, count) {
-                (Some((held_token, mut held_rows)), Some(count))
-                    if held_token == token && (count as usize) <= held_rows.len() =>
-                {
-                    held_rows.truncate(count as usize);
-                    known_prefix = held_rows.len();
-                    rows = held_rows;
-                }
-                _ => {
-                    return Ok(serde_json::json!({
-                        "ok": false,
-                        "resync": true,
-                        "error": {
-                            "code": "resync",
-                            "detail": "the rows `base` names are not the ones this daemon kept; send every row again",
-                        },
-                    }));
-                }
-            }
-        }
-        session.known_prefix = known_prefix;
-        if let Some(held) = req.get("held") {
-            let claimed = held.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let stated = held.get("digest").and_then(|v| v.as_str()).unwrap_or("");
-            let (count, prefix) = session.held_prefix(claimed)?;
-            if claimed > count || stated != prefix {
-                let (_, current) = session.held_prefix(count)?;
-                return Ok(serde_json::json!({
-                    "ok": false,
-                    "resync": true,
-                    "held": { "count": count, "digest": current },
-                    "error": {
-                        "code": "resync",
-                        "detail": format!(
-                            "the daemon holds {count} rows and this shim names {claimed}; send every row again"
-                        ),
-                    },
-                }));
-            }
-            rows = match session.held_rows(claimed) {
-                Ok(rows) => rows,
-                // A prefix the daemon cannot rebuild is not a prefix it holds: one
-                // of the stored rows will not read back, so any plan made over the
-                // rest would be a plan over fewer rows than the digest promised.
-                // The shim knows one recovery from `resync` — send every row again
-                // — so this answers the same way a prefix mismatch does. A format
-                // the daemon cannot read is not that: resending cannot help, so it
-                // is answered as the error it is.
-                Err(failure) if failure.kind == "resync" => {
-                    let (_, current) = session.held_prefix(count)?;
-                    return Ok(serde_json::json!({
-                        "ok": false,
-                        "resync": true,
-                        "held": { "count": count, "digest": current },
-                        "error": {
-                            "code": "resync",
-                            "detail": failure.detail,
-                        },
-                    }));
-                }
-                Err(failure) => return Err(failure),
-            };
-        }
-        rows.extend(rows_of(req)?);
+        let rows = match session.ingest_rows(req)? {
+            Ingress::Rows(rows) => rows,
+            Ingress::Resync(reply) => return Ok(reply),
+        };
         // Taken before the sync, because the sync may mint a new proposal and the
         // proposal record holds the newest token: an answer looked up afterwards
         // would compare the token the shim carried against a record this same
@@ -1138,6 +1074,18 @@ enum FoldState {
     /// `not_converged`: the turn is over target with something left to try, which
     /// is a different fact from "nothing left to fold".
     Declined(&'static str),
+}
+
+/// What a sync's rows resolved to: either the rows this turn plans over, or the
+/// `resync` reply that tells the shim to send everything again.
+///
+/// The two are one value because a refused prefix is not an error — it is an
+/// answer, and a complete one. Returning `Result<Vec<Row>, Failure>` would have
+/// had to turn `resync` into a `Failure` the caller reconstructs, which is how a
+/// reply and an error come to differ in a field.
+enum Ingress {
+    Rows(Vec<Row>),
+    Resync(serde_json::Value),
 }
 
 /// The token a declined turn publishes in its terminal certificate.
@@ -2197,6 +2145,103 @@ impl Session {
     /// Present while a rewrite has begun and its state may not be recorded yet.
     fn inflight_path(&self) -> PathBuf {
         self.dir.join(format!("{}.inflight", self.name))
+    }
+
+    /// The rows one sync plans over, resolved from whichever of `base`, `held` and
+    /// `rows` the request names — or the `resync` reply that answers a prefix this
+    /// daemon cannot honour.
+    ///
+    /// This is the whole of the ingress: C10a's incremental prefix, I1's kept row
+    /// list, and the resync replies both of them can produce. The turn that
+    /// follows is the same for every one of them, which is why the reply is a
+    /// value here rather than an early return in [`Daemon::sync`].
+    ///
+    /// C10a: a shim may send only the rows that are new or changed, naming the
+    /// prefix it believes the daemon already holds. The prefix is verified here
+    /// and the plan is made over `held prefix ++ sent rows`, so full and
+    /// incremental syncs plan over the same history. A mismatch is answered
+    /// with the prefix the daemon actually holds and `resync: true`; the shim
+    /// then sends everything, which always converges. The kernel's binding check
+    /// stays the judge of whether the resulting history matches the journal.
+    fn ingest_rows(&mut self, req: &serde_json::Value) -> Result<Ingress, Failure> {
+        let mut rows = Vec::new();
+        // I1: `base` names a prefix of the rows this daemon kept from the previous
+        // `want_base` sync of this session. Only an exact token and a count within
+        // that list are honoured; anything else is `resync`, which the shim answers
+        // by sending every row. The list is taken either way, so a token is good once.
+        let kept = self.rows_base.take();
+        let mut known_prefix = 0usize;
+        if let Some(base) = req.get("base") {
+            if req.get("held").is_some() {
+                return Err(Failure::new("bad_request", "a sync names either `held` or `base`, not both"));
+            }
+            let token = base.get("token").and_then(|value| value.as_str()).unwrap_or("");
+            let count = base.get("count").and_then(|value| value.as_u64());
+            match (kept, count) {
+                (Some((held_token, mut held_rows)), Some(count))
+                    if held_token == token && (count as usize) <= held_rows.len() =>
+                {
+                    held_rows.truncate(count as usize);
+                    known_prefix = held_rows.len();
+                    rows = held_rows;
+                }
+                _ => {
+                    return Ok(Ingress::Resync(serde_json::json!({
+                        "ok": false,
+                        "resync": true,
+                        "error": {
+                            "code": "resync",
+                            "detail": "the rows `base` names are not the ones this daemon kept; send every row again",
+                        },
+                    })));
+                }
+            }
+        }
+        self.known_prefix = known_prefix;
+        if let Some(held) = req.get("held") {
+            let claimed = held.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let stated = held.get("digest").and_then(|v| v.as_str()).unwrap_or("");
+            let (count, prefix) = self.held_prefix(claimed)?;
+            if claimed > count || stated != prefix {
+                let (_, current) = self.held_prefix(count)?;
+                return Ok(Ingress::Resync(serde_json::json!({
+                    "ok": false,
+                    "resync": true,
+                    "held": { "count": count, "digest": current },
+                    "error": {
+                        "code": "resync",
+                        "detail": format!(
+                            "the daemon holds {count} rows and this shim names {claimed}; send every row again"
+                        ),
+                    },
+                })));
+            }
+            rows = match self.held_rows(claimed) {
+                Ok(rows) => rows,
+                // A prefix the daemon cannot rebuild is not a prefix it holds: one
+                // of the stored rows will not read back, so any plan made over the
+                // rest would be a plan over fewer rows than the digest promised.
+                // The shim knows one recovery from `resync` — send every row again
+                // — so this answers the same way a prefix mismatch does. A format
+                // the daemon cannot read is not that: resending cannot help, so it
+                // is answered as the error it is.
+                Err(failure) if failure.kind == "resync" => {
+                    let (_, current) = self.held_prefix(count)?;
+                    return Ok(Ingress::Resync(serde_json::json!({
+                        "ok": false,
+                        "resync": true,
+                        "held": { "count": count, "digest": current },
+                        "error": {
+                            "code": "resync",
+                            "detail": failure.detail,
+                        },
+                    })));
+                }
+                Err(failure) => return Err(failure),
+            };
+        }
+        rows.extend(rows_of(req)?);
+        Ok(Ingress::Rows(rows))
     }
 
     /// One turn's sync without a deficit: the shape every test fixture drives.
