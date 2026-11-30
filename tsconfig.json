@@ -1,6 +1,7 @@
-// Typecheck gate for the OpenCode shim (`plugin/**/*.ts`) and the checks that measure
-// it (`checks/**/*.ts`), run by `checks/typecheck.ts` as `tsc --noEmit -p .`. The
-// checks are the campaign's instruments, so a file no conforming TypeScript parser
+// Typecheck gate for the OpenCode shim (`plugin/**/*.ts`), the checks that measure it
+// (`checks/**/*.ts`), and the ledger adapter modules (`tools/ledger-*.ts`) that a later
+// ticket splices into a projection, run by `checks/typecheck.ts` as `tsc --noEmit -p .`.
+// The checks are the campaign's instruments, so a file no conforming TypeScript parser
 // accepts cannot stand as evidence: they are held to the same baseline as the shim.
 //
 // `strict` is on: the whole family, not a subset. A gate that leaves a strictness
@@ -44,5 +45,5 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["plugin/**/*.ts", "checks/**/*.ts"]
+  "include": ["plugin/**/*.ts", "checks/**/*.ts", "tools/ledger-*.ts"]
 }
