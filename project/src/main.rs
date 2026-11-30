@@ -4154,6 +4154,45 @@ impl Session {
         // be dropped the moment the host's rows change and why the kernel keeps no
         // state that would have to be unwound.
         let withheld = self.obligations.rows(&host.history);
+        let (projection, kept) = self.projection_entries(host, &rendered, &withheld)?;
+        let (keep, drop) = self.keep_drop(host, &kept)?;
+        // Withheld rows are not sent, so they are not part of what this turn costs.
+        // The number stays: the shim acts on "how much of the request is
+        // withheld", but v2 does not publish the names (PROTOCOL-V2.md:89-92 removed
+        // the v1 `withheld` object); a check reads the absence from the projection.
+        let withheld_tokens = rendered_withheld_tokens(&rendered, &withheld);
+        let tokens = rendered_tokens(&rendered, self.settings.limits.shared_guidance)
+            .saturating_sub(withheld_tokens);
+        let mut out = serde_json::json!({
+            "projection": projection,
+            "keep": keep,
+            "drop": drop,
+            "tokens": tokens,
+            // How many render views this session has asked the kernel for, ever.
+            // A view is a reference a decision holds, and the report itself holds
+            // none, so a turn that only asks "does this fit?" leaves this number
+            // where it was. It is here so a check can see that.
+            "views": self.views_issued,
+        });
+        if let Some(object) = out.as_object_mut() {
+            object.insert("fold".into(), serde_json::Value::Null);
+        }
+        Ok(out)
+    }
+
+    /// The projection entries for one rendering: withheld markers, `message`
+    /// entries naming a host id, and `summary` entries carrying a block's text
+    /// and the ids it stands in for — in the kernel's order, and with each
+    /// group's markers standing in front of the row they were anchored on.
+    ///
+    /// Returns the entries and the rows they kept, so `report` can split the
+    /// history without walking the rendering a second time.
+    fn projection_entries(
+        &self,
+        host: &DurableHost,
+        rendered: &[Rendered],
+        withheld: &BTreeSet<MsgId>,
+    ) -> Result<(Vec<serde_json::Value>, HashSet<MsgId>), Failure> {
         let mut kept: HashSet<MsgId> = HashSet::new();
         // N8: a withheld row still owns the tool call whose result the host
         // lowered into a row of its own, and the shim carries every id-less row
@@ -4225,7 +4264,7 @@ impl Session {
             }
         }
         let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len());
-        for item in &rendered {
+        for item in rendered {
             match item {
                 Rendered::Message { msg, .. } => {
                     if withheld.contains(msg) {
@@ -4313,6 +4352,18 @@ impl Session {
                 }
             }
         }
+        Ok((projection, kept))
+    }
+
+    /// The history split into the rows the projection kept and the rows it left
+    /// out, in host order. Both lists are over `acp-rust` history rows only: a
+    /// row the host never named is carried verbatim by the shim and is neither,
+    /// so it appears in no list.
+    fn keep_drop(
+        &self,
+        host: &DurableHost,
+        kept: &HashSet<MsgId>,
+    ) -> Result<(Vec<String>, Vec<String>), Failure> {
         let mut keep = Vec::new();
         let mut drop = Vec::new();
         for (index, message) in host.history.items().iter().enumerate() {
@@ -4335,28 +4386,7 @@ impl Session {
                 drop.push(oc2);
             }
         }
-        // Withheld rows are not sent, so they are not part of what this turn costs.
-        // The number stays: the shim acts on "how much of the request is
-        // withheld", but v2 does not publish the names (PROTOCOL-V2.md:89-92 removed
-        // the v1 `withheld` object); a check reads the absence from the projection.
-        let withheld_tokens = rendered_withheld_tokens(&rendered, &withheld);
-        let tokens = rendered_tokens(&rendered, self.settings.limits.shared_guidance)
-            .saturating_sub(withheld_tokens);
-        let mut out = serde_json::json!({
-            "projection": projection,
-            "keep": keep,
-            "drop": drop,
-            "tokens": tokens,
-            // How many render views this session has asked the kernel for, ever.
-            // A view is a reference a decision holds, and the report itself holds
-            // none, so a turn that only asks "does this fit?" leaves this number
-            // where it was. It is here so a check can see that.
-            "views": self.views_issued,
-        });
-        if let Some(object) = out.as_object_mut() {
-            object.insert("fold".into(), serde_json::Value::Null);
-        }
-        Ok(out)
+        Ok((keep, drop))
     }
 
 
