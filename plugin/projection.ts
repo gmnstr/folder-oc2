@@ -196,6 +196,184 @@ export function checkpointHandle(block: unknown): string {
   return `blk:${String(block ?? "")}`
 }
 
+/** One arriving placement: the message and the index it arrived at. */
+type Placed = { readonly message: Message; readonly at: number }
+
+/** What one walk over a projection carries between entries.
+ *
+ * `byId` is consumed as the projection names rows — that is how a duplicated name
+ * is caught — while `positions` holds every arriving row by id and nothing removes
+ * from it, because an anchor is a position rather than a claim on the row: a
+ * summary may stand at a row the projection also carries, and that row is then
+ * placed before it. `pending` holds the hoisted guidance until the entry it belongs
+ * to is placed. */
+type Walk = {
+  readonly byId: Map<string, Placed[]>
+  readonly positions: Map<string, Placed[]>
+  readonly out: Placed[]
+  pending: Message | undefined
+}
+
+/** Place one entry, flushing a waiting guide onto the position it explains.
+ *
+ * The hoisted guidance names no row and covers nothing, so it is placed with the
+ * entry that follows it — the record it explains — and never on a position of its
+ * own. `enveloped` emits it immediately before the first block. */
+const place = (walk: Walk, placed: Placed): void => {
+  if (walk.pending !== undefined) {
+    walk.out.push({ message: walk.pending, at: placed.at })
+    walk.pending = undefined
+  }
+  walk.out.push(placed)
+}
+
+/** `guidance`: hold the guide until the entry after it is placed.
+ *
+ * False means the projection is refused whole. */
+const placeGuidance = (
+  walk: Walk,
+  entry: Extract<ProjectionEntry, { kind: "guidance" }>,
+): boolean => {
+  const text = typeof entry.text === "string" ? entry.text.trim() : ""
+  if (text.length === 0) return false
+  // One presentation definition: the guide is this module's own text, so an
+  // entry carrying any other bytes is a second, unreviewed description of what
+  // `acp_expand` does — and it could name a handle, which would turn the one
+  // element outside every frame into a record. Refused whole.
+  if (text !== checkpointGuide()) return false
+  // A projection that carries a guide with nothing after it, or two guides, is
+  // refused whole: one is the shape the renderer writes, and half of a second one
+  // is a projection nobody meant to send.
+  if (walk.pending !== undefined) return false
+  walk.pending = { role: "user", content: [{ type: "text", text }] } as Message
+  return true
+}
+
+/** `summary`: place its text at the position of the first row it covers.
+ *
+ * False means the projection is refused whole. */
+const placeSummary = (
+  walk: Walk,
+  entry: Extract<ProjectionEntry, { kind: "summary" }>,
+): boolean => {
+  const text = typeof entry.text === "string" ? entry.text.trim() : ""
+  // A summary is the only entry that replaces content: the rows it covers are
+  // not named, so sending it blank would drop them without a trace. The kernel
+  // and the daemon both refuse a blank summary at commit, so a blank one means
+  // the wire is already broken — refuse instead of losing the rows quietly.
+  if (text.length === 0) return false
+  // The summary stands where the daemon says it stands: `at` is the row whose
+  // position the kernel rendered the block at, carried on the wire instead of
+  // inferred from `covers` order. Without it there is nothing to place the
+  // id-less messages around, and guessing from the first cover would be an
+  // assumption about the daemon's ordering that this shim cannot check — so a
+  // summary that does not name its position is refused with the rest. If the
+  // row it names is not in this request, the position cannot be shown at all.
+  const anchorId = typeof entry.at === "string" ? entry.at : ""
+  // The row the summary stands at must be one it says it covers. The daemon
+  // checks that too (`at` is the first row of `covers` when it sends the
+  // entry), but a shim that trusted the claim blindly would place a summary
+  // at a row it did not replace and tell the provider two stories about the
+  // same span.
+  if (!(entry.covers ?? []).map(String).includes(anchorId)) return false
+  // A duplicated id is an ambiguous position: `positions` holds every copy, and
+  // picking the first would place the summary at a row the daemon may not
+  // have meant. Refuse rather than choose.
+  const anchored = anchorId.length === 0 ? undefined : walk.positions.get(anchorId)
+  if (!anchored || anchored.length !== 1) return false
+  place(walk, {
+    message: { role: "user", content: [{ type: "text", text }] } as Message,
+    at: anchored[0].at,
+  })
+  return true
+}
+
+/** `marker`: place its factual record in front of the row it names.
+ *
+ * False means the projection is refused whole. */
+const placeMarker = (
+  walk: Walk,
+  entry: Extract<ProjectionEntry, { kind: "marker" }>,
+): boolean => {
+  // N8: a marker stands for rows the daemon withheld without condensing them.
+  // It carries no summary bytes and no handle of its own — its text names the
+  // exchange and the `expand(row:<seq>)` handle that fetches it — so it is
+  // placed as ordinary `user` text, never inside a checkpoint envelope.
+  const text = typeof entry.text === "string" ? entry.text : ""
+  if (text.trim().length === 0) return false
+  const covers = (entry.covers ?? []).map(String)
+  if (covers.length === 0) return false
+  // Every cover must be a row this request actually carries, but it is a row
+  // the daemon *withheld*, so it is absent from the projection by definition.
+  // "Known here" is therefore membership in this request's id set, not a
+  // surviving placement: a marker that stands for rows nobody here has is not
+  // a record of this conversation, and placing it would drop nothing while
+  // claiming to have replaced something.
+  for (const id of covers) {
+    if (!walk.positions.has(id)) return false
+  }
+  // Placement is named separately — `at` — because the row a marker stands in
+  // front of is not one of the rows it stands for. It must be a retained row
+  // this request carries exactly once: a duplicated id is an ambiguous
+  // position, and the same rule the summary anchor uses applies here.
+  const anchorId = typeof entry.at === "string" ? entry.at : ""
+  const anchoredMarker = anchorId.length === 0 ? undefined : walk.positions.get(anchorId)
+  if (!anchoredMarker || anchoredMarker.length !== 1) return false
+  place(walk, {
+    message: { role: "user", content: [{ type: "text", text }] } as Message,
+    at: anchoredMarker[0].at,
+  })
+  return true
+}
+
+/** `message`: take the one arriving row this entry names.
+ *
+ * False means the projection is refused whole. */
+const placeMessage = (
+  walk: Walk,
+  entry: Extract<ProjectionEntry, { kind: "message" }>,
+): boolean => {
+  if (!entry.id) return false
+  const list = walk.byId.get(entry.id)
+  // An id the request carries more than once is not a name, it is a position
+  // the projection did not give: sending the first and quietly dropping the
+  // rest would answer a question nobody asked. Refuse the whole projection and
+  // let the host's own order stand.
+  if (!list || list.length !== 1) return false
+  const taken = list.shift()
+  if (!taken) return false
+  place(walk, taken)
+  walk.byId.delete(entry.id)
+  return true
+}
+
+/** The rows an entry says it stands for, for the orphan rule.
+ *
+ * Read structurally rather than per kind, so an entry that carries `covers` is
+ * accounted for the moment it exists: N8's marker covers count exactly as a
+ * summary's do — its rows were withheld on purpose, so a result whose owner is one
+ * of them goes with it instead of stranding the request. */
+const coversOf = (entry: ProjectionEntry): ReadonlyArray<string> =>
+  "covers" in entry ? (entry.covers ?? []).map(String) : []
+
+/** Place one entry on the walk, or answer false to refuse the projection whole.
+ *
+ * The one place a kind is enumerated. Each arm owns its kind's placement rule and
+ * nothing else reads `entry.kind`, so a further kind is this table plus its own
+ * `place…` function — the anchor, orphan and envelope rules below stay untouched. */
+const placeEntry = (walk: Walk, entry: ProjectionEntry): boolean => {
+  switch (entry.kind) {
+    case "guidance":
+      return placeGuidance(walk, entry)
+    case "summary":
+      return placeSummary(walk, entry)
+    case "marker":
+      return placeMarker(walk, entry)
+    case "message":
+      return placeMessage(walk, entry)
+  }
+}
+
 /** Materialise the daemon's ordered projection.
  *
  * Entries are consumed in order, so a summary lands where its rows were rather
@@ -233,7 +411,6 @@ export function applyProjection(
   projection: ReadonlyArray<ProjectionEntry>,
 ): Message[] {
   if (projection.length === 0) return messages as Message[]
-  type Placed = { readonly message: Message; readonly at: number }
   const byId = new Map<string, Placed[]>()
   const idless: Placed[] = []
   // Where every arriving row stands, by id. `byId` is consumed as the projection
@@ -256,113 +433,17 @@ export function applyProjection(
       idless.push({ message, at })
     }
   })
+  // `out` is named here rather than reached through `walk` so the ordering test
+  // below reads as one comparison over one list; `checks/review_pinned_anchor.ts`
+  // mutates that exact line to prove the predicate it replaces is this one.
   const out: Placed[] = []
-  // The hoisted guidance names no row and covers nothing, so it is placed with the
-  // entry that follows it — the record it explains — and never on a position of its
-  // own. `enveloped` emits it immediately before the first block. A projection that
-  // carries a guide with nothing after it, or two guides, is refused whole: one is
-  // the shape the renderer writes, and half of a second one is a projection nobody
-  // meant to send.
-  let pending: Message | undefined
-  const place = (placed: Placed): void => {
-    if (pending !== undefined) {
-      out.push({ message: pending, at: placed.at })
-      pending = undefined
-    }
-    out.push(placed)
-  }
+  const walk: Walk = { byId, positions, out, pending: undefined }
   for (const entry of projection) {
-    if (entry.kind === "guidance") {
-      const text = typeof entry.text === "string" ? entry.text.trim() : ""
-      if (text.length === 0) return messages as Message[]
-      // One presentation definition: the guide is this module's own text, so an
-      // entry carrying any other bytes is a second, unreviewed description of what
-      // `acp_expand` does — and it could name a handle, which would turn the one
-      // element outside every frame into a record. Refused whole.
-      if (text !== checkpointGuide()) return messages as Message[]
-      if (pending !== undefined) return messages as Message[]
-      pending = { role: "user", content: [{ type: "text", text }] } as Message
-      continue
-    }
-    if (entry.kind === "summary") {
-      const text = typeof entry.text === "string" ? entry.text.trim() : ""
-      // A summary is the only entry that replaces content: the rows it covers are
-      // not named, so sending it blank would drop them without a trace. The kernel
-      // and the daemon both refuse a blank summary at commit, so a blank one means
-      // the wire is already broken — refuse instead of losing the rows quietly.
-      if (text.length === 0) return messages as Message[]
-      // The summary stands where the daemon says it stands: `at` is the row whose
-      // position the kernel rendered the block at, carried on the wire instead of
-      // inferred from `covers` order. Without it there is nothing to place the
-      // id-less messages around, and guessing from the first cover would be an
-      // assumption about the daemon's ordering that this shim cannot check — so a
-      // summary that does not name its position is refused with the rest. If the
-      // row it names is not in this request, the position cannot be shown at all.
-      const anchorId = typeof entry.at === "string" ? entry.at : ""
-      // The row the summary stands at must be one it says it covers. The daemon
-      // checks that too (`at` is the first row of `covers` when it sends the
-      // entry), but a shim that trusted the claim blindly would place a summary
-      // at a row it did not replace and tell the provider two stories about the
-      // same span.
-      if (!(entry.covers ?? []).map(String).includes(anchorId)) return messages as Message[]
-      // A duplicated id is an ambiguous position: `positions` holds every copy, and
-      // picking the first would place the summary at a row the daemon may not
-      // have meant. Refuse rather than choose.
-      const anchored = anchorId.length === 0 ? undefined : positions.get(anchorId)
-      if (!anchored || anchored.length !== 1) return messages as Message[]
-      const anchor = anchored[0].at
-      place({
-        message: { role: "user", content: [{ type: "text", text }] } as Message,
-        at: anchor,
-      })
-      continue
-    }
-    if (entry.kind === "marker") {
-      // N8: a marker stands for rows the daemon withheld without condensing them.
-      // It carries no summary bytes and no handle of its own — its text names the
-      // exchange and the `expand(row:<seq>)` handle that fetches it — so it is
-      // placed as ordinary `user` text, never inside a checkpoint envelope.
-      const text = typeof entry.text === "string" ? entry.text : ""
-      if (text.trim().length === 0) return messages as Message[]
-      const covers = (entry.covers ?? []).map(String)
-      if (covers.length === 0) return messages as Message[]
-      // Every cover must be a row this request actually carries, but it is a row
-      // the daemon *withheld*, so it is absent from the projection by definition.
-      // "Known here" is therefore membership in this request's id set, not a
-      // surviving placement: a marker that stands for rows nobody here has is not
-      // a record of this conversation, and placing it would drop nothing while
-      // claiming to have replaced something.
-      for (const id of covers) {
-        if (!positions.has(id)) return messages as Message[]
-      }
-      // Placement is named separately — `at` — because the row a marker stands in
-      // front of is not one of the rows it stands for. It must be a retained row
-      // this request carries exactly once: a duplicated id is an ambiguous
-      // position, and the same rule the summary anchor uses applies here.
-      const anchorId = typeof entry.at === "string" ? entry.at : ""
-      const anchoredMarker = anchorId.length === 0 ? undefined : positions.get(anchorId)
-      if (!anchoredMarker || anchoredMarker.length !== 1) return messages as Message[]
-      place({
-        message: { role: "user", content: [{ type: "text", text }] } as Message,
-        at: anchoredMarker[0].at,
-      })
-      continue
-    }
-    if (!entry.id) return messages as Message[]
-    const list = byId.get(entry.id)
-    // An id the request carries more than once is not a name, it is a position
-    // the projection did not give: sending the first and quietly dropping the
-    // rest would answer a question nobody asked. Refuse the whole projection and
-    // let the host's own order stand.
-    if (!list || list.length !== 1) return messages as Message[]
-    const taken = list.shift()
-    if (!taken) return messages as Message[]
-    place(taken)
-    byId.delete(entry.id)
+    if (!placeEntry(walk, entry)) return messages as Message[]
   }
   // A guide still waiting at the end described a record the projection did not
   // carry.
-  if (pending !== undefined) return messages as Message[]
+  if (walk.pending !== undefined) return messages as Message[]
   // The anchors climb: `at` is an arrival index and every entry in `out` stands
   // at one. An entry that goes backwards leaves the id-less rows below with no
   // true side to fall on — the shim would be choosing a neighbour rather than
@@ -407,12 +488,11 @@ export function applyProjection(
   // An owner a summary stands for is replaced on purpose, and its result goes
   // with it; that is the projection working, not an orphan.
   const covered = new Set<string>()
+  // N8: a marker's covers are covered exactly as a summary's are — its rows were
+  // withheld on purpose, so a result whose owner is one of them goes with it
+  // instead of stranding the request.
   for (const entry of projection) {
-    // N8: a marker's covers are covered exactly as a summary's are — its rows were
-    // withheld on purpose, so a result whose owner is one of them goes with it
-    // instead of stranding the request.
-    if (entry.kind !== "summary" && entry.kind !== "marker") continue
-    for (const id of entry.covers ?? []) covered.add(String(id))
+    for (const id of coversOf(entry)) covered.add(id)
   }
   // A result whose call this request does not carry is not a message the provider
   // will accept — whether the row arrived named or was lowered without an id. The

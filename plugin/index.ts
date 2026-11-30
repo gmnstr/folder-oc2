@@ -1371,6 +1371,17 @@ function preparedKey(sessionID: string, body: string | null): string {
   return `${sessionID}\u0000${text.length}\u0000${Bun.hash(text).toString(16)}`
 }
 
+/** The one entry kind an envelope wraps.
+ *
+ * Everything else passes through the envelope pass untouched: an entry that
+ * carries no block text has nothing to frame, and rewriting it would be this
+ * module editing a record the daemon priced. */
+const wrapsInEnvelope = (entry: ProjectionEntry): entry is Extract<ProjectionEntry, { kind: "summary" }> =>
+  entry.kind === "summary"
+
+/** The guide: this module's own retrieval text, placed once, outside every frame. */
+const isGuide = (entry: ProjectionEntry): boolean => entry.kind === "guidance"
+
 /** Wrap any summary that arrives without the envelope.
  *
  * The daemon never renders a projection: it prices the envelope from the same text
@@ -1392,17 +1403,17 @@ export function enveloped(
   account?: string,
   shared = false,
 ): ProjectionEntry[] {
-  const already = projection.some((entry) => entry.kind === "guidance")
+  const already = projection.some(isGuide)
   const wraps = projection.some(
     (entry) =>
-      entry.kind === "summary" &&
+      wrapsInEnvelope(entry) &&
       !hasCheckpointEnvelope(typeof entry.text === "string" ? entry.text : "", checkpointHandle(entry.block)),
   )
   let guide = shared && !already && wraps
   let placed = false
   const out: ProjectionEntry[] = []
   for (const entry of projection) {
-    if (entry.kind !== "summary") {
+    if (!wrapsInEnvelope(entry)) {
       out.push(entry)
       continue
     }
@@ -1424,6 +1435,30 @@ export function enveloped(
   return out
 }
 
+/** How many host rows the fold account says this projection removed.
+ *
+ * `covers` is the daemon's own account of what each summary stands for, and it is
+ * the number the chat notice and the model's account are about. When no entry
+ * carries one, the fallback is the length delta between the request and what it
+ * materialises to — corrected for the entries this module adds, because a guide is
+ * not a folded row and the delta cannot tell an entry it added from a row a fold
+ * removed.
+ *
+ * `bare` is the projection as it will actually be placed (`enveloped`), so the
+ * correction stays a length difference rather than a second count. The count is
+ * about rows the fold *replaced*: an entry a later daemon emits beside the
+ * transcript instead of in place of it is not one of them, and belongs in this
+ * function rather than in the caller. */
+function removedRowsOf(
+  projection: ReadonlyArray<ProjectionEntry>,
+  bare: ReadonlyArray<ProjectionEntry>,
+  messages: ReadonlyArray<Message>,
+  probe: ReadonlyArray<Message>,
+): number {
+  const added = bare.length - projection.length
+  return coveredRowsOf(projection) || messages.length - probe.length + added
+}
+
 /** How many host rows a projection's summaries stand for.
  *
  * A fold replaces N rows with one, so a length delta under-counts by the one row
@@ -1433,7 +1468,7 @@ export function enveloped(
 export function coveredRowsOf(projection: ReadonlyArray<ProjectionEntry>): number {
   let rows = 0
   for (const entry of projection) {
-    if (entry.kind !== "summary") continue
+    if (!wrapsInEnvelope(entry)) continue
     if (Array.isArray(entry.covers)) rows += entry.covers.length
   }
   return rows
@@ -2971,10 +3006,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       if (commits === 0) return bare
       const probe = applyProjection(messages, bare)
       if (probe === (messages as unknown)) return bare
-      // A guide is not a folded row, and the length delta cannot tell an entry this
-      // function added from a row the fold removed: subtract the ones it added.
-      const added = bare.length - projection.length
-      const rows = coveredRowsOf(projection) || messages.length - probe.length + added
+      const rows = removedRowsOf(projection, bare, messages, probe)
       const before = count(messages).est
       // The account is itself billed, so a single measurement under-reports the
       // array it describes by its own length. Measure once, then state the estimate
@@ -3168,7 +3200,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
               // fails a gate still names what it wrote; the notice itself is only
               // emitted on a dispatched array.
               for (const entry of carried) {
-                if (entry.kind !== "summary") continue
+                if (!wrapsInEnvelope(entry)) continue
                 const handle = checkpointHandle(entry.block)
                 if (!committedBlocks.includes(handle)) committedBlocks.push(handle)
               }

@@ -662,90 +662,26 @@ impl Daemon {
             }
         }
         // C10a: a shim may send only the rows that are new or changed, naming the
-        // prefix it believes the daemon already holds. The prefix is verified here
+        // prefix it believes the daemon already holds. The prefix is verified there
         // and the plan is made over `held prefix ++ sent rows`, so full and
         // incremental syncs plan over the same history. A mismatch is answered
         // with the prefix the daemon actually holds and `resync: true`; the shim
         // then sends everything, which always converges. The kernel's binding check
         // stays the judge of whether the resulting history matches the journal.
-        let mut rows = Vec::new();
-        // I1: `base` names a prefix of the rows this daemon kept from the previous
-        // `want_base` sync of this session. Only an exact token and a count within
-        // that list are honoured; anything else is `resync`, which the shim answers
-        // by sending every row. The list is taken either way, so a token is good once.
+        //
+        // Which of `base`, `held` and `rows` this request names — and the resync
+        // reply two of them can answer with instead of rows — is
+        // [`Session::ingest_rows`]'s. Everything below is the same for every
+        // ingress: the same turn, the same pricing, the same reconciliation.
+        //
+        // I1: `want_base` asks for the row list to be kept, so the next sync can
+        // name it as `base`. It is read here because the insertion below owns it,
+        // and the list itself is taken by the ingress, which is the only reader.
         let wants_base = req.get("want_base").and_then(|value| value.as_bool()).unwrap_or(false);
-        let kept = session.rows_base.take();
-        let mut known_prefix = 0usize;
-        if let Some(base) = req.get("base") {
-            if req.get("held").is_some() {
-                return Err(Failure::new("bad_request", "a sync names either `held` or `base`, not both"));
-            }
-            let token = base.get("token").and_then(|value| value.as_str()).unwrap_or("");
-            let count = base.get("count").and_then(|value| value.as_u64());
-            match (kept, count) {
-                (Some((held_token, mut held_rows)), Some(count))
-                    if held_token == token && (count as usize) <= held_rows.len() =>
-                {
-                    held_rows.truncate(count as usize);
-                    known_prefix = held_rows.len();
-                    rows = held_rows;
-                }
-                _ => {
-                    return Ok(serde_json::json!({
-                        "ok": false,
-                        "resync": true,
-                        "error": {
-                            "code": "resync",
-                            "detail": "the rows `base` names are not the ones this daemon kept; send every row again",
-                        },
-                    }));
-                }
-            }
-        }
-        session.known_prefix = known_prefix;
-        if let Some(held) = req.get("held") {
-            let claimed = held.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let stated = held.get("digest").and_then(|v| v.as_str()).unwrap_or("");
-            let (count, prefix) = session.held_prefix(claimed)?;
-            if claimed > count || stated != prefix {
-                let (_, current) = session.held_prefix(count)?;
-                return Ok(serde_json::json!({
-                    "ok": false,
-                    "resync": true,
-                    "held": { "count": count, "digest": current },
-                    "error": {
-                        "code": "resync",
-                        "detail": format!(
-                            "the daemon holds {count} rows and this shim names {claimed}; send every row again"
-                        ),
-                    },
-                }));
-            }
-            rows = match session.held_rows(claimed) {
-                Ok(rows) => rows,
-                // A prefix the daemon cannot rebuild is not a prefix it holds: one
-                // of the stored rows will not read back, so any plan made over the
-                // rest would be a plan over fewer rows than the digest promised.
-                // The shim knows one recovery from `resync` — send every row again
-                // — so this answers the same way a prefix mismatch does. A format
-                // the daemon cannot read is not that: resending cannot help, so it
-                // is answered as the error it is.
-                Err(failure) if failure.kind == "resync" => {
-                    let (_, current) = session.held_prefix(count)?;
-                    return Ok(serde_json::json!({
-                        "ok": false,
-                        "resync": true,
-                        "held": { "count": count, "digest": current },
-                        "error": {
-                            "code": "resync",
-                            "detail": failure.detail,
-                        },
-                    }));
-                }
-                Err(failure) => return Err(failure),
-            };
-        }
-        rows.extend(rows_of(req)?);
+        let rows = match session.ingest_rows(req)? {
+            Ingress::Rows(rows) => rows,
+            Ingress::Resync(reply) => return Ok(reply),
+        };
         // Taken before the sync, because the sync may mint a new proposal and the
         // proposal record holds the newest token: an answer looked up afterwards
         // would compare the token the shim carried against a record this same
@@ -1138,6 +1074,18 @@ enum FoldState {
     /// `not_converged`: the turn is over target with something left to try, which
     /// is a different fact from "nothing left to fold".
     Declined(&'static str),
+}
+
+/// What a sync's rows resolved to: either the rows this turn plans over, or the
+/// `resync` reply that tells the shim to send everything again.
+///
+/// The two are one value because a refused prefix is not an error — it is an
+/// answer, and a complete one. Returning `Result<Vec<Row>, Failure>` would have
+/// had to turn `resync` into a `Failure` the caller reconstructs, which is how a
+/// reply and an error come to differ in a field.
+enum Ingress {
+    Rows(Vec<Row>),
+    Resync(serde_json::Value),
 }
 
 /// The token a declined turn publishes in its terminal certificate.
@@ -2053,21 +2001,34 @@ impl Session {
 
     /// Whether the projection has reached the budget it is held to.
     ///
-    /// The predicate the file states is the one used, so the band and the ceiling
-    /// cannot drift apart by a token — with one addition the file cannot state:
-    /// the caller's own evidence of pressure. `deficit` is how far the request the
-    /// shim actually dispatched was over `target_tokens`, and `measured` is the
-    /// shim's count of that request plus the non-row bytes it adds. Either says the
-    /// conversation is over its budget even when the daemon's estimate of the
-    /// projection is under the band, which is the case the shim used to loop on: it
-    /// asked again "with the measured deficit" and got the same answer, because the
-    /// daemon had accepted the fields and thrown them away (N12).
+    /// Two readings, asked in this order. The caller's own evidence of pressure
+    /// ([`Session::caller_evidence_reached`]) comes first because it counts bytes
+    /// the daemon cannot see, so it is the strongest thing a turn can say about its
+    /// own size. The capacity band ([`Session::over_capacity`]) is the file's own
+    /// rule, applied to the projection the daemon can measure.
+    ///
+    /// This is the one place an eligibility decision is made. A reason to reduce
+    /// that is neither the caller's statement nor the band — an event, a work seam —
+    /// belongs here as one more reading beside these two, not inside either of them.
+    fn pressure_reached(&self, tokens: u64) -> bool {
+        self.caller_evidence_reached() || self.over_capacity(tokens)
+    }
+
+    /// Whether the caller has stated that what it dispatched was over its target.
+    ///
+    /// `deficit` is how far the request the shim actually dispatched was over
+    /// `target_tokens`, and `measured` is the shim's count of that request plus the
+    /// non-row bytes it adds. Either says the conversation is over its budget even
+    /// when the daemon's estimate of the projection is under the band, which is the
+    /// case the shim used to loop on: it asked again "with the measured deficit" and
+    /// got the same answer, because the daemon had accepted the fields and thrown
+    /// them away (N12).
     ///
     /// This is the only use of them. They never restate `target_tokens`
     /// (`PROTOCOL-V2.md:31`), never change what a fold must release, and never
     /// change the reported `state`, which stays measured against the caller's own
     /// target.
-    fn pressure_reached(&self, tokens: u64) -> bool {
+    fn caller_evidence_reached(&self) -> bool {
         if self.deficit > 0 {
             return true;
         }
@@ -2080,6 +2041,18 @@ impl Session {
                 return true;
             }
         }
+        false
+    }
+
+    /// Whether the file's own band says the projection has to come back down.
+    ///
+    /// The capacity rule, and only it: the request the caller would dispatch
+    /// compared against `ceiling_tokens`, then the projection against
+    /// `fold_start`. Nothing here reads evidence the caller stated — that is
+    /// [`Session::caller_evidence_reached`] — so a reason to reduce that is neither
+    /// of the two can be added at [`Session::pressure_reached`] without touching
+    /// this rule.
+    fn over_capacity(&self, tokens: u64) -> bool {
         // The request, not the projection: the caller's own count of the rows when
         // it stated one, never less than the daemon's (the daemon cannot see the
         // id-less rows a lowering carries), plus the non-row bytes the caller adds.
@@ -2197,6 +2170,103 @@ impl Session {
     /// Present while a rewrite has begun and its state may not be recorded yet.
     fn inflight_path(&self) -> PathBuf {
         self.dir.join(format!("{}.inflight", self.name))
+    }
+
+    /// The rows one sync plans over, resolved from whichever of `base`, `held` and
+    /// `rows` the request names — or the `resync` reply that answers a prefix this
+    /// daemon cannot honour.
+    ///
+    /// This is the whole of the ingress: C10a's incremental prefix, I1's kept row
+    /// list, and the resync replies both of them can produce. The turn that
+    /// follows is the same for every one of them, which is why the reply is a
+    /// value here rather than an early return in [`Daemon::sync`].
+    ///
+    /// C10a: a shim may send only the rows that are new or changed, naming the
+    /// prefix it believes the daemon already holds. The prefix is verified here
+    /// and the plan is made over `held prefix ++ sent rows`, so full and
+    /// incremental syncs plan over the same history. A mismatch is answered
+    /// with the prefix the daemon actually holds and `resync: true`; the shim
+    /// then sends everything, which always converges. The kernel's binding check
+    /// stays the judge of whether the resulting history matches the journal.
+    fn ingest_rows(&mut self, req: &serde_json::Value) -> Result<Ingress, Failure> {
+        let mut rows = Vec::new();
+        // I1: `base` names a prefix of the rows this daemon kept from the previous
+        // `want_base` sync of this session. Only an exact token and a count within
+        // that list are honoured; anything else is `resync`, which the shim answers
+        // by sending every row. The list is taken either way, so a token is good once.
+        let kept = self.rows_base.take();
+        let mut known_prefix = 0usize;
+        if let Some(base) = req.get("base") {
+            if req.get("held").is_some() {
+                return Err(Failure::new("bad_request", "a sync names either `held` or `base`, not both"));
+            }
+            let token = base.get("token").and_then(|value| value.as_str()).unwrap_or("");
+            let count = base.get("count").and_then(|value| value.as_u64());
+            match (kept, count) {
+                (Some((held_token, mut held_rows)), Some(count))
+                    if held_token == token && (count as usize) <= held_rows.len() =>
+                {
+                    held_rows.truncate(count as usize);
+                    known_prefix = held_rows.len();
+                    rows = held_rows;
+                }
+                _ => {
+                    return Ok(Ingress::Resync(serde_json::json!({
+                        "ok": false,
+                        "resync": true,
+                        "error": {
+                            "code": "resync",
+                            "detail": "the rows `base` names are not the ones this daemon kept; send every row again",
+                        },
+                    })));
+                }
+            }
+        }
+        self.known_prefix = known_prefix;
+        if let Some(held) = req.get("held") {
+            let claimed = held.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let stated = held.get("digest").and_then(|v| v.as_str()).unwrap_or("");
+            let (count, prefix) = self.held_prefix(claimed)?;
+            if claimed > count || stated != prefix {
+                let (_, current) = self.held_prefix(count)?;
+                return Ok(Ingress::Resync(serde_json::json!({
+                    "ok": false,
+                    "resync": true,
+                    "held": { "count": count, "digest": current },
+                    "error": {
+                        "code": "resync",
+                        "detail": format!(
+                            "the daemon holds {count} rows and this shim names {claimed}; send every row again"
+                        ),
+                    },
+                })));
+            }
+            rows = match self.held_rows(claimed) {
+                Ok(rows) => rows,
+                // A prefix the daemon cannot rebuild is not a prefix it holds: one
+                // of the stored rows will not read back, so any plan made over the
+                // rest would be a plan over fewer rows than the digest promised.
+                // The shim knows one recovery from `resync` — send every row again
+                // — so this answers the same way a prefix mismatch does. A format
+                // the daemon cannot read is not that: resending cannot help, so it
+                // is answered as the error it is.
+                Err(failure) if failure.kind == "resync" => {
+                    let (_, current) = self.held_prefix(count)?;
+                    return Ok(Ingress::Resync(serde_json::json!({
+                        "ok": false,
+                        "resync": true,
+                        "held": { "count": count, "digest": current },
+                        "error": {
+                            "code": "resync",
+                            "detail": failure.detail,
+                        },
+                    })));
+                }
+                Err(failure) => return Err(failure),
+            };
+        }
+        rows.extend(rows_of(req)?);
+        Ok(Ingress::Rows(rows))
     }
 
     /// One turn's sync without a deficit: the shape every test fixture drives.
@@ -4154,6 +4224,43 @@ impl Session {
         // be dropped the moment the host's rows change and why the kernel keeps no
         // state that would have to be unwound.
         let withheld = self.obligations.rows(&host.history);
+        let (projection, kept) = self.projection_entries(host, &rendered, &withheld)?;
+        let (keep, drop) = self.keep_drop(host, &kept)?;
+        // Withheld rows are not sent, so they are not part of what this turn costs.
+        // The number stays: the shim acts on "how much of the request is
+        // withheld", but v2 does not publish the names (PROTOCOL-V2.md:89-92 removed
+        // the v1 `withheld` object); a check reads the absence from the projection.
+        let tokens = reported_tokens(&rendered, &withheld, self.settings.limits.shared_guidance);
+        let mut out = serde_json::json!({
+            "projection": projection,
+            "keep": keep,
+            "drop": drop,
+            "tokens": tokens,
+            // How many render views this session has asked the kernel for, ever.
+            // A view is a reference a decision holds, and the report itself holds
+            // none, so a turn that only asks "does this fit?" leaves this number
+            // where it was. It is here so a check can see that.
+            "views": self.views_issued,
+        });
+        if let Some(object) = out.as_object_mut() {
+            object.insert("fold".into(), serde_json::Value::Null);
+        }
+        Ok(out)
+    }
+
+    /// The projection entries for one rendering: withheld markers, `message`
+    /// entries naming a host id, and `summary` entries carrying a block's text
+    /// and the ids it stands in for — in the kernel's order, and with each
+    /// group's markers standing in front of the row they were anchored on.
+    ///
+    /// Returns the entries and the rows they kept, so `report` can split the
+    /// history without walking the rendering a second time.
+    fn projection_entries(
+        &self,
+        host: &DurableHost,
+        rendered: &[Rendered],
+        withheld: &BTreeSet<MsgId>,
+    ) -> Result<(Vec<serde_json::Value>, HashSet<MsgId>), Failure> {
         let mut kept: HashSet<MsgId> = HashSet::new();
         // N8: a withheld row still owns the tool call whose result the host
         // lowered into a row of its own, and the shim carries every id-less row
@@ -4225,7 +4332,7 @@ impl Session {
             }
         }
         let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len());
-        for item in &rendered {
+        for item in rendered {
             match item {
                 Rendered::Message { msg, .. } => {
                     if withheld.contains(msg) {
@@ -4313,6 +4420,18 @@ impl Session {
                 }
             }
         }
+        Ok((projection, kept))
+    }
+
+    /// The history split into the rows the projection kept and the rows it left
+    /// out, in host order. Both lists are over `acp-rust` history rows only: a
+    /// row the host never named is carried verbatim by the shim and is neither,
+    /// so it appears in no list.
+    fn keep_drop(
+        &self,
+        host: &DurableHost,
+        kept: &HashSet<MsgId>,
+    ) -> Result<(Vec<String>, Vec<String>), Failure> {
         let mut keep = Vec::new();
         let mut drop = Vec::new();
         for (index, message) in host.history.items().iter().enumerate() {
@@ -4335,28 +4454,7 @@ impl Session {
                 drop.push(oc2);
             }
         }
-        // Withheld rows are not sent, so they are not part of what this turn costs.
-        // The number stays: the shim acts on "how much of the request is
-        // withheld", but v2 does not publish the names (PROTOCOL-V2.md:89-92 removed
-        // the v1 `withheld` object); a check reads the absence from the projection.
-        let withheld_tokens = rendered_withheld_tokens(&rendered, &withheld);
-        let tokens = rendered_tokens(&rendered, self.settings.limits.shared_guidance)
-            .saturating_sub(withheld_tokens);
-        let mut out = serde_json::json!({
-            "projection": projection,
-            "keep": keep,
-            "drop": drop,
-            "tokens": tokens,
-            // How many render views this session has asked the kernel for, ever.
-            // A view is a reference a decision holds, and the report itself holds
-            // none, so a turn that only asks "does this fit?" leaves this number
-            // where it was. It is here so a check can see that.
-            "views": self.views_issued,
-        });
-        if let Some(object) = out.as_object_mut() {
-            object.insert("fold".into(), serde_json::Value::Null);
-        }
-        Ok(out)
+        Ok((keep, drop))
     }
 
 
@@ -5770,8 +5868,7 @@ impl Session {
             .render(&host.history)
             .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
         let withheld = self.withheld_rows();
-        let tokens = rendered_tokens(&rendered, self.settings.limits.shared_guidance)
-            .saturating_sub(rendered_withheld_tokens(&rendered, &withheld));
+        let tokens = reported_tokens(&rendered, &withheld, self.settings.limits.shared_guidance);
         Ok((tokens, rendered.len()))
     }
 
@@ -7273,6 +7370,17 @@ fn rendered_withheld_tokens(rendered: &[Rendered], withheld: &BTreeSet<MsgId>) -
             Rendered::Summary { .. } => 0,
         })
         .sum()
+}
+
+/// The tokens one turn reports: what the rendering prices, less the rows this
+/// history promised not to send.
+///
+/// This is the one aggregation the daemon publishes as `tokens`, and the one the
+/// budget question is asked of. Everything it bills comes from the rendering; a
+/// projection entry that is not a history row is priced by the same helpers but
+/// added here, so the reported number and the sent request stay one sum.
+fn reported_tokens(rendered: &[Rendered], withheld: &BTreeSet<MsgId>, shared: bool) -> u64 {
+    rendered_tokens(rendered, shared).saturating_sub(rendered_withheld_tokens(rendered, withheld))
 }
 
 /// Counts what the model actually reads, not what a report shows.
