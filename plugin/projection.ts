@@ -41,6 +41,18 @@ export type ProjectionEntry =
    * outside every envelope, so it is neither a block nor a record. A projection
    * without a summary carries none. */
   | { kind: "guidance"; text: string }
+  /** External augmentation: text the caller wants beside the transcript rather
+   * than in place of it — rendered ledger state, operational notes, anything the
+   * caller maintains outside the conversation. It replaces no row and covers
+   * none, so it is not a block, not a record and not a summary: it stands at the
+   * head of the non-system conversation, in `slot` order, and the rows the
+   * projection names follow it unchanged.
+   *
+   * `slot` is the caller's ordering key, not a position: the daemon sorts by it
+   * before it sends, so the wire order already carries the order and two entries
+   * may share a slot. Its text is neutralised like any other body the provider
+   * reads, so a line that looks like a checkpoint frame cannot become one. */
+  | { kind: "augmentation"; slot: number; text: string }
 
 /** The delimiter literal a checkpoint frame is built from, in every spelling that
  * could be parsed back into one: a `<`, optional whitespace, an optional closing
@@ -347,6 +359,52 @@ const placeMessage = (
   return true
 }
 
+/** `augmentation`: stand the caller's text at the head of the conversation.
+ *
+ * False means the projection is refused whole. */
+const placeAugmentation = (
+  walk: Walk,
+  entry: Extract<ProjectionEntry, { kind: "augmentation" }>,
+): boolean => {
+  // An entry of this kind replaces nothing and covers nothing: it is a row the
+  // caller maintains outside the conversation, sent beside the transcript. The
+  // structural keys of every other kind are therefore a contradiction here, and
+  // one of them — `covers` or `id` — would quietly move the entry into the orphan
+  // rule or the id set. Refuse rather than read half of two shapes.
+  if ("covers" in entry || "id" in entry || "at" in entry) return false
+  // The slot is the caller's ordering key, already honoured by the daemon's own
+  // sort before it wrote the array: this shim reads the order it arrived in and
+  // does not re-sort, so a slot that is not a non-negative integer means the wire
+  // is not the array the daemon renders, and the whole projection is refused.
+  if (!Number.isInteger(entry.slot) || entry.slot < 0) return false
+  const text = typeof entry.text === "string" ? entry.text.trim() : ""
+  // A blank entry is a slot with nothing in it: it would take a head position and
+  // charge the caller for it, and `validateStructure` refuses an empty message
+  // anyway. Refused whole, like every other kind's blank.
+  if (text.length === 0) return false
+  // The head slot is arrival index 0, and it is fixed rather than derived. The
+  // daemon writes the augmentation entries before the first row it names, so 0 is
+  // at or before every anchor the rest of this projection can carry and the
+  // ordering test below accepts the entry without a second rule. Deriving the
+  // slot from the leading `system` messages instead would put it *after* the first
+  // named row whenever that row is one of them — and the daemon names it, because
+  // a system row is a row — so that projection would be refused outright. Zero is
+  // the one anchor that cannot be behind anything. Entries sharing it are legal:
+  // the sort is stable, so the head order is the slot order the daemon wrote.
+  //
+  // Nothing frames this row, so nothing neutralises it: `checkpointEnvelope` is
+  // never reached for a kind it does not wrap, and a caller's text carrying a
+  // checkpoint frame would otherwise be a second frame the ledger never priced.
+  place(walk, {
+    message: {
+      role: "user",
+      content: [{ type: "text", text: neutraliseDelimiters(text) }],
+    } as Message,
+    at: 0,
+  })
+  return true
+}
+
 /** The rows an entry says it stands for, for the orphan rule.
  *
  * Read structurally rather than per kind, so an entry that carries `covers` is
@@ -371,6 +429,8 @@ const placeEntry = (walk: Walk, entry: ProjectionEntry): boolean => {
       return placeMarker(walk, entry)
     case "message":
       return placeMessage(walk, entry)
+    case "augmentation":
+      return placeAugmentation(walk, entry)
   }
 }
 

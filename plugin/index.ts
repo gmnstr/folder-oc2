@@ -1448,14 +1448,21 @@ export function enveloped(
  * correction stays a length difference rather than a second count. The count is
  * about rows the fold *replaced*: an entry a later daemon emits beside the
  * transcript instead of in place of it is not one of them, and belongs in this
- * function rather than in the caller. */
+ * function rather than in the caller.
+ *
+ * The entries this module adds are exactly the guides, so the correction counts
+ * those and nothing else. A length difference over the whole array would have
+ * charged the caller's augmentation — entries that came from the daemon and
+ * replace no row — to the fold account, and the notice would then name rows the
+ * fold never removed. With no augmentation in the projection the two counts are
+ * the same number, so a projection that carries none is unaffected. */
 function removedRowsOf(
   projection: ReadonlyArray<ProjectionEntry>,
   bare: ReadonlyArray<ProjectionEntry>,
   messages: ReadonlyArray<Message>,
   probe: ReadonlyArray<Message>,
 ): number {
-  const added = bare.length - projection.length
+  const added = bare.filter(isGuide).length - projection.filter(isGuide).length
   return coveredRowsOf(projection) || messages.length - probe.length + added
 }
 
