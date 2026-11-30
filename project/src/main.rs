@@ -2001,21 +2001,34 @@ impl Session {
 
     /// Whether the projection has reached the budget it is held to.
     ///
-    /// The predicate the file states is the one used, so the band and the ceiling
-    /// cannot drift apart by a token — with one addition the file cannot state:
-    /// the caller's own evidence of pressure. `deficit` is how far the request the
-    /// shim actually dispatched was over `target_tokens`, and `measured` is the
-    /// shim's count of that request plus the non-row bytes it adds. Either says the
-    /// conversation is over its budget even when the daemon's estimate of the
-    /// projection is under the band, which is the case the shim used to loop on: it
-    /// asked again "with the measured deficit" and got the same answer, because the
-    /// daemon had accepted the fields and thrown them away (N12).
+    /// Two readings, asked in this order. The caller's own evidence of pressure
+    /// ([`Session::caller_evidence_reached`]) comes first because it counts bytes
+    /// the daemon cannot see, so it is the strongest thing a turn can say about its
+    /// own size. The capacity band ([`Session::over_capacity`]) is the file's own
+    /// rule, applied to the projection the daemon can measure.
+    ///
+    /// This is the one place an eligibility decision is made. A reason to reduce
+    /// that is neither the caller's statement nor the band — an event, a work seam —
+    /// belongs here as one more reading beside these two, not inside either of them.
+    fn pressure_reached(&self, tokens: u64) -> bool {
+        self.caller_evidence_reached() || self.over_capacity(tokens)
+    }
+
+    /// Whether the caller has stated that what it dispatched was over its target.
+    ///
+    /// `deficit` is how far the request the shim actually dispatched was over
+    /// `target_tokens`, and `measured` is the shim's count of that request plus the
+    /// non-row bytes it adds. Either says the conversation is over its budget even
+    /// when the daemon's estimate of the projection is under the band, which is the
+    /// case the shim used to loop on: it asked again "with the measured deficit" and
+    /// got the same answer, because the daemon had accepted the fields and thrown
+    /// them away (N12).
     ///
     /// This is the only use of them. They never restate `target_tokens`
     /// (`PROTOCOL-V2.md:31`), never change what a fold must release, and never
     /// change the reported `state`, which stays measured against the caller's own
     /// target.
-    fn pressure_reached(&self, tokens: u64) -> bool {
+    fn caller_evidence_reached(&self) -> bool {
         if self.deficit > 0 {
             return true;
         }
@@ -2028,6 +2041,18 @@ impl Session {
                 return true;
             }
         }
+        false
+    }
+
+    /// Whether the file's own band says the projection has to come back down.
+    ///
+    /// The capacity rule, and only it: the request the caller would dispatch
+    /// compared against `ceiling_tokens`, then the projection against
+    /// `fold_start`. Nothing here reads evidence the caller stated — that is
+    /// [`Session::caller_evidence_reached`] — so a reason to reduce that is neither
+    /// of the two can be added at [`Session::pressure_reached`] without touching
+    /// this rule.
+    fn over_capacity(&self, tokens: u64) -> bool {
         // The request, not the projection: the caller's own count of the rows when
         // it stated one, never less than the daemon's (the daemon cannot see the
         // id-less rows a lowering carries), plus the non-row bytes the caller adds.
