@@ -4160,9 +4160,7 @@ impl Session {
         // The number stays: the shim acts on "how much of the request is
         // withheld", but v2 does not publish the names (PROTOCOL-V2.md:89-92 removed
         // the v1 `withheld` object); a check reads the absence from the projection.
-        let withheld_tokens = rendered_withheld_tokens(&rendered, &withheld);
-        let tokens = rendered_tokens(&rendered, self.settings.limits.shared_guidance)
-            .saturating_sub(withheld_tokens);
+        let tokens = reported_tokens(&rendered, &withheld, self.settings.limits.shared_guidance);
         let mut out = serde_json::json!({
             "projection": projection,
             "keep": keep,
@@ -5800,8 +5798,7 @@ impl Session {
             .render(&host.history)
             .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
         let withheld = self.withheld_rows();
-        let tokens = rendered_tokens(&rendered, self.settings.limits.shared_guidance)
-            .saturating_sub(rendered_withheld_tokens(&rendered, &withheld));
+        let tokens = reported_tokens(&rendered, &withheld, self.settings.limits.shared_guidance);
         Ok((tokens, rendered.len()))
     }
 
@@ -7303,6 +7300,17 @@ fn rendered_withheld_tokens(rendered: &[Rendered], withheld: &BTreeSet<MsgId>) -
             Rendered::Summary { .. } => 0,
         })
         .sum()
+}
+
+/// The tokens one turn reports: what the rendering prices, less the rows this
+/// history promised not to send.
+///
+/// This is the one aggregation the daemon publishes as `tokens`, and the one the
+/// budget question is asked of. Everything it bills comes from the rendering; a
+/// projection entry that is not a history row is priced by the same helpers but
+/// added here, so the reported number and the sent request stay one sum.
+fn reported_tokens(rendered: &[Rendered], withheld: &BTreeSet<MsgId>, shared: bool) -> u64 {
+    rendered_tokens(rendered, shared).saturating_sub(rendered_withheld_tokens(rendered, withheld))
 }
 
 /// Counts what the model actually reads, not what a report shows.
