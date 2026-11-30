@@ -433,7 +433,11 @@ export function applyProjection(
       idless.push({ message, at })
     }
   })
-  const walk: Walk = { byId, positions, out: [], pending: undefined }
+  // `out` is named here rather than reached through `walk` so the ordering test
+  // below reads as one comparison over one list; `checks/review_pinned_anchor.ts`
+  // mutates that exact line to prove the predicate it replaces is this one.
+  const out: Placed[] = []
+  const walk: Walk = { byId, positions, out, pending: undefined }
   for (const entry of projection) {
     if (!placeEntry(walk, entry)) return messages as Message[]
   }
@@ -448,16 +452,16 @@ export function applyProjection(
   // the first row it covers, and that row may be the one behind it in the same
   // projection, so two entries may share an index. Their order is the order the
   // entries arrived in, which is the order the daemon rendered them.
-  for (let index = 1; index < walk.out.length; index += 1) {
-    if (walk.out[index].at < walk.out[index - 1].at) return messages as Message[]
+  for (let index = 1; index < out.length; index += 1) {
+    if (out[index].at < out[index - 1].at) return messages as Message[]
   }
   // A message that never was a row keeps the place it arrived in: before the first
   // surviving message that came after it. The list is in arrival order, so each
   // insertion lands after the one before it.
   for (const placed of idless) {
-    let index = walk.out.findIndex((entry) => entry.at > placed.at)
-    if (index < 0) index = walk.out.length
-    walk.out.splice(index, 0, placed)
+    let index = out.findIndex((entry) => entry.at > placed.at)
+    if (index < 0) index = out.length
+    out.splice(index, 0, placed)
   }
   // A tool result whose call did not survive is not a message the provider will
   // accept. The projection should never produce one — the kernel refuses to fold
@@ -467,7 +471,7 @@ export function applyProjection(
   // it arrived: a larger request is recoverable, a broken sequence is not. The
   // owner is read from the rows as they arrived; a call id nobody claims is
   // unknown, and an unknown call keeps its result rather than guessing.
-  const arranged = walk.out.map((entry) => entry.message)
+  const arranged = out.map((entry) => entry.message)
   const calls = new Set<string>()
   const owner = new Map<string, string>()
   for (const message of messages) {
