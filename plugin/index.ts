@@ -1444,26 +1444,27 @@ export function enveloped(
  * not a folded row and the delta cannot tell an entry it added from a row a fold
  * removed.
  *
- * `bare` is the projection as it will actually be placed (`enveloped`), so the
- * correction stays a length difference rather than a second count. The count is
- * about rows the fold *replaced*: an entry a later daemon emits beside the
- * transcript instead of in place of it is not one of them, and belongs in this
- * function rather than in the caller.
+ * `bare` is the projection as it will actually be placed (`enveloped`), and
+ * every entry that stands beside a row rather than in place of one is a message
+ * in `probe`, so the delta is short by exactly those entries and the correction
+ * is their count in `bare`. The count is about rows the fold *replaced*: an
+ * entry the daemon emits beside the transcript instead of in place of it is not
+ * one of them, and belongs in this function rather than in the caller.
  *
- * The entries this module adds are exactly the guides, so the correction counts
- * those and nothing else. A length difference over the whole array would have
- * charged the caller's augmentation — entries that came from the daemon and
- * replace no row — to the fold account, and the notice would then name rows the
- * fold never removed. With no augmentation in the projection the two counts are
- * the same number, so a projection that carries none is unaffected. */
-function removedRowsOf(
+ * Two kinds stand beside: the guides this module adds, and a caller's
+ * augmentation. Counting only the guides would charge the augmentation — an
+ * entry that came from the daemon and replaces no row — to the fold account, and
+ * the notice would then name rows the fold never removed. With no augmentation
+ * in the projection the count is the guide delta the earlier form produced, so a
+ * projection that carries none is unaffected. */
+export function removedRowsOf(
   projection: ReadonlyArray<ProjectionEntry>,
   bare: ReadonlyArray<ProjectionEntry>,
   messages: ReadonlyArray<Message>,
   probe: ReadonlyArray<Message>,
 ): number {
-  const added = bare.filter(isGuide).length - projection.filter(isGuide).length
-  return coveredRowsOf(projection) || messages.length - probe.length + added
+  const beside = bare.filter((entry) => entry.kind === "guidance" || entry.kind === "augmentation").length
+  return coveredRowsOf(projection) || messages.length - probe.length + beside
 }
 
 /** How many host rows a projection's summaries stand for.

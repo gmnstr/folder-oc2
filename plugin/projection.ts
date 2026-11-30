@@ -392,9 +392,10 @@ const placeAugmentation = (
   // the one anchor that cannot be behind anything. Entries sharing it are legal:
   // the sort is stable, so the head order is the slot order the daemon wrote.
   //
-  // Nothing frames this row, so nothing neutralises it: `checkpointEnvelope` is
-  // never reached for a kind it does not wrap, and a caller's text carrying a
-  // checkpoint frame would otherwise be a second frame the ledger never priced.
+  // Nothing frames this row, so `checkpointEnvelope` is never reached for a kind
+  // it does not wrap — it is not what neutralises this text. The neutralising is
+  // done here, once, as the text is placed: a caller's text carrying a checkpoint
+  // frame would otherwise be a second frame the ledger never priced.
   place(walk, {
     message: {
       role: "user",
