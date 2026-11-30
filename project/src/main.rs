@@ -71,6 +71,9 @@ mod config;
 // The digest is the model-free leaf move: `digest_oversized` reaches it from
 // `structure()` when a row is larger than a summary prompt should carry.
 mod digest;
+// The projection digest names the materialised projection as one string, so two
+// readers can tell they hold the same entries without comparing the entries.
+mod projection_digest;
 mod proto;
 mod rows;
 
@@ -4181,6 +4184,14 @@ impl Session {
     /// threw away exactly the ordering the kernel had computed, and it made a
     /// projection that had blocks on both sides of a live run unrepresentable, so
     /// the policy could only ever extend the head block.
+    ///
+    /// The reply also states `projection_digest`, a canonical digest over that
+    /// whole sequence (see `projection_digest.rs`). It is computed from the very
+    /// list this function sends and from nothing else, so it covers every entry
+    /// kind the projection happens to carry — a projection with no augmentation
+    /// entry, one augmentation, or several all digest the same way. It is not the
+    /// `held` digest: that one names the stored rows the session already holds,
+    /// this one names what the model is shown.
     fn report(&mut self) -> Result<serde_json::Value, Failure> {
         let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         // One name per row, in the same order: the map is only rebuilt when a
@@ -4231,8 +4242,12 @@ impl Session {
         // withheld", but v2 does not publish the names (PROTOCOL-V2.md:89-92 removed
         // the v1 `withheld` object); a check reads the absence from the projection.
         let tokens = reported_tokens(&rendered, &withheld, self.settings.limits.shared_guidance);
+        // The digest names the entries this reply sends, computed before the list
+        // is moved into the reply, so the two can never describe different lists.
+        let projection_name = projection_digest::of(&projection);
         let mut out = serde_json::json!({
             "projection": projection,
+            "projection_digest": projection_name,
             "keep": keep,
             "drop": drop,
             "tokens": tokens,
