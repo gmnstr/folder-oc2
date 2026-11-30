@@ -232,6 +232,10 @@ export function startCapture(options: CaptureOptions): WireCapture {
       const outHeaders: Record<string, string> = {}
       for (const [name, value] of Object.entries(headersOut)) {
         if (name === "content-length" || name === "transfer-encoding" || name === "connection") continue
+        // `fetch` decoded the body before it was counted, so re-emitting the upstream's
+        // `content-encoding` would label plain bytes as compressed and every client
+        // would fail to decode them.
+        if (name === "content-encoding") continue
         outHeaders[name] = value
       }
       res.writeHead(statusOut, outHeaders)

@@ -1,0 +1,159 @@
+{
+  "upstream": "openrouter.ai",
+  "route": "openrouter-deepseek-chat-v3.1",
+  "tariff": "openrouter list price 2026-11-30",
+  "model": "deepseek/deepseek-chat-v3.1",
+  "dialect": "openai-chat",
+  "shape": "repeat",
+  "gap_ms": 20000,
+  "idle_ms": 301000,
+  "turns": 5,
+  "pin_provider": "deepinfra",
+  "artifact": "/tmp/work/wire-live/openrouter-repeat-1/capture.jsonl",
+  "steps": [
+    {
+      "label": "repeat turn 1",
+      "request_sha256": "f7859aef062dd46f9b044fbcc25c1b07450210fc32a689ec8b071d2b51d2b4db",
+      "request_bytes": 12044,
+      "status": 200,
+      "dialect": "openai-chat",
+      "provider": "DeepInfra",
+      "waited_ms": null,
+      "placement": {
+        "markers": 0,
+        "ttls": [],
+        "marked_chars": 0
+      },
+      "usage": {
+        "input": 3092,
+        "output": 1,
+        "cache_read": 3040,
+        "cache_write": null,
+        "cache_write_5m": null,
+        "cache_write_1h": null,
+        "total": 3093,
+        "dialect": "openai-chat"
+      }
+    },
+    {
+      "label": "repeat turn 2",
+      "request_sha256": "ec0e4e988434ec49d2bf5aed8eaec99e2ef60f0eb960ef21b3513e3600a745a7",
+      "request_bytes": 12044,
+      "status": 200,
+      "dialect": "openai-chat",
+      "provider": "DeepInfra",
+      "waited_ms": 20001,
+      "placement": {
+        "markers": 0,
+        "ttls": [],
+        "marked_chars": 0
+      },
+      "usage": {
+        "input": 3092,
+        "output": 1,
+        "cache_read": 3040,
+        "cache_write": null,
+        "cache_write_5m": null,
+        "cache_write_1h": null,
+        "total": 3093,
+        "dialect": "openai-chat"
+      }
+    },
+    {
+      "label": "repeat turn 3",
+      "request_sha256": "d6cb5541c0e76a9d777f3fb90de8a82f8e098a4f029b38ab417d61790873d632",
+      "request_bytes": 12044,
+      "status": 521,
+      "dialect": "openai-chat",
+      "provider": null,
+      "waited_ms": 20001,
+      "placement": {
+        "markers": 0,
+        "ttls": [],
+        "marked_chars": 0
+      },
+      "usage": {
+        "input": null,
+        "output": null,
+        "cache_read": null,
+        "cache_write": null,
+        "cache_write_5m": null,
+        "cache_write_1h": null,
+        "total": null,
+        "dialect": "unknown"
+      }
+    },
+    {
+      "label": "repeat turn 4",
+      "request_sha256": "89b042f9da9f222dd460fdb6c89be2055add56d4e37d7eb760b05b439c104ad0",
+      "request_bytes": 12044,
+      "status": 200,
+      "dialect": "openai-chat",
+      "provider": "DeepInfra",
+      "waited_ms": 20001,
+      "placement": {
+        "markers": 0,
+        "ttls": [],
+        "marked_chars": 0
+      },
+      "usage": {
+        "input": 3092,
+        "output": 1,
+        "cache_read": 3040,
+        "cache_write": null,
+        "cache_write_5m": null,
+        "cache_write_1h": null,
+        "total": 3093,
+        "dialect": "openai-chat"
+      }
+    },
+    {
+      "label": "repeat turn 5",
+      "request_sha256": "e014d8929bae9c99109fd7c55d00cb57c54379fdd2e9c8714e1629b45ccaa0b5",
+      "request_bytes": 12044,
+      "status": 200,
+      "dialect": "openai-chat",
+      "provider": "DeepInfra",
+      "waited_ms": 20001,
+      "placement": {
+        "markers": 0,
+        "ttls": [],
+        "marked_chars": 0
+      },
+      "usage": {
+        "input": 3092,
+        "output": 1,
+        "cache_read": 3040,
+        "cache_write": null,
+        "cache_write_5m": null,
+        "cache_write_1h": null,
+        "total": 3093,
+        "dialect": "openai-chat"
+      }
+    },
+    {
+      "label": "repeat turn 6 after 301000 ms idle",
+      "request_sha256": "3dec57b3cc6b6f4f3b8905b2ed600d2fee1014311b892627d45e6687dbcf2344",
+      "request_bytes": 12044,
+      "status": 200,
+      "dialect": "openai-chat",
+      "provider": "DeepInfra",
+      "waited_ms": 301002,
+      "placement": {
+        "markers": 0,
+        "ttls": [],
+        "marked_chars": 0
+      },
+      "usage": {
+        "input": 3092,
+        "output": 1,
+        "cache_read": 3040,
+        "cache_write": null,
+        "cache_write_5m": null,
+        "cache_write_1h": null,
+        "total": 3093,
+        "dialect": "openai-chat"
+      }
+    }
+  ]
+}

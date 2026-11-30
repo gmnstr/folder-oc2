@@ -17,8 +17,10 @@
 // not a check's.
 
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { gzipSync } from "node:zlib"
 import { createClock } from "../tools/wire-capture/clock.ts"
 import { equal, restoreBytes, sha256Hex } from "../tools/wire-capture/bytes.ts"
 import { captureFile, startCapture, type WireRecord } from "../tools/wire-capture/proxy.ts"
@@ -137,6 +139,88 @@ async function credBreakdown(): Promise<void> {
   }
 }
 
+/** The forwarding defect the live route exposed: a gateway answers with a gzip body
+ * labelled `content-encoding: gzip`, `fetch` decodes it before the proxy counts the
+ * bytes, and re-emitting the label tells the client to inflate plain JSON. The
+ * regression is asserted from the client side, because that is where it failed. */
+async function compressedUpstream(): Promise<void> {
+  const dir = join(DIR, "content-encoding")
+  const clock = createClock()
+  const payload = JSON.stringify({
+    id: "msg_stub",
+    type: "message",
+    role: "assistant",
+    content: [{ type: "text", text: "ok" }],
+    usage: { input_tokens: 7, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 7 },
+  })
+  const compressed = gzipSync(Buffer.from(payload, "utf8"))
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on("end", () => {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "content-length": String(compressed.byteLength),
+      })
+      res.end(compressed)
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()))
+  const address = server.address()
+  if (address === null || typeof address === "string") throw new Error("the compressed upstream is not listening")
+  const capture = startCapture({
+    outDir: dir,
+    clock,
+    upstreamUrl: `http://127.0.0.1:${address.port}`,
+    route: { route: "anthropic-messages", tariff: "stub-prefix-cache", upstream: "stub-gzip" },
+  })
+  try {
+    // Under the defect, Bun's fetch fails while decoding the mislabelled body, so the
+    // request itself can throw; that is the failure the check must report, not crash on.
+    let answer: Response | null = null
+    let fetchError: string | null = null
+    try {
+      answer = await fetch(`${capture.url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: ODD_BYTES,
+      })
+    } catch (cause) {
+      fetchError = cause instanceof Error ? cause.message : String(cause)
+    }
+    check(
+      "a compressed upstream answer is not labelled compressed for the client",
+      answer !== null && answer.headers.get("content-encoding") === null,
+      fetchError ?? `content-encoding=${String(answer?.headers.get("content-encoding"))}`,
+    )
+    let text = ""
+    let decodeError: string | null = fetchError
+    if (answer !== null) {
+      try {
+        text = await answer.text()
+      } catch (cause) {
+        decodeError = cause instanceof Error ? cause.message : String(cause)
+      }
+    }
+    check("the client decodes the forwarded body without inflating it", decodeError === null && text === payload, decodeError ?? text.slice(0, 60))
+    const record = capture.records[0]
+    check(
+      "the capture counts the decoded bytes the client receives",
+      record?.response?.bytes === Buffer.byteLength(payload),
+      `${String(record?.response?.bytes)} vs ${Buffer.byteLength(payload)}`,
+    )
+    check(
+      "the usage survives a compressed upstream answer",
+      record?.response?.usage.dialect === "anthropic" && record?.response?.usage.input === 7 && record?.response?.usage.cache_read === 0,
+      `dialect=${String(record?.response?.usage.dialect)} input=${String(record?.response?.usage.input)}`,
+    )
+  } finally {
+    await capture.close()
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}
+
 async function harness(): Promise<void> {
   const root = join(DIR, "probes")
   const run = await runProbes({ root })
@@ -185,6 +269,7 @@ async function harness(): Promise<void> {
 try {
   await byteExactness()
   await credBreakdown()
+  await compressedUpstream()
   await harness()
 } finally {
   rmSync(DIR, { recursive: true, force: true })
