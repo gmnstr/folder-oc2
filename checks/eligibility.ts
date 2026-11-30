@@ -1,79 +1,80 @@
-// Event-driven checkpoint eligibility, and the break-even lifetime floor it is
-// gated by.
+// The eligibility gate seen from the wire.
 //
-// Run: bun checks/eligibility.ts   (needs a built project/target/debug/acp-oc2d)
+// A *work seam* (a checkpoint or ledger revision the caller reports) makes a fold due
+// while the projection is well inside its capacity, and a *break-even* comparison
+// then decides whether that fold is worth taking. Replacing R tokens with S ahead of
+// an unchanged tail T_tail costs (S + T_tail)(p_w - p_c) once -- the surcharge on
+// writing the shorter projection fresh -- and saves L(R - S)p_c over the L further
+// calls the session actually holds, so
 //
-// What this check measures, in the daemon's own terms:
+//     L* = ((S + T_tail) / (R - S)) * ((p_w - p_c) / p_c)
 //
-//   * A work seam (a checkpoint, or a ledger revision) makes a fold *due* without
-//     making the budget *full*. `pressure_reached` is
-//     `capacity_reached(tokens) || seam_reached()`, so the `seam` leg below folds
-//     at 5217 tokens in a 16000-token window where `capacity_reached` is false —
-//     the seam alone is what summoned the proposal.
+// and the gate admits the fold when the observed lifetime L_hat clears L*. The left
+// factor of the comparison is L_hat, the right-censored Kaplan-Meier restricted mean
+// of the caller's own observations -- never L* itself. Substituting the floor for the
+// observation makes the test an identity that admits every fold, which is why the
+// boundary legs below differ by one turn and nothing else.
 //
-//   * Whether a due fold is worth *taking* is a money question, answered against
-//     the generalized break-even lifetime
+// Fixture arithmetic, with the settings this file passes (30 rows of ~600 tokens,
+// target 16000): R = 5217 tokens, S = 3522, released = R - S = 1695,
+// T_tail = 12000 + 1024 * min_covered(2) = 14048, tail = S + T_tail = 17570,
+// surcharge = p_w - p_c = 3 - 1 = 2, L* = 17570 / 1695 * 2 = 20.73 turns, so
+// ceil(L*) = 21 is the arithmetic floor: 20 defers while 21 admits. The check measures
+// the daemon's own deferral (its `needed_turns`) and pins it to that arithmetic
+// (`ARITHMETIC_FLOOR` below), so a gate that drifted from the stated economics fails
+// instead of redefining the floor to match itself. The boundary pair then straddles
+// the true floor with two adjacent turn counts at otherwise identical settings.
 //
-//         L* = ((S + T_tail) / (R - S)) * ((p_w - p_c) / p_c)
+// The R <= S branch (nothing released, so nothing saved) is not reachable from the
+// wire: `fold_bound` (project/src/main.rs:10403) keeps S < R for every leaf fold by
+// construction, so no request can present a zero released width. The Rust tests
+// `a_fold_that_releases_nothing_is_deferred_without_dividing` and
+// `extreme_evidence_defers_rather_than_overflowing` cover that branch on the unit
+// level. This file says so -- and asserts the positive released width it can see --
+// rather than pretending a request can reach it.
 //
-//     where R is the projection the turn is holding, S the tokens the fold
-//     releases, T_tail the tail the fold protects, and p_w / p_c the write and
-//     cached-read prices of the route the caller states. The daemon never
-//     divides: it cross-multiplies in u128 and admits when
-//     `L * (R - S) * p_c >= (S + T_tail) * (p_w - p_c)`. That is why an `R <= S`
-//     case is ineligible without a division by zero — the left side is zero.
-//     Note the shape of that branch is NOT reachable through the wire: `fold_bound`
-//     (project/src/main.rs:10388) keeps `S < R` for every leaf fold, so the
-//     wire-visible ineligibility cases are "lifetime too short" and "no surcharge".
-//     The zero-denominator branch is covered by the Rust unit test
-//     `the_expected_lifetime_is_compared_with_the_break_even_floor` and by
-//     `extreme_evidence_defers_rather_than_overflowing`; this check covers the
-//     economics that the wire can reach.
-//
-//   * The lifetime is a right-censored survival expectation, not a point
-//     estimate. `L` is the Kaplan-Meier restricted mean over the observed turns,
-//     in micro-turns, every step floored so a rounding slip can only understate
-//     the lifetime (and so bias towards deferring, never towards paying). An
-//     observation that is still alive is censored, and the check exhibits the
-//     censoring explicitly: `{[4,censored],[20,death]}` expires at 20 turns while
-//     `{[4,death],[20,death]}` expires at 12. The censored observation is
-//     `{turns: 4, censored: true}` — the turn-4 entry did not die, it was merely
-//     last seen then.
-//
-//   * Capacity wins, always. `pressed` sends the *same* deferring evidence as
-//     `defer` plus a stated deficit (which is `caller_evidence_reached`, hence
-//     `capacity_reached`), and the fold happens: no gate may refuse a fold the
-//     capacity fallback has demanded. Event-driven eligibility supplements the
-//     capacity policy; it never replaces it.
-//
-//   * A caller that sends no evidence at all is answered exactly as it was before
-//     this feature existed. `BASELINE` below is the reply the daemon at branch
-//     point 5b4b286 gave this very request, recorded verbatim; the `plain` leg
-//     compares byte for byte.
-//
-// Fixture arithmetic, for the reader who wants to redo it (LIMIT 16000, 30 rows,
-// `protected_recent_tokens` 12000, `leaf_bound_divisor` 4):
-//   R = 5217, S = 3522 (the fold's bound), released = R - S = 1695,
-//   T_tail = 12000 + 1024 * min_covered(2) = 14048, tail = S + T_tail = 17570,
-//   surcharge = p_w - p_c = 3 - 1 = 2,
-//   L* = 17570 / 1695 * 2 = 20.73 turns,
-// so a 20-turn expectation defers and a 40-turn expectation admits.
-import { mkdtempSync } from "node:fs"
+// Every leg below runs against one daemon process and its own state directory. The
+// replies are the daemon's own bytes; nothing here is hand-written except the failure
+// messages.
+
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-// The reply the unmodified daemon gave to the `plain` request below, recorded from
-// a build of 5b4b286 before this feature existed. Do not regenerate it from the
-// current daemon: its whole value is that it was not produced by the code under test.
-const BASELINE =
-  '{"drop":[],"est_tokens":5217,"fold":null,"held":{"count":30,"digest":"bd85874ff4df8f80e03b72ed5f21dc9e73e54226e8dc9f443e9584478eb7a23d"},"keep":["msg_000","msg_001","msg_002","msg_003","msg_004","msg_005","msg_006","msg_007","msg_008","msg_009","msg_010","msg_011","msg_012","msg_013","msg_014","msg_015","msg_016","msg_017","msg_018","msg_019","msg_020","msg_021","msg_022","msg_023","msg_024","msg_025","msg_026","msg_027","msg_028","msg_029"],"ok":true,"projection":[{"id":"msg_000","kind":"message"},{"id":"msg_001","kind":"message"},{"id":"msg_002","kind":"message"},{"id":"msg_003","kind":"message"},{"id":"msg_004","kind":"message"},{"id":"msg_005","kind":"message"},{"id":"msg_006","kind":"message"},{"id":"msg_007","kind":"message"},{"id":"msg_008","kind":"message"},{"id":"msg_009","kind":"message"},{"id":"msg_010","kind":"message"},{"id":"msg_011","kind":"message"},{"id":"msg_012","kind":"message"},{"id":"msg_013","kind":"message"},{"id":"msg_014","kind":"message"},{"id":"msg_015","kind":"message"},{"id":"msg_016","kind":"message"},{"id":"msg_017","kind":"message"},{"id":"msg_018","kind":"message"},{"id":"msg_019","kind":"message"},{"id":"msg_020","kind":"message"},{"id":"msg_021","kind":"message"},{"id":"msg_022","kind":"message"},{"id":"msg_023","kind":"message"},{"id":"msg_024","kind":"message"},{"id":"msg_025","kind":"message"},{"id":"msg_026","kind":"message"},{"id":"msg_027","kind":"message"},{"id":"msg_028","kind":"message"},{"id":"msg_029","kind":"message"}],"state":"within","target_tokens":16000,"terminal":{"kind":"within"},"tokens":5217,"verb":"sync","version":2,"views":0}'
+// The base commit the recorded baseline was captured from. `checks/fixtures/eligibility/
+// baseline.json` carries the sha it was actually captured from, and the first leg
+// fails when the two disagree: a fixture that cannot name its own provenance is either
+// hand-typed or stale, and both are worse than no fixture.
+const EXPECTED_BASE = "21e675505ef47711efdb7af9465fe60861df7db7"
+const FIXTURE = join(import.meta.dir, "fixtures", "eligibility", "baseline.json")
+
+interface Fixture {
+  base_commit: string
+  request: unknown
+  reply: Record<string, unknown>
+}
 
 const LIMIT = 16_000
 const ROWS = 30
 const REASON = "lifetime_below_break_even"
 
+// The fixture geometry the floor is derived from, stated here as the check's own
+// arithmetic instead of read back from the daemon it measures. R and S are the
+// projection the seam leg asserts and the bound its fold states; T_tail is the
+// protected tail the policy sets below (`protected_recent_tokens` 12 000 plus
+// `output_floor_tokens` 1 024 per `min_covered` row); the surcharge is p_w - p_c from
+// the prices the boundary legs send. ceil(17570 * 2 / 1695) = 21.
+const R_TOKENS = 5217
+const S_TOKENS = 3522
+const RELEASED_TOKENS = R_TOKENS - S_TOKENS
+const PROTECTED_TAIL = 12_000 + 1_024 * 2
+const TAIL_TOKENS = S_TOKENS + PROTECTED_TAIL
+const SURCHARGE = 3 - 1
+const ARITHMETIC_FLOOR = Math.ceil((TAIL_TOKENS * SURCHARGE) / RELEASED_TOKENS)
+
+const capture = process.argv.includes("--capture")
 const dir = mkdtempSync(join(tmpdir(), "acp-eligibility-"))
 const settings = policyFile(
   {
@@ -85,7 +86,11 @@ const settings = policyFile(
   "eligibility",
 )
 
-const proc = Bun.spawn(daemonArgv(dir, [], settings), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+// `--capture` builds the fixture from a daemon named in the environment, which is how
+// the baseline was recorded: a build of the base commit, not of the tree under test.
+const argv = daemonArgv(dir, [], settings)
+if (process.env.ACP_OC2_DAEMON) argv[0] = process.env.ACP_OC2_DAEMON
+const proc = Bun.spawn(argv, { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
 const waiting: Array<(reply: any) => void> = []
@@ -134,79 +139,243 @@ const evidence = (cached: number, write: number, observed: Array<{ turns: number
 
 const has = (reply: any, key: string) => Object.prototype.hasOwnProperty.call(reply, key)
 
+// A reply may not carry `deferred` anywhere: a nested one would mean the key leaked
+// into a shape the caller was promised it cannot appear in.
+function findKey(value: unknown, key: string): boolean {
+  if (Array.isArray(value)) return value.some((item) => findKey(item, key))
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>
+    if (Object.prototype.hasOwnProperty.call(record, key)) return true
+    return Object.values(record).some((item) => findKey(item, key))
+  }
+  return false
+}
+
+// The pre-change request: a plain sync with no evidence field at all. It is the shape
+// an older caller still sends, and its answer is the compatibility claim.
+const plainRequest = { version: 2, verb: "sync", session: "ses_plain", target_tokens: LIMIT, deficit: 0, rows: wire }
+
+if (capture) {
+  const reply = await call(plainRequest)
+  mkdirSync(join(import.meta.dir, "fixtures", "eligibility"), { recursive: true })
+  const base = process.env.ACP_OC2_BASE_COMMIT
+  if (!base) {
+    console.log("FAIL --capture needs ACP_OC2_BASE_COMMIT naming the commit the daemon was built from")
+    proc.kill()
+    process.exit(1)
+  }
+  const fixture: Fixture = { base_commit: base, request: plainRequest, reply }
+  writeFileSync(FIXTURE, `${JSON.stringify(fixture, null, 2)}\n`)
+  console.log(`captured checks/fixtures/eligibility/baseline.json from ${base} via ${argv[0]}`)
+  proc.kill()
+  process.exit(0)
+}
+
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
   if (!ok) failures++
 }
 
-// 1. A caller that sends no evidence is answered byte for byte as before. This is
-//    the backwards-compatibility claim, and it is why `deferred` is only ever
-//    inserted when the gate itself produced one.
+const fixtureDisposition = ((): Fixture | null => {
+  try {
+    return JSON.parse(readFileSync(FIXTURE, "utf8")) as Fixture
+  } catch {
+    console.log(`FAIL checks/fixtures/eligibility/baseline.json is missing or unreadable; run \`ACP_OC2_DAEMON=<base build>/project/target/debug/acp-oc2d ACP_OC2_BASE_COMMIT=${EXPECTED_BASE} bun checks/eligibility.ts --capture\``)
+    failures++
+    return null
+  }
+})()
+
+// 1. The baseline proves it is the pre-change tree: it names the commit it came from,
+//    it predates the gate (no `deferred` anywhere), and it answers the same request
+//    this file sends.
+if (fixtureDisposition) {
+  const recorded = fixtureDisposition.base_commit
+  check(
+    "the recorded baseline names the base commit this check claims",
+    recorded === EXPECTED_BASE,
+    `recorded=${recorded} expected=${EXPECTED_BASE}`,
+  )
+  check(
+    "the recorded baseline predates the gate: carries projection_digest and no deferred key",
+    typeof fixtureDisposition.reply.projection_digest === "string" && !findKey(fixtureDisposition.reply, "deferred"),
+    `digest=${typeof fixtureDisposition.reply.projection_digest} deferred=${findKey(fixtureDisposition.reply, "deferred")}`,
+  )
+  check(
+    "the recorded baseline answers the same request this check sends",
+    JSON.stringify(fixtureDisposition.request) === JSON.stringify(plainRequest),
+  )
+}
+
+// 2. A caller that omits every new field is answered byte for byte as before. This is
+//    the backwards-compatibility claim, and it is why `deferred` is only ever inserted
+//    when the gate itself produced one.
 const plain = await sync("ses_plain")
-check("plain reply is byte-identical to the recorded pre-change baseline", JSON.stringify(plain) === BASELINE, `${JSON.stringify(plain).length}B vs ${BASELINE.length}B`)
+if (fixtureDisposition) {
+  const expected = JSON.stringify(fixtureDisposition.reply)
+  const actual = JSON.stringify(plain)
+  check(
+    "plain reply is byte-identical to the recorded pre-change baseline",
+    actual === expected,
+    `${actual.length}B vs ${expected.length}B`,
+  )
+}
 check("plain reply carries no deferred key", !has(plain, "deferred"))
 check("plain reply carries no fold and is within target", plain.fold === null && plain.terminal?.kind === "within", `tokens=${plain.tokens}`)
 
-// 2. A seam makes a fold due with the budget untouched: no evidence beyond the
-//    event, so no prices and no lifetime, and the gate stands down by design
-//    (a route whose prices nobody stated has no break-even to compare against).
+// 3. A work seam alone makes the fold due: the projection is 5217 of 16000 tokens,
+//    nowhere near capacity, and 5217 < 0.5 * 16000, so `capacity_reached` is false.
+//    The seam is what summoned the proposal. No prices were reported, so the gate
+//    stands down and the fold is emitted.
 const seam = await sync("ses_seam", { evidence: { events: [{ kind: "ledger_revision" }] } })
-check("seam alone makes the fold due at 5217 of 16000", seam.fold !== null && seam.tokens === 5217, `fold=${seam.fold ? "yes" : "null"} tokens=${seam.tokens}`)
-check("seam fold spans msg_000..msg_026 and bounds 3522", seam.fold?.span?.[0] === "msg_000" && seam.fold?.span?.[1] === "msg_026" && seam.fold?.bound_tokens === 3522, `span=${JSON.stringify(seam.fold?.span)} bound=${seam.fold?.bound_tokens}`)
-check("seam fold emits no deferred key (gate stands down without prices)", !has(seam, "deferred"))
+check(
+  "a work seam makes a fold due while capacity is not reached",
+  seam.fold !== null && seam.tokens === 5217 && seam.tokens * 2 < LIMIT,
+  `fold=${seam.fold === null ? "null" : "yes"} tokens=${seam.tokens} limit=${LIMIT}`,
+)
+check(
+  "the seam fold spans msg_000..msg_026 and bounds 3522",
+  seam.fold?.span?.[0] === "msg_000" && seam.fold?.span?.[1] === "msg_026" && seam.fold?.bound_tokens === 3522,
+  `span=${JSON.stringify(seam.fold?.span)} bound=${seam.fold?.bound_tokens}`,
+)
+check(
+  "the seam alone summoned it: the gate stands down without prices",
+  !has(seam, "deferred") &&
+    typeof seam.fold?.bound_tokens === "number" &&
+    seam.tokens - seam.fold.bound_tokens === RELEASED_TOKENS,
+  `released=${seam.tokens - (seam.fold?.bound_tokens ?? seam.tokens)} expected=${RELEASED_TOKENS}`,
+)
 
-// 3. The same seam plus a two-price route and a short expected lifetime: the fold
-//    is deferred, and the reply says exactly why and by how much.
-const defer = await sync("ses_defer", { evidence: evidence(1, 3, [{ turns: 20, censored: false }]) })
-check("short lifetime defers the due fold", defer.fold === null, `fold=${defer.fold ? "yes" : "null"}`)
-check("deferral names the break-even reason", defer.deferred?.reason === REASON, `${defer.deferred?.reason}`)
-check("deferral states the observed expectation and the 21-turn floor", defer.deferred?.expected_turns === 20 && defer.deferred?.needed_turns === 21, `expected=${defer.deferred?.expected_turns} needed=${defer.deferred?.needed_turns}`)
-check("deferral counts one observation, none censored", defer.deferred?.observed === 1 && defer.deferred?.censored === 0, `observed=${defer.deferred?.observed} censored=${defer.deferred?.censored}`)
+// 4. Measure the floor out of the daemon rather than assuming it. A one-turn
+//    observation is under any floor, so the gate declines and publishes `needed_turns`.
+const measured = await sync("ses_measure", { evidence: evidence(1, 3, [{ turns: 1, censored: false }]) })
+const floor: number | null = typeof measured.deferred?.needed_turns === "number" ? measured.deferred.needed_turns : null
+check(
+  "a one-turn observation defers and the deferral publishes the floor",
+  measured.fold === null && floor !== null && floor > 1,
+  `fold=${measured.fold === null ? "null" : "yes"} needed=${floor} expected=${measured.deferred?.expected_turns}`,
+)
+check(
+  "the daemon's floor is the arithmetic floor L* rounds up to, derived here",
+  floor === ARITHMETIC_FLOOR,
+  `needed=${floor} arithmetic=${ARITHMETIC_FLOOR}`,
+)
 
-// 4. The same seam and the same route with a long expectation: admitted. The pair
-//    with the leg above is the gate moving in both directions on identical
-//    economics-except-L inputs.
-const admit = await sync("ses_admit", { evidence: evidence(1, 3, [{ turns: 40, censored: false }]) })
-check("long lifetime admits the same fold", admit.fold !== null && admit.fold?.span?.[0] === "msg_000" && admit.fold?.span?.[1] === "msg_026", `fold=${admit.fold ? "yes" : "null"}`)
-check("admitted fold is not reported as deferred", !has(admit, "deferred"))
+if (floor !== null) {
+  // 5. The boundary pair. Same 30 rows, same target, same seam-implied route, same
+  //    prices: the two legs differ only in the observed lifetime, one turn apart, and
+  //    that is what proves the left side of the comparison is the observation. If the
+  //    floor sat on both sides the pair would answer identically.
+  const below = await sync("ses_below", {
+    evidence: evidence(1, 3, [{ turns: floor - 1, censored: false }]),
+  })
+  const at = await sync("ses_at", { evidence: evidence(1, 3, [{ turns: floor, censored: false }]) })
 
-// 5. Censoring, exhibited. One censored observation at turn 4 and one death at turn
-//    20 give a 20-turn restricted mean; two deaths give 12. The censored one is
-//    `{turns: 4, censored: true}` — it was last seen alive, it did not end there.
-const censored = await sync("ses_censored", { evidence: evidence(1, 3, [{ turns: 4, censored: true }, { turns: 20, censored: false }]) })
-check("censored observation lifts the expectation to 20 turns", censored.deferred?.expected_turns === 20 && censored.deferred?.censored === 1 && censored.deferred?.observed === 2, `expected=${censored.deferred?.expected_turns} censored=${censored.deferred?.censored} observed=${censored.deferred?.observed}`)
-const deaths = await sync("ses_deaths", { evidence: evidence(1, 3, [{ turns: 4, censored: false }, { turns: 20, censored: false }]) })
-check("treating the turn-4 entry as a death lowers it to 12", deaths.deferred?.expected_turns === 12 && deaths.deferred?.censored === 0 && deaths.deferred?.observed === 2, `expected=${deaths.deferred?.expected_turns} censored=${deaths.deferred?.censored} observed=${deaths.deferred?.observed}`)
-check("both survive the same 21-turn floor and both defer", censored.deferred?.needed_turns === 21 && deaths.deferred?.needed_turns === 21 && censored.fold === null && deaths.fold === null)
+  const belowDefers = below.fold === null && below.deferred?.reason === REASON
+  const atAdmits = at.fold !== null && !has(at, "deferred")
+  check(
+    `an expectation one turn below the ${floor}-turn floor defers the due fold, and one turn at it admits`,
+    belowDefers && atAdmits,
+    `${floor - 1} turns: fold=${below.fold === null ? "null" : "yes"} deferred=${below.deferred?.reason ?? "absent"}; ${floor} turns: fold=${at.fold === null ? "null" : "yes"} deferred=${has(at, "deferred") ? "present" : "absent"}`,
+  )
+  check(
+    "the deferral states the observation it compared, not the floor",
+    below.deferred?.expected_turns === floor - 1 && below.deferred?.needed_turns === floor,
+    `expected=${below.deferred?.expected_turns} needed=${below.deferred?.needed_turns}`,
+  )
+  check(
+    "the admitted fold is a real fold of the same span",
+    at.fold?.span?.[0] === "msg_000" && at.fold?.span?.[1] === "msg_026" && at.fold?.bound_tokens === 3522,
+    `span=${JSON.stringify(at.fold?.span)} bound=${at.fold?.bound_tokens}`,
+  )
 
-// 6. A two-price route where the two prices are equal: `p_w - p_c` is zero, so
-//    there is no surcharge to repay and the break-even is zero whatever the
-//    lifetime. The gate must not divide by it and must not defer.
-const flat = await sync("ses_flat", { evidence: evidence(6, 6, [{ turns: 20, censored: false }]) })
-check("equal write and cached prices leave nothing to repay", flat.fold !== null && !has(flat, "deferred"), `fold=${flat.fold ? "yes" : "null"}`)
+  // 6. Right-censoring. A censored observation ends where the session ended or where a
+  //    later checkpoint truncated it, so it contributes exposure but not a death.
+  //    Treating turn 4 as a death instead of a censoring lowers the expectation from
+  //    20 to 12 turns with the same two entries and the same route.
+  const censored = await sync("ses_censored", {
+    evidence: evidence(1, 3, [
+      { turns: 4, censored: true },
+      { turns: 20, censored: false },
+    ]),
+  })
+  const deaths = await sync("ses_deaths", {
+    evidence: evidence(1, 3, [
+      { turns: 4, censored: false },
+      { turns: 20, censored: false },
+    ]),
+  })
+  check(
+    "a censored observation contributes exposure without a death",
+    censored.deferred?.expected_turns === 20 && censored.deferred?.censored === 1 && censored.deferred?.observed === 2,
+    `expected=${censored.deferred?.expected_turns} censored=${censored.deferred?.censored} observed=${censored.deferred?.observed}`,
+  )
+  check(
+    "counting the same entry as a death lowers the expectation",
+    deaths.deferred?.expected_turns === 12 && deaths.deferred?.censored === 0 && deaths.deferred?.observed === 2,
+    `expected=${deaths.deferred?.expected_turns} censored=${deaths.deferred?.censored} observed=${deaths.deferred?.observed}`,
+  )
+  check(
+    "both censoring treatments face the same floor and both defer",
+    censored.fold === null && deaths.fold === null && censored.deferred?.needed_turns === deaths.deferred?.needed_turns,
+    `needed=${censored.deferred?.needed_turns}/${deaths.deferred?.needed_turns}`,
+  )
 
-// 7. The mandatory capacity fallback, on the same deferring evidence: a stated
-//    deficit is capacity pressure, and capacity pressure wins over the gate.
-const pressed = await sync("ses_pressed", { evidence: evidence(1, 3, [{ turns: 20, censored: false }]) }, 512)
-check("capacity pressure admits the fold the gate just deferred", pressed.fold !== null && pressed.fold?.span?.[0] === "msg_000", `fold=${pressed.fold ? "yes" : "null"}`)
-check("capacity-admitted fold carries no deferral", !has(pressed, "deferred"))
-check("same evidence, same route: the deficit is the only difference", pressed.tokens === defer.tokens, `pressed=${pressed.tokens} defer=${defer.tokens}`)
+  // 7. p_w == p_c leaves no surcharge to repay, so the fold is free and never deferred
+  //    no matter how short the lifetime. Every two-price route is in this state.
+  const flat = await sync("ses_flat", { evidence: evidence(6, 6, [{ turns: 1, censored: false }]) })
+  check(
+    "equal write and cached prices leave nothing to repay",
+    flat.fold !== null && !has(flat, "deferred"),
+    `fold=${flat.fold === null ? "null" : "yes"}`,
+  )
 
-// 8. Turn-local slot semantics: the deferral belongs to the turn that produced it.
-//    The next turn on that session sends only a seam, and must both propose the
-//    fold (gate stands down without prices) and emit no `deferred` key at all —
-//    no stale deferral survives a turn boundary.
-const clearing = await sync("ses_defer", { evidence: { events: [{ kind: "checkpoint" }] } })
-check("a following evidence-free turn emits no deferred key", !has(clearing, "deferred"), `raw=${clearing.deferred === undefined ? "absent" : JSON.stringify(clearing.deferred)}`)
-check("and that turn proposes the fold the gate no longer blocks", clearing.fold !== null, `fold=${clearing.fold ? "yes" : "null"}`)
+  // 8. Capacity wins over the gate. The same deferring evidence with a deficit is a
+  //    turn the mandatory fallback owns, so it admits and says nothing about lifetime.
+  const pressed = await sync("ses_pressed", { evidence: evidence(1, 3, [{ turns: floor - 1, censored: false }]) }, 512)
+  const unpressed = await sync("ses_unpressed", { evidence: evidence(1, 3, [{ turns: floor - 1, censored: false }]) })
+  check(
+    "capacity pressure admits the fold the gate just deferred",
+    pressed.fold !== null && !has(pressed, "deferred") && unpressed.fold === null,
+    `pressed fold=${pressed.fold === null ? "null" : "yes"} unpressed fold=${unpressed.fold === null ? "null" : "yes"}`,
+  )
+  check(
+    "the deficit is the only difference between those two turns",
+    pressed.tokens === unpressed.tokens && pressed.state === unpressed.state,
+    `tokens=${pressed.tokens}/${unpressed.tokens} state=${pressed.state}/${unpressed.state}`,
+  )
 
-// 9. Malformed evidence is refused as a request error, not silently ignored: an
-//    unknown event kind would otherwise be a silent no-op that looks like policy.
+  // 9. A deferral is not sticky. The turn after a declining one carries no evidence at
+  //    all, which clears the prices, the seams, the survival curve and the deferral: no
+  //    `deferred` key reaches the caller, and no stale one survives into a later reply.
+  const bare = await sync("ses_below")
+  check(
+    "a following turn carrying no evidence emits no deferred key",
+    bare.ok === true && !has(bare, "deferred"),
+    `fold=${bare.fold === null ? "null" : "yes"}`,
+  )
+  const afterBare = await sync("ses_below", { evidence: { events: [{ kind: "checkpoint" }] } })
+  check(
+    "and the cleared state does not resurrect the old deferral",
+    !has(afterBare, "deferred"),
+    `fold=${afterBare.fold === null ? "null" : "yes"}`,
+  )
+}
+
+// 10. The evidence envelope is checked, not guessed at: an unknown kind is refused by
+//     name, listing the kinds a caller may send.
 const bad = await sync("ses_bad", { evidence: { events: [{ kind: "nope" }] } })
-check("an unknown event kind is a bad_request", bad.ok === false && bad.code === "bad_request", `${bad.code}`)
-check("and the error names both accepted kinds", /unknown evidence\.events kind `nope`; expected `checkpoint` or `ledger_revision`/.test(String(bad.detail)), `${bad.detail}`)
+check("an unknown event kind is a bad_request", bad.ok === false && bad.code === "bad_request", `${bad.code ?? "ok"}`)
+check(
+  "and the error names both accepted kinds",
+  typeof bad.detail === "string" && /unknown evidence\.events kind `nope`; expected `checkpoint` or `ledger_revision`/.test(bad.detail),
+  `${bad.detail ?? ""}`,
+)
 
 proc.kill()
-console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
-process.exit(failures === 0 ? 0 : 1)
+if (failures > 0) {
+  console.log(`FAIL (${failures})`)
+  process.exit(1)
+}
+console.log("PASS")
