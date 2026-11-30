@@ -555,6 +555,16 @@ const HANDLE = /<conversation-checkpoint source="acp-oc2" handle="(blk:\d+)">/
 const OPEN_LITERAL = "<conversation-checkpoint"
 const CLOSE_LITERAL = "</conversation-checkpoint>"
 
+/** The handle of the checkpoint envelope a row forms, or null. A row is an
+ *  envelope only when it carries no id: an id-bearing row is host content that
+ *  happens to quote a checkpoint. One definition, because `shapeOf` counts
+ *  envelopes and the sweep measures the tail behind the last one, and those two
+ *  numbers have to come from the same rule. */
+function envelopeHandle(message: any, text: string): RegExpExecArray | null {
+  if (typeof message?.id === "string" && message.id.length > 0) return null
+  return HANDLE.exec(text)
+}
+
 interface Shape {
   ok: boolean
   problems: string[]
@@ -594,7 +604,7 @@ function shapeOf(messages: any[]): Shape {
     if (!["system", "user", "assistant", "tool"].includes(message.role)) problems.push(`message ${index} has role ${String(message.role)}`)
     if (!Array.isArray(message.content) || message.content.length === 0) problems.push(`message ${index} has no content`)
     const text = (message.content ?? []).map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n")
-    const found = typeof message.id === "string" && message.id.length > 0 ? null : HANDLE.exec(text)
+    const found = envelopeHandle(message, text)
     if (typeof message.id === "string" && message.id.length > 0) {
       if (seenIds.has(message.id)) problems.push(`row ${message.id} is dispatched twice`)
       seenIds.add(message.id)
@@ -1320,6 +1330,14 @@ interface Record_ {
   dispatched?: number
   dispatchedEst?: number
   dispatchedFits?: boolean
+  /** Estimated tokens of the dispatched rows that follow the last checkpoint
+   *  envelope — the unchanged tail `T_tail` of the cache-break-even formula in
+   *  `2026-11-30-acp-oc2-ledger-context-projections` spec § Cost model. Emitted
+   *  per invocation because the formula is per fold: `R` and `S` are the same
+   *  invocation's `hostEst` and `dispatchedEst`, and the tail behind the newest
+   *  envelope is what a fold cannot shrink. Absent when the dispatch carries no
+   *  envelope, which is also the case where no fold happened. */
+  tailBehindEst?: number
   managed?: boolean
   prefixEst?: number
   prefixRows?: number
@@ -1565,6 +1583,17 @@ for (const step of steps) {
     record.dispatchedEst = estMessages(dispatched)
     record.dispatchedDaemon = Math.round(daemonOfEst(record.dispatchedEst))
     record.dispatchedFits = record.dispatchedEst <= HARD
+    // `T_tail`: what a fold could not shrink. The tail is measured behind the
+    // *newest* envelope, because that is the row the fold just wrote; everything
+    // after it is protected recent work that stays in every later dispatch. It is
+    // the formula's third measured input besides `R` (hostEst) and `S`
+    // (dispatchedEst), so it is emitted rather than recomputed by every reader.
+    let lastEnvelope = -1
+    dispatched.forEach((message, at) => {
+      const text = (message?.content ?? []).map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n")
+      if (envelopeHandle(message, text) !== null) lastEnvelope = at
+    })
+    record.tailBehindEst = lastEnvelope >= 0 ? estMessages(dispatched.slice(lastEnvelope + 1)) : undefined
     record.checkpoints = shape.handles.length
     record.newCheckpoints = [...shape.handles].filter((handle) => !lastHandles.has(handle)).length
     lastHandles = new Set(shape.handles)

@@ -171,6 +171,51 @@ export const MATRIX: ArmSpec[] = [
     expect: "N10a",
     note: "the explicit impossible-load outcome, isolated from a broken window: the live 1 M shape with a 0.5% pressure share puts the ceiling (5 243 + one 5 000-token benefit step = 10 243) under the 16 799-daemon-token structural floor, so no dispatch can be both at or under the ceiling and at or above the floor. N10 must then say it is not graded instead of blaming the daemon for an impossible request or passing vacuously; this arm is the discriminating half of that distinction and must never be green on N10a. (A window smaller than the daemon's own overhead is a different failure — over_budget before any fold — and is not what this arm isolates.)",
   },
+  // ------------------------------------------------------------ non-ledger baselines
+  //
+  // `2026-11-30-acp-oc2-non-ledger-baseline-sweep.md` needs the policies a ledger
+  // projection would be compared *against*: the shipped policy, a softer and a
+  // harder occupancy band, lazy folding, and batched spans. All five run the same
+  // seeded `live28` history at the same window, so a difference between them is a
+  // policy difference and nothing else. The band arms use `--pressure`, which
+  // writes the variant file the daemon is started with *and* the one the oracles
+  // grade against; the other two use `--settings`, resolved from the repository
+  // root because that is the matrix child's working directory.
+  //
+  // Measured while choosing the shares (28 turns, 200k, seed 1): 0.67 and 0.30 are
+  // green, 0.62/0.68/0.76 red N10 on a size tie, 0.80 red N11. The band outcome is
+  // a step function of the share, not a monotone one, which is why the two band
+  // arms are values that were probed rather than points on a curve.
+  {
+    name: "baseline-shipped",
+    args: ["--workload", "live28", "--turns", "28", ...W200, "--seed", "1"],
+    expect: "pass",
+    note: "the reference policy the other four are measured against: shipped settings-v3.json, the same 28-admission history and seed",
+  },
+  {
+    name: "baseline-band-soft",
+    args: ["--workload", "live28", "--turns", "28", ...W200, "--seed", "1", "--pressure", "0.67"],
+    expect: "pass",
+    note: "soft occupancy band: 67% of the window instead of the shipped 75%, so the projection is held smaller without moving anything else",
+  },
+  {
+    name: "baseline-band-hard",
+    args: ["--workload", "live28", "--turns", "28", ...W200, "--seed", "1", "--pressure", "0.3"],
+    expect: "pass",
+    note: "hard occupancy band: 30% of the window. The cost of the smaller projection is paid in folds (11 against the reference's 5) and therefore in summariser calls",
+  },
+  {
+    name: "baseline-lazy",
+    args: ["--workload", "live28", "--turns", "28", ...W200, "--seed", "1", "--settings", "checks/fixtures/sweep/lazy.json"],
+    expect: "pass",
+    note: "lazy folding: a 100k-token protected tail, `min_pressure_benefit_tokens` 100000 and `selection.min_release` 24000. Documents what the policy surface can and cannot buy — see the sweep report's finding on deferral",
+  },
+  {
+    name: "baseline-batch",
+    args: ["--workload", "live28", "--turns", "28", ...W200, "--seed", "1", "--settings", "checks/fixtures/sweep/batch.json"],
+    expect: "pass",
+    note: "large-batch variant: `span_target_tokens` 40000, so one checkpoint stands for the whole selected span instead of a single unit. Removes every rollup on this history",
+  },
 ]
 
 /** The required categories (main's gate brief) and the arms that cover each one.
@@ -189,6 +234,13 @@ export const CATEGORIES: Record<string, string[]> = {
   "configuration consistency": ["config-audit", "config-invalid-settings", "config-daemon-no-settings", "default-wiring-200k"],
   "pressure convergence and fold announcement (live 28-admission shape)": ["pressure-1m", "pressure-1m-real", "pressure-impossible"],
   "planted negative controls": ["control-duplicate-row", "control-drop-row", "control-oversize", "control-pressure-nofold", "control-pressure-real"],
+  "non-ledger baselines (shipped, soft band, hard band, lazy, batched)": [
+    "baseline-shipped",
+    "baseline-band-soft",
+    "baseline-band-hard",
+    "baseline-lazy",
+    "baseline-batch",
+  ],
 }
 
 /**
@@ -228,6 +280,11 @@ export const CHECK_GROUPS: Record<"a" | "b", string[]> = {
     "pressure-impossible",
     "control-pressure-nofold",
     "control-pressure-real",
+    "baseline-shipped",
+    "baseline-band-soft",
+    "baseline-band-hard",
+    "baseline-lazy",
+    "baseline-batch",
   ],
 }
 
@@ -252,7 +309,8 @@ export function assertCheckGroups(): void {
 }
 
 /** Throws when the matrix and the category map disagree: an arm in no category,
- *  a category naming an arm that does not exist, or a duplicate arm name. */export function assertMatrixCoverage(): void {
+ *  a category naming an arm that does not exist, or a duplicate arm name. */
+export function assertMatrixCoverage(): void {
   const names = MATRIX.map((arm) => arm.name)
   if (new Set(names).size !== names.length) throw new Error(`matrix names are not unique: ${names.join(", ")}`)
   const covered = new Set<string>()
