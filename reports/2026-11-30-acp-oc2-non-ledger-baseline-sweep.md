@@ -48,7 +48,7 @@ which prints, and the check reprints, the provenance:
 
 ```
 engine          checks/support/replay-prod.ts
-engine sha256   aa00febaa5197f1ff029ad12d99f4a9cb3fc22c704fd06d0ea07ebeef2a2394c
+engine sha256   ce3159b56b19ad807451649bba5c3b1910e7b72b7d81dfcf2006164ed0fe1f45
 history         live28, 28 turns, --seed 1, --context 200000 --output 32000 (shipped settings-v3.json)
 prices          p_w 0.3 / M tokens, p_c 0.1 / M tokens, (p_w−p_c)/p_c = 2
 seeds           --seed 1 for all five arms (set in the arm args, so the history is the same for every
@@ -63,7 +63,7 @@ Policy files, so a reader can tell exactly what ran:
 a62b52987ad7c2734b525be859e8bc680767bd4a848be05f47b3620105085345  checks/fixtures/sweep/batch.json
 ```
 
-The check exits `baseline-sweep: 11 ok, 0 failed (<base>)`; all 11 gradings and the table are printed together, so a number in this report cannot silently drift from the evidence run.
+The check exits `baseline-sweep: 12 ok, 0 failed (<base>)`; all 12 gradings and the table are printed together, so a number in this report cannot silently drift from the evidence run. The twelfth grading is the checkout-survival condition described under Verification.
 
 ## Prices
 
@@ -148,11 +148,18 @@ Recorded as gaps rather than filled with machinery, per the ticket's convergence
 | `cd project && cargo build --offline` | exit 0 (`database or disk is full` in cargo's own stderr is its registry last-use cache in the container HOME, not the build) |
 | `bun checks/typecheck.ts` | `PASS` — tsc 7.0.2, `strict` true, 116 files scanned, 0 diagnostics |
 | `bun checks/pin.ts` | `pin: PASS 3e4b2cbf4c561b60b5d8416cc9040ff94948e21d` |
-| `bun checks/baseline-sweep.ts` | `baseline-sweep: 11 ok, 0 failed` |
+| `bun checks/baseline-sweep.ts` | `baseline-sweep: 12 ok, 0 failed` |
 | `bun checks/replay-prod-b.ts` (24 arms, incl. the five new) | `REPLAY MATRIX PASS`, 24/24 `ok` |
 | `bun checks/replay-prod.ts` (group a, 4 heavy arms) | `REPLAY MATRIX PASS`, 4/4 `ok` — the four unchanged arms still pass with the engine edit in place |
 
-Two runs of the sweep (`--base …/sweep-run2`, `--base …/sweep-run3`) produced byte-identical tables, so the numbers above are reproducible rather than a single sample. One intermediate invocation reported `baseline-lazy` and `baseline-batch` as `REPLAY FAIL []` with no verdict line; the cause was two lane invocations overlapping — the lane runner re-extracts its checkout on every call, so the second call deleted `checks/fixtures/sweep/*.json` under the running children. Re-running the same arms alone was green, and no code changed between the failing and passing runs. Lane work must be serialised.
+Repeated sweep runs (`--base …/sweep-run2`, `…/sweep-run3`, `…/w1-1549336`, `…/w2-1549336`, `…/w3-1549336`) produced byte-identical tables, and one was launched from `/tmp` rather than the repository root (`--base …/wt-1549336`) and printed the same 12 gradings, so the numbers above are reproducible rather than a single sample.
+
+Two run-to-run failures were investigated rather than annotated, and both had a real cause:
+
+- A relative `--settings` was resolved against the process's cwd, while the matrix spawns its children with an inherited cwd. Because the arm args are repo-relative (`checks/fixtures/sweep/lazy.json`), `baseline-lazy` and `baseline-batch` only resolved when the engine was launched from the repository root; anywhere else the child died with `no verdict line from the child (exit 1)` at its `readFileSync` of the settings file. This was deterministic, not intermittent: four consecutive runs from a directory outside the repository failed on exactly those two arms while the same command from the repository root passed. The engine now resolves a relative `--settings` against the repository root, so an arm's args are its full reproduction from any directory.
+- The lane runner re-extracts its checkout on every invocation, so two overlapping invocations delete each other's tree. The check now asserts it was not disturbed: it fingerprints the engine and its two fixture files before spawning the matrix, re-checks them afterwards, and fails with `the checkout was not replaced under the run` — printing `the run was destroyed by a concurrent re-staging of this checkout; nothing was measured` and exiting non-zero without dereferencing a summary that was never written. That condition fired once for real (during a period when another lane was re-staging) and the run was discarded, which is what it is for. Lane work must still be serialised.
+
+The engine also reads its policy file exactly once and takes the provenance hash over those same bytes, so the printed `engine sha256` and policy hashes describe the bytes the oracles actually parsed.
 
 The five new arms are in `CHECK_GROUPS.b`, and `assertMatrixCoverage()`/`assertCheckGroups()` pass, so `--list` shows them under the category `non-ledger baselines (shipped, soft band, hard band, lazy, batched)`.
 

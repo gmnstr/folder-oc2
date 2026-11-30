@@ -35,7 +35,7 @@
 // price constant exists in this repository, so they are named in the output and the
 // sensitivity to the write/cached ratio is printed beside the floor.
 
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -45,6 +45,21 @@ const ROOT = resolve(import.meta.dir, "..")
 const ENGINE = join(ROOT, "checks", "support", "replay-prod.ts")
 const BASE = flag("base", "") || mkdtempSync(join(tmpdir(), "acp-baseline-sweep-"))
 mkdirSync(BASE, { recursive: true })
+
+/** The engine and the two policy fixtures must still exist when the matrix has
+ *  finished. Each arm is a child of the matrix that re-reads `checks/support/`
+ *  and its `--settings` file minutes into the run, so a checker that finds the
+ *  checkout replaced halfway through reports a policy failure for what is really
+ *  a staging race. The lane runner extracts a fresh checkout over the old one on
+ *  every invocation and holds no lock, so two concurrent runs of the same lane
+ *  delete each other's tree; that produced `no verdict line from the child
+ *  (exit 1)` and `error: Module not found "checks/support/replay-prod.ts"` here.
+ *  Naming it as its own condition keeps the cause visible instead of letting it
+ *  masquerade as an intermittent arm failure. */
+const REQUIRED = [ENGINE, join(ROOT, "checks", "fixtures", "sweep", "lazy.json"), join(ROOT, "checks", "fixtures", "sweep", "batch.json")]
+/** The engine's content before the matrix starts, so a replacement is provable
+ *  rather than assumed. Captured here, before any child is spawned. */
+const engineBefore = existsSync(ENGINE) ? new Bun.CryptoHasher("sha256").update(readFileSync(ENGINE)).digest("hex") : null
 
 /** The five arms, in the order the report prints them. Each names a policy
  *  difference and nothing else: they share workload, turn count, window and seed
@@ -151,7 +166,7 @@ interface Run {
 }
 
 const child = Bun.spawnSync({
-  cmd: ["bun", ENGINE, "--matrix", "--only", ARMS.join(","), "--base", BASE],
+  cmd: ["bun", ENGINE, "--matrix", "--only", ARMS.join(","), "--base", BASE, "--jobs", "1"],
   cwd: ROOT,
   stdout: "pipe",
   stderr: "pipe",
@@ -159,6 +174,27 @@ const child = Bun.spawnSync({
 const stdout = child.stdout.toString()
 const stderr = child.stderr.toString()
 const verdicts = stdout.split("\n").filter((line) => line.startsWith("ok  ") || line.startsWith("FAIL "))
+// The arms run one at a time (`--jobs 1`): determinism is worth more than wall
+// clock here, and five short arms do not need the fan-out. They are also
+// independent by construction — each gets its own `--out` directory under BASE.
+//
+// The one thing they cannot own is the checkout they are started from. A lane
+// runner that re-stages the tree (`rm -rf` + re-extract) while this check is in
+// flight deletes the engine and the fixtures under the children, which then exit
+// with `Module not found` and print no verdict line at all — indistinguishable,
+// in the verdict text alone, from an arm that genuinely failed. That is a harness
+// failure and it must be *named*, not counted as a red arm, so the required files
+// and the engine's content are compared after the matrix returns.
+const surviveMissing = REQUIRED.filter((path) => !existsSync(path))
+const engineAfter = existsSync(ENGINE) ? new Bun.CryptoHasher("sha256").update(readFileSync(ENGINE)).digest("hex") : null
+const replaced = surviveMissing.length > 0 || (engineBefore !== null && engineAfter !== engineBefore)
+check(
+  "the checkout was not replaced under the run",
+  !replaced,
+  replaced
+    ? `the checkout changed while the sweep ran (${surviveMissing.length > 0 ? `missing: ${surviveMissing.map((path) => path.slice(ROOT.length + 1)).join(", ")}` : "the engine's content changed"}) — a concurrent re-staging of this lane deletes the tree under the children, so a missing verdict line is a harness failure and not an arm result; let this lane run alone`
+    : `${REQUIRED.length} required file(s) still present with the engine at ${engineBefore?.slice(0, 12) ?? "?"}`,
+)
 check(
   "the matrix ran every baseline arm",
   verdicts.length === ARMS.length,
@@ -170,6 +206,13 @@ check(
   red.length === 0 && /^REPLAY MATRIX PASS/m.test(stdout),
   red.length ? red.join(" | ") : "REPLAY MATRIX PASS",
 )
+// Nothing below can be measured from a tree that disappeared: say why and stop,
+// rather than dereferencing a summary.json that was never written (which would
+// report a stack trace where a cause belongs).
+if (replaced) {
+  console.log(`baseline-sweep: ${passed} ok, ${failures} failed (${BASE}) — the run was destroyed by a concurrent re-staging of this checkout; nothing was measured`)
+  process.exit(1)
+}
 
 function readArm(tag: string): Run {
   const out = join(BASE, tag)

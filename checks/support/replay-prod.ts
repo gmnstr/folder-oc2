@@ -18,7 +18,7 @@
 // counters: a replay that graded the shim with the shim's own functions could not
 // see the defects it exists to find.
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, statfsSync, realpathSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { isAbsolute, join, resolve } from "node:path"
 import { createHash } from "node:crypto"
 import { cpus } from "node:os"
 import { MATRIX, assertMatrixCoverage } from "./replay-prod-arms"
@@ -264,7 +264,13 @@ mkdirSync(STATE, { recursive: true })
 const PRESSURE = Number(arg("pressure", "0"))
 const SHIPPED = ((): string => {
   const named = arg("settings", "")
-  const base = named.length > 0 ? named : SHIPPED_BASE
+  // A relative `--settings` is resolved against the repository root, not the
+  // process's cwd. Arm args are repo-relative (`checks/fixtures/sweep/*.json`)
+  // and the matrix spawns its children with an inherited cwd, so resolving
+  // against cwd made the same arm pass from the repo root and fail with ENOENT
+  // from anywhere else — a reproducibility defect in the documented command, not
+  // an arm result. Absolute paths are used as given.
+  const base = named.length > 0 ? (isAbsolute(named) ? named : resolve(ROOT, named)) : SHIPPED_BASE
   if (!(PRESSURE > 0)) return base
   const variant = JSON.parse(readFileSync(base, "utf8"))
   variant.max_context_pressure = PRESSURE
@@ -272,8 +278,15 @@ const SHIPPED = ((): string => {
   writeFileSync(path, JSON.stringify(variant, null, 2) + "\n")
   return path
 })()
+/** The policy text this run is graded against, read exactly once.
+ *
+ *  The summary's provenance hash is taken over these same bytes, so the hash
+ *  printed beside a result is provably the hash of the policy the oracle parsed
+ *  — not a second read of a path that could have been replaced in between. */
+const SHIPPED_TEXT = readFileSync(SHIPPED, "utf8")
+const SHIPPED_SHA256 = new Bun.CryptoHasher("sha256").update(SHIPPED_TEXT).digest("hex")
 
-const settings = JSON.parse(readFileSync(SHIPPED, "utf8"))
+const settings = JSON.parse(SHIPPED_TEXT)
 
 let BACKEND = BIN
 if (TAP) {
@@ -1158,8 +1171,7 @@ async function auditConfiguration(mode: string): Promise<never> {
   }
   mkdirSync(AUDIT_STATE, { recursive: true })
 
-  const shippedText = readFileSync(SHIPPED, "utf8")
-  const shippedJson = JSON.parse(shippedText)
+  const shippedJson = JSON.parse(SHIPPED_TEXT)
   let shippedPolicy: any = null
   try {
     shippedPolicy = await readSettings(SHIPPED)
@@ -1238,7 +1250,7 @@ async function auditConfiguration(mode: string): Promise<never> {
       record(entry.id, visible, `hook ${probe.hook ? "registered" : "missing"}; log ${JSON.stringify(probe.logs.slice(0, 240))}`, entry.why)
     }
     const copyPath = join(AUDIT_STATE, "valid-copy.json")
-    writeFileSync(copyPath, shippedText)
+    writeFileSync(copyPath, SHIPPED_TEXT)
     const copy = await probeSetup("explicit", copyPath, join(AUDIT_STATE, "state-valid-copy"))
     record(
       "config:valid-copy",
@@ -2348,7 +2360,7 @@ const summary = {
   policy: {
     file: SHIPPED,
     daemon_argv: daemonSettings,
-    sha256: new Bun.CryptoHasher("sha256").update(readFileSync(SHIPPED)).digest("hex"),
+    sha256: SHIPPED_SHA256,
     // The whole parsed policy, so the matrix runner can prove that the explicit
     // wiring and the default wiring resolved the same values (C3/N5).
     effective: settings,
