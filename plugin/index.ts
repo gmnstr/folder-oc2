@@ -50,6 +50,8 @@ import { chatNotifier, FoldTurn, foldNoticeText, watchNotices } from "./notice"
 import type { ChatNotifier } from "./notice"
 import { DEFAULT_MAX_RESULTS, registerRetrieval } from "./retrieval"
 import { EventLog } from "./events"
+import { registerCheckpoint, rememberTrigger } from "./checkpoint"
+import { expectationOf } from "../tools/checkpoint-signal"
 import type { ModelPolicy, Settings } from "./settings"
 import {
   attribution,
@@ -239,6 +241,17 @@ export interface SyncReply {
     readonly remaining?: unknown
     readonly error?: string
     readonly span?: ReadonlyArray<string>
+  }
+  /** T9: the daemon's lifetime statement for the projection it just returned. Only
+   * `reason` is interpreted here — `lifetime_below_break_even` becomes one
+   * checkpoint expectation on the next ledger tool response. A daemon that
+   * predates the field omits it, and an omission clears the last statement. */
+  readonly deferred?: {
+    readonly censored?: number
+    readonly expected_turns?: number
+    readonly needed_turns?: number | null
+    readonly observed?: number
+    readonly reason?: string
   }
 }
 
@@ -2871,6 +2884,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       const pair = heldOf(reply)
       if (pair !== undefined) deps.held?.set(sessionID, pair)
       else deps.held?.delete(sessionID)
+      // T9: the daemon's latest lifetime statement replaces the one before it, and
+      // a reply that states none clears it — the expectation travels on the next
+      // ledger tool response, never as a turn of its own.
+      rememberTrigger(sessionID, expectationOf(reply))
       moves++
     } catch (error) {
       // C5 (c): with a commit outstanding the daemon's state is unknown, so no
@@ -3751,6 +3768,18 @@ export const ACPOpenCode = Plugin.define({
       // A registry that refuses the tools leaves the hook working; the model
       // simply cannot ask for material this turn.
       log(`the retrieval tools were not registered: ${detailOf(error)}`)
+    }
+
+    // T9: the ledger tool, carrying the checkpoint expectation on its response.
+    // Registered after the hook for the same reason as retrieval: a tool that
+    // appears only once a fold is refused cannot be relied on by instructions
+    // already in the request.
+    try {
+      await registerCheckpoint(ctx, { events })
+    } catch (error) {
+      // A registry that refuses the tool leaves the hook working; the expectation
+      // then has no surface this turn, which is a missing line, not a fault.
+      log(`the ledger tool was not registered: ${detailOf(error)}`)
     }
 
     return () => releaseBackend(backend)

@@ -34,6 +34,11 @@ export type EventKind =
   | "unmanaged"
   | "notice"
   | "usage"
+  /** One line per delivered checkpoint expectation: the ids the response carries,
+   * the deferral the daemon stated, and the fact that the action could not be
+   * observed. Telemetry only — no answer is built from it, and the response body
+   * is byte-identical whether or not this line is written. */
+  | "checkpoint"
 
 export interface EventStatus {
   /** Absolute path of the file this writer appends to. */
