@@ -100,11 +100,28 @@ function namedHandlesOf(notices: ReadonlyArray<any>): Set<string> {
   return new Set(notices.flatMap((line) => (Array.isArray(line?.detail?.handles) ? line.detail.handles : [])))
 }
 
-function handleCoverage(notices: ReadonlyArray<any>, committed: ReadonlySet<string>): { covered: boolean; invented: string[]; missing: string[] } {
-  const named = namedHandlesOf(notices)
-  const invented = [...named].filter((handle) => !committed.has(handle))
-  const missing = [...committed].filter((handle) => !named.has(handle))
+export interface Coverage {
+  covered: boolean
+  invented: string[]
+  missing: string[]
+}
+
+/**
+ * The two-set coverage rule every oracle here shares: what the artifact claims
+ * to carry against what the source says it must carry. `invented` names claims
+ * with no source, `missing` names source entries with no claim, and `covered`
+ * is true only when both are empty. Exported because the ledger fidelity grader
+ * applies the same rule to item ids, and two copies of it could drift apart.
+ */
+export function coverageOf(named: Iterable<string>, committed: ReadonlySet<string>): Coverage {
+  const seen = named instanceof Set ? named : new Set(named)
+  const invented = [...seen].filter((name) => !committed.has(name))
+  const missing = [...committed].filter((name) => !seen.has(name))
   return { covered: invented.length === 0 && missing.length === 0, invented, missing }
+}
+
+function handleCoverage(notices: ReadonlyArray<any>, committed: ReadonlySet<string>): Coverage {
+  return coverageOf(namedHandlesOf(notices), committed)
 }
 
 function chatSideOk(input: NoticeGradingInput): boolean {

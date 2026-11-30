@@ -216,6 +216,21 @@ export const MATRIX: ArmSpec[] = [
     expect: "pass",
     note: "large-batch variant: `span_target_tokens` 40000, so one checkpoint stands for the whole selected span instead of a single unit. Removes every rollup on this history",
   },
+  // ------------------------------------------------------------ ledger-augmented arm
+  //
+  // The same seeded `live28` history and window as the five baselines, with one
+  // difference: a canonical ledger projection rides the head of every dispatch as
+  // the T5 augmentation entry, through the plugin's own sync request (T8's
+  // `Options.augmentationFile`). The text is a committed fixture, not a file the
+  // arm renders at run time, so the matrix gate can run this arm standalone; the
+  // single entry (`checks/ledger-replay.ts`) re-renders it from the committed
+  // records and asserts the fixture has not drifted.
+  {
+    name: "ledger-augmented-200k",
+    args: ["--workload", "live28", "--turns", "28", ...W200, "--seed", "1", "--augment", "checks/fixtures/ledger-replay/augmentation.txt"],
+    expect: "pass",
+    note: "the ledger arm: the same history as baseline-shipped plus the canonical ledger projection at the head of every dispatch (T5 augmentation through the plugin sync, T3 renderer). A1 proves the text reached the dispatched head byte for byte; its token figure is an upper bound on cost because a constant head text is cached on the wire, and the replay metric has no cache channel to price it",
+  },
 ]
 
 /** The required categories (main's gate brief) and the arms that cover each one.
@@ -241,6 +256,7 @@ export const CATEGORIES: Record<string, string[]> = {
     "baseline-lazy",
     "baseline-batch",
   ],
+  "ledger-augmented (same history, ledger projection at the head)": ["ledger-augmented-200k"],
 }
 
 /**
@@ -285,6 +301,7 @@ export const CHECK_GROUPS: Record<"a" | "b", string[]> = {
     "baseline-band-hard",
     "baseline-lazy",
     "baseline-batch",
+    "ledger-augmented-200k",
   ],
 }
 

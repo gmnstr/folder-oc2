@@ -34,7 +34,7 @@
  *     the only bounds there are, and `turn_work_budget_ms` is read between moves.
  */
 import { Plugin } from "@opencode/plugin"
-import { realpathSync, statSync } from "node:fs"
+import { readFileSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import {
   applyProjection,
@@ -173,6 +173,12 @@ interface Options {
    * either way it is resolved to an absolute real path and passed to the daemon as
    * `--settings`, which the daemon requires (O1). */
   settingsFile?: string
+  /** A file whose text rides the head of every `sync` as one augmentation entry.
+   * Check-only, in the style of `ContextDeps.daemonTimeoutMs`: nothing reads it
+   * from the environment or from operator settings, so only a caller that already
+   * builds this context can name it. Absent leaves the request without an
+   * `augmentation` key, which the daemon reads as "unchanged". */
+  augmentationFile?: string
 }
 
 /** The daemon's reply to `sync`, v2. Fields the shim does not read are not
@@ -2784,6 +2790,15 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     }
 
     const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
+    // T8: a caller that already builds this context may name a file whose text
+    // rides the head of the request as one augmentation entry. It is read here
+    // and nowhere else — never from the environment, never merged from operator
+    // settings — so a hook the host built in production cannot be pointed at a
+    // file by anything but a caller that supplies this option itself.
+    if (deps.options.augmentationFile !== undefined) {
+      const beside = readFileSync(deps.options.augmentationFile, "utf8").trim()
+      if (beside !== "") request.augmentation = [{ kind: "augmentation", slot: 0, text: beside }]
+    }
     // I1: name the prefix the daemon already holds, when this shim can show it is
     // byte-identical to what it sent, and send only the rows after it.
     let prebuilt = rowsText
