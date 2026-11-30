@@ -84,6 +84,8 @@ The graded text is `summary.json`'s `augmentation.text` from the ledger arm's ow
 | invalidation shown | 1/1 | `invalidated item=acp-oc2.t6-eligibility reason=status status=blocked->done by=seq=10` |
 | structure | ok | head line `ledger head=10 items=3 records=10` first, items in id order, `delta head=6->10 count=6` last |
 
+The evidence axis is anchored rather than pattern-matched: the fixture's three evidence digests are the true sha256 of the files they name (§9), so an `epistemic=verified` reading is earned; the grader's digest grammar (64 lowercase hex) is a shape check, and the fixture supplies values that survive a real check.
+
 Verdict line: `graded: facts 3/3 retained, tags 3/3, epistemic 3/3, supersessions 1/1, invalidations 1/1`, then `ok the dispatched projection is graded accepted on all four axes: no failure`.
 
 The supersession axis is graded twice on purpose — in the item line and in the delta — because a projection can correct the item and still tell a reader in the delta that nothing moved; either half alone is defeatable, and the unheeded-supersession control targets exactly that pair.
@@ -107,7 +109,7 @@ ok the augmentation file is reachable only from a caller that builds the context
 | command (in the t8 lane, `lane-run.sh t8`) | outcome |
 | --- | --- |
 | `bun checks/typecheck.ts` | PASS (tsc 7.0.2, strict, 125 files, 0 diagnostics) |
-| `bun checks/ledger-replay.ts --base $REMOTE/lr-final3` | `ledger-replay: 16 ok, 0 failed` |
+| `bun checks/ledger-replay.ts --base $REMOTE/lr-final3` | `ledger-replay: 16 ok, 0 failed` (figures below re-confirmed on `lr-final4` after the fixture's evidence digests were pinned to the true digests of the files they name) |
 | `bun checks/notice-grading.ts` | PASS (N11 grader still rejects the pre-change violations: 21 fed in, 0 not rejected) — extended, not forked |
 | `bun checks/ledger-adapter.ts` | PASS (render order, multi-line, no trailing newline; `skip real: no vault store at /mnt/vault/.git/ledger/events.jsonl`) |
 | `bun checks/replay-prod.ts` | `REPLAY MATRIX PASS`, `G9 replay group a finished in 37.3s with exit 0` |
@@ -133,7 +135,7 @@ The matrix runs in the entry are a six-arm subset (`--jobs 1`); the group runs a
 | --- | --- |
 | `checks/ledger-replay.ts` | new entry (371 lines): fixtures, four controls before any arm, six-arm matrix, identical-history assertion, ledger-arm `A1`/dispatch-equality/grade/control-recheck, arm table, T1 bar observation, cost note |
 | `checks/support/ledger-fidelity.ts` | new deterministic grader (602 lines): `truthOf`, `gradeProjection`, `ledgerFidelitySelfTest` with the four corruptions |
-| `checks/fixtures/ledger-replay/records.jsonl` | 10 records over three items; hashes are pattern-valid 64-hex (the store validates the pattern and never recomputes) |
+| `checks/fixtures/ledger-replay/records.jsonl` | 10 records over three items. Record `hash` values are opaque, pattern-valid 64-hex placeholders (the store validates the pattern and never recomputes a digest), while the three **evidence** digests are the true sha256 of the files they name at this commit — `project/src/main.rs`, `checks/augmentation.ts`, this report — because the evidence axis is the one being graded: a `verified` status that rests on a digest which does not match its file would be the exact dishonesty §4 grades. The report's digest is a snapshot of the committed report; a later edit makes the pointer stale, which is detectable rather than silent |
 | `checks/fixtures/ledger-replay/augmentation.txt` | the canonical render (`renderCanonical`), 2 109 chars, byte-identical to a fresh render after neutralisation |
 | `checks/support/notice-grading.ts` | extracted `coverageOf(named, committed)` and reused it from `handleCoverage` — one two-set rule for handles and for item ids; no forked oracle |
 | `checks/support/replay-prod-arms.ts` | added arm `ledger-augmented-200k`, its category `ledger-augmented (same history, ledger projection at the head)`, and its place in `CHECK_GROUPS.b` (28 arms, group a unchanged) |
