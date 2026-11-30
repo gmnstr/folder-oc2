@@ -13,9 +13,9 @@ comment, and records the verification below.
 
 | file | change |
 | --- | --- |
-| `project/src/main.rs` | `fn augmentation_of(stated: &Value) -> Result<Vec<Augmentation>, Failure>` (project/src/main.rs:669) validates a whole set; `struct Augmentation { slot: u32, text: String }` (project/src/main.rs:1286-1303); `Session.augmentation` (project/src/main.rs:1304-1307); the sync handler reads the field (project/src/main.rs:759-773); `projection_entries` emits the entries at the head (project/src/main.rs:4459-4471); `augmentation_tokens` (project/src/main.rs:7539) and `turn_tokens` (project/src/main.rs:7557) add their price to the reported total at both call sites; the digest is taken after the entries are composed (project/src/main.rs:4348-4375) |
-| `plugin/projection.ts` | `placeAugmentation` (plugin/projection.ts:362-407), the `case "augmentation":` arm of `placeEntry` (plugin/projection.ts:412-430), and a corrected comment at plugin/projection.ts:395-398 — it now says that the envelope is *not* what neutralises the text and that `neutraliseDelimiters` is applied once, as the text is placed. The code did not change |
-| `plugin/index.ts` | `removedRowsOf` counts the entries placed *beside* rows (`guidance` and `augmentation`) instead of only the guides, and is exported so a check can drive it (plugin/index.ts:1459-1480) |
+| `project/src/main.rs` | `fn augmentation_of(stated: &Value) -> Result<Vec<Augmentation>, Failure>` (project/src/main.rs:669) validates a whole set; `struct Augmentation { slot: u32, text: String }` (project/src/main.rs:1450-1462); `Session.augmentation` (project/src/main.rs:1464-1467); the sync handler reads the field (project/src/main.rs:764-773); `projection_entries` emits the entries at the head (project/src/main.rs:4796-4808); `augmentation_tokens` (project/src/main.rs:8024) and `turn_tokens` (project/src/main.rs:8038) add their price to the reported total at both call sites (`project/src/main.rs:4683`, `:6497`); the digest is taken after the entries are composed (project/src/main.rs:4694) |
+| `plugin/projection.ts` | `placeAugmentation` (plugin/projection.ts:365-407), the `case "augmentation":` arm of `placeEntry` (plugin/projection.ts:433-435), and a corrected comment at plugin/projection.ts:395-398 — it now says that the envelope is *not* what neutralises the text and that `neutraliseDelimiters` is applied once, as the text is placed. The code did not change |
+| `plugin/index.ts` | `removedRowsOf` counts the entries placed *beside* rows (`guidance` and `augmentation`) instead of only the guides, and is exported so a check can drive it (plugin/index.ts:1460-1468) |
 | `checks/augmentation.ts` | new check, 36 named claims; drives the real daemon through `daemon-args.ts` and the plugin's own `applyProjection`/`enveloped`/`removedRowsOf` |
 | `reports/2026-11-30-acp-oc2-augmentation-entry.md` | this report |
 
@@ -33,8 +33,8 @@ rather than collapsing both onto "no entries".
 
 Augmentation never reaches the `kept` channel. `projection_entries` builds the
 augmentation entries first and then lets the rendered rows fill `kept`
-(project/src/main.rs:4459-4471); `keep_drop` is computed from `kept` alone
-(project/src/main.rs:4581). There is no code path by which an augmentation entry
+(project/src/main.rs:4796-4808); `keep_drop` is computed from `kept` alone
+(project/src/main.rs:4904). There is no code path by which an augmentation entry
 could enter, leave or reorder either list, so the byte-identity the check observes
 is a consequence of the shape of the code rather than an invariant re-asserted on
 each reply. The check still compares the bytes, because a future edit could route
