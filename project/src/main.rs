@@ -657,6 +657,77 @@ impl Daemon {
             .and_then(|value| value.as_u64())
     }
 
+    /// The augmentation set one request states, parsed and put in slot order.
+    ///
+    /// Present is a whole set, not an addition: the caller states the ledger and
+    /// operational state it wants carried this turn, and the set is the current
+    /// one. Absent is not the empty set — [`Session::augmentation`] says why — so
+    /// this is only reached when the key is there. Every refusal is a refusal of
+    /// the whole request: a set half of which was understood is a projection whose
+    /// head the shim cannot predict, and the caller would be told nothing about
+    /// which entries it had lost.
+    fn augmentation_of(stated: &serde_json::Value) -> Result<Vec<Augmentation>, Failure> {
+        let items = stated.as_array().ok_or_else(|| {
+            Failure::new(
+                "augmentation",
+                "the augmentation set is not an array; a sync that carries none omits the key, and a caller that has none sends []",
+            )
+        })?;
+        let mut set: Vec<Augmentation> = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let object = item.as_object().ok_or_else(|| {
+                Failure::new("augmentation", &format!("augmentation entry {index} is not an object"))
+            })?;
+            let kind = object.get("kind").and_then(|value| value.as_str());
+            if kind != Some("augmentation") {
+                return Err(Failure::new(
+                    "augmentation",
+                    &format!(
+                        "augmentation entry {index} names kind {kind:?}; the one kind this wire carries beside the transcript is \"augmentation\""
+                    ),
+                ));
+            }
+            if object.len() != 3 {
+                return Err(Failure::new(
+                    "augmentation",
+                    &format!(
+                        "augmentation entry {index} carries {} keys; an entry is exactly kind, slot and text",
+                        object.len()
+                    ),
+                ));
+            }
+            let slot = object.get("slot").and_then(|value| value.as_u64()).ok_or_else(|| {
+                Failure::new(
+                    "augmentation",
+                    &format!("augmentation entry {index} states no slot; entries are ordered by a non-negative integer slot"),
+                )
+            })?;
+            let slot = u32::try_from(slot).map_err(|_| {
+                Failure::new(
+                    "augmentation",
+                    &format!("augmentation entry {index} states slot {slot}, past the head this wire can order"),
+                )
+            })?;
+            let text = object.get("text").and_then(|value| value.as_str()).ok_or_else(|| {
+                Failure::new("augmentation", &format!("augmentation entry {index} carries no text string"))
+            })?;
+            if text.trim().is_empty() {
+                return Err(Failure::new(
+                    "augmentation",
+                    &format!(
+                        "augmentation entry {index} is blank; an empty entry is a slot with nothing in it, and the shim would refuse the projection"
+                    ),
+                ));
+            }
+            set.push(Augmentation { slot, text: text.to_string() });
+        }
+        // Stable, so two entries stated at one slot keep the order they were
+        // stated in: the caller's order is the tie-break, which is the only thing
+        // it could be, since nothing else about the entries is comparable.
+        set.sort_by_key(|entry| entry.slot);
+        Ok(set)
+    }
+
     fn sync(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
         let session = self.session(req)?;
         if let Some(limit) = Self::window_of(req) {
@@ -685,6 +756,20 @@ impl Daemon {
             Ingress::Rows(rows) => rows,
             Ingress::Resync(reply) => return Ok(reply),
         };
+        // The augmentation set is the caller's, not the transcript's: it is read
+        // after the ingress (a resync reply carries no projection, so it says
+        // nothing about this either) and before the sync, because the report this
+        // turn returns is built from the set as it stands. Absent means this
+        // request says nothing about it and the session keeps what it holds — a
+        // sync carrying only a `fold_token` is a question about a lost commit, not
+        // a statement that the ledger state is gone. Present is the whole set, so
+        // it replaces rather than appends, and `[]` is how a caller says there is
+        // none now.
+        if let Some(stated) = req.get("augmentation") {
+            if !stated.is_null() {
+                session.augmentation = Self::augmentation_of(stated)?;
+            }
+        }
         // Taken before the sync, because the sync may mint a new proposal and the
         // proposal record holds the newest token: an answer looked up afterwards
         // would compare the token the shim carried against a record this same
@@ -1355,12 +1440,28 @@ struct Policy {
     shared: bool,
 }
 
+/// One external-augmentation entry: caller-owned text the projection carries
+/// beside the transcript rather than in place of it.
+///
+/// `slot` orders the entries among themselves and nothing else reads it. Two
+/// entries may share a slot — the sort is stable, so the order they were stated
+/// in survives — and the materialiser accepts equal anchors, so a whole set can
+/// stand at the head of the conversation.
+struct Augmentation {
+    slot: u32,
+    text: String,
+}
+
 struct Session {
     dir: PathBuf,
     name: String,
     limit: u64,
     host: Option<DurableHost>,
     floor: Option<FloorFile>,
+    /// The caller's external augmentation for this session, in the order it
+    /// was stated. Absent from a sync means the sync says nothing about it and
+    /// this keeps its value; `[]` is a statement that there is now none.
+    augmentation: Vec<Augmentation>,
     ids: Vec<String>,
     pending: Option<Pending>,
     next_proposal: u64,
@@ -2080,6 +2181,7 @@ impl Session {
             limit,
             host: None,
             floor: None,
+            augmentation: Vec::new(),
             ids: Vec::new(),
             pending: None,
             next_proposal: 1,
@@ -4578,9 +4680,17 @@ impl Session {
         // The number stays: the shim acts on "how much of the request is
         // withheld", but v2 does not publish the names (PROTOCOL-V2.md:89-92 removed
         // the v1 `withheld` object); a check reads the absence from the projection.
-        let tokens = reported_tokens(&rendered, &withheld, self.settings.limits.shared_guidance);
+        let tokens = turn_tokens(
+            &rendered,
+            &withheld,
+            self.settings.limits.shared_guidance,
+            &self.augmentation,
+        );
         // The digest names the entries this reply sends, computed before the list
         // is moved into the reply, so the two can never describe different lists.
+        // It reads the projection itself, so an augmentation entry is inside the
+        // frame: the digest moves when that text moves, and a cleared set returns
+        // it to the value the same history had without one.
         let projection_name = projection_digest::of(&projection);
         let mut out = serde_json::json!({
             "projection": projection,
@@ -4683,7 +4793,19 @@ impl Session {
                 }));
             }
         }
-        let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len());
+        let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len() + self.augmentation.len());
+        // The caller's augmentation stands at the head of the request, in slot
+        // order, before any row the transcript names. It is placed here rather
+        // than inside the loop because it is not a row and has no position in the
+        // history: `kept` below is the only channel to `keep_drop`, so nothing
+        // here can move a row between the two lists.
+        for entry in &self.augmentation {
+            projection.push(serde_json::json!({
+                "kind": "augmentation",
+                "slot": entry.slot,
+                "text": entry.text,
+            }));
+        }
         for item in rendered {
             match item {
                 Rendered::Message { msg, .. } => {
@@ -6368,7 +6490,16 @@ impl Session {
             .render(&host.history)
             .map_err(|e| Failure::new("projection", &format!("{e:?}")))?;
         let withheld = self.withheld_rows();
-        let tokens = reported_tokens(&rendered, &withheld, self.settings.limits.shared_guidance);
+        // The fit question is about the request that will be sent, so the head the
+        // caller asked for is part of the price: augmentation is not a row of the
+        // rendering, and a budget that ignored it would admit a turn the provider
+        // then refuses.
+        let tokens = turn_tokens(
+            &rendered,
+            &withheld,
+            self.settings.limits.shared_guidance,
+            &self.augmentation,
+        );
         Ok((tokens, rendered.len()))
     }
 
@@ -7881,6 +8012,36 @@ fn rendered_withheld_tokens(rendered: &[Rendered], withheld: &BTreeSet<MsgId>) -
 /// added here, so the reported number and the sent request stay one sum.
 fn reported_tokens(rendered: &[Rendered], withheld: &BTreeSet<MsgId>, shared: bool) -> u64 {
     rendered_tokens(rendered, shared).saturating_sub(rendered_withheld_tokens(rendered, withheld))
+}
+
+/// What the caller's augmentation costs the request.
+///
+/// Priced by the same primitive the rows are — `budget::estimate_tokens`, four
+/// characters to a token — because it is one row of the same request. There is no
+/// second basis and no envelope: an augmentation entry is placed as an ordinary
+/// `user` message with nothing framing it, so its text is the whole of what the
+/// model reads.
+fn augmentation_tokens(entries: &[Augmentation]) -> u64 {
+    entries
+        .iter()
+        .map(|entry| budget::estimate_tokens(&entry.text))
+        .sum()
+}
+
+/// The tokens one turn costs: the rendering, less what it withholds, plus the
+/// caller's augmentation.
+///
+/// `reported_tokens` stays the rendering's own sum so its meaning does not change
+/// with a caller that carries no augmentation; this is the number published as
+/// `tokens` and the one the budget question is asked of, so the reported number
+/// and the sent request stay one sum.
+fn turn_tokens(
+    rendered: &[Rendered],
+    withheld: &BTreeSet<MsgId>,
+    shared: bool,
+    augmentation: &[Augmentation],
+) -> u64 {
+    reported_tokens(rendered, withheld, shared).saturating_add(augmentation_tokens(augmentation))
 }
 
 /// Counts what the model actually reads, not what a report shows.

@@ -1444,19 +1444,27 @@ export function enveloped(
  * not a folded row and the delta cannot tell an entry it added from a row a fold
  * removed.
  *
- * `bare` is the projection as it will actually be placed (`enveloped`), so the
- * correction stays a length difference rather than a second count. The count is
- * about rows the fold *replaced*: an entry a later daemon emits beside the
- * transcript instead of in place of it is not one of them, and belongs in this
- * function rather than in the caller. */
-function removedRowsOf(
+ * `bare` is the projection as it will actually be placed (`enveloped`), and
+ * every entry that stands beside a row rather than in place of one is a message
+ * in `probe`, so the delta is short by exactly those entries and the correction
+ * is their count in `bare`. The count is about rows the fold *replaced*: an
+ * entry the daemon emits beside the transcript instead of in place of it is not
+ * one of them, and belongs in this function rather than in the caller.
+ *
+ * Two kinds stand beside: the guides this module adds, and a caller's
+ * augmentation. Counting only the guides would charge the augmentation — an
+ * entry that came from the daemon and replaces no row — to the fold account, and
+ * the notice would then name rows the fold never removed. With no augmentation
+ * in the projection the count is the guide delta the earlier form produced, so a
+ * projection that carries none is unaffected. */
+export function removedRowsOf(
   projection: ReadonlyArray<ProjectionEntry>,
   bare: ReadonlyArray<ProjectionEntry>,
   messages: ReadonlyArray<Message>,
   probe: ReadonlyArray<Message>,
 ): number {
-  const added = bare.length - projection.length
-  return coveredRowsOf(projection) || messages.length - probe.length + added
+  const beside = bare.filter((entry) => entry.kind === "guidance" || entry.kind === "augmentation").length
+  return coveredRowsOf(projection) || messages.length - probe.length + beside
 }
 
 /** How many host rows a projection's summaries stand for.
