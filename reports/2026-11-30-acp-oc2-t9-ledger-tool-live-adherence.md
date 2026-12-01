@@ -86,7 +86,10 @@ Primary result: **salient framing, 32 trials per condition — treated 32/32 adh
 
 Cost of the line itself, on the 32-trial run: prompt tokens per trial 493.0 → 544.0, i.e. **≈51 prompt tokens (231 request bytes) per ledger response**; at this route's list price that is ≈$0.000014 per response, and 14 976 → 17 152 of those tokens were billed at the cached rate.
 
-**Total spent on live calls: US$0.035676**, itemised by run (the cap was US$2):
+**Total spent on live calls: US$0.035676**, itemised by run (the US$2 cap was **agent-set,
+not operator-stated**: AGENTS.md §4 reserves an exceptional-spend ceiling to the operator and
+reads unstated as zero, so the cap authorised nothing — it was only an upper bound the run
+did not approach, at 1.8% of it):
 
 | run | purpose | USD |
 | --- | --- | --- |

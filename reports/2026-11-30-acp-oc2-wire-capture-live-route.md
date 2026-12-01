@@ -162,6 +162,17 @@ model, missed on 2 of 4 unpinned turns and hit on 11 of 11 pinned turns. The unp
 predate the client-side `provider` capture), so their misses are consistent with, but do
 not prove, origin variance.
 
+**Selection provenance, because it bounds how far this finding travels.** The pinned origin
+was not pre-registered. `deepseek` was tried first and rejected with the `404` quoted above,
+which lists exactly three candidate endpoints; DeepInfra was then taken from that list,
+*after* the unpinned misses in §4 had already been observed, and siliconflow and coreweave
+were never probed. So §5 establishes that **one origin out of three available candidates**
+caches the constant head — a property of DeepInfra's cache, not of the route as a whole.
+The wire runs are also unpriced: the capture record stores no response body and therefore no
+`cost`, so the billed amount is not known beyond "short completions over tens of requests",
+unlike the T9 arm which reports real `usage.cost`. Neither point affects the per-step
+`cache_read` figures, which are provider-reported counts carried verbatim.
+
 ## 6. Regression leg: a compressed upstream answer stays decodable at the client
 
 `tools/wire-capture/proxy.ts` forwards with `fetch`, which decodes a compressed upstream
