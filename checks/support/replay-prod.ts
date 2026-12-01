@@ -23,6 +23,7 @@ import { createHash } from "node:crypto"
 import { cpus } from "node:os"
 import { MATRIX, assertMatrixCoverage } from "./replay-prod-arms"
 import { gradeNotices, noticeGradingSelfTest, toastPayloadWellFormed } from "./notice-grading"
+import { summariseAutoFold } from "./auto-compress-summary"
 import { realSummarise, realTotals } from "./real-summariser"
 
 Bun.plugin({
@@ -275,6 +276,32 @@ mkdirSync(STATE, { recursive: true })
  *  daemon is started with *and* what the oracles grade against, so C1/C2 still
  *  compare the file that ran with the file the oracles read. */
 const PRESSURE = Number(arg("pressure", "0"))
+/** `--auto-compress`: the shipped policy with `auto_compression: 1`, written into
+ *  the run directory. The switch is the arm's one variable; a duplicate settings
+ *  file would drift from `project/settings-v3.json`, and the copy the daemon runs
+ *  is the copy C1/C2 grade. */
+const AUTO_COMPRESS = flag("auto-compress")
+/** `--ledger <file>`: the store the plugin's own seam reads. The file (the
+ *  `records.jsonl` shape of `checks/fixtures/ledger-replay/records.jsonl`) is
+ *  copied into the run directory as `ledger/events.jsonl` and named with
+ *  `LEDGER_DIR`, the override `checks/auto-compress-daemon.ts` uses. An arm cannot
+ *  be reproduced against whatever store the checkout happens to have; the switch
+ *  is inert where the history cites nothing, so the same store is handed to every
+ *  arm of a history that does cite. */
+const LEDGER = arg("ledger", "")
+const LEDGER_STORE = ((): string => {
+  if (LEDGER.length === 0) return ""
+  const source = isAbsolute(LEDGER) ? LEDGER : resolve(ROOT, LEDGER)
+  const dir = join(OUT, "ledger")
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, "events.jsonl"), readFileSync(source, "utf8"))
+  process.env.LEDGER_DIR = dir
+  return dir
+})()
+const LEDGER_SHA256 =
+  LEDGER_STORE.length > 0
+    ? new Bun.CryptoHasher("sha256").update(readFileSync(join(LEDGER_STORE, "events.jsonl"))).digest("hex")
+    : ""
 const SHIPPED = ((): string => {
   const named = arg("settings", "")
   // A relative `--settings` is resolved against the repository root, not the
@@ -284,10 +311,11 @@ const SHIPPED = ((): string => {
   // from anywhere else — a reproducibility defect in the documented command, not
   // an arm result. Absolute paths are used as given.
   const base = named.length > 0 ? (isAbsolute(named) ? named : resolve(ROOT, named)) : SHIPPED_BASE
-  if (!(PRESSURE > 0)) return base
+  if (!(PRESSURE > 0) && !AUTO_COMPRESS) return base
   const variant = JSON.parse(readFileSync(base, "utf8"))
-  variant.max_context_pressure = PRESSURE
-  const path = join(OUT, "settings-pressure.json")
+  if (PRESSURE > 0) variant.max_context_pressure = PRESSURE
+  if (AUTO_COMPRESS) variant.auto_compression = 1
+  const path = join(OUT, AUTO_COMPRESS ? "settings-auto-compress.json" : "settings-pressure.json")
   writeFileSync(path, JSON.stringify(variant, null, 2) + "\n")
   return path
 })()
@@ -336,6 +364,20 @@ if (TAP) {
 }
 
 // ------------------------------------------------------------------ workload
+
+/** The findings a cited history reports, as the ledger itself words them.
+ *
+ * `live28-cited` is `live28` with these sentences appended to some of its user
+ * rows: the record's own body, then the citation form `plugin/ledger-fold.ts`
+ * reads (`ref=<item>#<seq>`, and `last=` once). Only the three items whose heads
+ * the ledger-replay projection already shows are cited — the row reports a fact
+ * the ledger holds, so the cited history cannot manufacture coverage a plain
+ * history lacks. */
+const CITED = [
+  { item: "acp-oc2.t6-eligibility", seq: 10, text: "the gate reads the floor before capacity" },
+  { item: "acp-oc2.t5-augmentation", seq: 9, text: "the augmentation is re-sent every sync and replaces the set" },
+  { item: "acp-oc2.t8-replay", seq: 8, text: "the ledger arm reaches the dispatched head on every admission" },
+] as const
 
 /** Deterministic PRNG (mulberry32): the workload is a function of the seed. */
 function rng(seed: number) {
@@ -408,16 +450,28 @@ function workload(name: string, turns: number, scale: number, seed: number): Ste
             // crosses the pressure target (~102 774 billed tokens) a few turns
             // before the end. Sized so the fold has to release most of the
             // history and the session keeps growing afterwards.
-            : name === "live28"
+            : name === "live28" || name === "live28-cited"
               ? { stepsMin: 2, stepsMax: 2, toolChars: [12000, 18000], textChars: [1500, 2500], userChars: [400, 900], wideEvery: 0, wideChars: 0 }
               : { stepsMin: 3, stepsMax: 8, toolChars: [300, 4500], textChars: [60, 700], userChars: [80, 900], wideEvery: 23, wideChars: 45000 }
   const between = (range: number[]) => Math.floor((range[0] + random() * (range[1] - range[0])) * scale)
+  /** `live28-cited` reports a ledger finding on some of its user rows, in the
+   *  citation form `plugin/ledger-fold.ts` reads. It draws no randomness, so the
+   *  two histories carry the same prose, the same FACT- lines and the same row
+   *  ids: the only difference between their arms stays the projection and the
+   *  switch, not the history. */
+  const cite = (turn: number): string => {
+    if (name !== "live28-cited") return ""
+    if (turn === 6) return `Ledger note: ${CITED[1].text} (last=${CITED[1].item}#${CITED[1].seq}). `
+    if (turn % 4 !== 0) return ""
+    const pick = CITED[(turn / 4 - 1) % CITED.length]
+    return `Ledger note: ${pick.text} (ref=${pick.item}#${pick.seq}). `
+  }
   let toolSerial = 0
   for (let turn = 1; turn <= turns; turn++) {
     const user: Row = {
       id: id("u"),
       type: "user",
-      text: `Turn ${turn}. FACT-${turn}: the build tag for turn ${turn} is ${createHash("sha256").update(`fact-${seed}-${turn}`).digest("hex").slice(0, 12)}. ` + prose(random, between(profile.userChars), `u${turn}`),
+      text: `Turn ${turn}. FACT-${turn}: the build tag for turn ${turn} is ${createHash("sha256").update(`fact-${seed}-${turn}`).digest("hex").slice(0, 12)}. ` + cite(turn) + prose(random, between(profile.userChars), `u${turn}`),
       time: { created: now + serial * 1000, completed: now + serial * 1000 + 100 },
     }
     steps.push({ row: user, requestAfter: true, turn })
@@ -2370,6 +2424,11 @@ const summary = {
   seed: SEED,
   scale: SCALE,
   turns: TURNS,
+  // Citations the history itself carries (`ref=`/`last=` tokens in a row's text),
+  // counted on the workload the run was built from. A cited arm that activates
+  // nothing must be told apart from a history that was built without its
+  // citations, so this is the history's number, not the seam's.
+  citations: steps.reduce((sum, step) => sum + (String((step.row as { text?: unknown }).text ?? "").match(/\b(?:ref|last)=[a-z0-9]/g) ?? []).length, 0),
   model: MODEL,
   context: CONTEXT,
   output: OUTPUT,
@@ -2456,6 +2515,18 @@ const summary = {
           at_head: augmentationAtHeadCount,
           distinct_heads: new Set(augmentationHeads).size,
         }
+      : null,
+  // The switch's own record: one entry per fold attempt with
+  // `settings.auto_compression` on, as the plugin logged it. `single_section_share`
+  // and the `fallback` histogram are the structural bound on what this seam can
+  // save — a batch proposal or a span no record covers is a fold the ledger never
+  // gets to write, however much text it holds.
+  auto_compression: AUTO_COMPRESS ? summariseAutoFold(eventLines) : null,
+  // Which store the seam read, so a run that activates nothing can be told apart
+  // from a run that read no store at all.
+  ledger_store:
+    LEDGER_STORE.length > 0
+      ? { dir: LEDGER_STORE, file: join(LEDGER_STORE, "events.jsonl"), sha256: LEDGER_SHA256 }
       : null,
   // `real`: the summariser answered every fold/rollup over the gateway instead of
   // the deterministic stub. The totals are the ledger's, so a matrix runner can

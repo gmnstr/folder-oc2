@@ -231,6 +231,52 @@ export const MATRIX: ArmSpec[] = [
     expect: "pass",
     note: "the ledger arm: the same history as baseline-shipped plus the canonical ledger projection at the head of every dispatch (T5 augmentation through the plugin sync, T3 renderer). A1 proves the text reached the dispatched head byte for byte; its token figure is an upper bound on cost because a constant head text is cached on the wire, and the replay metric has no cache channel to price it",
   },
+  // ACP-OC2 A5. The four arms of a history are a 2x2: the projection (shipped vs
+  // ledger head) against the switch (`settings.auto_compression`), so each pair
+  // differs by exactly one variable. Every arm names the same ledger store:
+  // `--ledger` is inert while the switch is off (`autoFold` returns before it
+  // reads the store), and with the switch on it is the only store the seam can
+  // read, so a run cannot activate against whatever the checkout happens to hold.
+  //
+  // The switch's settings file is written into the run directory by the engine —
+  // the same mechanism as `--pressure` — rather than committed as a second copy of
+  // the shipped policy, which would drift from `project/settings-v3.json`.
+  {
+    name: "shipped-auto-compress",
+    args: ["--workload", "live28", "--turns", "28", ...W200, "--seed", "1", "--auto-compress", "--ledger", "checks/fixtures/ledger-replay/records.jsonl"],
+    expect: "pass",
+    note: "the shipped arm plus the switch: the control for the switch itself. It can activate only where the history cites a record, and live28 cites none, so it measures the switch's structural bound (`uncovered-span`) rather than a saving",
+  },
+  {
+    name: "ledger-auto-compress",
+    args: ["--workload", "live28", "--turns", "28", ...W200, "--seed", "1", "--augment", "checks/fixtures/ledger-replay/augmentation.txt", "--auto-compress", "--ledger", "checks/fixtures/ledger-replay/records.jsonl"],
+    expect: "pass",
+    note: "the ledger arm plus automatic compression: the daemon states the span facts on the fold proposal, the plugin resolves them against the ledger and commits the replacement under the same token. Differs from ledger-augmented-200k by the switch alone; activation is counted from the plugin's own `auto_fold` events (`decision: \"resolved\"`), and a run that activates nothing reports the fallback reason that kept it from writing",
+  },
+  {
+    name: "baseline-shipped-cited",
+    args: ["--workload", "live28-cited", "--turns", "28", ...W200, "--seed", "1", "--ledger", "checks/fixtures/ledger-replay/records.jsonl"],
+    expect: "pass",
+    note: "the shipped arm on the citation-bearing history: live28 with the ledger's own findings appended to some user rows in the citation form the seam reads, so the four arms of this history differ by the projection and the switch only",
+  },
+  {
+    name: "shipped-auto-compress-cited",
+    args: ["--workload", "live28-cited", "--turns", "28", ...W200, "--seed", "1", "--auto-compress", "--ledger", "checks/fixtures/ledger-replay/records.jsonl"],
+    expect: "pass",
+    note: "the switch with no projection: with the switch on, a cited span that no record covers still falls back, and a covered one resolves without a head text. This arm isolates the switch from the projection",
+  },
+  {
+    name: "ledger-augmented-200k-cited",
+    args: ["--workload", "live28-cited", "--turns", "28", ...W200, "--seed", "1", "--augment", "checks/fixtures/ledger-replay/augmentation.txt", "--ledger", "checks/fixtures/ledger-replay/records.jsonl"],
+    expect: "pass",
+    note: "the ledger projection on the citation-bearing history: the comparison arm for `ledger-auto-compress-cited`, so the switch's effect is read against a head text the ledger already supplies",
+  },
+  {
+    name: "ledger-auto-compress-cited",
+    args: ["--workload", "live28-cited", "--turns", "28", ...W200, "--seed", "1", "--augment", "checks/fixtures/ledger-replay/augmentation.txt", "--auto-compress", "--ledger", "checks/fixtures/ledger-replay/records.jsonl"],
+    expect: "pass",
+    note: "both variables: the ledger projection at the head and the switch on, over a history whose rows cite the records the projection shows. This is the arm the seam's claim is about",
+  },
 ]
 
 /** The required categories (main's gate brief) and the arms that cover each one.
@@ -257,6 +303,13 @@ export const CATEGORIES: Record<string, string[]> = {
     "baseline-batch",
   ],
   "ledger-augmented (same history, ledger projection at the head)": ["ledger-augmented-200k"],
+  "auto-compression switch (same history, one variable)": ["shipped-auto-compress", "ledger-auto-compress"],
+  "citation-bearing history (four arms, never pooled with live28)": [
+    "baseline-shipped-cited",
+    "shipped-auto-compress-cited",
+    "ledger-augmented-200k-cited",
+    "ledger-auto-compress-cited",
+  ],
 }
 
 /**
@@ -302,6 +355,12 @@ export const CHECK_GROUPS: Record<"a" | "b", string[]> = {
     "baseline-lazy",
     "baseline-batch",
     "ledger-augmented-200k",
+    "shipped-auto-compress",
+    "ledger-auto-compress",
+    "baseline-shipped-cited",
+    "shipped-auto-compress-cited",
+    "ledger-augmented-200k-cited",
+    "ledger-auto-compress-cited",
   ],
 }
 
