@@ -1,6 +1,7 @@
 // Typecheck gate for the OpenCode shim (`plugin/**/*.ts`), the checks that measure it
-// (`checks/**/*.ts`), and the ledger adapter modules (`tools/ledger-*.ts`) that a later
-// ticket splices into a projection, run by `checks/typecheck.ts` as `tsc --noEmit -p .`.
+// (`checks/**/*.ts`), and the ledger adapter modules (`tools/ledger-*.ts`) plus the
+// auto-compression eligibility resolver (`tools/auto-compress.ts`) that later tickets
+// splice into a projection, run by `checks/typecheck.ts` as `tsc --noEmit -p .`.
 // The checks are the campaign's instruments, so a file no conforming TypeScript parser
 // accepts cannot stand as evidence: they are held to the same baseline as the shim.
 //
@@ -45,5 +46,5 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["plugin/**/*.ts", "checks/**/*.ts", "tools/ledger-*.ts"]
+  "include": ["plugin/**/*.ts", "checks/**/*.ts", "tools/ledger-*.ts", "tools/auto-compress.ts"]
 }

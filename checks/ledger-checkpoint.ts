@@ -322,8 +322,10 @@ async function execution(store: { dir: string; body: string }, spec: Spec, lines
   )
   check(
     "the ids are readable and not empty",
-    first.delivery.signal.startsWith("sig:ses_ids:7:") && first.delivery.opportunity === "opp:ses_ids:7",
-    `${first.delivery.opportunity} ${first.delivery.signal}`,
+    first.delivery !== null &&
+      first.delivery.signal.startsWith("sig:ses_ids:7:") &&
+      first.delivery.opportunity === "opp:ses_ids:7",
+    `${first.delivery?.opportunity} ${first.delivery?.signal}`,
   )
 
   // -------------------------------------------------------------------------
