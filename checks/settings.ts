@@ -157,6 +157,7 @@ const LIMIT_KEYS = [
   "shared_guidance",
   "size_gate",
   "expand_max_tokens",
+  "auto_compression",
 ] as const
 const LIMIT_SHARES = new Set([
   "summary_input_share",
@@ -359,6 +360,7 @@ const CANONICAL = {
   shared_guidance: 0,
   size_gate: "estimate",
   expand_max_tokens: 8_000,
+  auto_compression: 0,
   models: {
     "openai/gpt-5.1": { kind: "unbounded", framing_bytes: 0, derivation: "provider docs: context 400000; no count endpoint" },
     "anthropic/claude-opus-4-6": { kind: "validated", framing_bytes: 16, derivation: "capture-only; admits the estimated tier" },
@@ -376,6 +378,7 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
   check("the summariser input budget is read", settings.summariser_input_tokens === 200_000)
   check("the size gate is read", settings.size_gate === "estimate")
   check("the shared-guidance switch is read", settings.shared_guidance === 0)
+  check("the auto-compression switch is read and off", settings.auto_compression === 0)
   check("the model policy keeps its kind and framing", settings.models["anthropic/claude-opus-4-6"].kind === "validated" && settings.models["anthropic/claude-opus-4-6"].framing_bytes === 16)
 }
 
@@ -405,6 +408,8 @@ const broken: ReadonlyArray<{ name: string; mutate: (file: Record<string, any>) 
   { name: "an unknown size gate", mutate: (f) => (f.size_gate = "certain") },
   { name: "a shared-guidance value that is neither placement", mutate: (f) => (f.shared_guidance = 2) },
   { name: "a missing shared-guidance switch", mutate: (f) => delete f.shared_guidance },
+  { name: "an auto-compression value that is neither mode", mutate: (f) => (f.auto_compression = 2) },
+  { name: "a missing auto-compression switch", mutate: (f) => delete f.auto_compression },
   { name: "a missing span target", mutate: (f) => delete f.span_target_tokens },
   { name: "a missing merge width", mutate: (f) => delete f.wide_merge_width },
   { name: "a one-row selection", mutate: (f) => (f.selection.keep_recent = 1) },

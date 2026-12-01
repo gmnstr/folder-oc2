@@ -85,11 +85,17 @@ export interface Settings {
   readonly shared_guidance: number
   readonly size_gate: "estimate" | "upper_bound"
   readonly expand_max_tokens: number
+  /** 0 keeps every fold proposal on the summariser path; 1 lets the planner prefer
+   * a fold whose replacement the daemon can resolve from the canonical ledger.
+   * A switch, not a measurement: it selects who writes the replacement text, never
+   * how much of it is allowed. The shipped value is 0. */
+  readonly auto_compression: number
   readonly models: Readonly<Record<string, ModelPolicy>>
 }
 
 const TOP_KEYS = [
   "admission_margin",
+  "auto_compression",
   "daemon_request_timeout_ms",
   "digest_max_tokens",
   "digest_reasoning_chars",
@@ -256,6 +262,13 @@ export function parseSettings(value: unknown): Settings {
   if (sharedGuidance !== 0 && sharedGuidance !== 1) {
     fail("settings.shared_guidance", 'must be 0 or 1: it selects a presentation, not a quantity')
   }
+  // The same shape for the same reason: 0 is the summariser path every build has
+  // taken, 1 opts into a fold the daemon resolves itself. A third value is a mode
+  // nobody defined, and coercing it would silently pick one of the two.
+  const autoCompression = field(root, "auto_compression", "settings")
+  if (autoCompression !== 0 && autoCompression !== 1) {
+    fail("settings.auto_compression", 'must be 0 or 1: it selects who writes a fold replacement, not a quantity')
+  }
 
   return {
     version: 3,
@@ -307,6 +320,7 @@ export function parseSettings(value: unknown): Settings {
     shared_guidance: sharedGuidance,
     size_gate: sizeGate,
     expand_max_tokens: tokens("expand_max_tokens", 1),
+    auto_compression: autoCompression,
     models: models(field(root, "models", "settings"), "settings.models"),
   }
 }

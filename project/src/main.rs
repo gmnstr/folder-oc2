@@ -1133,8 +1133,9 @@ struct Pending {
     units: Vec<Unit>,
 }
 
-/// The transaction a proposal will commit: exactly the moves that need text from
-/// the model. Structural moves that carry no text — excluding a payload row,
+/// The transaction a proposal will commit: exactly the moves that need replacement
+/// text, which the model writes unless the host resolves it ([`resolved_fold`]).
+/// Structural moves that carry no text — excluding a payload row,
 /// splitting an oversized rollup — are committed inline by [`Session::structure`]
 /// and never reach a pending proposal.
 #[derive(Clone)]
@@ -1430,7 +1431,7 @@ struct Policy {
     /// width, lowest tier first, and it also puts eager merging back — the merge
     /// moves ahead of the leaf fold and is taken whenever the frontier is at the
     /// cap, instead of standing down while span folds are available (see
-    /// [`Session::plan_for`] and `eager` there). The shipped default is one, so
+    /// [`summariser_plan`] and `eager` there). The shipped default is one, so
     /// the daemon's behaviour is the frozen behaviour.
     wide_merge: usize,
     /// `limits.shared_guidance`: 0 leaves the retrieval guidance inside every
@@ -1438,6 +1439,13 @@ struct Policy {
     /// choice, so it changes what a block is billed and nothing about which rows
     /// a fold may cover.
     shared: bool,
+    /// `limits.auto_compression`: 0 keeps every fold proposal on the summariser
+    /// path; 1 lets the planner prefer a fold whose replacement the host can
+    /// resolve from the canonical ledger. A switch, not a measurement — it
+    /// selects who writes the replacement text, never how much of it is allowed —
+    /// and the shipped value is 0. [`resolved_fold`] is its only reader, so the
+    /// choice between the two producers lives in one function.
+    auto_compression: bool,
 }
 
 /// One external-augmentation entry: caller-owned text the projection carries
@@ -2255,6 +2263,7 @@ impl Session {
             span_target: settings.limits.span_target_tokens,
             wide_merge: settings.limits.wide_merge_width,
             shared: settings.limits.shared_guidance,
+            auto_compression: settings.limits.auto_compression,
         }
     }
 
@@ -9846,7 +9855,60 @@ fn fold_prompt(plan: &Plan, target: u64, bound: u64, replaced: u64, body: &str, 
     )
 }
 
-/// The next thing the policy wants done, in the order it prefers.
+/// The next thing the policy wants done, in the order it prefers, from whichever
+/// producer can answer it.
+///
+/// Two producers can answer and they differ in one thing only: who writes the
+/// replacement text. [`resolved_fold`] answers when the policy has opted into
+/// auto-compression and the canonical ledger already holds what the fold would
+/// say; [`summariser_plan`] answers everything else, which today is everything.
+/// The switch is read in `resolved_fold` alone, so at the shipped value this
+/// function returns exactly what the summariser returns, and the deterministic
+/// producer lands in that one body without touching the ordering below.
+fn plan_for(
+    host: &DurableHost,
+    view: &RenderView,
+    limit: u64,
+    keep: usize,
+    suppressed: &Suppression,
+    refused: &LeafRefusals,
+    names: &[String],
+    withheld: &BTreeSet<MsgId>,
+    policy: &Policy,
+    merging: bool,
+    floor: u64,
+) -> Option<Plan> {
+    if let Some(plan) = resolved_fold(policy) {
+        return Some(plan);
+    }
+    summariser_plan(
+        host, view, limit, keep, suppressed, refused, names, withheld, policy, merging, floor,
+    )
+}
+
+/// A fold whose replacement the host can write itself, or `None` when only the
+/// summariser can write it.
+///
+/// This is the seam the deterministic producer lands in. It is the only reader of
+/// `policy.auto_compression`: when the ledger holds the distilled findings for a
+/// span, the span's coverage can be established mechanically and the release
+/// clears the floor, it returns `Plan::Fold { span }` — the same shape a
+/// summarised fold returns, because `commit` takes the replacement text from its
+/// caller and never asks who wrote it. Nothing exists to resolve yet, so an
+/// opted-in policy still gets `None` and the summariser's plan: the fail-closed
+/// answer, on the path that is already shipped and already billed.
+fn resolved_fold(policy: &Policy) -> Option<Plan> {
+    if !policy.auto_compression {
+        return None;
+    }
+    // The resolver, its renderer and the rows it reads arrive with the
+    // auto-compression lane, as parameters of this function and of the one call
+    // above. Until then an opted-in policy is answered by the summariser.
+    None
+}
+
+/// The plan only the summariser can write: the next thing the policy wants done,
+/// in the order it prefers.
 ///
 /// Merging comes first once the frontier has grown to the configured cap — two
 /// standing blocks by default — even when a run of rows is still foldable:
@@ -9858,7 +9920,7 @@ fn fold_prompt(plan: &Plan, target: u64, bound: u64, replaced: u64, body: &str, 
 /// that would put back together a block the splitter took apart, is not offered
 /// again: each is the same question asked a second time, with the same answer,
 /// until the host's rows change.
-fn plan_for(
+fn summariser_plan(
     host: &DurableHost,
     view: &RenderView,
     limit: u64,
@@ -11360,6 +11422,7 @@ mod configured_tests {
             "shared_guidance": 0,
             "size_gate": "estimate",
             "expand_max_tokens": 8000,
+            "auto_compression": 0,
             "models": {
                 "openai/gpt-5.1": {
                     "kind": "unbounded",
@@ -15186,6 +15249,130 @@ mod terminal_kind_tests {
         );
     }
 
+}
+
+// A prefactor, not the feature. The opt-in auto-compression switch exists and is
+// off, and the planner is split into the seam that will one day choose a producer
+// and the summariser branch every proposal takes today. These tests pin the two
+// things the split must not change — the shipped value, and the plan the seam
+// returns for it — at the function that decides, so the lane that fills
+// `resolved_fold` has to leave the summariser's ordering alone.
+#[cfg(test)]
+mod auto_compression_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-auto-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    fn material(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(60)),
+                }),
+            })
+            .collect()
+    }
+
+    /// The part of a plan a proposal commits, without the text only the summariser
+    /// writes: which arm, and which rows it covers. `Span` is not `Debug`, so the
+    /// shape is spelled out here rather than derived from the plan.
+    fn shape(plan: &Option<Plan>) -> String {
+        match plan {
+            None => "none".to_string(),
+            Some(Plan::Fold { span }) => format!("fold {:?}", span.covered),
+            Some(Plan::Rollup { rollup }) => format!("rollup {:?}", rollup.covered),
+        }
+    }
+
+    #[test]
+    fn the_shipped_switch_is_off() {
+        let settings = shipped_policy();
+        assert!(
+            !settings.limits.auto_compression,
+            "the shipped file states the summariser path: auto-compression is opt-in"
+        );
+        let session = Session::new(scratch("switch"), "ses_switch", 4_000, settings);
+        assert!(!session.policy().auto_compression, "and the policy the planner reads carries it");
+    }
+
+    #[test]
+    fn the_seam_plans_what_the_summariser_plans() {
+        let rows = material(12);
+        let mut session = Session::new(scratch("seam"), "ses_seam", 4_000, shipped_policy());
+        session.sync(&rows, None, None).expect("first sync");
+        let view = session.view().expect("a projection");
+        let policy = session.policy();
+        let host = session.host.as_ref().expect("an open host");
+        let (tokens, _) = session.rendered_sent().expect("the projection is measured");
+        let pressured = session.pressure_reached(tokens);
+        assert!(pressured, "the fixture is large enough to want a fold");
+        let keep = fit_keep(&view, policy.ceiling, policy.keep_recent, policy.shared);
+        let withheld = session.obligations.rows(&host.history);
+        let floor = session.release_floor(&policy, pressured);
+        let mut shapes = Vec::new();
+        for merging in [true, false] {
+            let reach = Policy {
+                frontier_cap: if merging { policy.frontier_cap } else { usize::MAX },
+                ..policy
+            };
+            let seam = plan_for(
+                host,
+                &view,
+                policy.ceiling,
+                keep,
+                &session.suppressed,
+                &session.leaf_refusals,
+                &session.ids,
+                &withheld,
+                &reach,
+                merging,
+                floor,
+            );
+            let summariser = summariser_plan(
+                host,
+                &view,
+                policy.ceiling,
+                keep,
+                &session.suppressed,
+                &session.leaf_refusals,
+                &session.ids,
+                &withheld,
+                &reach,
+                merging,
+                floor,
+            );
+            assert_eq!(
+                shape(&seam),
+                shape(&summariser),
+                "merging {merging}: the seam adds nothing to the summariser's plan"
+            );
+            shapes.push(shape(&seam));
+        }
+        assert!(
+            shapes[0].starts_with("fold"),
+            "the shipped policy still wants the leaf fold first: {:?}",
+            shapes[0]
+        );
+    }
+
+    #[test]
+    fn the_resolved_branch_is_empty_until_a_producer_arrives() {
+        let shipped = shipped_policy();
+        let mut opted_in = shipped.clone();
+        opted_in.limits.auto_compression = true;
+        let off = Session::new(scratch("resolved"), "ses_resolved", 4_000, shipped).policy();
+        let on = Session::new(scratch("resolved-on"), "ses_resolved_on", 4_000, opted_in).policy();
+        assert!(on.auto_compression, "the switch reaches the policy");
+        assert!(resolved_fold(&off).is_none(), "the shipped switch leaves the summariser as the only producer");
+        assert!(resolved_fold(&on).is_none(), "and an opted-in policy has no producer to prefer yet");
+    }
 }
 
 // R29: one row rule for both paths. A span offered to a model must satisfy

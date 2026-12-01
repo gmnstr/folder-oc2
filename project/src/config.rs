@@ -36,8 +36,9 @@ use serde_json::Value;
 pub const VERSION: u64 = 3;
 
 /// Every key a version 3 document carries, and the only keys it may carry.
-const ROOT_KEYS: [&str; 42] = [
+const ROOT_KEYS: [&str; 43] = [
     "admission_margin",
+    "auto_compression",
     "daemon_request_timeout_ms",
     "digest_max_tokens",
     "digest_reasoning_chars",
@@ -163,6 +164,12 @@ pub struct Limits {
     pub shared_guidance: bool,
     pub size_gate: SizeGate,
     pub expand_max_tokens: u64,
+    /// 0 keeps every fold proposal on the summariser path; 1 lets the planner
+    /// prefer a fold whose replacement the host can resolve from the canonical
+    /// ledger. A switch, not a measurement: it selects who writes the replacement
+    /// text, never how much of it is allowed, so at 0 — the shipped value — the
+    /// planner is the summariser planner and nothing else.
+    pub auto_compression: bool,
 }
 
 /// How an admission decides that a request fits a window.
@@ -281,6 +288,7 @@ impl Config {
                 "shared_guidance": u64::from(limits.shared_guidance),
                 "size_gate": size_gate,
                 "expand_max_tokens": limits.expand_max_tokens,
+                "auto_compression": u64::from(limits.auto_compression),
             },
             "models": Value::Object(models),
         })
@@ -401,6 +409,7 @@ fn read(value: &Value) -> Result<Config, String> {
             shared_guidance: shared_guidance(root)?,
             size_gate: size_gate(root)?,
             expand_max_tokens: count(root, "expand_max_tokens", "settings", 1)?,
+            auto_compression: auto_compression(root)?,
         },
         models: models(root)?,
     })
@@ -543,6 +552,21 @@ fn shared_guidance(root: &Object) -> Result<bool, String> {
         Value::Number(number) if number.as_u64() == Some(0) => Ok(false),
         Value::Number(number) if number.as_u64() == Some(1) => Ok(true),
         _ => Err("`settings.shared_guidance` must be 0 or 1".to_string()),
+    }
+}
+
+/// The opt-in auto-compression mode, read as the two values a switch has.
+///
+/// A word would invite a third state nobody has specified — on, off, and whatever
+/// the next lane imagines between them — so the file states 0 or 1 and anything
+/// else, including `true`, is refused rather than coerced. The distinction the
+/// value selects lives in the daemon's `resolved_fold`, not here: this function
+/// only decides whether that branch is consulted at all.
+fn auto_compression(root: &Object) -> Result<bool, String> {
+    match field(root, "auto_compression", "settings")? {
+        Value::Number(number) if number.as_u64() == Some(0) => Ok(false),
+        Value::Number(number) if number.as_u64() == Some(1) => Ok(true),
+        _ => Err("`settings.auto_compression` must be 0 or 1".to_string()),
     }
 }
 
@@ -1041,6 +1065,28 @@ mod config_tests {
             value["shared_guidance"] = bad;
             let error = read_value(&value).expect_err("an invented placement is refused");
             assert_eq!(error, "`settings.shared_guidance` must be 0 or 1");
+        }
+    }
+
+    #[test]
+    fn the_auto_compression_switch_defaults_off_and_names_two_values() {
+        let mut value = shipped();
+        assert!(
+            !read_value(&value)
+                .expect("the shipped file")
+                .limits
+                .auto_compression,
+            "the shipped file states the summariser path: auto-compression is opt-in"
+        );
+
+        value["auto_compression"] = serde_json::json!(1);
+        let config = read_value(&value).expect("the opt-in is a stated policy");
+        assert!(config.limits.auto_compression);
+
+        for bad in [serde_json::json!(2), serde_json::json!(true), serde_json::json!("1")] {
+            value["auto_compression"] = bad;
+            let error = read_value(&value).expect_err("an invented switch value is refused");
+            assert_eq!(error, "`settings.auto_compression` must be 0 or 1");
         }
     }
 
