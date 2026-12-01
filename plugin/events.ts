@@ -39,6 +39,12 @@ export type EventKind =
    * observed. Telemetry only — no answer is built from it, and the response body
    * is byte-identical whether or not this line is written. */
   | "checkpoint"
+  /** One line per fold the host tried to resolve from the ledger before paying a
+   * summary model for it (`plugin/ledger-fold.ts`): the decision, the closed reason
+   * when it fell back, the replacement's size when it did not, and whether the model
+   * was spared. Telemetry only — no commit is built from it, and a fold that resolves
+   * from the ledger commits exactly the text the resolver produced either way. */
+  | "auto_fold"
 
 export interface EventStatus {
   /** Absolute path of the file this writer appends to. */

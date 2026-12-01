@@ -52,6 +52,9 @@ import { DEFAULT_MAX_RESULTS, registerRetrieval } from "./retrieval"
 import { EventLog } from "./events"
 import { registerCheckpoint, rememberTrigger } from "./checkpoint"
 import { expectationOf } from "../tools/checkpoint-signal"
+import { FALLBACK_REASONS } from "../tools/auto-compress"
+import { readStore } from "../tools/ledger-store"
+import { type FoldRow, HOST_REASONS, ledgerFold } from "./ledger-fold"
 import type { ModelPolicy, Settings } from "./settings"
 import {
   attribution,
@@ -226,6 +229,24 @@ export interface SyncReply {
     /** The summariser prompt. PROTOCOL-V2.md does not list it; the brief requires
      * the daemon to supply it, and a fold without one cannot be executed. */
     readonly prompt?: string
+    /** What the daemon's planner knows about this span, stated so the host can decide
+     * whether the ledger already holds the replacement (`plugin/ledger-fold.ts`).
+     *
+     * Present only when `settings.auto_compression` is 1: with the switch off the
+     * daemon emits no such key, so a proposal is byte-for-byte what it was before the
+     * ledger path existed. `uncovered`, `tail` and `floor` are `Observation`s, the same
+     * shape the resolver takes — a state the daemon could not establish arrives
+     * `{unobservable: <why>}` and never as a cleared one. `links` is stated too and is
+     * the one field the host replaces: which records a row cites is the host's reading
+     * of the row's text, not the daemon's, and the daemon does not read the store. */
+    readonly span_facts?: {
+      readonly span?: unknown
+      readonly turns?: unknown
+      readonly uncovered?: unknown
+      readonly links?: unknown
+      readonly tail?: unknown
+      readonly floor?: unknown
+    }
   } | null
   readonly projection?: ReadonlyArray<ProjectionEntry>
   /** C10: the daemon's prefix over the rows it holds, computed by the daemon over
@@ -1711,6 +1732,168 @@ async function landLateAnswer(
   }
 }
 
+/** Every token an automatic fold may record as its reason.
+ *
+ * The resolver's closed set plus the host's three states it is never asked about. A reason
+ * outside it would be a telemetry value nobody can group by, so the recorder refuses it and
+ * carries the unknown token in `detail` instead of losing it. */
+const KNOWN_REASONS: ReadonlySet<string> = new Set<string>([...HOST_REASONS, ...FALLBACK_REASONS])
+
+/** One automatic-fold decision, as the event log carries it.
+ *
+ * One entry per fold attempt with the switch on — which is one `sync` reply's `fold`,
+ * because a proposal is bought or declined once. `reason` is never a paraphrase: it is
+ * the resolver's own `FALLBACK_REASONS` member, or a `HOST_REASONS` token for the two
+ * states the resolver is never asked about (a batched proposal, a store that cannot be
+ * read). `saved` is 1 only when a replacement was committed from the ledger: then no
+ * summariser prompt was sent, and no later `usage` line exists to say so. On the
+ * fallback path `saved` is 0 and the summariser's own `usage` line carries the call. */
+function noteAutoFold(
+  deps: ContextDeps,
+  sessionID: string,
+  note: {
+    fold: string
+    span: string | null
+    rows: number
+    sections: number
+    decision: "resolved" | "fallback"
+    stage: "span-facts" | "store" | "resolver" | "renderer" | null
+    reason: string | null
+    detail: string | null
+    items: number | null
+    head: number | null
+    chars: number | null
+    tokens: number | null
+    bound: number | null
+    saved: 0 | 1
+    outcome: "committed" | "abandoned" | "unresolved" | null
+    ms: number
+  },
+): void {
+  const known = note.reason === null || KNOWN_REASONS.has(note.reason)
+  deps.events?.append("auto_fold", sessionID, {
+    ...note,
+    reason: known ? note.reason : "evidence-malformed",
+    detail: known
+      ? note.detail
+      : `unknown fallback token ${JSON.stringify(note.reason)}: ${note.detail ?? ""}`,
+  })
+}
+
+/** Try the ledger before the model.
+ *
+ * Returns `null` when the summariser must write the text, and every such return records
+ * why. The decision itself is `ledgerFold`'s (pure, over the facts the daemon stated,
+ * the rows this turn holds and the records the store carries); this function owns the
+ * three things a pure seam cannot: the switch, the store read and the commit.
+ *
+ * A resolved fold never calls `notice.start()` — the start line means a summary model
+ * was called, and this is the one path where none was. */
+async function autoFold(
+  deps: ContextDeps,
+  sessionID: string,
+  fold: NonNullable<SyncReply["fold"]>,
+  rows: ReadonlyArray<FoldRow>,
+  notice: FoldTurn,
+): Promise<FoldOutcome | null> {
+  if (!deps.settings.auto_compression) return null
+  const started = Date.now()
+  const sources = Array.isArray(fold.sources)
+    ? fold.sources.map(String).filter((id) => id.length > 0)
+    : []
+  const sections = foldSections(fold)
+  const bound = typeof fold.bound_tokens === "number" ? fold.bound_tokens : null
+  const base = {
+    fold: fold.token,
+    span: typeof fold.span_facts?.span === "string" ? fold.span_facts.span : null,
+    rows: sources.length,
+    sections,
+    items: null,
+    head: null,
+    chars: null,
+    tokens: null,
+    bound,
+  }
+  const fallback = (
+    stage: "span-facts" | "store" | "resolver" | "renderer",
+    reason: string,
+    detail: string,
+  ): null => {
+    noteAutoFold(deps, sessionID, {
+      ...base,
+      decision: "fallback",
+      stage,
+      reason,
+      detail,
+      saved: 0,
+      outcome: null,
+      ms: Date.now() - started,
+    })
+    return null
+  }
+
+  // A batch is several blocks in one proposal and a rollup names blocks, not rows: a
+  // ledger replacement is a single replacement for one span's rows, so neither shape
+  // has a text this seam could write. Both keep the summariser path.
+  if (sections >= 2) {
+    return fallback(
+      "span-facts",
+      "batched-fold",
+      `the proposal is a batch of ${sections} units; a ledger replacement covers one span, so the summariser writes it`,
+    )
+  }
+  if (fold.span_facts === undefined || fold.span_facts === null) {
+    return fallback(
+      "span-facts",
+      "no-span-facts",
+      "the proposal stated no span_facts; this daemon offers no ledger path for it",
+    )
+  }
+  let records
+  try {
+    records = readStore(process.cwd()).records
+  } catch (error) {
+    return fallback(
+      "store",
+      "store-unreadable",
+      `the ledger store could not be read: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+  const decision = ledgerFold(fold, rows, records)
+  if (decision.kind === "fallback") {
+    return fallback(decision.stage, decision.reason, decision.detail)
+  }
+  const tokens = Math.ceil(decision.chars / 4)
+  const resolved = {
+    ...base,
+    items: decision.refs.length,
+    head: decision.head,
+    chars: decision.chars,
+    tokens,
+  }
+  info(
+    `fold ${fold.token}: the ledger holds this span's findings (${decision.refs.length} records, ` +
+      `head ${decision.head}, ${tokens} of ${bound ?? "?"} tokens); committing without a model call`,
+  )
+  const outcome = await commitFold(deps, sessionID, fold.token, decision.text, notice, {
+    started,
+    asked: typeof fold.summary_target_tokens === "number" ? fold.summary_target_tokens : undefined,
+    allowed: bound ?? undefined,
+    via: "ledger",
+  })
+  noteAutoFold(deps, sessionID, {
+    ...resolved,
+    decision: "resolved",
+    stage: null,
+    reason: null,
+    detail: null,
+    saved: 1,
+    outcome: outcome.result,
+    ms: Date.now() - started,
+  })
+  return outcome
+}
+
 /** One model fold: ask the model, commit the text, or take the proposal back.
  *
  * A summariser that fails is not a turn-ending event: the proposal is abandoned
@@ -1725,7 +1908,13 @@ async function foldOnce(
   model: unknown,
   timeoutMs: number,
   notice: FoldTurn,
+  rows: ReadonlyArray<FoldRow>,
 ): Promise<FoldOutcome> {
+  // Before the model is asked anything: when the ledger already holds this span's
+  // findings, the replacement is committed from them and no summariser prompt is sent.
+  // `null` means the model must write it, and everything below runs unchanged.
+  const fromLedger = await autoFold(deps, sessionID, fold, rows, notice)
+  if (fromLedger !== null) return fromLedger
   const prompt = typeof fold.prompt === "string" ? fold.prompt.trim() : ""
   if (prompt.length === 0) {
     log("the daemon proposed a fold without a prompt; abandoning it")
@@ -1889,16 +2078,54 @@ async function foldOnce(
     notice.stopped({ reason: "no-text" })
     return { result: "abandoned", detail: "the summariser returned empty text" }
   }
+  return commitFold(deps, sessionID, fold.token, text, notice, {
+    started,
+    asked,
+    allowed,
+    via: "model",
+    modelMs,
+  })
+}
+
+/** One commit, whichever producer wrote the text.
+ *
+ * This is the one place a replacement becomes history, and it is deliberately the same
+ * function for both producers: the daemon counts the same tokens against the same
+ * `bound_tokens`, the reply carries the same projection, and a failure is classified the
+ * same way. The only difference between the two callers is where `text` came from —
+ * `foldOnce`'s summariser or a ledger-backed replacement (`autoFold`) — which is what
+ * makes the two paths bill identically rather than merely add up the same.
+ *
+ * `via` appears on the log line only; it never changes what is sent or what is returned. */
+async function commitFold(
+  deps: ContextDeps,
+  sessionID: string,
+  token: string,
+  text: string,
+  notice: FoldTurn,
+  timing: {
+    started: number
+    asked?: number
+    allowed?: number
+    via: "model" | "ledger"
+    modelMs?: number
+  },
+): Promise<FoldOutcome> {
   try {
     // The same timeout the sync calls use: `deps.daemonTimeoutMs` is the caller's
     // bound on this turn, and a commit that ignored it would be the one unbounded
     // call in the middle of a bounded turn.
     const reply = (await deps.backend.call(
-      { verb: "commit", session: sessionID, fold: fold.token, summary: text },
+      { verb: "commit", session: sessionID, fold: token, summary: text },
       deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
     )) as CommitReply
-    if (reply.applied === false) info(`fold ${fold.token} was already committed; the journal says so`)
-    info(`fold ${fold.token}: committed in ${Date.now() - started} ms (model ${modelMs ?? "?"} ms)`)
+    if (reply.applied === false) info(`fold ${token} was already committed; the journal says so`)
+    info(
+      `fold ${token}: committed in ${Date.now() - timing.started} ms ` +
+        (timing.via === "model"
+          ? `(model ${timing.modelMs ?? "?"} ms)`
+          : "(ledger-backed, no model call)"),
+    )
     notice.landed()
     // The daemon repeats the post-commit projection on this reply, so the turn
     // can dispatch the history the commit wrote without a second sync
@@ -1919,9 +2146,9 @@ async function foldOnce(
       }
       log("the daemon refused the commit")
       info(
-        `fold ${fold.token}: refused after ${Date.now() - started} ms with ${text.length} chars` +
-          (asked === undefined ? "" : `, asked for at most ${asked} tokens`) +
-          (allowed === undefined ? "" : ` of ${allowed} allowed`),
+        `fold ${token}: refused after ${Date.now() - timing.started} ms with ${text.length} chars` +
+          (timing.asked === undefined ? "" : `, asked for at most ${timing.asked} tokens`) +
+          (timing.allowed === undefined ? "" : ` of ${timing.allowed} allowed`),
       )
       notice.stopped({ reason: "refused" })
       return { result: "abandoned", detail: error.message }
@@ -2743,7 +2970,15 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     // abandoned arm below is what re-files it as the failure the fallback is owed to.
     const sections = foldSections(fold)
     tried.set(coverage.key, { sections, failed: false })
-    const outcome = await foldOnce(deps, sessionID, fold, event?.model, settings.summariser_timeout_ms, notice)
+    const outcome = await foldOnce(
+      deps,
+      sessionID,
+      fold,
+      event?.model,
+      settings.summariser_timeout_ms,
+      notice,
+      rowsOf(messages),
+    )
     if (outcome.result === "unresolved") {
       // C5 (c): the commit may be durable and may not be. The record is what makes
       // the next attempt safe, so it is written before the refusal.
@@ -3202,7 +3437,15 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           if (mayTake(spanKey, sections)) {
             folds++
             tried.set(spanKey, { sections, failed: false })
-            const outcome = await foldOnce(deps, sessionID, reply.fold, event?.model, settings.summariser_timeout_ms, notice)
+            const outcome = await foldOnce(
+              deps,
+              sessionID,
+              reply.fold,
+              event?.model,
+              settings.summariser_timeout_ms,
+              notice,
+              rowsOf(messages),
+            )
             if (outcome.result === "unresolved") {
               lost.set(sessionID, {
                 fold_token: reply.fold.token,

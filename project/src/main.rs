@@ -1134,7 +1134,8 @@ struct Pending {
 }
 
 /// The transaction a proposal will commit: exactly the moves that need replacement
-/// text, which the model writes unless the host resolves it ([`resolved_fold`]).
+/// text, which the model writes unless an opted-in host resolves it from the
+/// ledger ([`Session::span_facts`]).
 /// Structural moves that carry no text — excluding a payload row,
 /// splitting an oversized rollup — are committed inline by [`Session::structure`]
 /// and never reach a pending proposal.
@@ -1443,8 +1444,9 @@ struct Policy {
     /// path; 1 lets the planner prefer a fold whose replacement the host can
     /// resolve from the canonical ledger. A switch, not a measurement — it
     /// selects who writes the replacement text, never how much of it is allowed —
-    /// and the shipped value is 0. [`resolved_fold`] is its only reader, so the
-    /// choice between the two producers lives in one function.
+    /// and the shipped value is 0. [`Session::span_facts`] is its only reader, so
+    /// the choice between the two producers lives in one function: with the
+    /// switch off, not one byte of a proposal changes.
     auto_compression: bool,
 }
 
@@ -5822,7 +5824,7 @@ impl Session {
                 }
             }
         }
-        let Some((plan, _replaced, bound, shown, prompt, _length, units)) = chosen else {
+        let Some((plan, replaced, bound, shown, prompt, _length, units)) = chosen else {
             // No plan in either pass: nothing structurally foldable is left, and
             // the history is as compressible as it can be. A plan that existed and
             // was refused says which floor it missed instead, so a caller learns
@@ -5980,6 +5982,13 @@ impl Session {
                 })
             })
             .collect();
+        // Stated before the plan is moved into `pending`, and only when the host
+        // opted in: an opted-out proposal is byte-identical to the one that shipped.
+        let facts = if policy.auto_compression {
+            self.span_facts(&view, &plan, &shown, keep, replaced, floor)
+        } else {
+            None
+        };
         if let Some(proposal) = fresh {
             self.pending = Some(Pending {
                 proposal,
@@ -5993,7 +6002,7 @@ impl Session {
             });
         }
         self.fold_state = FoldState::Due;
-        Ok(Some(serde_json::json!({
+        let mut fold = serde_json::json!({
             // Protocol v2 names the proposal by its token and by the ids it
             // covers (PROTOCOL-V2.md:41). `sources` is the ordered list a commit
             // consumes and `expand` reconstructs; `span` is the two-element pair
@@ -6016,7 +6025,90 @@ impl Session {
             "units": checkpoints,
             "prompt": prompt,
             "token": token,
-        })))
+        });
+        // Additive on the wire, and absent at the shipped value: a protocol v2
+        // reader ignores what it does not know (PROTOCOL-V2.md:41), and a host
+        // that never opted in has nothing to read here.
+        if let Some(facts) = facts {
+            fold["span_facts"] = facts;
+        }
+        Ok(Some(fold))
+    }
+
+    /// The facts a host needs to decide whether the ledger can stand in for this
+    /// span's replacement text.
+    ///
+    /// Stated only when the policy opted in, because it is the one thing an
+    /// opted-in host acts on: at the shipped value the proposal is byte-identical
+    /// to today's. The daemon never reads the ledger store, so it states what it
+    /// does know — the span it chose, the rows it covers, whether any covered row
+    /// sits in the protected tail, whether the fold releases at least the floor
+    /// the planner applied, and which covered rows it could not name on the wire.
+    /// Linkage is the host's reading of the ledger and of the rows themselves, so
+    /// it is stated as unobservable here and the host replaces it.
+    ///
+    /// A rollup answers `None`: it merges two blocks' summaries and its sources
+    /// name blocks, not rows, so there is no span of rows for the ledger to stand
+    /// for. Nothing here decides anything: a host that cannot read these facts
+    /// exactly falls back to the summariser, which is the path that already ships.
+    fn span_facts(
+        &self,
+        view: &RenderView,
+        plan: &Plan,
+        shown: &[String],
+        keep: usize,
+        replaced: u64,
+        floor: u64,
+    ) -> Option<serde_json::Value> {
+        let Plan::Fold { span } = plan else {
+            return None;
+        };
+        let history = &self.host.as_ref()?.history;
+        // A covered row the wire cannot name is a row a ledger-backed replacement
+        // would delete without being able to restore it through `expand`; the host
+        // is told, and the resolver refuses the span rather than splicing it.
+        let uncovered: Vec<String> = span
+            .covered
+            .iter()
+            .filter_map(|id| {
+                let name = history.position(*id).and_then(|position| self.ids.get(position));
+                match name {
+                    Some(name) if shown.iter().any(|shown| shown == name) => None,
+                    _ => Some(format!("row:{}", id.0)),
+                }
+            })
+            .collect();
+        // `keep` is the count of trailing view slots the planner never proposes
+        // (`fit_keep`), so the tail is exactly `slots.len() - keep` onwards. A
+        // span the planner cut in a larger view could still touch it in this one.
+        let tail_from = view.slots.len().saturating_sub(keep);
+        let tail: BTreeSet<MsgId> = view
+            .slots
+            .iter()
+            .skip(tail_from)
+            .filter_map(|slot| match slot {
+                RenderSlot::Message { msg } => Some(msg.id),
+                RenderSlot::Summary { .. } => None,
+            })
+            .collect();
+        let protected = span.covered.iter().any(|id| tail.contains(id));
+        let span_id = match (shown.first(), shown.last()) {
+            (Some(first), Some(last)) => format!("{first}..{last}"),
+            _ => String::new(),
+        };
+        Some(serde_json::json!({
+            // The resolver's `turns` is a lower bound on a span being a span at
+            // all; the daemon has no finer grouping to state than the rows it
+            // covers, and says so by sending exactly that count.
+            "span": span_id,
+            "turns": span.covered.len(),
+            "uncovered": { "observed": uncovered },
+            "links": {
+                "unobservable": "the daemon does not read the ledger store: which records these rows cite is the host's reading"
+            },
+            "tail": { "observed": if protected { "protected" } else { "clear" } },
+            "floor": { "observed": if replaced >= floor { "clear" } else { "below" } },
+        }))
     }
 
     /// The text the summariser reads for this plan: the rows a fold covers, or the
@@ -9855,16 +9947,15 @@ fn fold_prompt(plan: &Plan, target: u64, bound: u64, replaced: u64, body: &str, 
     )
 }
 
-/// The next thing the policy wants done, in the order it prefers, from whichever
-/// producer can answer it.
+/// The next thing the policy wants done, in the order it prefers.
 ///
-/// Two producers can answer and they differ in one thing only: who writes the
-/// replacement text. [`resolved_fold`] answers when the policy has opted into
-/// auto-compression and the canonical ledger already holds what the fold would
-/// say; [`summariser_plan`] answers everything else, which today is everything.
-/// The switch is read in `resolved_fold` alone, so at the shipped value this
-/// function returns exactly what the summariser returns, and the deterministic
-/// producer lands in that one body without touching the ordering below.
+/// One producer is named here, the summariser, because span choice is the
+/// daemon's and it does not read the ledger store. Who *writes* a fold's
+/// replacement is not decided by this function: `commit` takes the text from its
+/// caller. The one thing the daemon does differently once
+/// `policy.auto_compression` is on is state the span facts the host needs to
+/// make that choice ([`Session::span_facts`]), alongside the proposal itself; at
+/// the shipped value the proposal is byte-identical to today's.
 fn plan_for(
     host: &DurableHost,
     view: &RenderView,
@@ -9878,33 +9969,9 @@ fn plan_for(
     merging: bool,
     floor: u64,
 ) -> Option<Plan> {
-    if let Some(plan) = resolved_fold(policy) {
-        return Some(plan);
-    }
     summariser_plan(
         host, view, limit, keep, suppressed, refused, names, withheld, policy, merging, floor,
     )
-}
-
-/// A fold whose replacement the host can write itself, or `None` when only the
-/// summariser can write it.
-///
-/// This is the seam the deterministic producer lands in. It is the only reader of
-/// `policy.auto_compression`: when the ledger holds the distilled findings for a
-/// span, the span's coverage can be established mechanically and the release
-/// clears the floor, it returns `Plan::Fold { span }` — the same shape a
-/// summarised fold returns, because `commit` takes the replacement text from its
-/// caller and never asks who wrote it. Nothing exists to resolve yet, so an
-/// opted-in policy still gets `None` and the summariser's plan: the fail-closed
-/// answer, on the path that is already shipped and already billed.
-fn resolved_fold(policy: &Policy) -> Option<Plan> {
-    if !policy.auto_compression {
-        return None;
-    }
-    // The resolver, its renderer and the rows it reads arrive with the
-    // auto-compression lane, as parameters of this function and of the one call
-    // above. Until then an opted-in policy is answered by the summariser.
-    None
 }
 
 /// The plan only the summariser can write: the next thing the policy wants done,
@@ -15251,12 +15318,12 @@ mod terminal_kind_tests {
 
 }
 
-// A prefactor, not the feature. The opt-in auto-compression switch exists and is
-// off, and the planner is split into the seam that will one day choose a producer
-// and the summariser branch every proposal takes today. These tests pin the two
-// things the split must not change — the shipped value, and the plan the seam
-// returns for it — at the function that decides, so the lane that fills
-// `resolved_fold` has to leave the summariser's ordering alone.
+// The opt-in auto-compression switch, at the two places it is observable: the
+// policy it fills, and the proposal the daemon sends. These tests pin the two
+// things it must not change — the shipped value and the plan the seam returns for
+// it — and the one thing it does add, the `span_facts` block an opted-in host
+// reads and a shipped one never sees. Who writes the replacement text is decided
+// on the host, so no test here asserts a producer: the daemon has none.
 #[cfg(test)]
 mod auto_compression_tests {
     use super::*;
@@ -15363,15 +15430,164 @@ mod auto_compression_tests {
     }
 
     #[test]
-    fn the_resolved_branch_is_empty_until_a_producer_arrives() {
-        let shipped = shipped_policy();
-        let mut opted_in = shipped.clone();
-        opted_in.limits.auto_compression = true;
-        let off = Session::new(scratch("resolved"), "ses_resolved", 4_000, shipped).policy();
-        let on = Session::new(scratch("resolved-on"), "ses_resolved_on", 4_000, opted_in).policy();
-        assert!(on.auto_compression, "the switch reaches the policy");
-        assert!(resolved_fold(&off).is_none(), "the shipped switch leaves the summariser as the only producer");
-        assert!(resolved_fold(&on).is_none(), "and an opted-in policy has no producer to prefer yet");
+    fn the_switch_decides_whether_span_facts_are_stated() {
+        let rows = material(12);
+        let mut off = Session::new(scratch("facts"), "ses_facts", 4_000, shipped_policy());
+        let shipped = off.sync(&rows, None, None).expect("the shipped path still proposes");
+        assert!(
+            shipped["fold"].is_object(),
+            "the fixture is large enough to want a fold: {shipped}"
+        );
+        assert!(
+            shipped["fold"].get("span_facts").is_none(),
+            "the shipped value states no facts, so its proposal is byte-identical: {shipped}"
+        );
+
+        let mut settings = shipped_policy();
+        settings.limits.auto_compression = true;
+        let mut on = Session::new(scratch("facts-on"), "ses_facts_on", 4_000, settings);
+        let opted = on.sync(&rows, None, None).expect("an opted-in session proposes the same fold");
+        let facts = &opted["fold"]["span_facts"];
+        assert!(
+            facts.is_object(),
+            "an opted-in proposal states the facts a host resolves from: {opted}"
+        );
+        assert_eq!(
+            facts["tail"]["observed"], "clear",
+            "a span the planner chose starts before the protected tail: {facts}"
+        );
+        assert_eq!(
+            facts["floor"]["observed"], "clear",
+            "a fold the planner kept is at or above the release floor it applied: {facts}"
+        );
+        assert_eq!(
+            facts["uncovered"]["observed"].as_array().map(Vec::len),
+            Some(0),
+            "every covered row of this fixture has a host id: {facts}"
+        );
+        assert!(
+            facts["links"]["unobservable"].is_string(),
+            "the daemon does not read the ledger store and says so: {facts}"
+        );
+        assert!(
+            facts["turns"].as_u64().unwrap_or(0) >= 1,
+            "a span states at least one covered row: {facts}"
+        );
+        let sources = opted["fold"]["sources"].as_array().expect("the proposal names its sources");
+        let last = sources.last().and_then(|id| id.as_str()).expect("a last source");
+        assert_eq!(
+            facts["span"],
+            format!("{}..{last}", sources[0].as_str().expect("a first source")),
+            "the fact block names the same span the proposal does: {facts}"
+        );
+        assert_eq!(
+            opted["fold"]["sources"], shipped["fold"]["sources"],
+            "opting in changes the facts, never the span the planner chose"
+        );
+    }
+
+    /// What `expand` answers for one block: the covered rows, in order, by handle and
+    /// verbatim text.
+    fn expansion(session: &Session, block: &str) -> Vec<(String, String)> {
+        let page = session
+            .expand(&serde_json::json!({"handle": block, "depth": "full"}))
+            .expect("expand answers");
+        page["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["handle"].as_str().unwrap_or_default().to_string(),
+                    entry["text"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// A replacement is bytes to `commit`, whoever wrote it: this test commits a
+    /// ledger-shaped text into one session and a model-shaped summary into an
+    /// identical one, then compares what `expand` answers for the block each stood
+    /// for. Any difference in covered-row bookkeeping between the two producers would
+    /// show up here as a different set of rows, a different order, or different text.
+    ///
+    /// The ledger session states the opt-in, so the proposal it commits carries the
+    /// `span_facts` block a host resolves from: the commit is the same call either
+    /// way, which is the property being pinned.
+    #[test]
+    fn a_ledger_replacement_expands_to_the_rows_it_stood_for() {
+        let rows = material(12);
+
+        let mut settings = shipped_policy();
+        settings.limits.auto_compression = true;
+        let mut ledger = Session::new(scratch("expand-ledger"), "ses_expand_ledger", 4_000, settings);
+        let proposed = ledger.sync(&rows, None, None).expect("an opted-in session proposes");
+        assert!(
+            proposed["fold"]["span_facts"].is_object(),
+            "the ledger session commits against the facts a host reads: {proposed}"
+        );
+        let token = proposed["fold"]["token"].as_str().expect("a token").to_string();
+        let sources: Vec<String> = proposed["fold"]["sources"]
+            .as_array()
+            .expect("the proposal names its sources")
+            .iter()
+            .filter_map(|id| id.as_str().map(str::to_string))
+            .collect();
+        assert!(!sources.is_empty(), "the proposal covers at least one row: {proposed}");
+        // The bytes the out-of-tree renderer writes: a head line, then one line per
+        // resolved item, provenance included (`tools/ledger-adapter.ts` `renderItem`).
+        let ledger_text = format!(
+            "ledger head=3 items=1 records=2\nitem=task-a status=done epistemic=operational \
+             type=\"done\" text=\"the leaf clips at the row budget\" ref=task-a#3 \
+             src=agent:implement@ses_x at=2026-12-01T00:00:00.000Z last=task-a#3"
+        );
+        ledger
+            .commit(&ledger_text, &token)
+            .expect("a ledger replacement commits like any other text");
+
+        let mut model = Session::new(scratch("expand-model"), "ses_expand_model", 4_000, shipped_policy());
+        let proposed = model.sync(&rows, None, None).expect("the shipped path proposes");
+        assert!(
+            proposed["fold"].get("span_facts").is_none(),
+            "the shipped session commits without facts, as today: {proposed}"
+        );
+        assert_eq!(
+            proposed["fold"]["sources"],
+            serde_json::Value::from(sources.clone()),
+            "both sessions are offered the same span, so the expansions are comparable"
+        );
+        let token = proposed["fold"]["token"].as_str().expect("a token").to_string();
+        model
+            .commit("A summary of the offered rows.", &token)
+            .expect("a model summary commits");
+
+        let from_ledger = expansion(&ledger, "b1");
+        let from_model = expansion(&model, "b1");
+        assert_eq!(
+            from_ledger.len(),
+            sources.len(),
+            "the block stands for every covered row and no other: {from_ledger:?}"
+        );
+        assert_eq!(
+            from_ledger, from_model,
+            "who wrote the replacement changes no covered row, no order and no text"
+        );
+        for (index, (handle, text)) in from_ledger.iter().enumerate() {
+            let id = &sources[index];
+            let row = rows
+                .iter()
+                .find(|row| &row.id == id)
+                .expect("a covered row is one of the synced rows");
+            let wanted = row.raw["text"].as_str().expect("the fixture's text").to_string();
+            assert_eq!(
+                text, &wanted,
+                "`{handle}` is row `{id}` byte for byte, whatever replaced it"
+            );
+            assert!(
+                !text.contains("ledger head="),
+                "the expansion is the original, never the replacement: {text}"
+            );
+        }
     }
 }
 
