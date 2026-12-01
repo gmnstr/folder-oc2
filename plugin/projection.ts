@@ -35,6 +35,23 @@ export type ProjectionEntry =
    * retained row the record is placed in front of; `covers` names the withheld
    * rows, which are absent from the projection by definition. */
   | { kind: "marker"; text: string; at: string; covers: string[] }
+  /** A coverage-aware rendering of one `read` row: the lines the model has not
+   * been shown plus a pointer to the row that already carries the rest. It
+   * replaces exactly the row `at`/`covers` name — that row is never named by a
+   * message entry, which is how it leaves the request — and it is placed where
+   * the row stood, as the summary and marker kinds are.
+   *
+   * Its `pointers` are the handles inside its own text, not rows it covers: they
+   * name material that is still in the conversation, so they must not reach the
+   * orphan rule. `from`/`to` are the 1-based line range the handle stands for,
+   * carried so a reader can see the claim without parsing the text. */
+  | {
+      kind: "section"
+      text: string
+      at: string
+      covers: string[]
+      pointers: ReadonlyArray<{ handle: string; from: number; to: number }>
+    }
   /** The retrieval guidance, hoisted out of every block envelope so a projection
    * states it once. It carries no handle and no anchor: it is placed immediately
    * before the entry that follows it — in practice the first block — and stands
@@ -338,6 +355,59 @@ const placeMarker = (
   return true
 }
 
+/** `section`: stand a coverage-aware rendering of one read row in that row's place.
+ *
+ * The daemon has already decided the row's text is partly on the wire: the entry
+ * carries the lines the model has not been shown, plus a pointer for each range
+ * it has, and it replaces exactly the row named by both `at` and `covers`. That
+ * row is never named by a message entry, so it leaves the request the same way a
+ * summary's covers do — a row the projection does not mention is not sent.
+ *
+ * False means the projection is refused whole. */
+const placeSection = (
+  walk: Walk,
+  entry: Extract<ProjectionEntry, { kind: "section" }>,
+): boolean => {
+  const text = typeof entry.text === "string" ? entry.text : ""
+  if (text.trim().length === 0) return false
+  // A section stands for one row and only one: its own. The handles inside its
+  // text name rows that are still in the conversation, so they are not covers and
+  // must never reach the orphan rule — a section that covered the row its pointer
+  // reads from would withdraw the very text the pointer promises.
+  const covers = (entry.covers ?? []).map(String)
+  const anchorId = typeof entry.at === "string" ? entry.at : ""
+  if (anchorId.length === 0 || covers.length !== 1 || covers[0] !== anchorId) return false
+  const anchored = walk.byId.get(anchorId)
+  // The row it replaces must be one this request carries exactly once: a missing
+  // row means the section points at text nobody sent, and a duplicated id is not
+  // a position. Both refuse the projection rather than place a claim that cannot
+  // be honoured.
+  if (!anchored || anchored.length !== 1) return false
+  // The pointers are a claim the model acts on, so they are checked here rather
+  // than trusted: a handle the text does not actually carry, or a range with no
+  // lines in it, would send a reader after material that is not described.
+  for (const pointer of entry.pointers ?? []) {
+    const from = pointer?.from
+    const to = pointer?.to
+    const handle = pointer?.handle
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) return false
+    if (typeof handle !== "string" || !/^row:\d+$/.test(handle)) return false
+  }
+  const taken = anchored[0]
+  // The text carries file content, which is untrusted: it is neutralised on the
+  // way in, exactly as a caller's augmentation text is, because nothing frames a
+  // section and a file the model reads can contain anything.
+  place(walk, {
+    message: {
+      role: "user",
+      content: [{ type: "text", text: neutraliseDelimiters(text) }],
+    } as Message,
+    at: taken.at,
+  })
+  walk.byId.delete(anchorId)
+  return true
+}
+
 /** `message`: take the one arriving row this entry names.
  *
  * False means the projection is refused whole. */
@@ -432,6 +502,8 @@ const placeEntry = (walk: Walk, entry: ProjectionEntry): boolean => {
       return placeMessage(walk, entry)
     case "augmentation":
       return placeAugmentation(walk, entry)
+    case "section":
+      return placeSection(walk, entry)
   }
 }
 

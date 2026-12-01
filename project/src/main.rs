@@ -64,7 +64,7 @@ use acp_txn::selection::Rollup;
 use acp_txn::store::{DurableHost, FloorFile};
 use acp_txn::{
     budget, policy, settings, tiers, BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId,
-    StoreId, ViewId,
+    Seq, StoreId, ViewId,
 };
 
 mod config;
@@ -76,6 +76,10 @@ mod digest;
 mod projection_digest;
 mod proto;
 mod rows;
+// Coverage-aware sectioning: a read whose lines the model can still see is sent
+// as the lines it has not seen plus a handle for the rest, so a re-read costs
+// what is new rather than what is already on the wire.
+mod section;
 
 /// The protocol version this build speaks. Every reply states it, and a request
 /// that states a different one — or none at all — is answered once with
@@ -1632,6 +1636,21 @@ struct Session {
     lineage_defer: std::cell::Cell<bool>,
     /// F1: the lineage has appended bytes that are not yet flushed.
     lineage_dirty: std::cell::Cell<bool>,
+    /// The section a row was delivered with, once one was.
+    ///
+    /// A section is not a function of the history — it is a function of what the
+    /// model can still see — so it is kept here rather than derived at each
+    /// report: the turn that carried it is part of the conversation, and a later
+    /// report must not rewrite what an earlier turn already sent. Keyed by row,
+    /// never by row name, so a name that moves takes its section with it. A
+    /// section whose pointers no longer name presented rows is not reused: the
+    /// coverage it claimed is unknown, so the row is decided again.
+    ///
+    /// Nothing here is written to the lineage or the journal. A restarted daemon
+    /// starts with no sections, which means every row is decided from scratch —
+    /// the conservative direction, since a section is only ever used when it is
+    /// strictly shorter than the row.
+    sections: HashMap<MsgId, section::Section>,
     /// Test only: the lineage bytes that are durable as of the last flush.
     #[cfg(test)]
     durable_lineage: std::cell::RefCell<Option<Vec<u8>>>,
@@ -2223,6 +2242,7 @@ impl Session {
             held_digest: RefCell::new(proto::PrefixDigest::default()),
             held_mirror: RefCell::new(None),
             raw_cache: RefCell::new(proto::RawCache::default()),
+            sections: HashMap::new(),
             last_compacted: None,
             rows_base: None,
             known_prefix: 0,
@@ -4600,6 +4620,48 @@ impl Session {
             .count()
     }
 
+    /// Each rendered row as the request will carry it: a section where a read's
+    /// lines are already in front of the model, the row itself everywhere else.
+    ///
+    /// The coverage question is asked here rather than in `report` because the
+    /// fit question (`rendered_sent`) is about the same request: a turn priced on
+    /// whole rows would think it is over its window when the sections it would
+    /// send fit, and would then ask the kernel for a fold it does not need.
+    ///
+    /// A row is covered only by a row that is visible, is in this very rendering,
+    /// and shows the same text at the same line of the same path. Anything else —
+    /// a fold, a withheld row, a row the host never named — is unknown coverage,
+    /// and unknown coverage confirms nothing.
+    fn shown(
+        &self,
+        host: &DurableHost,
+        rendered: &[Rendered],
+        withheld: &BTreeSet<MsgId>,
+    ) -> Result<Vec<Option<section::Section>>, Failure> {
+        let mut visible: HashSet<MsgId> = HashSet::with_capacity(rendered.len());
+        for item in rendered.iter() {
+            let Rendered::Message { msg, .. } = item else { continue };
+            if withheld.contains(msg) || self.oc2_id(host, *msg)?.is_empty() {
+                continue;
+            }
+            visible.insert(*msg);
+        }
+        // Decided in rendering order, so a row is only ever covered by a row that
+        // is already in front of the model when it arrives. A row that was
+        // delivered as a section keeps it while its pointers still name presented
+        // rows; everything else is decided afresh from what is visible now.
+        let mut sectioner = section::Sectioner::new();
+        let mut shown: Vec<Option<section::Section>> = Vec::with_capacity(rendered.len());
+        for item in rendered.iter() {
+            let Rendered::Message { msg, seq, content } = item else {
+                shown.push(None);
+                continue;
+            };
+            shown.push(sectioner.present(*msg, seq.0, stored_text(content), &visible, self.sections.get(msg)));
+        }
+        Ok(shown)
+    }
+
     /// The committed projection.
     ///
     /// The kernel renders only a history whose every row has an accepted
@@ -4685,14 +4747,26 @@ impl Session {
         // be dropped the moment the host's rows change and why the kernel keeps no
         // state that would have to be unwound.
         let withheld = self.obligations.rows(&host.history);
-        let (projection, kept) = self.projection_entries(host, &rendered, &withheld)?;
+        let sections = self.shown(host, &rendered, &withheld)?;
+        let presented = presented_from(&rendered, &sections);
+        let (projection, kept) = self.projection_entries(host, &presented, &withheld)?;
         let (keep, drop) = self.keep_drop(host, &kept)?;
+        // Only once the rendering is past is the session's record of what it
+        // delivered replaced: a section nothing revisits any more is not reused.
+        self.sections = rendered
+            .iter()
+            .zip(sections.iter())
+            .filter_map(|(item, shown)| match (item, shown) {
+                (Rendered::Message { msg, .. }, Some(section)) => Some((*msg, section.clone())),
+                _ => None,
+            })
+            .collect();
         // Withheld rows are not sent, so they are not part of what this turn costs.
         // The number stays: the shim acts on "how much of the request is
         // withheld", but v2 does not publish the names (PROTOCOL-V2.md:89-92 removed
         // the v1 `withheld` object); a check reads the absence from the projection.
         let tokens = turn_tokens(
-            &rendered,
+            &presented,
             &withheld,
             self.settings.limits.shared_guidance,
             &self.augmentation,
@@ -4722,16 +4796,18 @@ impl Session {
     }
 
     /// The projection entries for one rendering: withheld markers, `message`
-    /// entries naming a host id, and `summary` entries carrying a block's text
-    /// and the ids it stands in for — in the kernel's order, and with each
-    /// group's markers standing in front of the row they were anchored on.
+    /// entries naming a host id, `section` entries standing where a read's lines
+    /// are already in front of the model, and `summary` entries carrying a
+    /// block's text and the ids it stands in for — in the kernel's order, and
+    /// with each group's markers standing in front of the row they were anchored
+    /// on.
     ///
     /// Returns the entries and the rows they kept, so `report` can split the
     /// history without walking the rendering a second time.
     fn projection_entries(
         &self,
         host: &DurableHost,
-        rendered: &[Rendered],
+        presented: &[Presented],
         withheld: &BTreeSet<MsgId>,
     ) -> Result<(Vec<serde_json::Value>, HashSet<MsgId>), Failure> {
         let mut kept: HashSet<MsgId> = HashSet::new();
@@ -4750,11 +4826,11 @@ impl Session {
         // no surviving neighbour has no place to stand that the shim could name.
         // A covered row is not a candidate: its id arrives, but the projection
         // places the summary there rather than the row itself.
-        let covered: HashSet<MsgId> = rendered
+        let covered: HashSet<MsgId> = presented
             .iter()
             .flat_map(|item| match item {
-                Rendered::Summary { covers, .. } => covers.as_slice(),
-                Rendered::Message { .. } => &[],
+                Presented::Summary { covers, .. } => *covers,
+                Presented::Message { .. } | Presented::Section { .. } => &[],
             })
             .copied()
             .collect();
@@ -4804,7 +4880,7 @@ impl Session {
                 }));
             }
         }
-        let mut projection: Vec<serde_json::Value> = Vec::with_capacity(rendered.len() + self.augmentation.len());
+        let mut projection: Vec<serde_json::Value> = Vec::with_capacity(presented.len() + self.augmentation.len());
         // The caller's augmentation stands at the head of the request, in slot
         // order, before any row the transcript names. It is placed here rather
         // than inside the loop because it is not a row and has no position in the
@@ -4817,9 +4893,9 @@ impl Session {
                 "text": entry.text,
             }));
         }
-        for item in rendered {
+        for item in presented {
             match item {
-                Rendered::Message { msg, .. } => {
+                Presented::Message { msg, .. } => {
                     if withheld.contains(msg) {
                         // Withheld, so it is named in `drop` below and in no entry:
                         // the shim sends what the projection lists and nothing else.
@@ -4844,7 +4920,44 @@ impl Session {
                         "id": name,
                     }));
                 }
-                Rendered::Summary { block, summary, covers, at, .. } => {
+                Presented::Section { msg, section } => {
+                    // A section stands exactly where the row stood: it names the
+                    // row it replaces as its anchor and as its only cover, so the
+                    // shim places it there and carries no `message` entry for the
+                    // row itself. The pointers it states are handles into rows
+                    // that are still in the projection, so `acp_expand` reads the
+                    // covered text back verbatim.
+                    if withheld.contains(msg) {
+                        continue;
+                    }
+                    kept.insert(*msg);
+                    let name = self.oc2_id(host, *msg)?;
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if let Some(list) = markers.remove(msg) {
+                        projection.extend(list);
+                    }
+                    let pointers: Vec<serde_json::Value> = section
+                        .pointers
+                        .iter()
+                        .map(|pointer| {
+                            serde_json::json!({
+                                "handle": format!("row:{}", pointer.seq),
+                                "from": pointer.from,
+                                "to": pointer.to,
+                            })
+                        })
+                        .collect();
+                    projection.push(serde_json::json!({
+                        "kind": "section",
+                        "at": name.clone(),
+                        "covers": [name],
+                        "text": section.text,
+                        "pointers": pointers,
+                    }));
+                }
+                Presented::Summary { block, summary, covers, at } => {
                     // A summary may not stand for a row this history promised to
                     // leave out: its text would carry what the obligation says was
                     // not sent. Spans never cover a withheld row, so this is a
@@ -6594,9 +6707,13 @@ impl Session {
         // The fit question is about the request that will be sent, so the head the
         // caller asked for is part of the price: augmentation is not a row of the
         // rendering, and a budget that ignored it would admit a turn the provider
-        // then refuses.
+        // then refuses. The sections are part of that request too: a read whose
+        // lines are already in front of the model is sent as its novel lines, and
+        // pricing the rows it replaces would count text the provider never sees.
+        let sections = self.shown(host, &rendered, &withheld)?;
+        let presented = presented_from(&rendered, &sections);
         let tokens = turn_tokens(
-            &rendered,
+            &presented,
             &withheld,
             self.settings.limits.shared_guidance,
             &self.augmentation,
@@ -8067,24 +8184,98 @@ fn summary_tokens(block: BlockId, summary: &str, shared: bool) -> u64 {
     chars.div_ceil(budget::CHARS_PER_TOKEN)
 }
 
-/// The same sum as `view_tokens`, taken from a pure rendering.
+/// One item of the request, after coverage has decided how it is shown.
+///
+/// The kernel names the rendering, and the kernel is right to: a rendering is what
+/// the history says. A section is not a function of the history — it is a function
+/// of what the model can still see, which the daemon works out from the rendering
+/// it is about to send. The sectioned sequence is therefore a second type over the
+/// kernel's, and every consumer that decides what the request contains takes this
+/// one: `projection_entries` names the items and the helpers below price them, so
+/// a further representation is a compile error in both places rather than a row
+/// that goes unnamed or a text that goes unbilled.
+enum Presented<'a> {
+    /// A stored row, sent as its own text.
+    Message { msg: MsgId, content: &'a str },
+    /// A stored row, sent as the section standing in for it: the lines the model
+    /// can still see are named by handle and only the rest is carried.
+    Section { msg: MsgId, section: &'a section::Section },
+    /// A folded block, sent as its summary.
+    Summary { block: BlockId, summary: &'a str, covers: &'a [MsgId], at: Seq },
+}
+
+/// A slot is the kernel's rendering of what it saw, so it is a `Presented` item
+/// with the section case unused: the kernel keeps no coverage index, and a view it
+/// issued was never sectioned. `block.anchor` is the order token the block renders
+/// at, the same token `Rendered::Summary.at` carries.
+impl<'a> From<&'a RenderSlot> for Presented<'a> {
+    fn from(slot: &'a RenderSlot) -> Presented<'a> {
+        match slot {
+            RenderSlot::Message { msg } => {
+                Presented::Message { msg: msg.id, content: msg.content.as_str() }
+            }
+            RenderSlot::Summary { block, summary, covers } => Presented::Summary {
+                block: block.block,
+                summary: summary.as_str(),
+                covers: covers.as_slice(),
+                at: block.anchor,
+            },
+        }
+    }
+}
+
+/// The rendering with its sections in place: the two halves of the request's
+/// text, zipped back into one sequence. `shown` is indexed by rendering position,
+/// so the two lists cannot drift.
+fn presented_from<'a>(rendered: &'a [Rendered], shown: &'a [Option<section::Section>]) -> Vec<Presented<'a>> {
+    let mut presented = Vec::with_capacity(rendered.len());
+    for (item, shown) in rendered.iter().zip(shown.iter()) {
+        presented.push(match item {
+            Rendered::Message { msg, content, .. } => match shown {
+                Some(section) => Presented::Section { msg: *msg, section },
+                None => Presented::Message { msg: *msg, content },
+            },
+            Rendered::Summary { block, summary, covers, at, .. } => Presented::Summary {
+                block: *block,
+                summary,
+                covers,
+                at: *at,
+            },
+        });
+    }
+    presented
+}
+
+/// What the presented items cost the request: one sum over the texts the model is
+/// actually sent.
+///
+/// A section is billed as its own text. The row it stands in for is not sent, so
+/// charging the row would price a request that is not made — and the whole point
+/// of the representation is that the section is strictly shorter than the row.
+fn presented_tokens(presented: &[Presented], shared: bool) -> u64 {
+    presented
+        .iter()
+        .map(|item| match item {
+            Presented::Message { content, .. } => budget::estimate_tokens(stored_text(content)),
+            Presented::Section { section, .. } => budget::estimate_tokens(&section.text),
+            Presented::Summary { block, summary, .. } => summary_tokens(*block, summary, shared),
+        })
+        .sum()
+}
+
+/// The same sum as `view_tokens`, taken from the sequence the request is built
+/// from.
 ///
 /// `Kernel::render` walks the committed state and returns the sequence; it issues
 /// no view, so nothing is retained for a measurement. The report is a report: it
 /// prices the projection it is about to describe and hands back no reference the
 /// kernel would have to keep, which is one less thing that has to survive a
 /// restart and one less place the durable store can grow.
-fn rendered_tokens(rendered: &[Rendered], shared: bool) -> u64 {
-    let total: u64 = rendered
-        .iter()
-        .map(|item| match item {
-            Rendered::Message { content, .. } => budget::estimate_tokens(stored_text(content)),
-            Rendered::Summary { block, summary, .. } => summary_tokens(*block, summary, shared),
-        })
-        .sum();
-    if shared && rendered.iter().any(|item| matches!(item, Rendered::Summary { .. })) {
+fn rendered_tokens(presented: &[Presented], shared: bool) -> u64 {
+    let total = presented_tokens(presented, shared);
+    if shared && presented.iter().any(|item| matches!(item, Presented::Summary { .. })) {
         // The guide is one element of the projection, not of any block: it is
-        // charged once here, where the whole rendering is in hand, and never in
+        // charged once here, where the whole sequence is in hand, and never in
         // `slot_tokens` or its callers.
         total + guidance_tokens()
     } else {
@@ -8092,27 +8283,29 @@ fn rendered_tokens(rendered: &[Rendered], shared: bool) -> u64 {
     }
 }
 
-/// What the rows this history withholds would have cost, from a pure rendering.
-fn rendered_withheld_tokens(rendered: &[Rendered], withheld: &BTreeSet<MsgId>) -> u64 {
-    rendered
+/// What the rows this history withholds would have cost, from the same sequence.
+fn rendered_withheld_tokens(presented: &[Presented], withheld: &BTreeSet<MsgId>) -> u64 {
+    presented
         .iter()
-        .filter(|item| matches!(item, Rendered::Message { msg, .. } if withheld.contains(msg)))
+        .filter(|item| matches!(item, Presented::Message { msg, .. } if withheld.contains(msg)))
         .map(|item| match item {
-            Rendered::Message { content, .. } => budget::estimate_tokens(stored_text(content)),
-            Rendered::Summary { .. } => 0,
+            Presented::Message { content, .. } => budget::estimate_tokens(stored_text(content)),
+            // A withheld row is never sectioned — nothing the model cannot see can
+            // confirm a line for a later read — so these arms price nothing.
+            Presented::Section { .. } | Presented::Summary { .. } => 0,
         })
         .sum()
 }
 
-/// The tokens one turn reports: what the rendering prices, less the rows this
+/// The tokens one turn reports: what the sequence prices, less the rows this
 /// history promised not to send.
 ///
 /// This is the one aggregation the daemon publishes as `tokens`, and the one the
-/// budget question is asked of. Everything it bills comes from the rendering; a
+/// budget question is asked of. Everything it bills comes from the sequence; a
 /// projection entry that is not a history row is priced by the same helpers but
 /// added here, so the reported number and the sent request stay one sum.
-fn reported_tokens(rendered: &[Rendered], withheld: &BTreeSet<MsgId>, shared: bool) -> u64 {
-    rendered_tokens(rendered, shared).saturating_sub(rendered_withheld_tokens(rendered, withheld))
+fn reported_tokens(presented: &[Presented], withheld: &BTreeSet<MsgId>, shared: bool) -> u64 {
+    rendered_tokens(presented, shared).saturating_sub(rendered_withheld_tokens(presented, withheld))
 }
 
 /// What the caller's augmentation costs the request.
@@ -8137,26 +8330,26 @@ fn augmentation_tokens(entries: &[Augmentation]) -> u64 {
 /// `tokens` and the one the budget question is asked of, so the reported number
 /// and the sent request stay one sum.
 fn turn_tokens(
-    rendered: &[Rendered],
+    presented: &[Presented],
     withheld: &BTreeSet<MsgId>,
     shared: bool,
     augmentation: &[Augmentation],
 ) -> u64 {
-    reported_tokens(rendered, withheld, shared).saturating_add(augmentation_tokens(augmentation))
+    reported_tokens(presented, withheld, shared).saturating_add(augmentation_tokens(augmentation))
 }
 
 /// Counts what the model actually reads, not what a report shows.
 ///
 /// The display rendering lists attachments by count rather than by content, and
-/// nothing else is shortened. The provider receives the row whole, so budgeting on
-/// the rendered text would bill an attached file as nothing and call a request
-/// `safe` that is already past the window. The row is therefore billed as the
-/// characters it is stored as, and the rendering stays a presentation concern.
+/// nothing else is shortened. The provider receives the row whole — except where
+/// the daemon sends a section in place of it — so budgeting on the rendered text
+/// would bill an attached file as nothing and call a request `safe` that is
+/// already past the window. A view is the kernel's rendering and the kernel has no
+/// coverage index, so every slot here is what the slot says it is; the daemon's own
+/// request, sections and all, is priced by `presented_tokens`, which this hands
+/// the one slot to.
 fn slot_tokens(slot: &RenderSlot, shared: bool) -> u64 {
-    match slot {
-        RenderSlot::Message { msg } => budget::estimate_tokens(stored_text(&msg.content)),
-        RenderSlot::Summary { block, summary, .. } => summary_tokens(block.block, summary, shared),
-    }
+    presented_tokens(&[Presented::from(slot)], shared)
 }
 
 /// The row's text without the id the daemon wrote in front of it.
