@@ -60,5 +60,11 @@
       "framing_bytes": 16,
       "derivation": "capture-only; admits the estimated tier"
     }
-  }
+  },
+  "detached_folds": 0,
+  "fold_keep_tail_tokens": 0,
+  "fold_output_floor_tokens": 12000,
+  "fold_range_tokens": 0,
+  "fold_target_tokens": 0,
+  "tier_mass_share": 0
 }

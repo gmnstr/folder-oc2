@@ -109,9 +109,19 @@ const WORKLOAD = ["--workload", "prose", "--turns", "160", "--context", "128000"
  *  that here instead of quietly re-baselining the claim. A basis is one
  *  configuration: the frozen arm measured on this same build with batching off (no
  *  `--frozen-triple`); a run against the frozen pair compares a different engine
- *  revision and has to record a basis of its own. */
+ *  revision and has to record a basis of its own.
+ *
+ *  Re-recorded for seed 1 when the fold prompt moved to v4 (commit 1a4b766, "Prompt
+ *  v4, echo removal before storing, output allowance, and block stamps"). The
+ *  previous figures, batched 1048556 and frozen 966134, were reproduced to the
+ *  character by building the pre-v4 parent (3a8491e kernel, 1a4b766^ daemon) and
+ *  running this same check there: 21 of 21 green. So the move is the v4 change set,
+ *  not the harness. Batched 9 calls, frozen 12 calls, both unchanged. The v4 text
+ *  alone is about 2.1k characters longer per call, but the stub's later prompts also
+ *  carry different replaced-history sizes after the first fold, so the net per-run
+ *  delta (-2,342 batched, +13,537 frozen) is not a template-length product. */
 const STUB_BASIS: Record<number, { batched: number; frozen: number }> = {
-  1: { batched: 1048556, frozen: 966134 },
+  1: { batched: 1046214, frozen: 979671 },
 }
 
 let failures = 0

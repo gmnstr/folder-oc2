@@ -402,8 +402,9 @@ const oversized = () => [user("u1", "x".repeat(12_000)), assistant("a1", "noted"
   check("E2: nothing further was run", run.generateCalls === 1, `${run.generateCalls} generate(s)`)
 }
 
-// F: the abandonment reason is what buys the fallback. A daemon that records a refusal
-// for an empty answer (`reason: "empty"`) offers the single-summary fold on the next
+// F: the abandonment reason is what buys the fallback. The retry on an empty answer
+// (`7344f5e`) makes each fold ask twice, so two folds make four calls. A daemon that
+// records a refusal for an empty answer (`reason: "empty"`) offers the single-summary fold on the next
 // sync, and after a second empty answer it stands the span down and states no fold at
 // all. Negative control: a sender that omitted the reason leaves the daemon inert, so
 // the next sync re-cuts the identical batch and no fallback is ever bought.
@@ -433,12 +434,15 @@ const oversized = () => [user("u1", "x".repeat(12_000)), assistant("a1", "noted"
     "ses_abandon_empty_fallback",
   )
   check("F: the empty answer travels with reason empty", reasons[0] === "empty", String(reasons[0]))
-  check("F: the daemon's fallback is taken after it", run.generateCalls === 2, `${run.generateCalls} generate(s)`)
+  // The plugin asks once more on every route when a summary answer is empty, so each
+  // fold makes two calls: the batch asks twice, then the single-summary fallback asks
+  // twice. Four calls in all, and the fallback is one of them.
+  check("F: the fallback is taken after the batch's two empty asks", run.generateCalls === 4, `${run.generateCalls} generate(s)`)
   check("F: the second empty answer is abandoned too", reasons.length === 2 && reasons[1] === "empty", `${reasons.length} abandon(s)`)
   check(
     "F: nothing was committed and no third call was bought",
-    run.commitRequests.length === 0 && run.generateCalls === 2,
-    `${run.commitRequests.length} commit(s)`,
+    run.commitRequests.length === 0 && run.generateCalls === 4,
+    `${run.commitRequests.length} commit(s), ${run.generateCalls} generate(s)`,
   )
 }
 
