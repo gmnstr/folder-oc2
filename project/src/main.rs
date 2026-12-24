@@ -1567,6 +1567,9 @@ struct Session {
     augmentation: Vec<Augmentation>,
     ids: Vec<String>,
     pending: Option<Pending>,
+    /// The last standing proposal a structural move ended, with the reason it was ended. A
+    /// later commit of its token is answered with that reason rather than `no_fold`.
+    ended_proposal: Option<(String, String)>,
     next_proposal: u64,
     fold_state: FoldState,
     /// Tokens before minus tokens after the last committed fold. Negative means
@@ -2307,6 +2310,7 @@ impl Session {
             augmentation: Vec::new(),
             ids: Vec::new(),
             pending: None,
+            ended_proposal: None,
             next_proposal: 1,
             fold_state: FoldState::Idle,
             summary_gain: None,
@@ -6867,8 +6871,6 @@ impl Session {
         // serialised in full on every later commit, so each durable move would
         // otherwise carry another copy of the whole history.
         self.retired_views.push(base);
-        // A digest replaces a row a pending prompt may have covered.
-        self.pending = None;
         Ok(serde_json::json!({
             "kind": "digest",
             "row": index,
@@ -6998,6 +7000,11 @@ impl Session {
         let cleaned = fold_prompt::drop_echoes(summary.trim()).into_owned();
         let text = cleaned.trim();
         self.expire_pending();
+        if let Some((token, reason)) = self.ended_proposal.as_ref() {
+            if proposal == token {
+                return Err(Failure::new("proposal_ended", reason));
+            }
+        }
         let pending = self.pending.clone().ok_or_else(|| Failure::new("no_fold", "no fold is pending"))?;
         if proposal != pending.token {
             return Err(Failure::new("stale_fold", "the requested fold is not the pending one"));
@@ -7242,6 +7249,49 @@ impl Session {
         Ok((tokens, rendered.len()))
     }
 
+    /// One structural move, cheapest first: undo a merge that outgrew its bound, digest a
+    /// row no fold could carry, then withhold a payload. `skip_rows` and `skip_blocks` are
+    /// the sources of a standing proposal, which a move passes over when it can.
+    fn recover_once(
+        &mut self,
+        limit: u64,
+        policy: &Policy,
+        skip_rows: &BTreeSet<MsgId>,
+        skip_blocks: &BTreeSet<BlockId>,
+    ) -> Result<Option<serde_json::Value>, Failure> {
+        match self.split_rollup(limit, policy, skip_blocks)? {
+            Some(reply) => Ok(Some(reply)),
+            None => match self.digest_oversized(skip_rows)? {
+                Some(reply) => Ok(Some(reply)),
+                None => self.omit_payload(limit, policy, skip_rows),
+            },
+        }
+    }
+
+    /// The rows and blocks the standing proposal is built from, while its lease runs. A
+    /// proposal that has lapsed releases nothing here: sync expires it.
+    fn standing_sources(&self) -> (BTreeSet<MsgId>, BTreeSet<BlockId>) {
+        let Some(pending) = self.pending.as_ref().filter(|pending| lease_running(pending)) else {
+            return (BTreeSet::new(), BTreeSet::new());
+        };
+        let rows = pending.plan.covered_set().unwrap_or_default();
+        let blocks = match &pending.plan {
+            Plan::Rollup { rollup } => rollup.children.iter().copied().collect(),
+            Plan::Fold { .. } => BTreeSet::new(),
+        };
+        (rows, blocks)
+    }
+
+    /// Ends the standing proposal because a structural move had to take one of its sources.
+    /// Its token is kept with the reason, so a later commit of it is answered with that reason.
+    fn end_standing(&mut self) -> Option<serde_json::Value> {
+        let pending = self.pending.take()?;
+        self.fold_state = FoldState::Idle;
+        let reason = "the request could not be brought under the ceiling without rows this proposal covers, so a structural move took them";
+        self.ended_proposal = Some((pending.token.clone(), reason.to_string()));
+        Some(serde_json::json!({"token": pending.token, "reason": reason}))
+    }
+
     fn structure(&mut self) -> Result<Option<serde_json::Value>, Failure> {
         let policy = self.policy();
         let limit = policy.ceiling;
@@ -7293,14 +7343,22 @@ impl Session {
             // The order is the plan's, cheapest first: undo a merge that outgrew
             // its bound (no model call), digest a row no fold could carry (no model
             // call), then withhold a payload (a promise to the shim).
-            let moved = match self.split_rollup(limit, &policy)? {
-                Some(reply) => Some(reply),
-                None => match self.digest_oversized()? {
-                    Some(reply) => Some(reply),
-                    None => self.omit_payload(limit, &policy)?,
-                },
-            };
-            let Some(reply) = moved else { break };
+            // A standing proposal's sources are passed over while any other move exists. Only
+            // when none does, and the projection is still over, does a move take one of them,
+            // and then the proposal is ended visibly.
+            let (rows, blocks) = self.standing_sources();
+            let mut moved = self.recover_once(limit, &policy, &rows, &blocks)?;
+            let mut ended = None;
+            if moved.is_none() && (!rows.is_empty() || !blocks.is_empty()) {
+                moved = self.recover_once(limit, &policy, &BTreeSet::new(), &BTreeSet::new())?;
+                if moved.is_some() {
+                    ended = self.end_standing();
+                }
+            }
+            let Some(mut reply) = moved else { break };
+            if let (Some(ended), Some(object)) = (ended, reply.as_object_mut()) {
+                object.insert("ended_proposal".into(), ended);
+            }
             attempts += 1;
             remaining -= 1;
             last = Some(reply.clone());
@@ -7387,7 +7445,7 @@ impl Session {
     /// nothing: the kernel keeps the row, and `expand(row:<seq>)` still returns it.
     /// The oldest such row comes first, so the head of the conversation is what
     /// gets released.
-    fn digest_oversized(&mut self) -> Result<Option<serde_json::Value>, Failure> {
+    fn digest_oversized(&mut self, skip: &BTreeSet<MsgId>) -> Result<Option<serde_json::Value>, Failure> {
         let cap = self.summary_row_chars();
         let index = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
@@ -7402,7 +7460,7 @@ impl Session {
             let withheld = self.obligations.rows(&host.history);
             let mut chosen = None;
             for (at, message) in host.history.items().iter().enumerate() {
-                if covered.contains(&message.id) || withheld.contains(&message.id) {
+                if covered.contains(&message.id) || withheld.contains(&message.id) || skip.contains(&message.id) {
                     continue;
                 }
                 let Some(raw) = parse_raw(stored_text(&message.content)) else { continue };
@@ -7452,7 +7510,7 @@ impl Session {
         self.settings.limits.summary_row_chars
     }
 
-    fn omit_payload(&mut self, limit: u64, policy: &Policy) -> Result<Option<serde_json::Value>, Failure> {
+    fn omit_payload(&mut self, limit: u64, policy: &Policy, skip: &BTreeSet<MsgId>) -> Result<Option<serde_json::Value>, Failure> {
         // The view is issued here rather than by the caller: an omission is the
         // only structural move that has to name slots, so a turn that merely asks
         // whether it fits — or that only needs a split — never pays for one.
@@ -7472,6 +7530,7 @@ impl Session {
                 .iter()
                 .filter(|(_, accounted)| accounted.cover.is_some())
                 .map(|(msg, _)| *msg)
+                .chain(skip.iter().copied())
                 .collect();
             let withheld = self.obligations.rows(&host.history);
             payload_exchange(&view, &host.history, limit, fit_keep(&view, limit, policy.keep_recent, policy.shared), &self.ids, &covered, &withheld, policy.shared)
@@ -7512,9 +7571,6 @@ impl Session {
                 ),
             ));
         }
-        // A pending prompt described a projection this omission just changed; its
-        // range may no longer exist.
-        self.pending = None;
         self.fold_state = FoldState::Idle;
         // A crash exactly between the record and the reply: the marker and the
         // lineage are durable, and this turn never answers. `FOLDER_OC2_FAULT=gap`
@@ -7553,7 +7609,7 @@ impl Session {
     /// merge records the set it stood for — both keyed by the history they were
     /// made under, so neither returns until the host's rows change. A merge that
     /// lands inside the bound is a legal state no split will touch.
-    fn split_rollup(&mut self, limit: u64, policy: &Policy) -> Result<Option<serde_json::Value>, Failure> {
+    fn split_rollup(&mut self, limit: u64, policy: &Policy, skip: &BTreeSet<BlockId>) -> Result<Option<serde_json::Value>, Failure> {
         self.flush_lineage()?;
         let target = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
@@ -7561,7 +7617,7 @@ impl Session {
             let blocks = &host.kernel.state().blocks;
             let mut over: Vec<(u64, BlockId, BTreeSet<MsgId>)> = Vec::new();
             for (id, block) in blocks {
-                if !block.is_active() || block.children.is_empty() {
+                if !block.is_active() || block.children.is_empty() || skip.contains(id) {
                     continue;
                 }
                 let size = budget::estimate_tokens(&block.summary);
@@ -7709,8 +7765,6 @@ impl Session {
         if let Some(rev) = commit_rev {
             self.advance(rev, &accept)?;
         }
-        // The split replaced a block the pending prompt may have referred to.
-        self.pending = None;
         Ok(Some(serde_json::json!({
             "kind": "decompose",
             "block": block_id.0,
@@ -13831,6 +13885,36 @@ mod digest_leaf_tests {
 
     /// F-N: one pass digests as many oversized rows as it can, so a history with
     /// six of them costs one sync rather than six turns.
+    /// A standing proposal survives a digest of a row it does not cover. The digest is an
+    /// independent structural move, so the offer is still honoured when its answer comes.
+    #[test]
+    fn a_digest_of_an_unrelated_row_keeps_the_standing_proposal() {
+        let mut rows = material(8);
+        let mut session = plain_session(scratch("standing-digest"), "ses_standing_digest", 400);
+        let first = session.sync(&rows, None, None).expect("sync");
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        rows.push(tool_row(100, 45_000));
+        let again = session.sync(&rows, None, None).expect("sync");
+        assert_eq!(again["structural"]["kind"], "digest", "the oversized row is digested: {again}");
+        assert!(again["structural"]["ended_proposal"].is_null(), "no source was taken: {again}");
+        session.commit("the rows in order", &token).expect("the standing proposal still commits");
+    }
+
+    /// A proposal a structural move had to end answers its own token with the reason, not
+    /// with `no_fold`, so the caller can tell it was ended rather than lost.
+    #[test]
+    fn a_commit_of_an_ended_proposal_names_the_reason() {
+        let rows = material(8);
+        let mut session = plain_session(scratch("ended-reason"), "ses_ended_reason", 400);
+        let first = session.sync(&rows, None, None).expect("sync");
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let ended = session.end_standing().expect("the proposal was standing");
+        assert_eq!(ended["token"], serde_json::Value::from(token.clone()), "{ended}");
+        let refused = session.commit("the rows in order", &token).expect_err("an ended proposal is not committed");
+        assert_eq!(refused.kind, "proposal_ended", "{refused:?}");
+        assert_eq!(refused.detail, ended["reason"].as_str().expect("a reason"), "the commit names the reason: {refused:?}");
+    }
+
     #[test]
     fn six_oversized_rows_are_digested_in_one_sync() {
         let mut rows = material(3);
@@ -17477,7 +17561,7 @@ mod span_rule_tests {
         ];
         let _ = session.sync(&rows, None, None).expect("sync");
         assert!(
-            session.digest_oversized().expect("plan").is_none(),
+            session.digest_oversized(&BTreeSet::new()).expect("plan").is_none(),
             "a digest of an opaque row would stand for text this model cannot read"
         );
     }
