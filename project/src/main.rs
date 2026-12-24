@@ -848,6 +848,11 @@ impl Daemon {
             (token, rev)
         });
         if let Some((token, landed)) = landed {
+            // A commit can be durable with its stamp missing, after a failed write or a
+            // crash before it. Reconciling the token is where that is completed.
+            if landed.is_some() {
+                session.complete_stamps(&token)?;
+            }
             let reconciliation = match landed {
                 Some(rev) => serde_json::json!({
                     "fold_token": token,
@@ -1177,6 +1182,8 @@ struct Pending {
     /// What minted this proposal. An economic proposal is re-offered while the
     /// projection is under the band, because the trigger that minted it still holds.
     trigger: FoldTrigger,
+    /// The provenance the commit's stamps carry, as the proposal record holds it.
+    stamp: serde_json::Value,
 }
 
 /// Why a fold was proposed: the projection reached the pressure band, or the eligible
@@ -3642,20 +3649,18 @@ impl Session {
     /// Appends one line per created block: the block, the revision of the commit that
     /// made it, the template version and digest the prompt was written from, and the
     /// digest of the policy in force (SHA-256 of the canonical printed settings).
-    fn write_stamps(&self, blocks: &[BlockId], commit_rev: u64, kind: fold_prompt::PromptKind) -> Result<(), Failure> {
+    fn write_stamps(&self, blocks: &[BlockId], commit_rev: u64, provenance: &serde_json::Value) -> Result<(), Failure> {
         if blocks.is_empty() {
             return Ok(());
         }
-        let template = fold_prompt::template_digest(kind);
-        let policy = digest::sha256(self.settings.to_json().to_string().as_bytes());
         let mut text = String::new();
         for block in blocks {
             let line = serde_json::json!({
                 "block": block.0,
                 "commit_rev": commit_rev,
-                "template_version": fold_prompt::TEMPLATE_VERSION,
-                "template_digest": template,
-                "policy_digest": policy,
+                "template_version": provenance["template_version"],
+                "template_digest": provenance["template_digest"],
+                "policy_digest": provenance["policy_digest"],
             });
             text.push_str(&line.to_string());
             text.push('\n');
@@ -3717,6 +3722,7 @@ impl Session {
         span: &[MsgId],
         children: &[BlockId],
         units: &[(MsgId, MsgId)],
+        stamp: &serde_json::Value,
         proposal: u64,
     ) -> Result<(), Failure> {
         let span: Vec<serde_json::Value> = span.iter().map(|id| serde_json::Value::from(id.0)).collect();
@@ -3739,7 +3745,14 @@ impl Session {
         // for the same reason: a token older than the last sixty-four proposals
         // cannot still be in flight.
         let mut kept = self.remembered_proposals();
-        kept.push(serde_json::json!({ "token": token, "span": span, "children": children, "units": units, "proposal": proposal }));
+        kept.push(serde_json::json!({
+            "token": token,
+            "span": span,
+            "children": children,
+            "units": units,
+            "proposal": proposal,
+            "provenance": stamp,
+        }));
         if kept.len() > 64 {
             let excess = kept.len() - 64;
             kept.drain(..excess);
@@ -3836,6 +3849,54 @@ impl Session {
             commits_units(&applied.proposal.ops, &units)
         };
         folds_this_span.then_some(applied.commit_rev.0)
+    }
+
+    /// The record entry for one token, if this session still remembers it.
+    fn remembered_entry(&self, token: &str) -> Option<serde_json::Value> {
+        self.remembered_proposals()
+            .into_iter()
+            .find(|entry| entry.get("token").and_then(|v| v.as_str()) == Some(token))
+    }
+
+    /// The provenance a commit's stamps carry, fixed when the proposal is made: the
+    /// template version and digest the prompt of this kind is written from, the digest
+    /// of the policy in force, and the first block id the commit will allocate. The
+    /// record keeps it, so a stamp written after a crash is the one this would have
+    /// written, whatever the settings or the binary say by then.
+    fn stamp_provenance(&self, kind: fold_prompt::PromptKind, first_block: u64) -> serde_json::Value {
+        serde_json::json!({
+            "template_version": fold_prompt::TEMPLATE_VERSION,
+            "template_digest": fold_prompt::template_digest(kind),
+            "policy_digest": digest::sha256(self.settings.to_json().to_string().as_bytes()),
+            "first_block": first_block,
+        })
+    }
+
+    /// Writes the stamp of every block a landed commit made and that has no stamp yet.
+    ///
+    /// The commit's blocks are the ids allocated from the record's first block, one per
+    /// fold operation, in the order the operations committed. A block that is already
+    /// stamped is skipped, so a stamp is written once however many times the token is
+    /// reconciled. A record without provenance, written by an earlier build, has
+    /// nothing to complete from and is left alone.
+    fn complete_stamps(&self, token: &str) -> Result<(), Failure> {
+        let Some(entry) = self.remembered_entry(token) else { return Ok(()) };
+        let Some(provenance) = entry.get("provenance").filter(|value| value.is_object()) else { return Ok(()) };
+        let (Some(first), Some(proposal)) = (
+            provenance.get("first_block").and_then(|v| v.as_u64()),
+            entry.get("proposal").and_then(|v| v.as_u64()),
+        ) else {
+            return Ok(());
+        };
+        let Some(host) = self.host.as_ref() else { return Ok(()) };
+        let Some(applied) = host.kernel.state().applied.get(&ProposalId(proposal)) else { return Ok(()) };
+        let folds = applied.proposal.ops.iter().filter(|op| matches!(op, Op::FoldRange { .. } | Op::Fold { .. })).count() as u64;
+        let created: Vec<BlockId> = (first..first + folds).map(BlockId).collect();
+        if let Some(missing) = created.iter().find(|block| !host.kernel.state().blocks.contains_key(block)) {
+            return Err(Failure::new("stamps", &format!("the record names block {} for this commit, and the journal has no such block", missing.0)));
+        }
+        let unstamped: Vec<BlockId> = created.into_iter().filter(|block| self.stamp_of(*block).is_none()).collect();
+        self.write_stamps(&unstamped, applied.commit_rev.0, provenance)
     }
 
     /// The first and last row of each unit the remembered proposal named, in the order
@@ -6474,16 +6535,22 @@ impl Session {
         // has to be matched against is `Op::Fold` over block ids, not a row range.
         // Leaving rollups out made every interrupted merge answer `no_fold` on the
         // replay, which is the one answer a shim cannot act on.
+        let first_block = self
+            .host
+            .as_ref()
+            .map(|host| host.kernel.state().next_block)
+            .ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        let stamp = self.stamp_provenance(plan.kind(), first_block);
         match &plan {
             Plan::Fold { span } => {
                 let bounds: Vec<(MsgId, MsgId)> = units
                     .iter()
                     .filter_map(|unit| Some((*unit.covered.first()?, *unit.covered.last()?)))
                     .collect();
-                self.remember_proposal(&token, &span.covered, &[], &bounds, proposal)?;
+                self.remember_proposal(&token, &span.covered, &[], &bounds, &stamp, proposal)?;
             }
             Plan::Rollup { rollup } => {
-                self.remember_proposal(&token, &rollup.covered, &rollup.children, &[], proposal)?;
+                self.remember_proposal(&token, &rollup.covered, &rollup.children, &[], &stamp, proposal)?;
             }
         }
         // The prompt was assembled and measured in the pass that chose this plan, so
@@ -6577,6 +6644,7 @@ impl Session {
             offered: fold.clone(),
             detached,
             trigger,
+            stamp,
         });
         Ok(Some(fold))
     }
@@ -7067,7 +7135,7 @@ impl Session {
         // A failed write is a `post_commit` failure: the fold landed, and the stamp
         // is what a reader of the summary would check its wording against.
         if let Some(rev) = rev_number {
-            self.write_stamps(&created, rev, pending.plan.kind()).map_err(|e| after_commit(Some(rev), e))?;
+            self.write_stamps(&created, rev, &pending.stamp).map_err(|e| after_commit(Some(rev), e))?;
         }
         let mut reply = self.report().map_err(|e| after_commit(rev_number, e))?;
         if let Some(object) = reply.as_object_mut() {
@@ -10229,6 +10297,7 @@ mod lease_tests {
             offered: serde_json::Value::Null,
             detached: None,
             trigger: FoldTrigger::Pressure,
+            stamp: serde_json::Value::Null,
             bound: u64::MAX,
             target: u64::MAX,
         }
@@ -14313,6 +14382,85 @@ mod incremental_tests {
             }),
         );
         assert_eq!(settled["reconciliation"]["applied"], serde_json::Value::from(true), "{settled}");
+    }
+
+    /// A commit that is durable but whose stamp was never written gets that stamp
+    /// when its token is reconciled, once. The stamp carries the template and policy
+    /// digests the proposal was made under: the policy is changed between the offer
+    /// and the reconciliation, and the stamp must still name the offer's policy.
+    #[test]
+    fn a_landed_commit_whose_stamp_was_lost_is_stamped_from_its_record_on_reconcile() {
+        let mut daemon = Daemon::new(scratch("stamp-complete"), plain_policy());
+        let sync = |rows: &[Row]| {
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_stamp_complete", "target_tokens": 400, "rows": wire(rows),
+            })
+        };
+        let first = ask(&mut daemon, sync(&material(12)));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let session = daemon.sessions.get("ses_stamp_complete").expect("session");
+        let policy_at_offer = digest::sha256(session.settings.to_json().to_string().as_bytes());
+        let stamps = session.stamps_path();
+        fs::create_dir_all(&stamps).expect("a directory where the stamps file goes");
+
+        let commit = |daemon: &mut Daemon| {
+            ask(
+                daemon,
+                serde_json::json!({
+                    "version": 2, "verb": "commit", "session": "ses_stamp_complete", "fold": token,
+                    "summary": "A short summary standing for the twelve rows.",
+                }),
+            )
+        };
+        let failed = commit(&mut daemon);
+        assert_eq!(failed["error"]["code"], serde_json::Value::from("post_commit"), "{failed}");
+
+        // The stamp can be written now, but the policy in force is no longer the one
+        // the proposal was made under.
+        let session = daemon.sessions.get_mut("ses_stamp_complete").expect("session");
+        fs::remove_dir_all(session.stamps_path()).expect("the blocking directory is removed");
+        session.settings.settings.selection.keep_recent += 1;
+
+        let settled = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_stamp_complete", "target_tokens": 400,
+                "rows": wire(&material(12)), "fold_token": token,
+            }),
+        );
+        assert_eq!(settled["reconciliation"]["applied"], serde_json::Value::from(true), "{settled}");
+        let commit_rev = settled["reconciliation"]["commit_rev"].clone();
+
+        let session = daemon.sessions.get("ses_stamp_complete").expect("session");
+        let text = fs::read_to_string(session.stamps_path()).expect("the reconciled commit has its stamp");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "one block was made, so one stamp, and it is written once: {text}");
+        let stamp: serde_json::Value = serde_json::from_str(lines[0]).expect("a JSON line");
+        assert_eq!(stamp["commit_rev"], commit_rev, "{stamp}");
+        assert_eq!(stamp["template_version"], serde_json::Value::from("v4"), "{stamp}");
+        assert_eq!(
+            stamp["template_digest"],
+            serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)),
+            "{stamp}"
+        );
+        assert_eq!(
+            stamp["policy_digest"],
+            serde_json::Value::from(policy_at_offer),
+            "the stamp names the policy the proposal was made under, not the current one: {stamp}"
+        );
+
+        // A second reconciliation finds the stamp and writes nothing more.
+        let again = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_stamp_complete", "target_tokens": 400,
+                "rows": wire(&material(12)), "fold_token": token,
+            }),
+        );
+        assert_eq!(again["reconciliation"]["applied"], serde_json::Value::from(true), "{again}");
+        let session = daemon.sessions.get("ses_stamp_complete").expect("session");
+        let text = fs::read_to_string(session.stamps_path()).expect("the stamps file");
+        assert_eq!(text.lines().count(), 1, "a stamp is never written twice: {text}");
     }
 
     /// A reply that repeats the tool ban as a rule has that rule removed from its
