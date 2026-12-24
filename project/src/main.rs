@@ -3938,10 +3938,12 @@ impl Session {
             .is_some_and(|token| self.stamp_owed.iter().any(|owed| owed == token))
     }
 
-    /// Attempts every owed stamp once. One that still cannot be written stays owed.
+    /// Attempts every owed stamp once. One that still cannot be written stays owed. One whose
+    /// blocks the journal cannot tell apart is given up: no later attempt could write it, and
+    /// its record would be held for ever.
     fn complete_owed_stamps(&mut self) {
         for token in std::mem::take(&mut self.stamp_owed) {
-            if self.complete_stamps(&token).is_err() {
+            if self.complete_stamps(&token).is_err_and(|failure| failure.kind != "stamps_unknown") {
                 self.owe_stamp(&token);
             }
         }
@@ -4003,7 +4005,7 @@ impl Session {
             })
         };
         let Some(start) = (first..state.next_block).find(|start| made_by_this(*start)) else {
-            return Err(Failure::new("stamps", "the blocks this commit made cannot be told apart in the journal"));
+            return Err(Failure::new("stamps_unknown", "the blocks this commit made cannot be told apart in the journal"));
         };
         let created: Vec<BlockId> = (start..).take(written.len()).map(BlockId).collect();
         let unstamped: Vec<BlockId> = created.into_iter().filter(|block| self.stamp_of(*block).is_none()).collect();

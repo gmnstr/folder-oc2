@@ -143,7 +143,7 @@ try {
   // One row that passes the range alone is no fold: a fold covers at least two rows. The next row
   // joins it.
   await scenario("one-large-row", {}, async (backend) => {
-    const large = rows(60, 0).map((row, i) => (i === 0 ? { ...row, text: fillOf(3_100) } : row))
+    const large = rows(60, 0).map((row, i) => (i === 0 ? { ...row, text: fillOf(3_100), raw: { ...row.raw, text: fillOf(3_100) } } : row))
     const fold = (await sync(backend, "ses_large", large)).fold
     check("a first row past the range on its own is folded with the next one", fold?.trigger === "economic" && sourcesOf(fold)[0] === rowId(0) && sourcesOf(fold).length === 2, `trigger=${fold?.trigger} sources=${sourcesOf(fold).length}`)
   })
