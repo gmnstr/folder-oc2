@@ -75,7 +75,7 @@ fold: a summary to write for a run of rows.
 | `fold` | The fold offered, or `null`. See below. |
 | `rewrite` | Present when a row changed under the same id. Its fields are `changed`, `dropped`, `blocks_dropped`, `blocks_kept`, `epoch` and `reproject`, which is `{"messages", "commit_rev", "mode"}`. |
 | `rows_base` | `{"token", "count"}`, when `want_base` was sent. |
-| `reconciliation` | `{"fold_token", "applied", "commit_rev"}`, when `fold_token` was sent. |
+| `reconciliation` | `{"fold_token", "applied", "commit_rev"}`, when `fold_token` was sent. `stamp_missing` is added, with the reason, when the fold landed but its template and policy stamp could not be written. |
 | `views` | How many render views the session has asked the kernel for. |
 
 A projection entry is one of two kinds.

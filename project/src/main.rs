@@ -849,11 +849,11 @@ impl Daemon {
         });
         if let Some((token, landed)) = landed {
             // A commit can be durable with its stamp missing, after a failed write or a
-            // crash before it. Reconciling the token is where that is completed.
-            if landed.is_some() {
-                session.complete_stamps(&token)?;
-            }
-            let reconciliation = match landed {
+            // crash before it. Reconciling the token is where that is completed. A stamp
+            // that still cannot be written is named in the answer and stops nothing: the
+            // fold stands, and a refusal here would stop the session on its metadata.
+            let unstamped = landed.and_then(|_| session.complete_stamps(&token).err());
+            let mut reconciliation = match landed {
                 Some(rev) => serde_json::json!({
                     "fold_token": token,
                     "applied": true,
@@ -864,6 +864,9 @@ impl Daemon {
                     "applied": false,
                 }),
             };
+            if let Some(failure) = unstamped {
+                reconciliation["stamp_missing"] = serde_json::Value::from(failure.detail);
+            }
             if let Some(object) = reply.as_object_mut() {
                 object.insert("reconciliation".to_string(), reconciliation);
             }
@@ -3874,8 +3877,11 @@ impl Session {
 
     /// Writes the stamp of every block a landed commit made and that has no stamp yet.
     ///
-    /// The commit's blocks are the ids allocated from the record's first block, one per
-    /// fold operation, in the order the operations committed. A block that is already
+    /// A commit allocates one block per fold operation, in order and next to each other,
+    /// at or above the record's first block. Not always at it: a structural move may make
+    /// blocks of its own while the proposal stands. So the run is found by what the
+    /// operations wrote, and a commit whose run cannot be told is left without a stamp
+    /// rather than given another block's. A block that is already
     /// stamped is skipped, so a stamp is written once however many times the token is
     /// reconciled. A record without provenance, written by an earlier build, has
     /// nothing to complete from and is left alone.
@@ -3890,11 +3896,28 @@ impl Session {
         };
         let Some(host) = self.host.as_ref() else { return Ok(()) };
         let Some(applied) = host.kernel.state().applied.get(&ProposalId(proposal)) else { return Ok(()) };
-        let folds = applied.proposal.ops.iter().filter(|op| matches!(op, Op::FoldRange { .. } | Op::Fold { .. })).count() as u64;
-        let created: Vec<BlockId> = (first..first + folds).map(BlockId).collect();
-        if let Some(missing) = created.iter().find(|block| !host.kernel.state().blocks.contains_key(block)) {
-            return Err(Failure::new("stamps", &format!("the record names block {} for this commit, and the journal has no such block", missing.0)));
-        }
+        let state = host.kernel.state();
+        let written: Vec<(&String, u8)> = applied
+            .proposal
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::FoldRange { summary, tier, .. } | Op::Fold { summary, tier, .. } => Some((summary, *tier)),
+                _ => None,
+            })
+            .collect();
+        let made_by_this = |start: u64| {
+            written.iter().zip(start..).all(|((summary, tier), id)| {
+                state
+                    .blocks
+                    .get(&BlockId(id))
+                    .is_some_and(|block| block.refolds == 0 && block.tier == *tier && &block.summary == *summary)
+            })
+        };
+        let Some(start) = (first..state.next_block).find(|start| made_by_this(*start)) else {
+            return Err(Failure::new("stamps", "the blocks this commit made cannot be told apart in the journal"));
+        };
+        let created: Vec<BlockId> = (start..).take(written.len()).map(BlockId).collect();
         let unstamped: Vec<BlockId> = created.into_iter().filter(|block| self.stamp_of(*block).is_none()).collect();
         self.write_stamps(&unstamped, applied.commit_rev.0, provenance)
     }
@@ -14415,6 +14438,16 @@ mod incremental_tests {
         let failed = commit(&mut daemon);
         assert_eq!(failed["error"]["code"], serde_json::Value::from("post_commit"), "{failed}");
 
+        // While the stamp still cannot be written, the sync answers all the same and names it.
+        let token_sync = serde_json::json!({
+            "version": 2, "verb": "sync", "session": "ses_stamp_complete", "target_tokens": 400,
+            "rows": wire(&material(12)), "fold_token": token,
+        });
+        let still = ask(&mut daemon, token_sync.clone());
+        assert_eq!(still["ok"], serde_json::Value::from(true), "a missing stamp stops no session: {still}");
+        assert_eq!(still["reconciliation"]["applied"], serde_json::Value::from(true), "{still}");
+        assert!(still["reconciliation"]["stamp_missing"].is_string(), "{still}");
+
         // The stamp can be written now, but the policy in force is no longer the one
         // the proposal was made under.
         let session = daemon.sessions.get_mut("ses_stamp_complete").expect("session");
@@ -14461,6 +14494,21 @@ mod incremental_tests {
         let session = daemon.sessions.get("ses_stamp_complete").expect("session");
         let text = fs::read_to_string(session.stamps_path()).expect("the stamps file");
         assert_eq!(text.lines().count(), 1, "a stamp is never written twice: {text}");
+
+        // A structural move can make a block while the proposal stands, so the commit's
+        // block may lie above the one the record names. The stamp still finds its own.
+        let session = daemon.sessions.get("ses_stamp_complete").expect("session");
+        fs::remove_file(session.stamps_path()).expect("the stamps file is removed");
+        let mut record: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(session.proposal_path()).expect("the proposal record")).expect("JSON");
+        let named = record[0]["provenance"]["first_block"].as_u64().expect("a first block");
+        record[0]["provenance"]["first_block"] = serde_json::Value::from(named - 1);
+        fs::write(session.proposal_path(), record.to_string()).expect("rewrite");
+        let shifted = ask(&mut daemon, token_sync);
+        assert!(shifted["reconciliation"].get("stamp_missing").is_none(), "{shifted}");
+        let session = daemon.sessions.get("ses_stamp_complete").expect("session");
+        assert!(session.stamp_of(BlockId(named)).is_some(), "the commit's own block is stamped");
+        assert!(session.stamp_of(BlockId(named - 1)).is_none(), "and no other");
     }
 
     /// A reply that repeats the tool ban as a rule has that rule removed from its
