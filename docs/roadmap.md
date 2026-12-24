@@ -17,6 +17,10 @@ These are the next steps, in no set order. None of them has a date.
 - **Power-loss behaviour.** The checks model fsync and rename ordering. No run has cut power
   to a real machine, so the store's behaviour in that case is not verified.
 
+## 1.0
+
+1.0 is the next steps above, done, together with the client goals below as far as those clients allow them.
+
 ## Further clients (goals)
 
 These are goals, not commitments. Each one depends on the client offering a hook that is good
