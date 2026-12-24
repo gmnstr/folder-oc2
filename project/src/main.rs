@@ -888,24 +888,22 @@ impl Daemon {
     }
 
     fn commit(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, Failure> {
-        // A session the daemon chose to reclaim had its proposal dropped with it,
-        // and a dropped proposal was never applied: nothing durable is written
-        // until a commit is accepted. The token therefore never existed as far as
-        // this daemon can say, and `PROTOCOL-V2.md:67` answers a token that never
-        // existed with `bad_request` — not with `applied: false`, which would tell
-        // a shim the fold is in the journal and let it continue on a summary that
-        // is not there.
-        if let Some(name) = req.get("session").and_then(|v| v.as_str()) {
-            if !self.sessions.contains_key(name) && self.sessions.len() >= SESSION_CAP {
-                return Err(Failure::new(
-                    "bad_request",
-                    "the session was reclaimed before this commit arrived; no fold of that token was applied — sync to establish a new proposal",
-                ));
+        // A commit takes a slot like any other verb, evicting an eligible session when it
+        // must. It does not decide anything before the store is looked at: a fold that
+        // committed earlier is in the journal of a session that may have been evicted. When
+        // every slot holds a pending fold there is no slot to look in, and nothing is known.
+        let session = self.session(req).map_err(|failure| {
+            if failure.kind == "session_capacity" {
+                Failure::new(
+                    "session_capacity",
+                    "every resident session holds a pending fold, so nothing is known about whether this fold was applied; commit or abandon one, then retry",
+                )
+            } else {
+                failure
             }
-        }
-        let session = self.session(req)?;
-        // A repeat of a token from before a restart is answered from the store on disk,
-        // so that store is attached first. Nothing is created for a session with none.
+        })?;
+        // A repeat of a token from before a restart or an eviction is answered from the store
+        // on disk, so that store is attached first. Nothing is created for a session with none.
         session.attach_existing()?;
         let summary = req
             .get("summary")
@@ -3509,17 +3507,21 @@ impl Session {
     /// cannot be reconstructed from rows once a rewrite has renumbered them.
     fn read_lineage(&self) -> Result<Lineage, Failure> {
         let path = self.lineage_path();
-        let text = fs::read_to_string(&path).map_err(|error| {
-            Failure::new(
-                "recovery",
-                &format!(
-                    "lineage missing while the journal exists: cannot read {}: {error}. \
-                     The journal holds a binding that rows cannot rebuild; reset is the explicit way past this",
-                    path.display()
-                ),
-            )
+        let log = lineage_read_file(&path).map_err(|failure| {
+            if failure.kind == "recovery" && !path.exists() {
+                Failure::new(
+                    "recovery",
+                    &format!(
+                        "lineage missing while the journal exists: cannot read {}: {}. \
+                         The journal holds a binding that rows cannot rebuild; reset is the explicit way past this",
+                        path.display(),
+                        failure.detail
+                    ),
+                )
+            } else {
+                failure
+            }
         })?;
-        let log = lineage_read(&text, &path)?;
         let state = log.state.clone();
         self.lineage.replace(Some(log));
         Ok(state)
@@ -3537,14 +3539,14 @@ impl Session {
     fn write_lineage(&self) -> Result<(), Failure> {
         let path = self.lineage_path();
         if self.lineage.borrow().is_none() {
-            let text = match fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(_) => String::new(),
-            };
-            let log = if text.is_empty() {
-                LineageLog { state: Lineage::empty(), records: 0, bytes: 0, log: true }
-            } else {
-                lineage_read(&text, &path)?
+            let log = match fs::metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    LineageLog { state: Lineage::empty(), records: 0, bytes: 0, log: true }
+                }
+                Ok(meta) if meta.len() == 0 => {
+                    LineageLog { state: Lineage::empty(), records: 0, bytes: 0, log: true }
+                }
+                _ => lineage_read_file(&path)?,
             };
             self.lineage.replace(Some(log));
         }
@@ -3585,16 +3587,17 @@ impl Session {
         };
         let bytes = log.bytes + record.len() as u64 + 1;
         let records = log.records + 1;
-        let valid = log.bytes;
         drop(known);
         let failure = |detail: String| Failure::new("lineage", &detail);
         let mut file = fs::OpenOptions::new().append(true).open(&path).map_err(|error| {
             failure(format!("lineage {} cannot be opened to append: {error}", path.display()))
         })?;
-        // A reader drops a last line with no newline, and its length is the valid end of the
-        // log. A fragment left by a crash is cut off here, so the record appended now does not
-        // fuse onto it and make the whole log unreadable at the next open.
-        if file.metadata().map_err(|error| failure(format!("lineage {} cannot be measured: {error}", path.display())))?.len() > valid {
+        // The committed part of the file is decided by the reader that recovery uses, so a
+        // fragment a crash left is cut off here by the same rule: the record appended now
+        // does not fuse onto it and make the whole log unreadable at the next open.
+        let on_disk = fs::read(&path).map_err(|error| failure(format!("lineage {} cannot be read to append: {error}", path.display())))?;
+        let valid = committed_prefix(&on_disk).len() as u64;
+        if on_disk.len() as u64 > valid {
             file.set_len(valid).map_err(|error| {
                 failure(format!("lineage {} cannot be cut back to {valid} bytes: {error}", path.display()))
             })?;
@@ -3812,8 +3815,31 @@ impl Session {
         }
     }
 
-    /// Writes a receipt file naming the store it belongs to.
+    /// A receipt file that exists but cannot be read or parsed. It is neither absent nor
+    /// another store's: its entries are unknown, so an answer built on it would be a guess.
+    fn receipt_unreadable(path: &Path) -> Option<Failure> {
+        if !path.exists() {
+            return None;
+        }
+        let problem = match fs::read_to_string(path) {
+            Err(error) => format!("cannot be read: {error}"),
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Err(error) => format!("is not JSON: {error}"),
+                Ok(_) => return None,
+            },
+        };
+        Some(Failure::new(
+            "recovery",
+            &format!("receipt {} {problem}; its entries are unknown, so nothing is answered or written from it", path.display()),
+        ))
+    }
+
+    /// Writes a receipt file naming the store it belongs to. A read-modify-write refuses to
+    /// overwrite a receipt it cannot read, since the rewrite would drop its entries.
     fn write_receipts(&self, path: &Path, entries: Vec<serde_json::Value>) -> Result<(), Failure> {
+        if let Some(failure) = Self::receipt_unreadable(path) {
+            return Err(failure);
+        }
         let store = self
             .store
             .ok_or_else(|| Failure::new("io", "no store is attached, so a receipt cannot name one"))?;
@@ -4237,6 +4263,33 @@ impl Session {
     /// A file that declares a format version this daemon does not know yields
     /// `None`, not a shorter reading: its facts would be skipped silently and the
     /// rows they stand for would look absent, so the caller refuses the file.
+    /// The held file as it is on disk, for a read-modify-write. A file that is absent is empty;
+    /// one that cannot be read is refused, because an empty reading would rewrite it without
+    /// the facts it holds.
+    fn held_existing(path: &Path) -> Result<String, Failure> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(error) => Err(Failure::new(
+                "recovery",
+                &format!("held file {} cannot be read: {error}; nothing is written over it", path.display()),
+            )),
+        }
+    }
+
+    /// The facts a held file holds, for a read-modify-write. A non-empty file that does not
+    /// parse is refused, for the same reason as an unreadable one.
+    fn held_disk(existing: &str) -> Result<Vec<(String, String)>, Failure> {
+        match Session::held_replay(existing) {
+            Some(facts) => Ok(facts),
+            None if existing.trim().is_empty() => Ok(Vec::new()),
+            None => Err(Failure::new(
+                "recovery",
+                "held file is not a reading this daemon can replay; nothing is written over it",
+            )),
+        }
+    }
+
     fn held_replay(text: &str) -> Option<Vec<(String, String)>> {
         let body = text.trim_start();
         if body.starts_with('[') {
@@ -4444,10 +4497,10 @@ impl Session {
         let trusted = matches!((slot.as_ref(), current), (Some(mirror), Some(now)) if mirror.stamp == Some(now));
         if !trusted {
             *slot = None;
-            let existing = std::fs::read_to_string(path).unwrap_or_default();
+            let existing = Session::held_existing(path)?;
             let declared = Session::held_declared_version(&existing);
             Session::held_refuse_newer(declared)?;
-            let disk = Session::held_replay(&existing).unwrap_or_default();
+            let disk = Session::held_disk(&existing)?;
             *slot = Some(proto::HeldMirror {
                 stamp: current,
                 is_log: existing.trim_start().starts_with('{'),
@@ -4619,11 +4672,11 @@ impl Session {
     /// file to check that it does.
     #[cfg(test)]
     fn held_write(path: &Path, now: &[(String, String)]) -> Result<(), Failure> {
-        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let existing = Session::held_existing(path)?;
         let is_log = existing.trim_start().starts_with('{');
         let declared = Session::held_declared_version(&existing);
         Session::held_refuse_newer(declared)?;
-        let disk = Session::held_replay(&existing).unwrap_or_default();
+        let disk = Session::held_disk(&existing)?;
         let snapshot = Session::held_snapshot(now);
         let upgrade = Session::held_former_name(&existing)
             || matches!(declared, Some(version) if version < HELD_VERSION);
@@ -7318,6 +7371,10 @@ impl Session {
         self.pending = None;
         self.fold_state = FoldState::Idle;
         if let Some(rev) = commit_rev {
+            // The journal has accepted the fold, so its stamp is owed from this point. It is
+            // registered before the floor or any other step that can fail, so that a failure
+            // there cannot lose the obligation.
+            self.owe_stamp(&pending.token);
             self.advance(rev, &accept)?;
         }
         // The refusal record outlives a successful commit: it names a merge the
@@ -7334,6 +7391,8 @@ impl Session {
                 self.owe_stamp(&pending.token);
                 return Err(after_commit(Some(rev), failure));
             }
+            // Read back and written: the obligation is discharged.
+            self.stamp_owed.retain(|owed| owed != &pending.token);
         }
         let mut reply = self.report().map_err(|e| after_commit(rev_number, e))?;
         if let Some(object) = reply.as_object_mut() {
@@ -9811,6 +9870,35 @@ fn lineage_record(previous: &Lineage, target: &Lineage) -> Option<String> {
 /// Read a lineage file: either a version 1 snapshot (one JSON object) or a record
 /// log. A final line without its newline is an uncommitted record and is discarded
 /// with one line naming how much and where — never silently.
+/// The committed part of a lineage log: every byte up to and including the last newline.
+/// The bytes after it are a record a crash cut short, and no reader or writer looks at them.
+fn committed_prefix(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().rposition(|byte| *byte == b'\n') {
+        Some(at) => &bytes[..=at],
+        None => &bytes[..0],
+    }
+}
+
+/// Reads a lineage file for recovery: the committed prefix, decoded strictly. Invalid UTF-8
+/// inside a committed record is refused; the same bytes after the last newline are not read.
+fn lineage_read_file(path: &Path) -> Result<LineageLog, Failure> {
+    let bytes = fs::read(path).map_err(|error| {
+        Failure::new("recovery", &format!("lineage {} cannot be read: {error}", path.display()))
+    })?;
+    // A record log is committed by its newlines. A version 1 snapshot is one JSON document,
+    // which may have no newline at all, and is read whole.
+    let header = bytes.iter().position(|byte| *byte == b'\n').map(|at| &bytes[..at]);
+    let is_log = header.is_some_and(|line| line == LINEAGE_HEADER.as_bytes() || line == former::LINEAGE_HEADER.as_bytes());
+    let committed = if is_log { committed_prefix(&bytes) } else { &bytes[..] };
+    let text = std::str::from_utf8(committed).map_err(|error| {
+        Failure::new(
+            "recovery",
+            &format!("lineage {} is not usable: a committed record is not UTF-8 ({error})", path.display()),
+        )
+    })?;
+    lineage_read(text, path)
+}
+
 fn lineage_read(text: &str, path: &Path) -> Result<LineageLog, Failure> {
     let unusable = |detail: String| {
         Failure::new(
@@ -10612,7 +10700,7 @@ mod lease_tests {
     }
 
     #[test]
-    fn a_commit_for_a_reclaimed_session_is_a_bad_request() {
+    fn a_commit_for_a_reclaimed_session_is_no_fold_not_a_bad_request() {
         let mut daemon = Daemon::new(PathBuf::from("unused"), plain_policy());
         for i in 0..SESSION_CAP {
             let id = format!("ses_gone_{i}");
@@ -10625,16 +10713,14 @@ mod lease_tests {
             "fold": "0123456789abcdef",
             "summary": "A summary that arrives after the session was reclaimed.",
         });
-        // PROTOCOL-V2.md:67: a token that never existed answers `bad_request`. The
-        // reclaimed session's proposal was dropped with it, so `applied: false` here
-        // would tell a shim the fold is in the journal when the daemon holds none of
-        // it — and the shim would continue on a summary that is not there.
+        // Nothing is on disk for this session and no fold is pending, so the token is
+        // not one this daemon holds: `no_fold`. An eligible session is evicted for the slot.
         match daemon.commit(&late) {
-            Err(failure) => assert_eq!(failure.kind, "bad_request", "{}", failure.detail),
+            Err(failure) => assert_eq!(failure.kind, "no_fold", "{}", failure.detail),
             Ok(reply) => panic!("a commit for a reclaimed session was answered: {reply}"),
         }
         assert_eq!(daemon.sessions.len(), SESSION_CAP);
-        assert!(!daemon.sessions.contains_key("ses_reclaimed"));
+        assert!(daemon.sessions.contains_key("ses_reclaimed"));
     }
 
     #[test]
@@ -15102,6 +15188,108 @@ mod incremental_tests {
         )
     }
 
+    /// A receipt that exists but cannot be parsed is not rewritten, and a replay is still
+    /// answered from the journal's own record, which is definite.
+    #[test]
+    fn an_unreadable_receipt_refuses_the_replay_and_is_not_rewritten() {
+        let dir = scratch("unreadable-receipt");
+        let rows = material(12);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let offered = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": "ses_receipt", "target_tokens": 400, "rows": wire(&rows),
+        }));
+        let token = offered["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let committed = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "commit", "session": "ses_receipt", "fold": token,
+            "summary": "A short summary standing for the twelve rows.",
+        }));
+        assert_eq!(committed["applied"], serde_json::Value::from(true), "{committed}");
+        let path = daemon.sessions["ses_receipt"].applied_path();
+        fs::write(&path, b"{ not json").expect("a damaged receipt");
+        let replay = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "commit", "session": "ses_receipt", "fold": token,
+            "summary": "A short summary standing for the twelve rows.",
+        }));
+        // The journal's own record answers, so the reply is definite and names the commit.
+        assert_eq!(replay["applied"], serde_json::Value::from(false), "{replay}");
+        assert_eq!(replay["commit_rev"], committed["commit_rev"], "{replay}");
+        assert_eq!(fs::read(&path).expect("the file"), b"{ not json", "the damaged receipt is left alone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn held_pending(token: &str) -> Pending {
+        Pending {
+            proposal: 1,
+            token: token.into(),
+            issued: Instant::now(),
+            plan: Plan::Rollup { rollup: folder_core::selection::Rollup {
+                store: StoreId::new(1),
+                children: vec![],
+                covered: vec![],
+                versions: vec![],
+                summaries: vec![],
+                tier: 0,
+            } },
+            units: Vec::new(),
+            offered: serde_json::Value::Null,
+            detached: None,
+            trigger: FoldTrigger::Pressure,
+            stamp: serde_json::Value::Null,
+            bound: u64::MAX,
+            target: u64::MAX,
+        }
+    }
+
+    /// With every slot in use, a committed token is still answered from the store: the
+    /// evicted session is attached again and reports the revision it committed at. With
+    /// every slot holding a pending fold there is no slot to look in, and the answer says
+    /// nothing is known about the fold.
+    #[test]
+    fn a_replay_at_session_capacity_reports_the_store_or_says_nothing_is_known() {
+        let dir = scratch("capacity-replay");
+        let rows = material(12);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let first = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": "ses_capacity", "target_tokens": 400, "rows": wire(&rows),
+        }));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let committed = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "commit", "session": "ses_capacity", "fold": token,
+            "summary": "A short summary standing for the twelve rows.",
+        }));
+        assert_eq!(committed["applied"], serde_json::Value::from(true), "{committed}");
+        let commit_rev = committed["commit_rev"].clone();
+        let replay = |daemon: &mut Daemon| {
+            ask(daemon, serde_json::json!({
+                "version": 2, "verb": "commit", "session": "ses_capacity", "fold": token,
+                "summary": "A short summary standing for the twelve rows.",
+            }))
+        };
+
+        // Reclaim the committed session and fill every slot with a session that holds nothing.
+        daemon.sessions.remove("ses_capacity");
+        for i in 0..SESSION_CAP {
+            let id = format!("ses_filler_{i}");
+            daemon.sessions.insert(id.clone(), plain_session(PathBuf::from("unused"), &id, 1000));
+        }
+        let answered = replay(&mut daemon);
+        assert_eq!(answered["applied"], serde_json::Value::from(false), "{answered}");
+        assert_eq!(answered["commit_rev"], commit_rev, "{answered}");
+
+        // Every slot now holds a pending fold, and the committed session is not among them.
+        daemon.sessions.clear();
+        for i in 0..SESSION_CAP {
+            let id = format!("ses_held_{i}");
+            let mut session = plain_session(PathBuf::from("unused"), &id, 1000);
+            session.pending = Some(held_pending(&format!("held_{i}")));
+            daemon.sessions.insert(id, session);
+        }
+        let refused = replay(&mut daemon);
+        assert_eq!(refused["error"]["code"], serde_json::Value::from("session_capacity"), "{refused}");
+        let detail = refused["error"]["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("nothing is known"), "{refused}");
+    }
+
     /// A commit that stopped after the journal write and before its stamp is stamped by
     /// the next ordinary sync of a reopened daemon, with the provenance of its offer.
     #[test]
@@ -16752,6 +16940,41 @@ mod lineage_log_tests {
             assert_eq!(items(&log), expected, "cut at {cut} replays the last whole record");
             assert_eq!(log.bytes, before_last as u64, "the torn bytes are not counted");
         }
+    }
+
+    /// The log is cut at every byte of a record that holds multi-byte characters, on a
+    /// file. Each cut replays to the last whole record, and a cut inside a character
+    /// is no longer a decode failure.
+    #[test]
+    fn a_log_cut_at_every_byte_of_a_multibyte_record_replays_on_a_file() {
+        let dir = scratch("multibyte-cut");
+        let all: Vec<Row> = (0..8)
+            .map(|i| user(&format!("msg_{i:03}"), &format!("möte {i} – ö ä å 日本語")))
+            .collect();
+        let mut session = plain_session(dir.clone(), "ses_multibyte", 100_000);
+        session.sync(&all[..3], None, None).expect("first");
+        session.sync(&all[..5], None, None).expect("second");
+        session.sync(&all[..8], None, None).expect("third");
+        let path = session.lineage_path();
+        let bytes = fs::read(&path).expect("lineage");
+        let mut boundaries: Vec<usize> = vec![0];
+        boundaries.extend(bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(at, _)| at + 1));
+        let last = *boundaries.last().expect("a record");
+        let before_last = boundaries[boundaries.len() - 2];
+        assert!(bytes[before_last..last].iter().any(|b| *b >= 0x80), "the last record holds multi-byte characters");
+        fs::write(&path, &bytes[..before_last]).expect("the prefix");
+        let expected = items(&lineage_read_file(&path).expect("prefix replays"));
+        for cut in (before_last + 1)..last {
+            fs::write(&path, &bytes[..cut]).expect("a cut");
+            let log = lineage_read_file(&path).expect("a torn tail replays");
+            assert_eq!(items(&log), expected, "cut at {cut} replays the last whole record");
+            assert_eq!(log.bytes, before_last as u64, "the torn bytes are not counted");
+        }
+        // Invalid UTF-8 inside a complete record is still refused.
+        let mut broken = bytes[..last].to_vec();
+        broken[before_last + 10] = 0xff;
+        fs::write(&path, &broken).expect("the broken record");
+        assert!(lineage_read_file(&path).is_err(), "a complete record that is not UTF-8 is refused");
     }
 
     /// A version 1 snapshot opens unchanged and is converted, once, by the first
@@ -19915,7 +20138,7 @@ mod held_file_tests {
     fn the_array_format_is_replaced() {
         let dir = scratch("array");
         let path = dir.join("ses_b.held");
-        fs::write(&path, r#"[{"id":"m1","content":"m1\u{1f}old"}]"#).expect("seed");
+        fs::write(&path, r#"[{"id":"m1","content":"m1\u001fold"}]"#).expect("seed");
         let now = named(2);
         Session::held_write(&path, &now).expect("the file is written");
         let text = read(&path);
@@ -20198,6 +20421,58 @@ mod f1_powercut_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("scratch directory");
         dir
+    }
+
+    fn ask(daemon: &mut Daemon, request: serde_json::Value) -> serde_json::Value {
+        let (reply, _) = daemon.handle(&request.to_string());
+        serde_json::from_str(&reply).expect("a reply is JSON")
+    }
+
+    fn wire(rows: &[Row]) -> Vec<serde_json::Value> {
+        rows.iter().map(|row| serde_json::json!({ "id": row.id, "raw": row.raw })).collect()
+    }
+
+    /// A fold accepted by the journal whose floor then fails is owed its stamp from that
+    /// moment. The client never comes back to reconcile it, and more than sixty-four proposals
+    /// follow without a restart; an ordinary sync still writes the stamp.
+    #[test]
+    fn a_stamp_owed_after_a_floor_failure_survives_later_proposals_and_is_written_by_a_sync() {
+        let _guard = serial();
+        let dir = scratch("floor-owed");
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let rows = material(12);
+        let offered = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": "ses_floor_owed", "target_tokens": 400, "rows": wire(&rows),
+        }));
+        let token = offered["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        FAULT_FLOOR.store(true, Ordering::SeqCst);
+        let failed = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "commit", "session": "ses_floor_owed", "fold": token,
+            "summary": "A short summary standing for the twelve rows.",
+        }));
+        FAULT_FLOOR.store(false, Ordering::SeqCst);
+        assert_eq!(failed["ok"], serde_json::Value::from(false), "{failed}");
+        {
+            let session = daemon.sessions.get("ses_floor_owed").expect("session");
+            assert!(session.stamp_owed.contains(&token), "the stamp is owed after the floor failed");
+            for i in 0..70u64 {
+                session
+                    .remember_proposal(&format!("later_{i}"), &[MsgId(1)], &[], &[], &serde_json::json!({}), 20_000 + i)
+                    .expect("a later proposal is remembered");
+            }
+        }
+        let settled = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": "ses_floor_owed", "target_tokens": 400, "rows": wire(&rows),
+        }));
+        assert_eq!(settled["ok"], serde_json::Value::from(true), "{settled}");
+        let session = daemon.sessions.get("ses_floor_owed").expect("session");
+        let rev = session.reconciled(&token).expect("the fold is in the journal");
+        let text = fs::read_to_string(session.stamps_path()).expect("the stamp is written");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let stamp: serde_json::Value = serde_json::from_str(text.lines().next().expect("a line")).expect("JSON");
+        assert_eq!(stamp["commit_rev"], serde_json::Value::from(rev), "{stamp}");
+        assert!(!session.stamp_owed.contains(&token), "the obligation is discharged once read back");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn material(n: usize) -> Vec<Row> {

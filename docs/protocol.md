@@ -244,7 +244,7 @@ were.
 | `proposal_ended` | A structural step had to take a row this fold covers. The detail gives the reason. |
 | `post_commit` | The commit was written at `commit_rev`, and the step after it failed. The detail names the step. See below. |
 | `fold_moved` | The pending fold no longer matches the history when it is committed. The daemon drops the proposal. Ask for a new one with `sync`. |
-| `bad_request` | The session was reclaimed before the commit arrived. No fold was applied. |
+| `session_capacity` | Every resident session holds a pending fold, so the commit cannot open a session and nothing is known about whether its fold was applied. Retry later. |
 
 A refused summary, either empty or over bound, counts against the rows the fold covers. In a
 test, an empty answer was followed by a new fold over the same six rows, with a new token. An

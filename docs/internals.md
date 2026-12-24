@@ -72,8 +72,24 @@ directory shares it, and the child stops when the last session releases it.
 ### The lineage sidecar
 
 Beside each journal the daemon keeps `<session>.lineage`. It holds the next id, the epoch, the revision,
-the ids and contents of the history, and the growth baseline. It is written after every accepted change,
-through a temporary file, a sync, a rename and a directory sync.
+the ids and contents of the history, and the growth baseline. Its first line is a header naming the format
+and version; each later line is one record, and a record is committed by its newline.
+
+- Snapshot conversion: a version 1 file, or a file with no records yet, is written whole, through a
+  temporary file, a sync, a rename and a directory sync. The first write that has something to add
+  converts it once, to the current header plus one base record.
+- Normal append: a changed history appends one record that names what changed. The file is cut back to
+  its committed bytes first, so a fragment left by a crash is not joined to the new record.
+- Deferred flush: when the daemon defers durability, the appended record is written but not synced, and
+  the session is marked dirty. Before any journal write the deferred records are synced (`flush_lineage`),
+  so the lineage is never behind the journal it describes.
+- Compaction: a journal checkpoint rewrites the lineage as one header, the current state and one base
+  record. It runs only after a commit is durable and the floor is persisted, and on a reset.
+
+Recovery reads the lineage before it recovers the durable host. The reader takes the bytes up to the last
+newline and decodes them strictly; a fragment after that newline is dropped, and invalid UTF-8 inside a
+complete record is refused. A lineage the journal does not accept, or one whose counts ask for more work
+than `REPLAY_WORK_LIMIT`, is refused with `code: "recovery"`.
 
 The journal alone does not hold enough to rebuild the history exactly. On recovery the daemon replays
 the lineage, and it checks the result against the journal's binding. A lineage the journal never
@@ -82,8 +98,9 @@ accepted is refused. It is never rebuilt from the rows the host sends.
 The counts in the lineage are checked before replay. A lineage that asks for more work than
 `REPLAY_WORK_LIMIT` is refused without doing any of it.
 
-Session names must be 1 to 96 ASCII letters, digits, `_` or `-`. Names that end in a dash, and names
-made of 16 hexadecimal digits, are refused, because they may name a journal written by an older mapping.
+Session names must be 1 to 96 ASCII letters, digits, `_` or `-`. A name ending in a dash followed by 16
+hexadecimal digits (`-[0-9A-Fa-f]{16}$`) is refused, because it may name a journal written by an older
+mapping.
 
 ### Interrupted transitions
 
@@ -198,7 +215,8 @@ The checks are in `checks/`. Each file opens with a header that says what it che
 - At most 32 sessions stay resident. Past that, the least recently used session without a pending fold
   is dropped and reopens on its next `sync`. If every resident session has a pending fold, a new
   session is refused with `session_capacity`.
-- The lineage file is written whole on each changed sync, so its cost grows with the history.
+- A changed sync appends one lineage record, so its cost follows the change. The whole file is rewritten
+  only at conversion and at compaction.
 - The pressure target is best effort. The daemon aims at `target_tokens`, and a history whose
   protected tail is larger than the target cannot reach it.
 - A tool call and its result are folded together or not at all, so a call whose result is still in the
