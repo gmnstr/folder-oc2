@@ -270,5 +270,21 @@ function quietDaemon() {
   check("the size gate leaves the foreground output limit as it was", event.options.maxTokens === 4_321, `maxTokens ${event.options.maxTokens}`)
 }
 
+// ---------------------------------------------------------------------------
+// The settings doc describes the handoff as an attempt, and tells delivery from measured reuse.
+// ---------------------------------------------------------------------------
+
+{
+  const doc = await Bun.file(join(import.meta.dir, "..", "docs", "settings.md")).text()
+  const start = doc.indexOf("### handoff")
+  const end = doc.indexOf("## Validation")
+  const section = start >= 0 && end > start ? doc.slice(start, end) : ""
+  check("the handoff section is found", section.length > 0)
+  check("the handoff section calls the handoff an attempt", /attempt/i.test(section))
+  check("the handoff section does not say the miss is avoided", !/avoids (that|the cache) miss/i.test(section))
+  check("the handoff section separates delivery from measured reuse", /delivery/i.test(section) && /measured/i.test(section))
+  check("the handoff section says the measured cached tokens can be 0", /can be 0/.test(section))
+}
+
 console.log(failures === 0 ? "all handoff-lifecycle checks passed" : `${failures} handoff-lifecycle check(s) failed`)
 if (failures > 0) process.exit(1)

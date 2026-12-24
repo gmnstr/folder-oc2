@@ -34,9 +34,13 @@ setup and leaves context management off for that session. It does not fall back 
 
 ### handoff
 
-A fold makes the start of the next request new, so the provider's prompt cache misses once. With `handoff: "on"`, the plugin avoids that miss. After a background fold commits, the conversation keeps its old, already cached view. New messages are added to that view as they arrive. The next fold's summary request then goes through the session itself and carries the new view, so the provider caches it. When that request has finished, the conversation switches to the new view.
+A fold changes the start of the next request, so the provider's prompt cache usually misses once. With `handoff: "on"`, the plugin makes an attempt to reuse the cache. It is not a guarantee.
 
-The conversation also switches, without the warm-up, when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails, or after 24 requests. The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once. The number of cached tokens in the `handoff` event is the one OpenCode reports for the summary request. The plugin reads no provider response.
+After a background fold commits, the conversation keeps its old view for now. New messages are added to that view as they arrive. The next fold's summary request then goes through the session itself and carries the new view. When that request has finished, the conversation switches to the new view.
+
+Two things are separate here. Delivery is the plugin sending the new view in the summary request. Cache reuse is the provider reading that view from its cache. The plugin counts a summary as primed when its request carried the new view, its answer had text, and no fallback answered. That is delivery, not reuse. The plugin reads no provider response, so it cannot confirm reuse itself. The `handoff` event reports the cached tokens OpenCode reports for the summary request. That number is measured, and it can be 0.
+
+The conversation switches without the warm-up when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails or falls back to the stateless route, or after 24 requests. The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once.
 
 While a hold stands, the requests are larger than they would be without the handoff.
 
