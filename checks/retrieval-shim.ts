@@ -37,9 +37,9 @@ const { LEDGER_TOOL } = await import("../plugin/checkpoint.ts")
 // never said" is wrong about the record. The sentence names that blind spot and
 // the call that reads the material. No other wording moves.
 const D6_EXPAND =
-  'Read back what a condensed conversation record replaced. `handle` is the identifier shown in the record: `blk:<n>` for a checkpoint, `row:<n>` for a withheld-exchange marker. Without `depth`, or with `depth:"up"`, the answer is one level of detail up — the next summary rung, not the original text. With `depth:"full"` it is the original rows underneath that handle, verbatim and however deeply the record is stacked, cut into pages by a token budget; each answer names the page it served, the number of pages, and the call that fetches the next one. Read-only: it does not change conversation state.'
+  'Read back what a condensed conversation record replaced. `handle` is the identifier shown in the record: `blk:<n>` for a checkpoint, `row:<n>` for a withheld-exchange marker. Without `depth`, or with `depth:"up"`, the answer is one level of detail up — the next summary rung, not the original text. With `depth:"full"` it is the original rows underneath that handle, in full, as text, however deeply the record is stacked, cut into pages by a token budget; each answer names the page it served, the number of pages, and the call that fetches the next one. Read-only: it does not change conversation state.'
 const D6_SEARCH =
-  "Find where earlier material was condensed. Returns handles and a short location line; use `fold_expand` to read them. Rows already folded into a checkpoint are not matched by search — read that material with `fold_expand` on the checkpoint's handle. Read-only."
+  "Find where earlier material was condensed. Returns handles and a short location line; use `fold_expand` to read them. Rows already folded into a checkpoint are not matched by search — read that material with `fold_expand` on the checkpoint's handle. To search them too, set `scope` to `behind_summary`. Read-only."
 
 const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const SESSION = "ses_retrieval"

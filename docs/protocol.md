@@ -116,7 +116,8 @@ A fold ends in one of these ways.
 - The plugin abandons it, with `abandon`.
 - It is committed, or it is refused.
 - The history is rewritten: a row is edited, moved or removed, also one the fold does not cover.
-  Rows added at the end are not a rewrite. The `sync` that brings the rewrite offers another fold,
+  Rows added at the end are not a rewrite, with one exception: a tool result whose call is already
+  there. The two belong together, so the result changes a group that was complete. The `sync` that brings the rewrite offers another fold,
   with a new token, only if one is due then. A commit with the old token is refused with
   `stale_fold` when another fold stands, and with `no_fold` when none does.
 - The request is still over the ceiling after every other structural step, and the last step needs a
@@ -315,8 +316,9 @@ receipt, or the marker of a rewrite that was complete.
 
 ### Reply
 
-`items` holds the entries. A block entry is `{"handle", "kind":"block", "tier", "text"}`, and
-`stamp` is added when the block has one, and is null when the stamp file cannot be read. A row entry is `{"handle", "kind":"row", "text", "tier"}`.
+`items` holds the entries. A block entry is `{"handle", "kind":"block", "tier", "text"}`. When
+the entry is the block itself, `stamp` is added if it has one, and is null when the stamp file cannot be
+read. The entries for the blocks a merge took in carry no `stamp`. A row entry is `{"handle", "kind":"row", "text", "tier"}`.
 `page` and `pages` count the pages. When nothing is returned, `reason` says why. An unknown block
 is not an error. The reason then lists the active blocks, at most 20 of them.
 

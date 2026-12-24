@@ -5,18 +5,20 @@
 //! so a title can never change prompt bytes. The rules are a port of bili's
 //! `topicFallback`, with one difference: titles may run to 80 characters.
 
+use crate::fold_prompt::{closes_constraints, opens_constraints, plain};
+
 /// Longest title body kept before the ellipsis. Matches bili's constraints
 /// limit; bili's plain-summary fallback used 30, and this port uses 80 for both.
 const TITLE_MAX: usize = 80;
 const NO_TITLE: &str = "(no title)";
 const ELLIPSIS: char = '\u{2026}';
 
-/// Display title for a summary. Summaries that open with a `Constraints:`
-/// section are titled by their goal line, because the goal names the work and
+/// Display title for a summary. Summaries with a `Constraints:` section, as
+/// `fold_prompt` recognises one, are titled by their goal line, because the goal names the work and
 /// the constraint items do not. Every other summary is titled by its first
 /// sentence segment. An empty title becomes `(no title)`.
 pub fn block_title(summary: &str) -> String {
-    let raw = if summary.trim_start().starts_with("Constraints:") {
+    let raw = if summary.lines().any(opens_constraints) {
         constraints_title(summary)
     } else {
         first_segment_title(summary)
@@ -103,8 +105,8 @@ fn is_constraint_or_marker(line: &str) -> bool {
     }
     match strip_bullet(line) {
         Some(rest) => {
-            let rest = rest.trim_start();
-            rest.eq_ignore_ascii_case("none") || is_constraint_keyword(rest)
+            let rest = plain(rest);
+            rest.eq_ignore_ascii_case("none") || is_constraint_keyword(&rest)
         }
         None => false,
     }
@@ -123,7 +125,7 @@ fn is_constraint_keyword(rest: &str) -> bool {
 }
 
 fn is_end_marker(line: &str) -> bool {
-    line.eq_ignore_ascii_case("End constraints.")
+    closes_constraints(line)
 }
 
 /// A label-only line such as `Index:`: no colon inside, 1 to 40 characters, and a
@@ -295,6 +297,15 @@ mod tests {
         assert_eq!(out, format!("{}…", "é".repeat(80)));
         let crab = format!("{}{}{}", "a".repeat(79), "🦀", "🦀");
         assert_eq!(block_title(&crab), format!("{}🦀…", "a".repeat(79)));
+    }
+
+    #[test]
+    fn block_title_reads_a_constraints_block_in_markdown_or_after_a_preamble() {
+        for header in ["Constraints:", "## Constraints:", "**Constraints:**", "Here is the summary.\nConstraints:"] {
+            let summary = format!("{header}\n- **rule:** keep x\n- id: src/history.rs\n**End constraints.**\n\nGoal: finish history recovery.");
+            assert_eq!(block_title(&summary), "finish history recovery.", "{header}");
+        }
+        assert_eq!(block_title("## Constraints:\n- rule: keep x\nEnd constraints.\n\nThe reader is done"), "The reader is done");
     }
 
     #[test]

@@ -138,7 +138,7 @@ check(
 )
 check(
   "the checkpoint states that depth full returns the original rows",
-  frame.includes('`depth:"full"` it returns the original rows underneath this handle verbatim'),
+  frame.includes('`depth:"full"` it returns the original rows underneath this handle in full, as text'),
 )
 check("the checkpoint names its own handle", frame.includes("tool and this handle: blk:7."))
 

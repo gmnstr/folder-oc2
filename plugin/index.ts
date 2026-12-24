@@ -47,7 +47,7 @@ import {
 } from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
 import { profileFile, readSettings } from "./settings"
-import { createHandoff } from "./handoff"
+import { createHandoff, extendsRows } from "./handoff"
 import type { Anchor, Handoff, Ticket } from "./handoff"
 import { createHash, randomUUID } from "node:crypto"
 import { chatNotifier, FoldTurn, foldNoticeText, watchNotices } from "./notice"
@@ -2510,6 +2510,8 @@ interface ArmedSummary {
   /** The projection a handoff's summary call carries before the prompt. Undefined: the request
    * carries the prompt alone, which already quotes every row the fold covers. */
   readonly target: ReadonlyArray<ProjectionEntry> | undefined
+  /** The rows the projection was planned over, as `rowsAnchor` names them. */
+  readonly rows: readonly string[]
   readonly allowance: number | undefined
   readonly catalog: number
   /** The request this call is making now. */
@@ -2561,11 +2563,16 @@ function digestOf(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value ?? null) ?? "").digest("hex").slice(0, 16)
 }
 
-/** The anchor a dispatch is built over: each row's id with a digest of its content, so
+/** Each row's id with a digest of its content. */
+function rowsAnchor(messages: ReadonlyArray<Message>): string[] {
+  return messages.map((message) => `${message.id ?? ""}#${digestOf(message)}`)
+}
+
+/** The anchor a dispatch is built over: its rows with their content, so
  * an edited row ends a hold, plus the model, agent, system and tool digests. */
 function anchorOf(messages: ReadonlyArray<Message>, event: any, key: string): Anchor {
   return {
-    rowIds: messages.map((message) => `${message.id ?? ""}#${digestOf(message)}`),
+    rowIds: rowsAnchor(messages),
     model: key,
     agent: String(event?.agent ?? ""),
     systemDigest: digestOf(event?.system),
@@ -2639,7 +2646,7 @@ function sessionPlan(
   deps: ContextDeps,
   sessionID: string,
   prompt: string,
-): { target: ReadonlyArray<ProjectionEntry>; ticket: Ticket | undefined } | undefined {
+): { target: ReadonlyArray<ProjectionEntry>; rows: readonly string[]; ticket: Ticket | undefined } | undefined {
   const state = handoffOf(deps)
   const last = state?.last.get(sessionID)
   if (state === undefined || last === undefined) return undefined
@@ -2661,7 +2668,7 @@ function sessionPlan(
   if (!last.fits([...shaped, promptRow])) return cannotCarry()
   // A prime starts only when a hold stands and the machine accepts its ticket.
   const ticket = current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok ? current.ticket : undefined
-  return { target, ticket }
+  return { target, rows: last.anchor.rowIds, ticket }
 }
 
 /** Whether a summary call may be made for this fold now: the turn still waits for it,
@@ -2762,7 +2769,7 @@ export async function summaryWork(
   const onFallback = () => {
     fellBack = true
   }
-  const armed: ArmedSummary = { mark: undefined, target: plan?.target, allowance, catalog, attempt: undefined, shaped: false }
+  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], allowance, catalog, attempt: undefined, shaped: false }
   const ask = (text: string) => askSession(deps, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
   route.armed.set(sessionID, armed)
   wanted.release = () => {
@@ -2928,7 +2935,7 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const attempt = armed.attempt
       // Cleared at the end: a throw below means this request never left.
       if (attempt !== undefined) attempt.withheld = true
-      const shaped = armed.target === undefined ? [prompt] : [...summaryView(armed.target, messages.slice(0, -1)), prompt]
+      const shaped = armed.target === undefined ? [prompt] : [...summaryView(armed.target, armed.rows, messages.slice(0, -1)), prompt]
       const limit = outputAllowanceOf(armed.allowance, armed.catalog)
       // The size is judged here, on the messages that are sent and with this answer's own limit. The
       // throw rejects this one call (OpenCode runs the hook inside the request, as with `context`),
@@ -2958,9 +2965,11 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
 /** The host's rows as a handoff's summary call sends them. Rows that arrived since the projection was
  * made go in too: the more of the coming conversation this request carries, the more of it is cached
  * when the view switches. A projection that cannot be materialised throws: the raw transcript must
- * never be sent in its place. */
-function summaryView(target: ReadonlyArray<ProjectionEntry>, host: Message[]): Message[] {
+ * never be sent in its place. So does one over rows that were edited, moved or added to in the middle
+ * since it was planned: it would leave a row out, or summarise one that no longer says that. */
+function summaryView(target: ReadonlyArray<ProjectionEntry>, planned: readonly string[], host: Message[]): Message[] {
   if (target.length === 0) return host
+  if (!extendsRows(planned, rowsAnchor(host))) throw new Error("the conversation changed since the summary request was planned")
   const entries = extendProjection(target, host)
   const applied = entries === undefined ? host : applyProjection(host, entries)
   if (applied === (host as unknown)) throw new Error("the summary request could not carry the projection")

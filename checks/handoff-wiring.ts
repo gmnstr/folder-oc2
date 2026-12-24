@@ -117,6 +117,8 @@ function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean
     statelessCalls,
     statelessPrompts: [] as string[],
     current: [] as any[],
+    /** What happens to the host's rows between the plan of a summary request and the request. */
+    meanwhile: undefined as ((rows: any[]) => any[]) | undefined,
     rejects: options.rejects === true,
     throws: options.throws === true,
     skipHook: options.skipHook === true,
@@ -128,6 +130,7 @@ function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean
         },
         context: async () => [],
         generate(input: { sessionID: string; prompt: string }) {
+          if (h.meanwhile !== undefined) h.current = h.meanwhile(h.current)
           const event: any = {
             sessionID: input.sessionID,
             messages: [...h.current, user("prompt", input.prompt)],
@@ -337,6 +340,33 @@ for (const [reason, change] of [
   const after = await turn(w, hostRows(["a later row", "after"]))
   check("a throwing session route switches at once after its prime fails, to the projection the fold committed", containsText(after, SUMMARY_B) && !containsText(after, SUMMARY), JSON.stringify(after.map((m: any) => m.id)))
   check("the failed prime ends the hold as prime-failed", handoffLines(w).some((line) => line.reason === "prime-failed" && line.primed === false), JSON.stringify(handoffLines(w)))
+}
+
+// The rows change between the plan of a summary request and the request itself. Rows added at the end go
+// along. Any other change makes the projection leave something out or say something outdated, so this
+// request does not leave, and the summary comes from the stateless call.
+for (const [name, meanwhile, carried] of [
+  ["appended", (rows: any[]) => [...rows, user("x9", "NEWEST")], true],
+  ["inserted", (rows: any[]) => [...rows.slice(0, 3), user("x9", "INSERTED"), ...rows.slice(3)], false],
+  ["edited", (rows: any[]) => rows.map((row) => (row.id === "u2" ? user("u2", "EDITED") : row)), false],
+  ["removed", (rows: any[]) => rows.filter((row) => row.id !== "u3"), false],
+] as const) {
+  const w = await committedWorld(`meanwhile-${name}`)
+  w.backend.offer = true
+  w.backend.token = "f2"
+  const [sent, stateless] = [w.stub.sessionCalls.length, w.stub.statelessCalls.length]
+  w.stub.meanwhile = meanwhile as any
+  await turn(w, hostRows(["a later row"]))
+  await finishFold(w)
+  const prime = w.stub.sessionCalls[sent]
+  const primed = handoffLines(w).some((line) => line.reason === "primed")
+  check(
+    `rows ${name} meanwhile: the summary request ${carried ? "carries them" : "is not sent"}`,
+    carried
+      ? prime !== undefined && containsText(prime.after, "NEWEST") && primed && w.stub.statelessCalls.length === stateless
+      : prime === undefined && !primed && w.stub.statelessCalls.length === stateless + 1,
+    JSON.stringify({ sent: w.stub.sessionCalls.length - sent, stateless: w.stub.statelessCalls.length - stateless, primed }),
+  )
 }
 
 // ---------------------------------------------------------------------------

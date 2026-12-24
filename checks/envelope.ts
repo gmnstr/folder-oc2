@@ -294,9 +294,12 @@ if (CAPTURE) {
     "expected to change exactly once, when D6 is decided. Until then a golden diff",
     "means the wording moved without the decision.",
     "",
-    "One change preceded it: on 2026-12-24 the tool was renamed from `acp_expand` to",
+    "Two changes preceded it. On 2026-12-24 the tool was renamed from `acp_expand` to",
     "`fold_expand` (task t-j9kvbkrt). The goldens differ from the earlier ones in that",
     "name and in nothing else.",
+    "",
+    "A second one, approved by the operator on the same day: `verbatim` became",
+    "`in full, as text`, because the rows come back as the daemon's text rendering.",
     "",
     "## Provenance",
     "",
@@ -398,7 +401,7 @@ for (const item of cases) {
   )
   check(
     `${item.name}: the notice states that depth full returns the original rows`,
-    rendered.includes('`depth:"full"` it returns the original rows underneath this handle verbatim'),
+    rendered.includes('`depth:"full"` it returns the original rows underneath this handle in full, as text'),
   )
 
   // C4: it states what it is, and that it is not an instruction.

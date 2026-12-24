@@ -23,9 +23,12 @@ export const SEARCH_TOOL = "fold_search"
  * that `depth` "defaults to the next level of detail", which left the model unable
  * to tell a summary rung from the original text, and named no handle form. The
  * change below names the registered tool, both depths and both handle forms; it
- * adds no behavioural claim the daemon does not make. */
+ * adds no behavioural claim the daemon does not make.
+ *
+ * Amended again with the operator's approval (2026-12-24): the rows come back as the
+ * daemon's text rendering, so "verbatim" became "in full, as text". */
 export const EXPAND_DESCRIPTION =
-  'Read back what a condensed conversation record replaced. `handle` is the identifier shown in the record: `blk:<n>` for a checkpoint, `row:<n>` for a withheld-exchange marker. Without `depth`, or with `depth:"up"`, the answer is one level of detail up — the next summary rung, not the original text. With `depth:"full"` it is the original rows underneath that handle, verbatim and however deeply the record is stacked, cut into pages by a token budget; each answer names the page it served, the number of pages, and the call that fetches the next one. Read-only: it does not change conversation state.'
+  'Read back what a condensed conversation record replaced. `handle` is the identifier shown in the record: `blk:<n>` for a checkpoint, `row:<n>` for a withheld-exchange marker. Without `depth`, or with `depth:"up"`, the answer is one level of detail up — the next summary rung, not the original text. With `depth:"full"` it is the original rows underneath that handle, in full, as text, however deeply the record is stacked, cut into pages by a token budget; each answer names the page it served, the number of pages, and the call that fetches the next one. Read-only: it does not change conversation state.'
 
 /** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved.
  *
@@ -36,9 +39,12 @@ export const EXPAND_DESCRIPTION =
  * that a fold moved into a checkpoint — the daemon searches the active block summaries
  * and the currently bound rows only (`project/src/main.rs:3984-4018`) — so a model
  * told only "use `fold_expand` to read them" reads a miss as "this was never said".
- * The sentence below is that fact and nothing beyond it. */
+ * The sentence below is that fact and nothing beyond it.
+ *
+ * Amended again with the operator's approval (2026-12-24): it names the scope that
+ * does search the folded rows. */
 export const SEARCH_DESCRIPTION =
-  "Find where earlier material was condensed. Returns handles and a short location line; use `fold_expand` to read them. Rows already folded into a checkpoint are not matched by search — read that material with `fold_expand` on the checkpoint's handle. Read-only."
+  "Find where earlier material was condensed. Returns handles and a short location line; use `fold_expand` to read them. Rows already folded into a checkpoint are not matched by search — read that material with `fold_expand` on the checkpoint's handle. To search them too, set `scope` to `behind_summary`. Read-only."
 
 /** A preview is a location line, never the payload. */
 export const PREVIEW_CHARS = 200

@@ -168,7 +168,7 @@ pub fn drop_echoes(summary: &str) -> Cow<'_, str> {
             continue;
         }
         if let Some(open) = block.as_mut() {
-            if bare(body) == CONSTRAINTS_END {
+            if closes_constraints(body) {
                 close_block(&mut out, &mut block, &mut changed);
                 out.push_str(line);
             } else if is_echo(body) {
@@ -182,7 +182,7 @@ pub fn drop_echoes(summary: &str) -> Cow<'_, str> {
             }
             continue;
         }
-        if bare(body) == CONSTRAINTS_HEADER {
+        if opens_constraints(body) {
             out.push_str(line);
             block = Some(Block {
                 newline: if line.ends_with("\r\n") { "\r\n" } else { "\n" },
@@ -225,9 +225,19 @@ fn close_block(out: &mut String, block: &mut Option<Block>, changed: &mut bool) 
     }
 }
 
-/// A line without the markdown a model may put around it.
-fn bare(body: &str) -> &str {
-    body.trim().trim_start_matches('#').trim_matches(|c: char| c == '*' || c == '_' || c.is_whitespace())
+/// A line without the markdown a model may put in it: heading marks, emphasis and code marks.
+pub(crate) fn plain(body: &str) -> String {
+    body.trim().trim_start_matches('#').chars().filter(|c| !matches!(c, '*' | '_' | '`')).collect::<String>().trim().to_string()
+}
+
+/// Whether this line opens a Constraints block. The titles read the same blocks as the filter.
+pub(crate) fn opens_constraints(body: &str) -> bool {
+    plain(body).eq_ignore_ascii_case(CONSTRAINTS_HEADER)
+}
+
+/// Whether this line ends one.
+pub(crate) fn closes_constraints(body: &str) -> bool {
+    plain(body).eq_ignore_ascii_case(CONSTRAINTS_END)
 }
 
 /// A batched answer's section header, as the answer must reproduce it.
@@ -248,7 +258,7 @@ fn is_word(c: char) -> bool {
 
 /// Whether a constraint line is an echo of a tool ban: a bullet, a label of `rule`,
 /// `allowed` or `lifted` as a whole word, then one of the [`TOOL_BANS`] as whole
-/// words somewhere after the label.
+/// words somewhere after the label. Emphasis and code marks are ignored.
 fn is_echo(body: &str) -> bool {
     let t = body.trim();
     let Some(rest) = t
@@ -258,8 +268,7 @@ fn is_echo(body: &str) -> bool {
     else {
         return false;
     };
-    // ASCII lowercasing keeps every byte offset, so offsets found in `lower` index `rest`.
-    let lower = rest.trim_start().to_ascii_lowercase();
+    let lower = plain(rest).to_ascii_lowercase();
     let label_end = ["rule", "allowed", "lifted"].iter().find_map(|label| {
         // The slice is taken only after `starts_with`, so it cannot run past the end.
         let boundary = lower.starts_with(label) && lower[label.len()..].chars().next().map_or(true, |c| !is_word(c));
@@ -404,7 +413,11 @@ mod tests {
 
     #[test]
     fn a_block_after_a_preamble_is_read_too() {
-        for header in ["Constraints:", "**Constraints:**", "## Constraints:"] {
+        for echo in ["- **rule:** Do not call compress or any other tool.", "- __rule__: do not call `compress` or any other tool.", "* **Rule**: *Do not call compress or any other tool*"] {
+            let text = format!("## Constraints:\n{echo}\n- **rule:** do not call the deploy tool\n**End constraints.**\nGoal: x\n");
+            assert_eq!(drop_echoes(&text), text.replace(&format!("{echo}\n"), ""), "{echo}");
+        }
+        for header in ["Constraints:", "**Constraints:**", "**Constraints**:", "## Constraints:"] {
             let text = |items: &str| {
                 format!("Here is the requested summary.\n\n{header}\n{items}\nEnd constraints.\nGoal: finish the migration.\n{}\n", ECHOES[1])
             };

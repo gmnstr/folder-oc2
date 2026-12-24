@@ -146,7 +146,7 @@ function blankStats(): Session["stats"] {
 
 /** True when `current` begins with every id in `anchored`, in order: the rows were only
  * appended to. A revert, a reorder or an edit in the middle all fail this. */
-function extendsRows(anchored: readonly string[], current: readonly string[]): boolean {
+export function extendsRows(anchored: readonly string[], current: readonly string[]): boolean {
   if (current.length < anchored.length) return false
   for (let i = 0; i < anchored.length; i++) {
     if (current[i] !== anchored[i]) return false

@@ -8,14 +8,14 @@ point, not a routine update.
 
 | constant | sha256 |
 | --- | --- |
-| envelope template `checkpointEnvelope("{handle}", "{body}")` | d3a4691f94dc443895e49fba7cca8d064aca37a95110bc01d7985a301a0e55cf |
+| envelope template `checkpointEnvelope("{handle}", "{body}")` | 8c7621f454e2cb75f32f29d1252e2a711ac95d2766e7a383867b338ba0302bf9 |
 
 | golden | bytes | sha256 |
 | --- | --- | --- |
-| `one-leaf-digest.envelope.txt` | 1089 | a04f7fa003b03d97f178c7aa534bfe257d0071674746259eed6965b992dae059 |
-| `two-leaf-rollup.envelope.txt` | 1031 | 2e23010843019398591dafc318f145e0942df112996989e07215ef9cd7f32afa |
-| `empty-history.envelope.txt` | 757 | d0b9f727b860d6319b20f306f15defd07056d146f5769826d6f93d8f47400ba9 |
-| `digest-saved-output-marker.envelope.txt` | 1272 | a47517756cbc6b3dfb1ef0c5e51e912cf387c967c01c6e5c5101fb591ee89f71 |
+| `one-leaf-digest.envelope.txt` | 1097 | ac9e2659ccc7b4a975e963b8f0c8d1d3f704915b20c0085082a09f4003e6b2ab |
+| `two-leaf-rollup.envelope.txt` | 1039 | fb14cad238b730b6436a449f2bebd656b9aa57601e419bfe48df42591c4f8eb3 |
+| `empty-history.envelope.txt` | 765 | 0075f6e4ff3d9145574f7f08cb52b26458a90fcf99c1255a0134987874000425 |
+| `digest-saved-output-marker.envelope.txt` | 1280 | b1b52dcdfd1ab915df3a1516f1bc5a3efe5248f58cdf104dac7c74b9a9560681 |
 
 ## Wording status
 
@@ -26,9 +26,12 @@ prompt text adjacent to operator-owned text (`project/src/main.rs:128-153`,
 expected to change exactly once, when D6 is decided. Until then a golden diff
 means the wording moved without the decision.
 
-One change preceded it: on 2026-12-24 the tool was renamed from `acp_expand` to
+Two changes preceded it. On 2026-12-24 the tool was renamed from `acp_expand` to
 `fold_expand` (task t-j9kvbkrt). The goldens differ from the earlier ones in that
 name and in nothing else.
+
+A second one, approved by the operator on the same day: `verbatim` became
+`in full, as text`, because the rows come back as the daemon's text rendering.
 
 ## Provenance
 

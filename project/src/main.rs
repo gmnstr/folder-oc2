@@ -4983,7 +4983,7 @@ impl Session {
     /// Identity is not enough to call two histories equal. OC2 rewrites an
     /// assistant or tool row's text under the same `msg_…` id as the turn
     /// progresses, and the kernel is bound to bytes: a summary written over stale
-    /// bytes describes a conversation that no longer exists, and `view_tokens`
+    /// bytes describes a conversation that no longer exists, and `turn_tokens`
     /// sizes a request that is not the one being sent. The comparison is therefore
     /// on `(oc2 id, text)` pairs, read from the kernel's own history.
     ///
@@ -5477,7 +5477,8 @@ impl Session {
             &withheld,
             self.settings.limits.shared_guidance,
             &self.augmentation,
-        );
+        )
+        .saturating_add(marker_tokens(&self.withheld_markers(host, &presented, &withheld)?));
         // The digest names the entries this reply sends, computed before the list
         // is moved into the reply, so the two can never describe different lists.
         // It reads the projection itself, so an augmentation entry is inside the
@@ -5502,6 +5503,91 @@ impl Session {
         Ok(out)
     }
 
+    /// The marker of every exchange this history withholds, with the row it stands in front of.
+    /// What the projection sends and what the daemon prices both come from here.
+    ///
+    /// N8: a withheld row still owns the tool call whose result the host lowered into a row of
+    /// its own, and the shim carries every id-less row verbatim — so a projection that simply
+    /// omits the owner leaves that result stranded and the shim refuses the whole arrangement
+    /// instead of shipping a request with a tool result nobody asked for. Each withheld set
+    /// therefore gets one marker entry: it names the rows it stands for in `covers` (they are
+    /// absent from the projection by design) and carries the handles that read them back.
+    ///
+    /// A marker stands at a row that is still in the projection and has a name: the first one
+    /// after the exchange, else the last one inside it, else the last one before it. When a
+    /// summary covers all of those, it stands in front of a summary. An exchange with no such
+    /// place is an error, because leaving it out would hide that anything was withheld.
+    /// `omit_payload` asks before it withholds, and a fold only ever replaces rows by a summary.
+    fn withheld_markers(
+        &self,
+        host: &DurableHost,
+        presented: &[Presented],
+        withheld: &BTreeSet<MsgId>,
+    ) -> Result<Vec<(MsgId, serde_json::Value)>, Failure> {
+        let mut found = Vec::new();
+        if !self.obligations.same_history(&host.history) {
+            return Ok(found);
+        }
+        let items = host.history.items();
+        let named = |index: usize| self.ids.get(index).is_some_and(|name| !name.is_empty());
+        let covered: HashSet<MsgId> = presented
+            .iter()
+            .flat_map(|item| match item {
+                Presented::Summary { covers, .. } => *covers,
+                Presented::Message { .. } | Presented::Section { .. } => &[],
+            })
+            .copied()
+            .collect();
+        let standing = |index: usize| named(index) && !withheld.contains(&items[index].id) && !covered.contains(&items[index].id);
+        // Where each summary stands: the first row it covers that has a name.
+        let summaries: Vec<usize> = presented
+            .iter()
+            .filter_map(|item| match item {
+                Presented::Summary { covers, .. } => {
+                    covers.iter().filter_map(|row| host.history.position(*row)).find(|index| named(*index))
+                }
+                Presented::Message { .. } | Presented::Section { .. } => None,
+            })
+            .collect();
+        for (rows, _) in self.obligations.sets.iter() {
+            // In history order, which after a rewrite need not be the order of the ids.
+            let members: Vec<usize> = (0..items.len()).filter(|index| rows.contains(&items[*index].id)).collect();
+            let (Some(first), Some(last)) = (members.first().copied(), members.last().copied()) else { continue };
+            let anchor = (last + 1..items.len())
+                .find(|index| standing(*index))
+                .or_else(|| (0..last).rev().find(|index| standing(*index)))
+                .or_else(|| summaries.iter().copied().find(|index| *index > last))
+                .or_else(|| summaries.last().copied());
+            let Some(anchor) = anchor else {
+                return Err(Failure::new(
+                    "obligation",
+                    "an exchange is withheld and the projection has no named row its marker can stand at",
+                ));
+            };
+            let mut covers = Vec::with_capacity(members.len());
+            for index in &members {
+                covers.push(self.oc2_id(host, items[*index].id)?);
+            }
+            let label = if covers[0].is_empty() { format!("the exchange at order {}", items[first].seq.0) } else { covers[0].clone() };
+            // A row handle answers with one row, so the marker names each of them.
+            let handles: Vec<String> = members.iter().map(|index| format!("expand(row:{})", items[*index].seq.0)).collect();
+            found.push((items[anchor].id, serde_json::json!({
+                "kind": "marker",
+                "at": self.oc2_id(host, items[anchor].id)?,
+                "covers": covers,
+                "text": format!(
+                    "the daemon withheld this exchange ({label}) from the projection here: {} row{} kept, not discarded. This marker carries none of its text; {} read{} the stored row{} back.",
+                    members.len(),
+                    if members.len() == 1 { "" } else { "s" },
+                    handles.join(", "),
+                    if members.len() == 1 { "s" } else { "" },
+                    if members.len() == 1 { "" } else { "s, one each" },
+                ),
+            })));
+        }
+        Ok(found)
+    }
+
     /// The projection entries for one rendering: withheld markers, `message`
     /// entries naming a host id, `section` entries standing where a read's lines
     /// are already in front of the model, and `summary` entries carrying a
@@ -5518,81 +5604,9 @@ impl Session {
         withheld: &BTreeSet<MsgId>,
     ) -> Result<(Vec<serde_json::Value>, HashSet<MsgId>), Failure> {
         let mut kept: HashSet<MsgId> = HashSet::new();
-        // N8: a withheld row still owns the tool call whose result the host
-        // lowered into a row of its own, and the shim carries every id-less row
-        // verbatim — so a projection that simply omits the owner leaves that
-        // result stranded and the shim refuses the whole arrangement instead of
-        // shipping a request with a tool result nobody asked for. Each withheld
-        // set therefore gets one marker entry: it names the rows it stands for in
-        // `covers` (they are absent from the projection by design) and carries a
-        // handle that reads them back.
-        //
-        // The marker is anchored on a row that is still in the projection — the
-        // first retained row after the group, or the last retained row before it
-        // when the group runs to the end of the history — because a marker with
-        // no surviving neighbour has no place to stand that the shim could name.
-        // A covered row is not a candidate: its id arrives, but the projection
-        // places the summary there rather than the row itself.
-        let covered: HashSet<MsgId> = presented
-            .iter()
-            .flat_map(|item| match item {
-                Presented::Summary { covers, .. } => *covers,
-                Presented::Message { .. } | Presented::Section { .. } => &[],
-            })
-            .copied()
-            .collect();
         let mut markers: HashMap<MsgId, Vec<serde_json::Value>> = HashMap::new();
-        if self.obligations.same_history(&host.history) {
-            for (rows, _) in self.obligations.sets.iter() {
-                // In history order, which after a rewrite need not be the order of the ids.
-                let mut members: Vec<&Message> = rows.iter().filter_map(|row| host.history.get(*row)).collect();
-                members.sort_by_key(|message| message.seq);
-                let (Some(first), Some(last)) = (members.first().map(|m| m.id), members.last().map(|m| m.id)) else { continue };
-                let standing = |index: usize| {
-                    let row = &host.history.items()[index];
-                    !withheld.contains(&row.id)
-                        && !covered.contains(&row.id)
-                        && self.ids.get(index).map(|name| !name.is_empty()).unwrap_or(false)
-                };
-                let after = host.history.position(last).map(|at| at + 1).unwrap_or(0);
-                let mut anchor = (after..host.history.items().len()).find(|index| standing(*index));
-                if anchor.is_none() {
-                    let before = host.history.position(first).unwrap_or(0).min(host.history.items().len());
-                    anchor = (0..before).rev().find(|index| standing(*index));
-                }
-                let Some(anchor) = anchor else { continue };
-                let at = host.history.items()[anchor].id;
-                let seq = host
-                    .history
-                    .position(first)
-                    .map(|index| host.history.items()[index].seq.0)
-                    .unwrap_or(0);
-                let label = self.oc2_id(host, first)?;
-                let label = if label.is_empty() {
-                    format!("the exchange at order {seq}")
-                } else {
-                    label
-                };
-                let mut covers = Vec::with_capacity(members.len());
-                for message in &members {
-                    covers.push(self.oc2_id(host, message.id)?);
-                }
-                // A row handle answers with one row, so the marker names each of them.
-                let handles: Vec<String> = members.iter().map(|message| format!("expand(row:{})", message.seq.0)).collect();
-                markers.entry(at).or_default().push(serde_json::json!({
-                    "kind": "marker",
-                    "at": self.oc2_id(host, at)?,
-                    "covers": covers,
-                    "text": format!(
-                        "the daemon withheld this exchange ({label}) from the projection here: {} row{} kept, not discarded. This marker carries none of its text; {} read{} the stored row{} back.",
-                        members.len(),
-                        if members.len() == 1 { "" } else { "s" },
-                        handles.join(", "),
-                        if members.len() == 1 { "s" } else { "" },
-                        if members.len() == 1 { "" } else { "s, one each" },
-                    ),
-                }));
-            }
+        for (at, marker) in self.withheld_markers(host, presented, withheld)? {
+            markers.entry(at).or_default().push(marker);
         }
         let mut projection: Vec<serde_json::Value> = Vec::with_capacity(presented.len() + self.augmentation.len());
         // The caller's augmentation stands at the head of the request, in slot
@@ -5721,6 +5735,9 @@ impl Session {
                             "projection",
                             "the summary's render position is not the first row it covers",
                         ));
+                    }
+                    if let Some(list) = covers.iter().find_map(|row| markers.remove(row)) {
+                        projection.extend(list);
                     }
                     projection.push(serde_json::json!({
                         "kind": "summary",
@@ -6212,9 +6229,9 @@ impl Session {
 
     fn status(&mut self) -> Result<serde_json::Value, Failure> {
         let view = self.view()?;
+        let (tokens, _) = self.rendered_sent()?;
         let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let state = host.kernel.state();
-        let tokens = view_tokens(&view, self.settings.limits.shared_guidance);
         // The active blocks a handle can name now: what the model may ask `expand` for,
         // with the title a panel shows. Titles are display text; the summary is what the
         // projection sends, and nothing here changes it.
@@ -7682,7 +7699,8 @@ impl Session {
             &withheld,
             self.settings.limits.shared_guidance,
             &self.augmentation,
-        );
+        )
+        .saturating_add(marker_tokens(&self.withheld_markers(host, &presented, &withheld)?));
         Ok((tokens, rendered.len()))
     }
 
@@ -7984,6 +8002,7 @@ impl Session {
             .map(|slot| slot_tokens(slot, policy.shared))
             .sum();
         let before = self.obligations.clone();
+        let (sent, _) = self.rendered_sent()?;
         {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
             match self.obligations.record(&host.history, payload.iter().copied().collect(), tokens) {
@@ -7995,6 +8014,13 @@ impl Session {
                 Err(error) if error.kind == "obligations" => return Ok(None),
                 Err(error) => return Err(error),
             }
+        }
+        // The marker is what tells the model that something was withheld, so rows with no place
+        // for it stay, also when it is the marker of an earlier exchange that would lose its
+        // place. So do rows that cost less than their marker.
+        if !self.rendered_sent().is_ok_and(|(after, _)| after < sent) {
+            self.obligations = before;
+            return Ok(None);
         }
         // The lineage is the record: protocol v2 has no second copy, so a write
         // that fails leaves the obligation exactly as it was.
@@ -9109,25 +9135,6 @@ fn partition_defect(units: &[Unit], span: &Span) -> Option<&'static str> {
     None
 }
 
-/// Tokens the model reads for this projection.
-///
-/// A message slot is billed from the row as it is stored, and a summary slot from
-/// its summary alone. Nothing is re-rendered for the count and nothing is clipped:
-/// the display caps exist for readers, and a budget built on them would call a
-/// request `safe` that the provider refuses.
-///
-/// `shared` is the policy's `shared_guidance`: at 1 the projection carries the guide
-/// element once, outside every block, and it is charged here — the one place that
-/// sees the whole projection.
-fn view_tokens(view: &RenderView, shared: bool) -> u64 {
-    let total: u64 = view.slots.iter().map(|slot| slot_tokens(slot, shared)).sum();
-    if shared && view.slots.iter().any(|slot| matches!(slot, RenderSlot::Summary { .. })) {
-        total + guidance_tokens()
-    } else {
-        total
-    }
-}
-
 /// The checkpoint text the shim renders and the daemon prices, from one file.
 ///
 /// `protocol/checkpoint-envelope.txt` is the single definition: the four head lines
@@ -9368,8 +9375,7 @@ fn presented_tokens(presented: &[Presented], shared: bool) -> u64 {
         .sum()
 }
 
-/// The same sum as `view_tokens`, taken from the sequence the request is built
-/// from.
+/// The price of the sequence the request is built from.
 ///
 /// `Kernel::render` walks the committed state and returns the sequence; it issues
 /// no view, so nothing is retained for a measurement. The report is a report: it
@@ -9427,13 +9433,18 @@ fn augmentation_tokens(entries: &[Augmentation]) -> u64 {
         .sum()
 }
 
-/// The tokens one turn costs: the rendering, less what it withholds, plus the
+/// What the markers of withheld exchanges cost the request: each is sent as its text alone.
+fn marker_tokens(markers: &[(MsgId, serde_json::Value)]) -> u64 {
+    markers.iter().map(|(_, marker)| budget::estimate_tokens(marker["text"].as_str().unwrap_or(""))).sum()
+}
+
+/// The tokens one turn costs, before the markers of what it withholds: the rendering, less what it withholds, plus the
 /// caller's augmentation.
 ///
 /// `reported_tokens` stays the rendering's own sum so its meaning does not change
-/// with a caller that carries no augmentation; this is the number published as
-/// `tokens` and the one the budget question is asked of, so the reported number
-/// and the sent request stay one sum.
+/// with a caller that carries no augmentation. With `marker_tokens` added, this is the
+/// number published as `tokens` and the one the budget question is asked of, so the
+/// reported number and the sent request stay one sum.
 fn turn_tokens(
     presented: &[Presented],
     withheld: &BTreeSet<MsgId>,
@@ -16707,15 +16718,15 @@ mod envelope_tests {
         for handle in ["blk:0", "blk:7", "blk:1042"] {
             assert_eq!(
                 envelope_chars(handle, false) - envelope_chars(handle, true),
-                399,
+                407,
                 "hoisting the guidance out of a block removes the five guidance lines and \
                  the newline that joined them to the head ({handle})"
             );
         }
         assert_eq!(
             guidance_tokens(),
-            120,
-            "the guide element is 479 characters: the open tag, the guidance and the close"
+            122,
+            "the guide element is 487 characters: the open tag, the guidance and the close"
         );
     }
 }
@@ -19011,6 +19022,85 @@ mod withheld_tests {
         assert!(read.contains(&result), "the result comes back with the call: {read}");
     }
 
+    /// An exchange whose place in the history leaves few rows for its marker to stand at: the
+    /// tail has no names. `between` and `before` say which other rows have one.
+    fn cornered(before: &str, between: &str) -> Vec<Row> {
+        let text = |id: &str, text: &str| row(id, serde_json::json!({ "type": "user", "text": text }));
+        vec![
+            text(before, "earlier"),
+            row("msg_call", serde_json::json!({
+                "type": "assistant",
+                "content": [{ "type": "tool-call", "id": "call_p", "name": "read" }],
+            })),
+            text(between, "meanwhile"),
+            row("msg_result", serde_json::json!({
+                "type": "tool",
+                "content": [{ "type": "tool-result", "id": "call_p", "result": { "output": "line of tool output ".repeat(60) } }],
+            })),
+            text("", "tail one"),
+            text("", "tail two"),
+            text("", "tail three"),
+        ]
+    }
+
+    /// What is withheld is always announced, and the announcement is part of the price.
+    #[test]
+    fn nothing_is_withheld_without_a_marker() {
+        for (before, between, stands_at) in
+            [("msg_before", "msg_between", Some("msg_between")), ("msg_before", "", Some("msg_before")), ("", "", None)]
+        {
+            let mut session = plain_session(scratch("cornered"), "ses_cornered", 300).configured(policy());
+            let reply = session.sync(&cornered(before, between), None, None).expect("the turn");
+            let entries = reply["projection"].as_array().cloned().unwrap_or_default();
+            let marker = entries.iter().find(|entry| entry["kind"] == "marker");
+            assert_eq!(marker.and_then(|marker| marker["at"].as_str()), stands_at, "{reply}");
+            assert_eq!(reply["structural"]["kind"] == "omit", stands_at.is_some(), "withheld if and only if announced: {reply}");
+            let Some(marker) = marker else {
+                assert!(reply["keep"].as_array().is_some_and(|keep| keep.contains(&serde_json::json!("msg_result"))), "{reply}");
+                continue;
+            };
+            // The rows that stay, plus the marker.
+            let host = session.host.as_ref().expect("open");
+            let kept: u64 = [0, 2, 4, 5, 6]
+                .iter()
+                .map(|index| budget::estimate_tokens(stored_text(&host.history.items()[*index].content)))
+                .sum();
+            let text = budget::estimate_tokens(marker["text"].as_str().expect("text"));
+            assert_eq!(reply["tokens"].as_u64(), Some(kept + text), "{reply}");
+            assert_eq!(session.status().expect("status")["tokens"], reply["tokens"], "status gives the same number");
+            // Where the rows fit and the marker does not, the turn does not fit.
+            session.limit = kept + text;
+            let at = session.rendered_sent().expect("priced").0;
+            assert!(at <= session.limit && at > kept + text / 2, "{at}");
+        }
+    }
+
+    /// A fold takes the last row a marker could stand at. The marker then stands at its summary.
+    #[test]
+    fn a_marker_moves_to_the_summary_that_took_its_row() {
+        let mut session = plain_session(scratch("marker-folded"), "ses_marker_folded", 4_000).configured(policy());
+        let mut rows = sized_rows(0..6);
+        rows.extend(cornered("", "").into_iter().skip(1));
+        session.limit = 500;
+        let withheld = session.sync(&rows, None, None).expect("the withholding turn");
+        let marker = |reply: &serde_json::Value| {
+            let entries = reply["projection"].as_array().cloned().unwrap_or_default();
+            let at = entries.iter().position(|entry| entry["kind"] == "marker").unwrap_or_else(|| panic!("no marker: {reply}"));
+            (entries[at].clone(), entries.get(at + 1).cloned().unwrap_or_default())
+        };
+        assert_eq!(marker(&withheld).0["at"], "msg_005", "{withheld}");
+        let mut reply = withheld;
+        for _ in 0..8 {
+            let Some(token) = reply["fold"]["token"].as_str().map(str::to_string) else { break };
+            session.commit("A short summary.", &token).expect("the fold lands");
+            session.limit = 300;
+            reply = session.sync(&rows, None, None).expect("the next turn");
+        }
+        let (entry, next) = marker(&reply);
+        assert_eq!(next["kind"], "summary", "every named row is folded: {reply}");
+        assert_eq!(entry["at"], next["at"], "{reply}");
+    }
+
     #[test]
     fn a_withheld_exchange_leaves_a_marker_the_projection_can_use() {
         let mut session = plain_session(scratch("marker"), "ses_withheld", 400)
@@ -20996,6 +21086,30 @@ mod f1_powercut_tests {
         }
         // Two rows appended are two revisions, so this file states what never was.
         let items = [1, 2].map(|id| LineageItem { id, content: format!("row {id}"), group: None }).to_vec();
+        // After a rewrite a file can state a revision that is possible, and is not the one the
+        // journal continues from: no row came with it.
+        let dir = scratch("same-history-damaged");
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        assert_eq!(ask(&mut daemon, quiet_sync(name, &material(3)))["ok"], true);
+        assert_eq!(ask(&mut daemon, quiet_sync(name, &changed_rows(5, &[0, 2])))["ok"], true);
+        let session = &daemon.sessions[name];
+        session.flush_lineage().expect("the flush");
+        let path = session.lineage_path();
+        let mut state = Lineage::of(
+            &session.host.as_ref().expect("open").history,
+            session.next_id,
+            &session.suppressed,
+            &session.obligations,
+            session.growth,
+        );
+        drop(daemon);
+        state.rev += 1;
+        fs::write(&path, format!("{LINEAGE_HEADER}\n{}\n", lineage_base_record(&state))).expect("the damage");
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let refused = ask(&mut daemon, quiet_sync(name, &changed_rows(5, &[0, 2])));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused.to_string().contains("RevisionDiverged"), "{refused}");
+        let _ = fs::remove_dir_all(&dir);
         let damaged = Lineage { next_id: 3, epoch: 1, rev: 1, items, merge_memory: None, obligations: None, growth: None };
         assert!(damaged.replay().is_err(), "a revision that cannot be is damage");
     }

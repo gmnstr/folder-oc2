@@ -25,7 +25,7 @@ export const CHECKPOINT_HEAD = [
 export const CHECKPOINT_GUIDANCE = [
   "Called without `depth`, or with `depth:\"up\"`, `fold_expand` answers one level of",
   "detail up from this record — the next summary rung, not the original text. With",
-  "`depth:\"full\"` it returns the original rows underneath this handle verbatim, however",
+  "`depth:\"full\"` it returns the original rows underneath this handle in full, as text, however",
   "deeply this record is stacked, one page at a time; every page prints which page it",
   "is, how many there are, and the exact call that fetches the next one.",
 ].join("\n")
