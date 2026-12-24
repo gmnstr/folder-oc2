@@ -252,13 +252,13 @@ check("with detached_folds 0 the same turn waits for the model: the first case i
 // ---------------------------------------------------------------------------
 // 5. Failures leave the next turn working.
 // ---------------------------------------------------------------------------
-async function failureCase(label: string, run: (model: any) => void, mode: "ok" | "refused" | "unresolved" = "ok") {
+async function failureCase(label: string, run: (model: any) => void | Promise<void>, mode: "ok" | "refused" | "unresolved" = "ok") {
   const model = scriptedModel()
   const backend = daemon(mode)
   const { deps, events } = harness(`fail-${label}`, ON, backend, model)
   await handleContext(deps, event(FITS(), `ses_${label}`))
   await settle()
-  run(model)
+  await run(model)
   await deps.detached?.running.get(`ses_${label}`)?.done
   let nextOk = true
   let detail = ""
@@ -277,8 +277,14 @@ async function failureCase(label: string, run: (model: any) => void, mode: "ok" 
   check("model failure: the proposal is abandoned, not committed", r.backend.commits === 0 && r.backend.abandons.length === 1)
 }
 {
-  const r = await failureCase("empty", (model) => model.answer(""))
+  const r = await failureCase("empty", async (model) => {
+    // An empty answer is asked about once more before the fold is given up.
+    model.answer("")
+    await settle()
+    model.answer("")
+  })
   check("empty answer: abandoned as empty", r.backend.abandons.length === 1 && r.backend.commits === 0)
+  check("empty answer: asked twice, never a third time", r.model.calls === 2, `calls ${r.model.calls}`)
 }
 {
   const r = await failureCase("refusal", (model) => model.answer("Two early rows condensed."), "refused")

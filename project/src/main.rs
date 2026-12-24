@@ -61,7 +61,7 @@ use folder_core::kernel::{
     RenderView,
 };
 use folder_core::reestablish::{Detached, ReestablishError};
-use folder_core::economic::{plan_economic, EconomicPlan, EconomicPolicy};
+use folder_core::economic::{plan_economic, EconomicPlan, EconomicPolicy, NotDue};
 use folder_core::selection::{
     rollup_when_due, Rollup, RollupDue, RollupGate, RollupPolicy, SelectedSpan, Selection, SourceMessage,
 };
@@ -5581,17 +5581,31 @@ impl Session {
         Ok(serde_json::json!({"matches": matches}))
     }
 
+    /// The mass the economic trigger counts right now: the largest eligible run, or the
+    /// range itself once a run reaches it. The planner is a pure read of the view.
+    fn economic_mass(&self, view: &RenderView) -> Option<u64> {
+        let host = self.host.as_ref()?;
+        let limits = self.economic_limits();
+        let policy = EconomicPolicy { fold_range_tokens: limits.range, fold_keep_tail_tokens: limits.tail };
+        match plan_economic(&host.kernel, &host.history, view, &policy, &budget::CharsPerToken).ok()? {
+            EconomicPlan::Due(_) => Some(limits.range),
+            EconomicPlan::NotDue(NotDue::BelowThreshold { found, .. }) => Some(found),
+            EconomicPlan::NotDue(NotDue::NothingEligible) => Some(0),
+        }
+    }
+
     /// The facts `fold_gate::verdict` is decided by, read from this session at status time.
     ///
     /// Every gate's input is gathered here, so a new gate extends this one function. Status
-    /// is a read and runs no planner, so the plan facts are the last sync's own result:
+    /// is a read and runs no pressure planner, so the plan facts are the last sync's own result:
     /// `fold_state`, the plan it chose (`plan_release`) and any standing proposal. A fact
     /// that no sync recorded stays `None`, and the verdict then says it is unknown.
     ///
     /// A standing proposal is re-offered before the economic gates run, so it is reported
     /// with the rollup skip (gates 5 to 7), which is how the sync treats it.
-    fn gate_facts(&self, tokens: u64) -> fold_gate::GateFacts {
+    fn gate_facts(&self, tokens: u64, view: &RenderView) -> fold_gate::GateFacts {
         let policy = self.policy();
+        let range = self.settings.limits.fold_range_tokens;
         let stalled = self.summary_gain.is_some_and(|gain| gain <= 0)
             && self.stalled_at.is_some_and(|size| tokens <= size);
         let request = tokens.max(self.measured.unwrap_or(0)).saturating_add(self.overhead);
@@ -5605,6 +5619,8 @@ impl Session {
             repeated_sync: false,
             seam: self.seam_reached(),
             last_summary_stalled: stalled,
+            economic_range_tokens: Some(range),
+            economic_eligible_tokens: if range > 0 { self.economic_mass(view) } else { None },
             ..Default::default()
         };
         if let Some(standing) = self.pending.as_ref() {
@@ -5656,7 +5672,7 @@ impl Session {
             .collect();
         // The same verdict the next `sync` acts on, from the facts this session holds.
         // A fact no sync recorded is left unknown, and the verdict says so.
-        let gate = fold_gate::verdict(&self.gate_facts(tokens)).to_json();
+        let gate = fold_gate::verdict(&self.gate_facts(tokens, &view)).to_json();
         Ok(serde_json::json!({
             "messages": host.history.len(),
             "blocks": state.blocks.len(),
@@ -19209,6 +19225,8 @@ mod economic_tests {
         // About 16 000 tokens: eligible mass after the 8 000-token tail is under 20 000.
         let reply = session.sync(&material(40), None, None).expect("sync");
         assert!(reply["fold"].is_null(), "no fold under the range: {reply}");
+        let status = session.status().expect("status");
+        assert_eq!(status["gate"]["code"], "below_economic_range", "{}", status["gate"]);
     }
 
     /// Past the range a fold is offered, far below the band, and the newest tokens stay
@@ -19242,6 +19260,8 @@ mod economic_tests {
         let rows = material(150);
         let first = session.sync(&rows, None, None).expect("sync");
         let token = first["fold"]["token"].as_str().expect("a token").to_string();
+        let status = session.status().expect("status");
+        assert_eq!(status["gate"]["trigger"], "economic", "{}", status["gate"]);
         let again = session.sync(&rows, None, None).expect("sync");
         assert_eq!(again["fold"]["token"], token, "the same standing proposal is offered again: {again}");
         assert_eq!(again["fold"]["trigger"], "economic");
