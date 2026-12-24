@@ -2257,8 +2257,6 @@ export interface HandoffState {
    * hook must write into its request, the prompt that identifies it, and whether the hook
    * has written it. A call whose request was never shaped is never reported as primed. */
   readonly armed: Map<string, { target: ReadonlyArray<ProjectionEntry>; prompt: string; shaped: boolean }>
-  /** The provider's cached-token count for the session's last primary or generate request. */
-  readonly cached: Map<string, number>
 }
 
 /** Appended to a summary prompt once, when the answer had no text. */
@@ -2304,6 +2302,12 @@ function carriesPrompt(message: Message | undefined, prompt: string): boolean {
   const content: unknown = message.content
   if (typeof content === "string") return content.includes(prompt)
   return Array.isArray(content) && content.some((part: any) => typeof part?.text === "string" && part.text.includes(prompt))
+}
+
+/** The cached prompt tokens `session.generate` reports for its own request, or 0. */
+function cachedTokensOf(answer: unknown): number {
+  const read = Number((answer as any)?.tokens?.cache?.read)
+  return Number.isFinite(read) && read > 0 ? read : 0
 }
 
 /** The projection a session-route summary call carries, and the ticket of the prime it
@@ -2391,7 +2395,7 @@ export async function summaryWork(
       answer = await askSession(deps, sessionID, prompt + NO_TOOLS_LINE, summaryModel, onFallback, wanted)
     }
     if (plan.ticket !== undefined) {
-      settlePrime(deps, sessionID, plan.ticket, answerTextOf(answer).length > 0 && armed.shaped && !fellBack)
+      settlePrime(deps, sessionID, plan.ticket, answerTextOf(answer).length > 0 && armed.shaped && !fellBack, cachedTokensOf(answer))
     }
     return answer
   } catch (error) {
@@ -2416,11 +2420,10 @@ function reportHandoff(deps: ContextDeps, sessionID: string, reason: string, bef
 /** Settle a prime. `ok` is what was passed to the machine: true only for a prime whose
  * request carried the new projection and answered with text. A successful prime makes the
  * primed projection the one this session last sent, so the next hold begins from it. */
-function settlePrime(deps: ContextDeps, sessionID: string, ticket: Ticket, ok: boolean): void {
+function settlePrime(deps: ContextDeps, sessionID: string, ticket: Ticket, ok: boolean, cachedTokens = 0): void {
   const state = handoffOf(deps)
   if (state === undefined) return
   const before = state.machine.stats(sessionID)
-  const cachedTokens = state.cached.get(sessionID) ?? 0
   const result = state.machine.primeSettled(sessionID, ticket, { ok, cachedTokens })
   if (!result.ok) return
   state.held.delete(sessionID)
@@ -2499,8 +2502,8 @@ function handoffDispatch(
 }
 
 /** The handoff's hooks, registered only with `handoff: "on"`. The route is marked by the
- * first `http.request`; `http.response` reads the cached-token count from a clone and stores
- * the number, never the body; the generate hook writes the projection of the summary call
+ * first `http.request`. No response is read: a hook that waits for a body holds up the
+ * stream behind it, and `session.generate` reports the cached tokens itself. The generate hook writes the projection of the summary call
  * on the session route into that call's request, and changes nothing else. */
 export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffState> {
   const state: HandoffState = {
@@ -2510,24 +2513,11 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
     held: new Map(),
     primedEnded: new Set(),
     armed: new Map(),
-    cached: new Map(),
   }
   deps.handoffState = state
   await ctx.session.hook("http.request", (event: any) => {
     const sessionID = String(event?.sessionID ?? "")
     if (sessionID !== "") state.routes.add(sessionID)
-  })
-  await ctx.session.hook("http.response", async (event: any) => {
-    if (event?.kind !== "primary" && event?.kind !== "generate") return
-    const sessionID = String(event?.sessionID ?? "")
-    try {
-      const text = await event.response.clone().text()
-      // Only the count is kept. The body is never stored, logged or returned.
-      const match = /"(?:cached_tokens|cache_read_input_tokens|prompt_cache_hit_tokens)"\s*:\s*(\d+)/.exec(text)
-      if (match !== null && sessionID !== "") state.cached.set(sessionID, Number(match[1]))
-    } catch {
-      // A response that cannot be cloned or read has no count; nothing is recorded.
-    }
   })
   await ctx.session.hook("generate", (event: any) => {
     const sessionID = String(event?.sessionID ?? "")

@@ -139,7 +139,7 @@ function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean
           if (h.throws) throw new Error("the session route is gone")
           if (h.rejects) return Promise.reject(new Error("the session route rejected"))
           const text = h.answers.length > 0 ? (h.answers.shift() as string) : SUMMARY
-          return Promise.resolve({ text })
+          return Promise.resolve({ text, tokens: { cache: { read: 4321, write: 0 } } })
         },
       },
       generate: {
@@ -233,7 +233,7 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
 {
   const w = world("hold", { handoff: true, route: true })
   await wire(w)
-  check("with handoff on the http and generate hooks are registered", [...w.stub.hooks.keys()].sort().join(",") === "generate,http.request,http.response")
+  check("with handoff on the http and generate hooks are registered", [...w.stub.hooks.keys()].sort().join(",") === "generate,http.request")
   const t1 = await turn(w, hostRows())
   await finishFold(w)
   check("the first summary goes over the session route with the host array", w.stub.sessionCalls.length === 1 && w.stub.sessionCalls[0].after.length === 4, ` session calls`)
@@ -248,7 +248,7 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
   const prime = w.stub.sessionCalls.at(-1)
   check("the prime carries the new projection, and the prompt last", prime !== undefined && summaryIn(prime.after.slice(0, -1)) && prime.after.at(-1)?.id === "prompt")
   check("the prime call has only sessionID and prompt", JSON.stringify(prime?.keys) === JSON.stringify(["prompt", "sessionID"]))
-  check("the prime ended the hold with one primed line", handoffLines(w).length === 1 && handoffLines(w)[0]?.reason === "primed", JSON.stringify(handoffLines(w)))
+  check("the prime ended the hold with one primed line", handoffLines(w).length === 1 && handoffLines(w)[0]?.reason === "primed" && handoffLines(w)[0]?.cached_tokens === 4321, JSON.stringify(handoffLines(w)))
   const t3 = await turn(w, hostRows(["a later row", "one more"]))
   check("after the prime settles the conversation switches", summaryIn(t3), JSON.stringify(t3.map((m: any) => m.id)))
   check("no second handoff line after the switch", handoffLines(w).length === 1)

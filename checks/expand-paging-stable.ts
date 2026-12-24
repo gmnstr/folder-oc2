@@ -65,6 +65,16 @@ check(
   second.ok === false && /page 1|start again|restart/i.test(second.ok === false ? (second as { error?: string; reason?: string }).error ?? (second as { reason?: string }).reason ?? "" : ""),
 )
 
+// A merge can move the handle's rows into a larger block and leave the count alone. The
+// pages are then cut from other rows, so this too must start again.
+const merged = target([
+  { ok: true, items: [row("1", "alpha")], page: 1, pages: 2 },
+  { ok: true, items: [row("9", "kilo")], page: 2, pages: 2, served: "b14" },
+])
+await expand(merged, "blk:13", "full", 1)
+const other = await expand(merged, "blk:13", "full", 2)
+check("a walk whose block was merged away is refused even at the same count", other.ok === false)
+
 // A stable walk is unaffected: same count on every page is served as before.
 const stable = target([
   { ok: true, items: [row("1", "alpha")], page: 1, pages: 2 },

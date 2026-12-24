@@ -610,12 +610,12 @@ async function main() {
       const tail = [...turnTexts.keys()].find((key) => key.includes("post-commit-next")) ?? ""
       const tailScoped = tail === "" ? "" : await callTool("acp_search", { query: tail, scope: "behind_summary" })
       verdicts["6_search_behind_summary"] = {
-        verdict: scoped.includes(marker) && (tail === "" || !tailScoped.includes(tail)) ? "pass" : "fail",
+        verdict: scoped.includes(marker) && (tail === "" || tailScoped.startsWith("no matches")) ? "pass" : "fail",
         evidence: {
           found_with_scope: scoped.includes(marker),
           found_without_scope: plain.includes(marker),
           scoped_bytes: scoped.length,
-          live_tail_marker_found_with_scope: tail === "" ? null : tailScoped.includes(tail),
+          live_tail_marker_found_with_scope: tail === "" ? null : !tailScoped.startsWith("no matches"),
         },
       }
     }

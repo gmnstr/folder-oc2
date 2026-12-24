@@ -43,10 +43,11 @@ export const SEARCH_DESCRIPTION =
 /** A preview is a location line, never the payload. */
 export const PREVIEW_CHARS = 200
 
-/** Page counts of walks in progress, keyed by session, handle and depth. Bounded:
+/** Walks in progress, keyed by session, handle, depth and range: the page count, and the
+ * block that served them (a merge can hand a handle's rows to a larger block). Bounded:
  * the oldest walk is forgotten first, and a walk that reaches its last page leaves. */
 const WALK_LIMIT = 256
-const walks = new Map<string, number>()
+const walks = new Map<string, string>()
 
 /** The default number of search hits, from PROTOCOL-V2.md. */
 export const DEFAULT_MAX_RESULTS = 10
@@ -251,20 +252,21 @@ export async function expand(
   // two page requests can change the count. A walk that started at page 1 with one
   // count and now reads another has no honest continuation: refuse it with a clear
   // restart, rather than let the model read a gap or a duplicate as the whole record.
-  const walkKey = `${target.session}\u0000${handle}\u0000${depth ?? ""}`
+  const walkKey = `${target.session}\u0000${handle}\u0000${depth ?? ""}\u0000${range?.startId ?? ""}\u0000${range?.endId ?? ""}`
+  const cut = `${pageCount}\u0000${served ?? ""}`
   const walked = walks.get(walkKey)
   if (pageNumber === 1) {
     walks.delete(walkKey)
     if (pageCount > 1) {
       if (walks.size >= WALK_LIMIT) walks.delete(walks.keys().next().value as string)
-      walks.set(walkKey, pageCount)
+      walks.set(walkKey, cut)
     }
-  } else if (walked !== undefined && walked !== pageCount) {
+  } else if (walked !== undefined && walked !== cut) {
     walks.delete(walkKey)
     return {
       ok: false,
       unavailable: false,
-      error: `the record changed while you were reading it: it now has ${pageCount} page(s) and had ${walked} when you started. Start again at page 1.`,
+      error: `the record changed while you were reading it: it now has ${pageCount} page(s) and had ${walked.split("\u0000")[0]} when you started. Start again at page 1.`,
     }
   } else if (pageNumber >= pageCount) {
     walks.delete(walkKey)
@@ -494,7 +496,7 @@ export async function registerRetrieval(
           // — and says nothing about where the text might otherwise be.
           const text =
             outcome.matches.length === 0
-              ? `no matches for ${JSON.stringify(textOf(value.query))} in this projection`
+              ? `no matches for ${JSON.stringify(textOf(value.query))} ${value.scope === "behind_summary" ? "behind the summaries" : "in this projection"}`
               : formatHits(outcome.matches)
           return { structured: { matches: outcome.matches.length }, content: [{ type: "text", text }] }
         }
