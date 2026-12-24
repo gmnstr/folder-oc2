@@ -97,6 +97,10 @@ export interface SearchHit {
   readonly kind?: string
   readonly preview: string
   readonly score?: number
+  /** `behind_summary` for a row found behind a summary; absent for a live hit. */
+  readonly scope?: string
+  /** The active block whose summary the row stands behind; set with `scope`. */
+  readonly block?: string
 }
 
 export type SearchOutcome =
@@ -307,6 +311,7 @@ function hitsOf(reply: Record<string, unknown>): SearchHit[] {
     const match = asRecord(entry)
     const excerpt = textOf(match.excerpt).replace(/\s+/g, " ").trim()
     const preview = excerpt.length > PREVIEW_CHARS ? `${excerpt.slice(0, PREVIEW_CHARS - 1)}…` : excerpt
+    const scope = typeof match.scope === "string" ? match.scope : typeof reply.scope === "string" ? reply.scope : undefined
     hits.push({
       handle: textOf(match.handle),
       kind:
@@ -317,6 +322,8 @@ function hitsOf(reply: Record<string, unknown>): SearchHit[] {
             : undefined,
       preview,
       score: typeof match.score === "number" ? match.score : undefined,
+      scope,
+      block: typeof match.block === "string" && match.block.length > 0 ? match.block : undefined,
     })
   }
   return hits
@@ -358,9 +365,16 @@ export async function search(
 }
 
 /** One hit per line: the handle the model must pass to `fold_expand`, and where
- * it sits. The line never carries the payload — `search` locates, `expand` reads. */
+ * it sits. The line never carries the payload — `search` locates, `expand` reads.
+ * A row found behind a summary also names the summary it stands behind, so the
+ * model can tell it from a live row with the same handle. */
 export function formatHits(hits: ReadonlyArray<SearchHit>): string {
-  return hits.map((hit) => `${hit.handle}  ${hit.preview}`.trimEnd()).join("\n")
+  return hits
+    .map((hit) => {
+      const where = hit.scope === "behind_summary" ? `  (behind ${hit.block ?? "a summary"})` : ""
+      return `${hit.handle}${where}  ${hit.preview}`.trimEnd()
+    })
+    .join("\n")
 }
 
 function sessionOf(context: unknown): string {
@@ -512,7 +526,13 @@ export async function registerRetrieval(
             outcome.matches.length === 0
               ? `no matches for ${JSON.stringify(textOf(value.query))} ${value.scope === "behind_summary" ? "behind the summaries" : "in this projection"}`
               : formatHits(outcome.matches)
-          return { structured: { matches: outcome.matches.length }, content: [{ type: "text", text }] }
+          // The scope and owning block of a behind-summary hit survive in the structured
+          // result; an ordinary result keeps its shape.
+          const behind = outcome.matches.filter((hit) => hit.scope === "behind_summary")
+          const hits = behind.length === 0
+            ? {}
+            : { hits: behind.map((hit) => ({ handle: hit.handle, scope: hit.scope, block: hit.block })) }
+          return { structured: { matches: outcome.matches.length, ...hits }, content: [{ type: "text", text }] }
         }
         return { structured: { error: outcome.error }, content: [{ type: "text", text: outcome.error }] }
       },

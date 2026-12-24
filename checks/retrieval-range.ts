@@ -7,7 +7,7 @@
 //
 // Run: bun checks/retrieval-range.ts      (stub backend, no daemon needed)
 
-import { EXPAND_TOOL, registerRetrieval } from "../plugin/retrieval.ts"
+import { EXPAND_TOOL, SEARCH_TOOL, registerRetrieval } from "../plugin/retrieval.ts"
 
 let failures = 0
 let passed = 0
@@ -126,6 +126,49 @@ const context = { sessionID: SESSION }
     textOf(result).slice(-160),
   )
   check("an unranged result carries no range fields", result.structured?.startId === undefined && result.structured?.endId === undefined)
+}
+
+// (04) A behind-summary hit keeps the summary it stands behind: the model reads it in the
+// text, and the structured result keeps the scope and the owning block.
+{
+  const behind = {
+    ok: true,
+    verb: "search",
+    scope: "behind_summary",
+    more: false,
+    matches: [{ handle: "row:2", row: 2, excerpt: "message 2 lorem ipsum", tier: 0, block: "b2", scope: "behind_summary" }],
+  }
+  const stub = base([behind])
+  const tool = (await toolsFor(stub.base))(SEARCH_TOOL)
+  const result = await tool.execute({ query: "lorem", scope: "behind_summary" }, context)
+  const text = textOf(result)
+  check("the behind-summary request names its scope on the wire", stub.requests[0]?.scope === "behind_summary", JSON.stringify(stub.requests[0]))
+  check(
+    "the behind-summary text names the summary the row stands behind",
+    text.includes("row:2") && /behind b2/.test(text) && text.includes("message 2 lorem ipsum"),
+    JSON.stringify(text),
+  )
+  const hit = result.structured?.hits?.[0]
+  check(
+    "the structured result keeps the scope and the owning block",
+    hit?.handle === "row:2" && hit?.block === "b2" && hit?.scope === "behind_summary",
+    JSON.stringify(result.structured),
+  )
+}
+
+// (04, regression) An ordinary hit keeps its format: no summary note, no hits list.
+{
+  const live = {
+    ok: true,
+    verb: "search",
+    matches: [{ handle: "row:9", row: "msg_009", excerpt: "message 9 lorem", tier: null }],
+    more: false,
+  }
+  const stub = base([live])
+  const tool = (await toolsFor(stub.base))(SEARCH_TOOL)
+  const result = await tool.execute({ query: "lorem" }, context)
+  check("an ordinary hit keeps the handle and preview line", textOf(result) === "row:9  message 9 lorem", JSON.stringify(textOf(result)))
+  check("an ordinary result carries no hits list", result.structured?.hits === undefined, JSON.stringify(result.structured))
 }
 
 console.log(`\n${passed} passed, ${failures} failed`)
