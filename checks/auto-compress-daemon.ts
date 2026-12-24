@@ -14,7 +14,8 @@
 // `ctx.experimental.generate.text` are the only two places plugin/index.ts reads a model
 // answer (`plugin/index.ts:485`), and both increment the same counter here.
 
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { readFileSync } from "node:fs"
 
@@ -66,6 +67,11 @@ const CONDENSED = "condensed record"
 
 // --- the ledger the host reads -------------------------------------------------------
 
+// This run's own store root. Removed on every exit path, including a failing
+// assertion, because the check exits through process.exit(1).
+const STORES = mkdtempSync(join(tmpdir(), "folder-oc2-auto-compress-"))
+process.on("exit", () => rmSync(STORES, { recursive: true, force: true }))
+
 interface Rec {
   seq: number
   item: string
@@ -78,7 +84,7 @@ const ACTOR = "agent:implement@ses_check"
 
 /** A store the reader accepts: `events.jsonl` with every field the record grammar wants. */
 function store(records: ReadonlyArray<Rec>): string {
-  const dir = join("/tmp/work/opencode/a4/ledger", `s${Math.random().toString(16).slice(2, 10)}`)
+  const dir = join(STORES, `s${Math.random().toString(16).slice(2, 10)}`)
   mkdirSync(dir, { recursive: true })
   let prev: string | null = null
   const lines = records.map((record, index) => {

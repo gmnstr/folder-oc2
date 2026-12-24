@@ -13,6 +13,9 @@
 //
 // Both shapes must cost one daemon attempt: a replacement daemon on the same
 // directory would meet the same lock, turning one failed turn into a loop.
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { ContextDeps } from "../plugin/index.ts"
 
 Bun.plugin({
@@ -43,7 +46,10 @@ function check(name: string, ok: boolean, detail = "") {
   }
 }
 
-const STATE_DIR = "/tmp/acp-lock-shim-state"
+// This run's own state directory. The refusal is stubbed, so nothing needs it to
+// exist beforehand; it is removed on every exit path, including a failing one.
+const STATE_DIR = mkdtempSync(join(tmpdir(), "folder-oc2-lock-shim-"))
+process.on("exit", () => rmSync(STATE_DIR, { recursive: true, force: true }))
 
 // A small conversation, and a large one: the second has to be refused on its own
 // size before the daemon is asked, which is how the refusal path is reached.

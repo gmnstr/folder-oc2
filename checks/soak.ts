@@ -15,7 +15,8 @@
  * Run: bun checks/soak.ts
  */
 
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { analyseRun, type Analysis } from "../reports/soak-analyse"
 import { runSoak, type SoakConfig } from "../reports/soak-drive"
@@ -42,7 +43,11 @@ type TamperManifest = {
 }
 type TamperRequest = { -readonly [K in keyof RequestRow]: RequestRow[K] }
 
-const ROOT = "/tmp/work/soak-checks"
+// This run's own scratch tree. A fixed path would collide with an earlier run by
+// another user (EACCES) and with a concurrent run; it is removed on every exit
+// path, including the failing one, which exits through process.exit(1).
+const ROOT = mkdtempSync(join(tmpdir(), "folder-oc2-soak-"))
+process.on("exit", () => rmSync(ROOT, { recursive: true, force: true }))
 const FIXTURES = join(import.meta.dir, "fixtures/soak")
 const CONTROLS = join(ROOT, "controls")
 mkdirSync(CONTROLS, { recursive: true })

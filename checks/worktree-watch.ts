@@ -1,8 +1,9 @@
 // Focused check of build.rs watch paths for a branch in a linked worktree.
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-const root = mkdtempSync(join("/tmp/work", "acp-watch-"))
+const root = mkdtempSync(join(tmpdir(), "folder-oc2-watch-"))
 function run(args: string[], cwd = root): string {
   const p = Bun.spawnSync(args, { cwd, stdout: "pipe", stderr: "pipe" })
   if (p.exitCode !== 0) throw new Error(`${args.join(" ")}: ${p.stderr.toString()}`)

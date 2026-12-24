@@ -10,7 +10,9 @@
  *
  * Run: bun checks/smoke.ts
  */
-import { rmSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
@@ -154,9 +156,10 @@ function rows(count: number) {
   return out
 }
 
-const dir = `/tmp/work/acp-oc2-smoke-${process.pid}`
-// The state directory is this run's scratch, not evidence: remove it on every exit
-// path, including a thrown assertion, so repeated runs stop filling /tmp/work.
+// This run's own state directory, created fresh so no earlier run (or another user)
+// can leave a stale or unwritable one behind. It is scratch, not evidence: removed
+// on every exit path, including a thrown assertion.
+const dir = mkdtempSync(join(tmpdir(), "folder-oc2-smoke-"))
 process.on("exit", () => {
   try {
     rmSync(dir, { recursive: true, force: true })

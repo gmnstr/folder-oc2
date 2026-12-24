@@ -32,7 +32,11 @@ import { join, relative } from "node:path"
 
 const REPO = new URL("../", import.meta.url).pathname
 const KERNEL = join(REPO, "..", "folder")
-const STAGE = join(tmpdir(), "acp-mutants-rust")
+// The stage is a build cache, not per-run scratch: keeping it is what makes a rebuild
+// cheap. FOLDER_OC2_MUTANTS_STAGE names it explicitly; otherwise it is a per-user path
+// under tmpdir(), so two users on one machine never share (or fail on) each other's
+// tree. --fresh deletes it before the run.
+const STAGE = process.env.FOLDER_OC2_MUTANTS_STAGE || join(tmpdir(), `folder-oc2-mutants-rust-${process.getuid?.() ?? "user"}`)
 const STAGED_REPO = join(STAGE, "folder-oc2")
 const STAGED_KERNEL = join(STAGE, "folder")
 const STAGED_BIN = join(STAGED_REPO, "project/target/debug/folder-oc2d")
