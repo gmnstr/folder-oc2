@@ -46,7 +46,7 @@
   "fold_keep_tail_tokens": 8000,
   "fold_target_tokens": 2000,
   "fold_output_floor_tokens": 12000,
-  "tier_mass_share": 0.1,
+  "tier_mass_share": 0.35,
   "models": {
     "openai/gpt-5.1": {
       "kind": "unbounded",
