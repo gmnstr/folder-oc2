@@ -482,6 +482,9 @@ async function main() {
     if (fold && fold.t1 !== null) {
       index++
       await sendTurn(index, "post-commit")
+      // One more primary request after the commit, so verdict 3 has a later request to grade.
+      index++
+      await sendTurn(index, "post-commit-next")
     }
 
     // The first request after the commit that carries the summary.
@@ -603,9 +606,17 @@ async function main() {
       const marker = coveredMarkers[0]!
       const scoped = await callTool("acp_search", { query: marker, scope: "behind_summary" })
       const plain = await callTool("acp_search", { query: marker })
+      // A marker from the live tail (not behind the summary) must not be found with the scope.
+      const tail = [...turnTexts.keys()].find((key) => key.includes("post-commit-next")) ?? ""
+      const tailScoped = tail === "" ? "" : await callTool("acp_search", { query: tail, scope: "behind_summary" })
       verdicts["6_search_behind_summary"] = {
-        verdict: scoped.includes(marker) ? "pass" : "fail",
-        evidence: { found_with_scope: scoped.includes(marker), found_without_scope: plain.includes(marker), scoped_bytes: scoped.length },
+        verdict: scoped.includes(marker) && (tail === "" || !tailScoped.includes(tail)) ? "pass" : "fail",
+        evidence: {
+          found_with_scope: scoped.includes(marker),
+          found_without_scope: plain.includes(marker),
+          scoped_bytes: scoped.length,
+          live_tail_marker_found_with_scope: tail === "" ? null : tailScoped.includes(tail),
+        },
       }
     }
 
@@ -644,18 +655,25 @@ async function main() {
       },
     }
 
-    // (10) Every request carries the same tool list, summary calls included.
+    // (10) Conversation requests (primary and tool) and session-route summaries share one tool list.
+    // A stateless summary carries no tools by design: it shares no prefix with the conversation.
+    // The host also sends a conversation-title request with no tools; it is not a conversation request.
+    const titleRequest = (r: Record) => readRequest(r.n).includes("You name conversations")
+    const stateless = stubRecords.filter((r) => r.kind === "fold" && r.tools === "")
+    const judged = stubRecords.filter((r) => !titleRequest(r) && (r.kind !== "fold" || r.tools !== ""))
     const lists = new Map<string, number>()
-    for (const r of stubRecords) lists.set(r.tools, (lists.get(r.tools) ?? 0) + 1)
+    for (const r of judged) lists.set(r.tools, (lists.get(r.tools) ?? 0) + 1)
     verdicts["10_same_tool_list"] = {
       verdict: lists.size === 1 ? "pass" : "fail",
       evidence: {
-        requests: stubRecords.length,
+        requests_judged: judged.length,
         distinct_tool_lists: lists.size,
         requests_by_kind: Object.fromEntries(
           ["primary", "fold", "tool"].map((kind) => [kind, stubRecords.filter((r) => r.kind === kind).length]),
         ),
-        fold_requests_without_tools: stubRecords.filter((r) => r.kind === "fold" && r.tools === "").length,
+        fold_requests_session_route_with_tools: judged.filter((r) => r.kind === "fold").length,
+        stateless_fold_requests_without_tools: stateless.length,
+        title_requests_without_tools: stubRecords.filter(titleRequest).length,
         tool_names: [...new Set([...lists.keys()].flatMap((k) => (k === "" ? [] : k.split(","))))],
       },
     }
