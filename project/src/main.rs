@@ -11554,6 +11554,7 @@ fn detach_span(host: &DurableHost, view: &RenderView, covered: &[MsgId]) -> Opti
         .sum();
     let source_text = sources.iter().map(|source| source.content.as_str()).collect::<Vec<_>>().join("\n");
     let selection = Selection {
+        store: host.kernel.identity().0,
         view: view.id,
         epoch: host.history.epoch(),
         history_rev: host.history.rev(),
@@ -11852,9 +11853,11 @@ mod bound_tests {
     fn merge() -> Plan {
         Plan::Rollup {
             rollup: Rollup {
+                store: StoreId::new(1),
                 children: Vec::new(),
                 covered: Vec::new(),
                 versions: Vec::new(),
+                summaries: Vec::new(),
                 tier: tiers::ROLLUP,
             },
         }
@@ -11920,9 +11923,11 @@ uncertainties, and authorizations. Do not strengthen conclusions beyond their su
     fn rollup() -> Plan {
         Plan::Rollup {
             rollup: Rollup {
+                store: StoreId::new(1),
                 children: Vec::new(),
                 covered: Vec::new(),
                 versions: Vec::new(),
+                summaries: Vec::new(),
                 tier: tiers::ROLLUP,
             },
         }
@@ -12645,9 +12650,11 @@ mod configured_tests {
     fn merge() -> Plan {
         Plan::Rollup {
             rollup: Rollup {
+                store: StoreId::new(1),
                 children: Vec::new(),
                 covered: Vec::new(),
                 versions: Vec::new(),
+                summaries: Vec::new(),
                 tier: tiers::ROLLUP,
             },
         }
@@ -16620,9 +16627,11 @@ mod rollup_identity_tests {
     fn a_refused_merge_is_keyed_by_the_rows_its_children_hold() {
         let plan = Plan::Rollup {
             rollup: Rollup {
+                store: StoreId::new(1),
                 children: vec![BlockId(1), BlockId(2)],
                 covered: vec![MsgId(1), MsgId(2), MsgId(3), MsgId(4)],
                 versions: vec![0, 0],
+                summaries: Vec::new(),
                 tier: tiers::ROLLUP,
             },
         };
@@ -16929,9 +16938,11 @@ mod rollup_identity_tests {
         let fold = Plan::Fold { span: Span { covered: Vec::new() } };
         let merge = Plan::Rollup {
             rollup: Rollup {
+                store: StoreId::new(1),
                 children: Vec::new(),
                 covered: Vec::new(),
                 versions: Vec::new(),
+                summaries: Vec::new(),
                 tier: tiers::ROLLUP,
             },
         };
