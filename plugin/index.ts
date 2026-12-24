@@ -2230,9 +2230,30 @@ function knownBlocks(deps: ContextDeps, sessionID: string): Set<string> {
   return new Set(detachedOf(deps).known.get(sessionID) ?? [])
 }
 
-/** Sessions `known` remembers. The longest unused is forgotten first; its next sync, which
- * carries the projection, puts it back before any commit reads it. */
-const KNOWN_SESSIONS = 256
+/** Sessions each per-session map of the detached state keeps: `owed`, `failed`, `known` and
+ * `sent`. The entry written longest ago is forgotten first, except for a session with a fold
+ * running or a handoff hold standing. A forgotten `known` is rebuilt by that session's next sync,
+ * and a forgotten `sent` costs one estimate. A forgotten `failed` lets its token be offered again.
+ * A forgotten `owed` loses the completion notice of a session that no request has shown for
+ * the last 256 sessions to write; that loss is accepted. */
+const DETACHED_SESSIONS = 256
+
+/** Keeps a per-session map of the detached state within `DETACHED_SESSIONS`. */
+function boundSessions<V>(deps: ContextDeps, map: Map<string, V>): void {
+  const state = detachedOf(deps)
+  for (const key of map.keys()) {
+    if (map.size <= DETACHED_SESSIONS) return
+    if (state.running.has(key) || deps.handoffState?.machine.current(key) != null) continue
+    map.delete(key)
+  }
+}
+
+/** Writes a session's entry as its newest, then bounds the map. */
+function rememberSession<V>(deps: ContextDeps, map: Map<string, V>, sessionID: string, value: V): void {
+  map.delete(sessionID)
+  map.set(sessionID, value)
+  boundSessions(deps, map)
+}
 
 /** Record the handles a projection carries, for `knownBlocks`. The set is replaced, not
  * added to, so it never holds more than the blocks one projection has. */
@@ -2242,9 +2263,7 @@ function noteCarried(deps: ContextDeps, sessionID: string, projection: ReadonlyA
   for (const entry of projection) {
     if (wrapsInEnvelope(entry)) known.add(checkpointHandle(entry.block))
   }
-  state.known.delete(sessionID)
-  state.known.set(sessionID, known)
-  if (state.known.size > KNOWN_SESSIONS) state.known.delete(state.known.keys().next().value as string)
+  rememberSession(deps, state.known, sessionID, known)
 }
 
 /** Start the offered fold in the background, unless one is already running for this
@@ -2290,7 +2309,9 @@ function startDetachedFold(
         const handle = checkpointHandle(createdEntry.block)
         if (!handles.includes(handle)) handles.push(handle)
       }
-      state.owed.set(sessionID, [...(state.owed.get(sessionID) ?? []), { handles, rows: coveredRowsOf(created) }])
+      // A fold that committed clears the failure its session may have recorded earlier.
+      state.failed.delete(sessionID)
+      rememberSession(deps, state.owed, sessionID, [...(state.owed.get(sessionID) ?? []), { handles, rows: coveredRowsOf(created) }])
       // Framed exactly as the next turn frames it: a summary is never sent bare, and the primed
       // bytes must be the bytes the conversation continues with.
       beginHandoff(deps, sessionID, enveloped(carried, undefined, deps.settings.shared_guidance === 1))
@@ -2304,14 +2325,14 @@ function startDetachedFold(
       log(`fold ${fold.token}: the commit's outcome is unknown (${outcome.code ?? "no_reply"}); the next sync reconciles it`)
       return
     }
-    state.failed.set(sessionID, fold.token)
+    rememberSession(deps, state.failed, sessionID, fold.token)
     info(`fold ${fold.token}: not committed in the background; it is not started again while offered`)
   })()
   attempt
     .catch(() => {
       // Logged by code only. The proposal is taken back so the daemon does not hold it.
       log(`fold ${fold.token}: the background attempt failed unexpectedly; abandoning it`)
-      state.failed.set(sessionID, fold.token)
+      rememberSession(deps, state.failed, sessionID, fold.token)
       return abandonFold(deps, sessionID, fold.token)
     })
     .finally(() => {
@@ -3820,10 +3841,9 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       : lastSent.est + (lastSent.rows === messages.length ? 0 : count(messages.slice(lastSent.rows)).est)
   const rememberSent = (sent: ReadonlyArray<Message>): void => {
     const map = detachedOf(deps).sent
-    map.delete(sessionID)
     const est = count(sent).est
-    if (Number.isFinite(est)) map.set(sessionID, { est, rows: messages.length })
-    if (map.size > KNOWN_SESSIONS) map.delete(map.keys().next().value as string)
+    if (Number.isFinite(est)) rememberSession(deps, map, sessionID, { est, rows: messages.length })
+    else map.delete(sessionID)
   }
   const record = (sent: ReadonlyArray<Message>): void => {
     rememberSent(sent)

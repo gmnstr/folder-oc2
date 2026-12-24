@@ -474,6 +474,89 @@ for (const [label, failTokenlessSync] of [
   )
 }
 
+// ---------------------------------------------------------------------------
+// 6. The per-session records of the detached state stay within 256 sessions, and the newest are kept.
+// ---------------------------------------------------------------------------
+{
+  const SESSIONS = 300
+  const KEEP = 256
+  const ids = Array.from({ length: SESSIONS }, (_, i) => `ses_bound_${i}`)
+  const newest = ids.slice(-KEEP)
+  const keysOf = (map: Map<string, unknown> | undefined) => [...(map?.keys() ?? [])]
+
+  // 300 sessions, each with one successful background fold.
+  {
+    const model = scriptedModel()
+    const backend = daemon({})
+    const { deps } = harness("bound-success", ON, backend, model)
+    for (const sid of ids) {
+      backend.offer = { token: `ok_${sid}`, sources: ["u1", "u2"] }
+      await handleContext(deps, event(FITS(), sid))
+      await settle()
+      model.answer(SUMMARY)
+      await deps.detached?.running.get(sid)?.done
+      await settle()
+    }
+    const state = deps.detached
+    for (const [name, map] of [["owed", state?.owed], ["known", state?.known], ["sent", state?.sent]] as const) {
+      check(`after 300 successful background folds ${name} holds at most ${KEEP} sessions`, (map?.size ?? 0) <= KEEP, `size ${map?.size}`)
+    }
+    check(
+      "after 300 successful background folds owed keeps the newest 256 sessions, oldest first",
+      JSON.stringify(keysOf(state?.owed)) === JSON.stringify(newest),
+      `size ${state?.owed.size}, first ${keysOf(state?.owed)[0]}`,
+    )
+    check(
+      "after 300 successful background folds known keeps the newest 256 sessions",
+      JSON.stringify(keysOf(state?.known)) === JSON.stringify(newest),
+      `size ${state?.known.size}`,
+    )
+  }
+
+  // 300 sessions, each with one failed background fold: the commit is refused.
+  {
+    const model = scriptedModel()
+    const backend = daemon({})
+    let refuse = true
+    const call = backend.call
+    backend.call = async (request: any) => {
+      if (request.verb === "commit" && refuse) {
+        backend.events.push("commit")
+        throw daemonFault("proposal_ended", "a structural move ended the proposal")
+      }
+      return call(request)
+    }
+    const { deps } = harness("bound-failed", ON, backend, model)
+    for (const sid of ids) {
+      backend.offer = { token: `bad_${sid}`, sources: ["u1", "u2"] }
+      await handleContext(deps, event(FITS(), sid))
+      await settle()
+      model.answer(SUMMARY)
+      await deps.detached?.running.get(sid)?.done
+      await settle()
+    }
+    const state = deps.detached
+    check(
+      "after 300 failed background folds failed keeps the newest 256 sessions, oldest first",
+      JSON.stringify(keysOf(state?.failed)) === JSON.stringify(newest),
+      `size ${state?.failed.size}`,
+    )
+    check("a refused background fold records no notice", (state?.owed.size ?? 0) === 0, `owed ${state?.owed.size}`)
+
+    // A session whose fold failed and then succeeded keeps no failure record.
+    const sid = newest[newest.length - 1]
+    refuse = false
+    backend.offer = { token: `retry_${sid}`, sources: ["u1", "u2"] }
+    // Rows that differ from the failed turn's, so the turn is not replayed from the remembered decision.
+    await handleContext(deps, event([...FITS(), user("u4", "a later row")], sid))
+    await settle()
+    model.answer(SUMMARY)
+    await deps.detached?.running.get(sid)?.done
+    await settle()
+    check("a successful background fold clears the session's failure record", state?.failed.has(sid) === false, `failed ${JSON.stringify(keysOf(state?.failed).slice(-2))}`)
+  }
+}
+
 check("no unhandled rejection in any scenario", unhandled === 0, `${unhandled}`)
 console.log(failures === 0 ? "all background-commit checks passed" : `${failures} background-commit check(s) failed`)
 process.exit(failures === 0 ? 0 : 1)
