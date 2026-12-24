@@ -1119,9 +1119,6 @@ struct Pending {
     /// back, so the shape of the transaction is decided here, before the model
     /// call, and the commit path has no policy left in it.
     plan: Plan,
-    /// Tokens the projection held when the proposal was made, so the commit can
-    /// say whether the text it received actually reduced anything.
-    tokens: u64,
     /// Ceiling, in `chars / 4` tokens, on the summary this proposal asks for.
     /// A plan that needs more than this is refused at commit instead of quietly
     /// making the projection worse than the one it replaced.
@@ -6108,7 +6105,6 @@ impl Session {
                 token: token.clone(),
                 issued: Instant::now(),
                 plan,
-                tokens,
                 bound,
                 target,
                 units,
@@ -6558,6 +6554,11 @@ impl Session {
                 }
             }
         }
+        // Measured here, not when the proposal was made: rows can arrive while the
+        // summariser is still writing, and a standing proposal is re-offered over
+        // them. Against the older size those rows read as a summary that gained
+        // nothing, and the next turn would be declined as stalled.
+        let (before, _) = self.rendered_sent()?;
         let host = self.host.as_mut().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         // `prepare` resolves `base_view` against an issued view, not against the
         // render view the budget was measured on, so the commit issues its own.
@@ -6655,7 +6656,7 @@ impl Session {
             }
         }
         if let Some(after) = reply.get("tokens").and_then(|value| value.as_u64()) {
-            let gain = pending.tokens as i64 - after as i64;
+            let gain = before as i64 - after as i64;
             self.summary_gain = Some(gain);
             self.stalled_at = if gain <= 0 { Some(after) } else { None };
             // The growth gate counts from here. A fold is the only event that
@@ -9718,7 +9719,6 @@ mod lease_tests {
                 tier: 0,
             } },
             units: Vec::new(),
-            tokens: 0,
             bound: u64::MAX,
             target: u64::MAX,
         }
@@ -15463,6 +15463,31 @@ mod terminal_kind_tests {
             "the turn is still over target: {}",
             reply["tokens"]
         );
+    }
+
+    /// Rows that arrive between the offer and the commit are not the summary's
+    /// doing. The merge below releases tokens, so the turn after it must go on to
+    /// the open rows instead of reporting a stall.
+    #[test]
+    fn rows_that_arrive_while_a_merge_stands_are_not_a_stall() {
+        let history = rows(88, 648);
+        let mut session = plain_session(scratch("standing"), "ses_standing", 1_000).configured(tight());
+        let summary = "MERGED ".repeat(24);
+        for seen in [24, 48] {
+            let offer = session.sync(&history[..seen], None, None).expect("sync");
+            let token = offer["fold"]["token"].as_str().expect("a leaf fold").to_string();
+            session.commit(&summary, &token).expect("the leaf commits");
+        }
+        let offered = session.sync(&history[..48], None, None).expect("sync");
+        assert_eq!(offered["fold"]["sources"], serde_json::json!(["b1", "b2"]), "a merge is offered: {offered}");
+        let grown = session.sync(&history, None, None).expect("sync");
+        assert_eq!(grown["fold"]["token"], offered["fold"]["token"], "the same merge still stands");
+        let token = grown["fold"]["token"].as_str().expect("the merge's token").to_string();
+        let merged = session.commit(&summary, &token).expect("the merge commits");
+        assert!(merged["tokens"].as_u64() < grown["tokens"].as_u64(), "the merge released tokens: {merged}");
+
+        let next = session.sync(&history, None, None).expect("sync");
+        assert!(next["fold"].is_object(), "the open rows are offered next: {}", next["terminal"]);
     }
 
     #[test]

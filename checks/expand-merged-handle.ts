@@ -344,6 +344,11 @@ try {
   // 4. A handle two rungs down still answers. Its parent was itself merged away,
   //    and only the grandparent stands: pre-fix this read "has been retired".
   const leaf3 = await proposal()
+  check(
+    "after the merge the daemon goes on to the rows that arrived while it stood",
+    leaf3 !== null && !isRollup(leaf3),
+    `span=${String(leaf3?.span ?? "none")}`,
+  )
   if (leaf3 !== null && !isRollup(leaf3)) {
     await commit(leaf3)
     rows = [...rows, ...moreRows(24)]
