@@ -21,7 +21,7 @@ Bun.plugin({
   },
 })
 
-const { handleContext, wireHandoff, EventLog } = (await import("../plugin/index.ts")) as any
+const { handleContext, wireHandoff, summaryWork, EventLog } = (await import("../plugin/index.ts")) as any
 const { readSettings } = await import("../plugin/settings.ts")
 
 const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
@@ -35,8 +35,10 @@ const MODEL2 = { providerID: "anthropic", id: "claude-sonnet-4-6", limit: { cont
 const KEY = "anthropic/claude-opus-4-6"
 const KEY2 = "anthropic/claude-sonnet-4-6"
 const SUMMARY = "Two early rows condensed."
+const SUMMARY_B = "Three rows condensed."
 const body = "lorem ipsum dolor sit amet ".repeat(1_850)
-const projection = [{ kind: "summary", block: 7, at: "u1", covers: ["u1", "u2"], text: SUMMARY }]
+const projA = [{ kind: "summary", block: 7, at: "u1", covers: ["u1", "u2"], text: SUMMARY }]
+const projB = [{ kind: "summary", block: 8, at: "u1", covers: ["u1", "u2", "u3"], text: SUMMARY_B }]
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
@@ -53,61 +55,71 @@ function hostRows(extra: string[] = []) {
 function turnEvent(messages: unknown, sessionID: string, model = MODEL) {
   return { sessionID, model, messages, options: { maxTokens: 1_024 }, system: null, tools: null }
 }
-function summaryIn(array: unknown): boolean {
-  return JSON.stringify(array ?? null).includes(SUMMARY)
+function containsText(array: unknown, text: string): boolean {
+  return JSON.stringify(array ?? null).includes(text)
 }
+const summaryIn = (array: unknown) => containsText(array, SUMMARY)
 async function settle(): Promise<void> {
   for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve))
 }
 
-/** A daemon that offers one fold, commits it, and can offer another on request. */
+/** A daemon that offers a fold while `offer` is set, and commits the projections in order:
+ * the first commit projects A, the second projects B. A sync projects what is committed. */
 function daemon() {
   const state = {
     committed: 0,
     offer: true,
     token: "f1",
-    syncs: 0,
+    prompt: "Condense the two rows.",
     call: async (request: any): Promise<any> => {
       if (request.verb === "abandon") return { version: 2, ok: true, verb: "abandon", dropped: true }
       if (request.verb === "commit") {
         state.committed++
         state.offer = false
-        return { version: 2, ok: true, verb: "commit", applied: true, projection }
+        return { version: 2, ok: true, verb: "commit", applied: true, projection: current() }
       }
-      state.syncs++
-      // The daemon names every row it keeps, so the rows after the summary are listed too.
-      const kept = (Array.isArray(request.rows) ? request.rows : []).map((row: any) => row?.id).filter((id: any) => typeof id === "string" && id !== "u1" && id !== "u2")
-      const current = [...projection, ...kept.map((id: string) => ({ kind: "message", id }))]
       const base = { version: 2, ok: true, verb: "sync", target_tokens: Number(request.target_tokens), terminal: { kind: "within" } }
+      const projection = state.committed > 0 ? current() : undefined
+      // Rows the projection does not cover are named after it, as the daemon names every row it keeps.
+      const covered = new Set((projection ?? []).flatMap((entry: any) => entry.covers ?? []))
+      const kept = (Array.isArray(request.rows) ? request.rows : [])
+        .map((row: any) => row?.id)
+        .filter((id: any) => typeof id === "string" && !covered.has(id))
+      const named = projection === undefined ? undefined : [...projection, ...kept.map((id: string) => ({ kind: "message", id }))]
       if (state.offer) {
         return {
           ...base,
           state: "over",
           tokens: 26_224,
           moves: [{ kind: "fold", span: ["u1", "u2"] }],
-          fold: { token: state.token, sources: ["u1", "u2"], span: ["u1", "u2"], prompt: "Condense the two rows." },
-          ...(state.committed > 0 ? { projection: current } : {}),
+          fold: { token: state.token, sources: ["u1", "u2"], span: ["u1", "u2"], prompt: state.prompt },
+          ...(named === undefined ? {} : { projection: named }),
         }
       }
-      return { ...base, state: "within", tokens: 300, moves: [], ...(state.committed > 0 ? { projection: current } : {}) }
+      return { ...base, state: "within", tokens: 300, moves: [], ...(named === undefined ? {} : { projection: named }) }
     },
+  }
+  function current() {
+    return state.committed >= 2 ? projB : projA
   }
   return state
 }
 
 /** A host: the hook registry, the session route and the stateless route, both stubbed. */
-function host(options: { sessionThrows?: boolean; answers?: string[] } = {}) {
+function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean; answers?: string[] } = {}) {
   const hooks = new Map<string, (event: any) => any>()
   const sessionCalls: Array<{ prompt: string; keys: string[]; after: any[] }> = []
-  const statelessPrompts: string[] = []
-  const answers = [...(options.answers ?? [])]
+  const statelessCalls: Array<{ prompt: string; model: any }> = []
   const h = {
     hooks,
     sessionCalls,
-    statelessPrompts,
+    statelessCalls,
+    statelessPrompts: [] as string[],
     current: [] as any[],
-    sessionThrows: options.sessionThrows === true,
-    answers,
+    rejects: options.rejects === true,
+    throws: options.throws === true,
+    skipHook: options.skipHook === true,
+    answers: [...(options.answers ?? [])],
     ctx: {
       session: {
         hook: async (name: string, fn: (event: any) => any) => {
@@ -121,16 +133,18 @@ function host(options: { sessionThrows?: boolean; answers?: string[] } = {}) {
             tools: [{ name: "stub-tool" }],
             options: {},
           }
-          hooks.get("generate")?.(event)
+          if (!h.skipHook) hooks.get("generate")?.(event)
           sessionCalls.push({ prompt: input.prompt, keys: Object.keys(input).sort(), after: event.messages })
-          if (h.sessionThrows) throw new Error("the session route is gone")
+          if (h.throws) throw new Error("the session route is gone")
+          if (h.rejects) return Promise.reject(new Error("the session route rejected"))
           const text = h.answers.length > 0 ? (h.answers.shift() as string) : SUMMARY
           return Promise.resolve({ text })
         },
       },
       generate: {
-        text: async ({ prompt }: { prompt: string }) => {
-          statelessPrompts.push(prompt)
+        text: async ({ prompt, model }: { prompt: string; model: any }) => {
+          statelessCalls.push({ prompt, model })
+          h.statelessPrompts.push(prompt)
           return { text: SUMMARY }
         },
       },
@@ -139,12 +153,12 @@ function host(options: { sessionThrows?: boolean; answers?: string[] } = {}) {
   return h
 }
 
-function world(name: string, options: { handoff: boolean; route: boolean; sessionThrows?: boolean; answers?: string[]; settings?: unknown }) {
+function world(name: string, options: { handoff: boolean; route: boolean; settings?: unknown } & Parameters<typeof host>[0]) {
   const dir = join(root, name)
   mkdirSync(dir, { recursive: true })
   const events = EventLog.open(dir)
   const backend = daemon()
-  const stub = host({ sessionThrows: options.sessionThrows, answers: options.answers })
+  const stub = host(options)
   const deps: any = {
     backend,
     ctx: stub.ctx,
@@ -158,7 +172,6 @@ function world(name: string, options: { handoff: boolean; route: boolean; sessio
     calibration: new Map(),
     enabled: true,
     events,
-    notify: undefined,
   }
   return { deps, events, backend, stub, dir, options, sid: name }
 }
@@ -176,7 +189,7 @@ async function turn(w: any, messages: any[], model = MODEL) {
   return event.messages as any[]
 }
 
-/** The detached call of the session, when one is running. */
+/** Wait for the background fold of the session, if one runs. */
 async function finishFold(w: any) {
   await w.deps.detached?.running.get(w.sid)?.done
   await settle()
@@ -191,8 +204,17 @@ function handoffLines(w: any): Array<{ reason: string; held: number; primed: boo
     .map((line) => line.detail)
 }
 
+/** A world past its first commit: the hold A stands and the daemon offers nothing. */
+async function committedWorld(name: string, extra: Partial<Parameters<typeof host>[0]> = {}) {
+  const w = world(name, { handoff: true, route: true, ...extra })
+  await wire(w)
+  await turn(w, hostRows())
+  await finishFold(w)
+  return w
+}
+
 // ---------------------------------------------------------------------------
-// 1. Off: no hooks, and the arrays dispatched match the handoff-free run.
+// 1. Off: no hooks, and the foreground path folds as it always did.
 // ---------------------------------------------------------------------------
 {
   const off = world("off", { handoff: false, route: true, settings: OFF })
@@ -204,33 +226,28 @@ function handoffLines(w: any): Array<{ reason: string; held: number; primed: boo
 }
 
 // ---------------------------------------------------------------------------
-// 2. On: the hooks are registered; the hold keeps the old projection; the prime carries
-//    the new one with tools untouched; the switch comes after the prime settles.
+// 2. On: the hooks; the hold keeps the old projection; the prime carries the new one with
+//    tools untouched; the switch comes after the prime settles.
 // ---------------------------------------------------------------------------
 {
   const w = world("hold", { handoff: true, route: true })
   await wire(w)
-  const names = [...w.stub.hooks.keys()].sort().join(",")
-  check("with handoff on the http, generate hooks are registered", names === "generate,http.request,http.response", names)
-
+  check("with handoff on the http and generate hooks are registered", [...w.stub.hooks.keys()].sort().join(",") === "generate,http.request,http.response")
   const t1 = await turn(w, hostRows())
   await finishFold(w)
-  check("the first summary goes over the session route", w.stub.sessionCalls.length === 1, ` session calls`)
-  check("the session call carries only sessionID and prompt", JSON.stringify(w.stub.sessionCalls[0]?.keys) === JSON.stringify(["prompt", "sessionID"]), JSON.stringify(w.stub.sessionCalls[0]?.keys))
+  check("the first summary goes over the session route with the host array", w.stub.sessionCalls.length === 1 && w.stub.sessionCalls[0].after.length === 4, ` session calls`)
   check("the commit lands and begins a hold", w.backend.committed === 1 && w.deps.handoffState.held.has(w.sid))
   check("the first turn dispatched the host array", !summaryIn(t1))
 
-  // Request 2 after the commit: the hold keeps the old projection, which is the host array.
   w.backend.offer = true
   w.backend.token = "f2"
   const t2 = await turn(w, hostRows(["a later row"]))
   check("while holding the old projection is sent", !summaryIn(t2) && t2.length === 4, JSON.stringify(t2.map((m: any) => m.id)))
-  check("the hold is in the stats as holding", w.deps.handoffState.machine.stats(w.sid).state !== "idle")
   await finishFold(w)
-  check("the prime carries the new projection, and the prompt last", w.stub.sessionCalls.length === 2 && summaryIn(w.stub.sessionCalls[1].after.slice(0, -1)) && w.stub.sessionCalls[1].after.at(-1)?.id === "prompt", JSON.stringify(w.stub.sessionCalls[1]?.after.map((m: any) => m.id)))
-  check("the prime call still has no tool choice or tool change", JSON.stringify(w.stub.sessionCalls[1]?.keys) === JSON.stringify(["prompt", "sessionID"]))
-  check("the prime ended the hold with the one handoff line", handoffLines(w).length === 1 && handoffLines(w)[0]?.reason === "primed", JSON.stringify(handoffLines(w)))
-
+  const prime = w.stub.sessionCalls.at(-1)
+  check("the prime carries the new projection, and the prompt last", prime !== undefined && summaryIn(prime.after.slice(0, -1)) && prime.after.at(-1)?.id === "prompt")
+  check("the prime call has only sessionID and prompt", JSON.stringify(prime?.keys) === JSON.stringify(["prompt", "sessionID"]))
+  check("the prime ended the hold with one primed line", handoffLines(w).length === 1 && handoffLines(w)[0]?.reason === "primed", JSON.stringify(handoffLines(w)))
   const t3 = await turn(w, hostRows(["a later row", "one more"]))
   check("after the prime settles the conversation switches", summaryIn(t3), JSON.stringify(t3.map((m: any) => m.id)))
   check("no second handoff line after the switch", handoffLines(w).length === 1)
@@ -240,10 +257,7 @@ function handoffLines(w: any): Array<{ reason: string; held: number; primed: boo
 // 3. The cap: 24 held requests after the commit, the 25th switches.
 // ---------------------------------------------------------------------------
 {
-  const w = world("cap", { handoff: true, route: true })
-  await wire(w)
-  await turn(w, hostRows())
-  await finishFold(w)
+  const w = await committedWorld("cap")
   const shapes: boolean[] = []
   for (let i = 1; i <= 25; i++) {
     const dispatched = await turn(w, hostRows(Array.from({ length: i }, (_, k) => `row ${k}`)))
@@ -255,23 +269,16 @@ function handoffLines(w: any): Array<{ reason: string; held: number; primed: boo
 }
 
 // ---------------------------------------------------------------------------
-// 4. Changed model, edited row, unseen route, throwing session route: each switches
-//    at once.
+// 4. Changed model, edited row, unseen route, throwing session route: each switches at once.
 // ---------------------------------------------------------------------------
 {
-  const w = world("model", { handoff: true, route: true })
-  await wire(w)
-  await turn(w, hostRows())
-  await finishFold(w)
+  const w = await committedWorld("model")
   const changed = await turn(w, hostRows(["after"]), MODEL2)
   check("a changed model switches at once", summaryIn(changed), JSON.stringify(changed.map((m: any) => m.id)))
   check("the changed model ends the hold as model-changed", handoffLines(w).some((line) => line.reason === "model-changed"), JSON.stringify(handoffLines(w)))
 }
 {
-  const w = world("edit", { handoff: true, route: true })
-  await wire(w)
-  await turn(w, hostRows())
-  await finishFold(w)
+  const w = await committedWorld("edit")
   const edited = hostRows(["after"])
   edited[1] = user("u2", "a different text")
   const after = await turn(w, edited)
@@ -286,62 +293,170 @@ function handoffLines(w: any): Array<{ reason: string; held: number; primed: boo
   check("an unseen route takes no hold", w.deps.handoffState.held.size === 0)
   const after = await turn(w, hostRows(["after"]))
   check("an unseen route switches at once", summaryIn(after))
-  check("an unseen route makes no session call at all", w.stub.sessionCalls.length === 0 && w.stub.statelessPrompts.length >= 1, ` session,  stateless`)
+  check("an unseen route makes no session call at all", w.stub.sessionCalls.length === 0 && w.stub.statelessCalls.length >= 1)
 }
 {
-  const w = world("throws", { handoff: true, route: true, sessionThrows: false })
-  await wire(w)
-  await turn(w, hostRows())
-  await finishFold(w)
-  w.stub.sessionThrows = true
+  const w = await committedWorld("throws", { throws: true })
   w.backend.offer = true
   w.backend.token = "f2"
   const during = await turn(w, hostRows(["a later row"]))
   check("a throwing session route holds nothing past its prime", !summaryIn(during))
   await finishFold(w)
   const after = await turn(w, hostRows(["a later row", "after"]))
-  check("a throwing session route switches at once after its prime fails", summaryIn(after))
-  check("the failed prime ends the hold as prime-failed", handoffLines(w).some((line) => line.reason === "prime-failed"), JSON.stringify(handoffLines(w)))
-  check("the failed route fell back to the stateless call", w.stub.statelessPrompts.length >= 1, `${w.stub.statelessPrompts.length}`)
+  check("a throwing session route switches at once after its prime fails, to the projection the fold committed", containsText(after, SUMMARY_B) && !containsText(after, SUMMARY), JSON.stringify(after.map((m: any) => m.id)))
+  check("the failed prime ends the hold as prime-failed", handoffLines(w).some((line) => line.reason === "prime-failed" && line.primed === false), JSON.stringify(handoffLines(w)))
 }
 
 // ---------------------------------------------------------------------------
-// 5. The tool-call retry: one more attempt with the no-tools line, and only one.
+// 5. The tool-call retry: one more attempt with the no-tools line, and only one. The retry
+//    carries the same projection as the first attempt.
 // ---------------------------------------------------------------------------
 {
-  const w = world("retry-once", { handoff: true, route: true, answers: ["", ""] })
-  await wire(w)
-  await turn(w, hostRows())
+  // Route and projection: a model change gives a session its last projection, then a fold.
+  const w = await committedWorld("retry-shape")
+  await turn(w, hostRows(["after"]), MODEL2)
+  w.backend.offer = true
+  w.backend.token = "f2"
+  w.stub.answers.push("", SUMMARY)
+  const from = w.stub.sessionCalls.length
+  await turn(w, hostRows(["after", "more"]), MODEL2)
   await finishFold(w)
-  check("an empty answer is retried exactly once", w.stub.sessionCalls.length === 2, `${w.stub.sessionCalls.length} calls`)
-  check("the retry carries the no-tools line", w.stub.sessionCalls[1]?.prompt.includes("Do not use any tools") === true)
-  check("the first attempt carries no no-tools line", w.stub.sessionCalls[0]?.prompt.includes("Do not use any tools") === false)
-  check("two empty answers are an empty answer, not a third call", w.stub.sessionCalls.length === 2 && w.backend.committed === 0)
+  const calls = w.stub.sessionCalls.slice(from)
+  check("an empty answer is retried exactly once, on the session route", calls.length === 2, ` calls`)
+  check("the retry carries the no-tools line", calls[1]?.prompt.includes("Do not use any tools") === true)
+  check("the retry carries the same projection as the first attempt", summaryIn(calls[0]?.after) && summaryIn(calls[1]?.after))
 }
 {
-  const w = world("retry-recovers", { handoff: true, route: true, answers: ["", SUMMARY] })
-  await wire(w)
-  await turn(w, hostRows())
+  const w = await committedWorld("retry-empty")
+  await turn(w, hostRows(["after"]), MODEL2)
+  w.backend.offer = true
+  w.backend.token = "f2"
+  w.stub.answers.push("", "")
+  const from = w.stub.sessionCalls.length
+  await turn(w, hostRows(["after", "more"]), MODEL2)
   await finishFold(w)
-  check("an answer that recovers on the retry commits", w.backend.committed === 1 && w.stub.sessionCalls.length === 2, `${w.stub.sessionCalls.length} calls, ${w.backend.committed} commits`)
+  check("two empty answers are an empty answer, not a third call", w.stub.sessionCalls.length - from === 2, ` calls`)
 }
 
 // ---------------------------------------------------------------------------
-// 6. A hold ends on dispose: nothing is left running and no later turn holds.
+// 6. Point 1: a summary call that is not a prime carries the last dispatched projection.
 // ---------------------------------------------------------------------------
 {
-  const w = world("dispose", { handoff: true, route: true })
-  await wire(w)
-  await turn(w, hostRows())
+  const w = await committedWorld("shape")
+  await turn(w, hostRows(["after"]), MODEL2)
+  w.backend.offer = true
+  w.backend.token = "f2"
+  const from = w.stub.sessionCalls.length
+  await turn(w, hostRows(["after", "more"]), MODEL2)
   await finishFold(w)
+  check("a summary call with no hold goes over the session route", w.stub.sessionCalls.length - from === 1, ` session calls`)
+  check("that call carries the last dispatched projection, not the raw transcript", summaryIn(w.stub.sessionCalls.at(-1)?.after), JSON.stringify(w.stub.sessionCalls.at(-1)?.after?.map((m: any) => m.id)))
+}
+
+// ---------------------------------------------------------------------------
+// 7. Point 2: projection plus prompt over the window goes to the stateless route.
+// ---------------------------------------------------------------------------
+{
+  const w = await committedWorld("huge")
+  await turn(w, hostRows(["after"]), MODEL2)
+  w.backend.offer = true
+  w.backend.token = "f2"
+  w.backend.prompt = "p".repeat(800_000)
+  const from = w.stub.sessionCalls.length
+  await turn(w, hostRows(["after", "more"]), MODEL2)
+  await finishFold(w)
+  check("a summary that does not fit with its prompt goes stateless", w.stub.sessionCalls.length - from === 0 && w.stub.statelessPrompts.some((p: string) => p.length > 700_000), ` session`)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Point 3: a rejected session call falls back once; a fold that stopped waiting does not.
+// ---------------------------------------------------------------------------
+async function guarded(name: string, body: () => Promise<void>) {
+  try {
+    await body()
+  } catch (error) {
+    check(name, false, `threw ${String(error).slice(0, 120)}`)
+  }
+}
+{
+  const w = await committedWorld("reject", { rejects: true })
+  await turn(w, hostRows(["after"]), MODEL2)
+  w.backend.offer = true
+  w.backend.token = "f2"
+  const sessionFrom = w.stub.sessionCalls.length
+  const statelessFrom = w.stub.statelessPrompts.length
+  await turn(w, hostRows(["after", "more"]), MODEL2)
+  await finishFold(w)
+  check("a rejected session call falls back to the stateless call once", w.stub.sessionCalls.length - sessionFrom === 1 && w.stub.statelessPrompts.length - statelessFrom === 1, `${w.stub.sessionCalls.length - sessionFrom} session, ${w.stub.statelessPrompts.length - statelessFrom} stateless`)
+  check("the fallback is not reported as primed", handoffLines(w).every((line) => line.primed === false), JSON.stringify(handoffLines(w)))
+}
+{
+  const w = await committedWorld("abandoned-fold", { rejects: true })
+  await guarded("a fold that stopped waiting does not start a fallback", async () => {
+    const before = w.stub.statelessPrompts.length
+    let thrown = ""
+    try {
+      await summaryWork(w.deps, w.sid, "Condense.", MODEL, MODEL, { live: false })
+    } catch (error) {
+      thrown = String(error)
+    }
+    const after = w.stub.statelessPrompts.length - before
+    check("a fold that stopped waiting does not start a fallback", thrown.includes("session route rejected") && after === 0, `threw ${thrown.slice(0, 80)}, stateless ${after}`)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 9. Point 4: a summary model that is not the session's own stays on the stateless route.
+// ---------------------------------------------------------------------------
+{
+  const w = await committedWorld("configured")
+  await guarded("a configured summary model goes stateless with that model", async () => {
+    const sessionBefore = w.stub.sessionCalls.length
+    const answer = await summaryWork(w.deps, w.sid, "Condense.", MODEL2, MODEL, { live: true })
+    check("a configured summary model goes stateless with that model", w.stub.statelessCalls.at(-1)?.model?.id === MODEL2.id && w.stub.sessionCalls.length === sessionBefore, JSON.stringify(w.stub.statelessCalls.at(-1)?.model))
+    check("the stateless answer is what the call returned", (answer as any)?.text === SUMMARY)
+  })
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// 10. Point 5: a prime whose request was never shaped is not reported as primed.
+// ---------------------------------------------------------------------------
+{
+  const w = await committedWorld("unshaped", { skipHook: true })
+  w.backend.offer = true
+  w.backend.token = "f2"
+  await turn(w, hostRows(["a later row"]))
+  await finishFold(w)
+  check("an unshaped prime is reported as prime-failed, not primed", handoffLines(w).some((line) => line.reason === "prime-failed" && line.primed === false), JSON.stringify(handoffLines(w)))
+}
+
+// ---------------------------------------------------------------------------
+// 11. Point 5 and the tool retry: a prime that ends with a fold B commit holds B on top of A.
+// ---------------------------------------------------------------------------
+{
+  const w = await committedWorld("two-folds")
+  w.backend.offer = true
+  w.backend.token = "f2"
+  await turn(w, hostRows(["a later row"]))
+  await finishFold(w)
+  check("fold B primes with A and then commits", summaryIn(w.stub.sessionCalls.at(-1)?.after) && w.backend.committed === 2)
+  check("the prime is reported as primed", handoffLines(w).some((line) => line.reason === "primed" && line.primed === true), JSON.stringify(handoffLines(w)))
+  const next = await turn(w, hostRows(["a later row", "one more"]))
+  check("the next foreground request sends A", summaryIn(next) && !containsText(next, SUMMARY_B), JSON.stringify(next.map((m: any) => m.id)))
+  check("then B is held on top of A", w.deps.handoffState.machine.stats(w.sid).state === "holding")
+}
+
+// ---------------------------------------------------------------------------
+// 12. Dispose: the handoff state is gone and nothing is left running.
+// ---------------------------------------------------------------------------
+{
+  const w = await committedWorld("dispose")
   w.deps.detached.stopped = true
   w.deps.handoffState = undefined
   await turn(w, hostRows(["after"]))
   check("after dispose the handoff state is gone", w.deps.handoffState === undefined)
 }
 
-// ---------------------------------------------------------------------------
-// The session of the earlier shared-state checks is untouched.
-// ---------------------------------------------------------------------------
 console.log(failures === 0 ? "all handoff-wiring checks passed" : `${failures} handoff-wiring check(s) failed`)
 process.exit(failures === 0 ? 0 : 1)

@@ -2234,15 +2234,29 @@ function takeOwedNotice(deps: ContextDeps, sessionID: string, projection: Readon
  * around it. Created by `wireHandoff`, so with the option off none of it exists. */
 export interface HandoffState {
   readonly machine: Handoff
-  /** Sessions whose requests have passed `http.request`: the only route a hold may use. */
+  /** Sessions whose requests have passed `http.request`: the only route a summary may use. */
   readonly routes: Set<string>
-  /** What each session last dispatched, and the anchor it was built over. */
-  readonly last: Map<string, { anchor: Anchor; entries: ProjectionEntry[] }>
+  /** What each session last dispatched: its anchor, the projection entries sent (empty
+   * when the host's own array was sent), the host rows it was built over, and the gate
+   * the dispatch passed. `entries` becomes the primed projection after a successful prime. */
+  readonly last: Map<
+    string,
+    {
+      anchor: Anchor
+      entries: ProjectionEntry[]
+      messages: ReadonlyArray<Message>
+      fits: (array: ReadonlyArray<Message>) => boolean
+    }
+  >
   /** A hold in flight: the old projection it keeps sending, and its prime ticket. */
   readonly held: Map<string, { old: ProjectionEntry[]; ticket: Ticket }>
-  /** A prime whose summary call is running. The generate hook writes the new projection
-   * into a request only when its last message carries this prompt. */
-  readonly armed: Map<string, { ticket: Ticket; prompt: string; shaped: boolean }>
+  /** Sessions whose hold ended by a prime and is still in the machine until the next
+   * call drops it. A new commit must drop it before it can begin a hold of its own. */
+  readonly primedEnded: Set<string>
+  /** The summary call on the session route that is running: the projection the generate
+   * hook must write into its request, the prompt that identifies it, and whether the hook
+   * has written it. A call whose request was never shaped is never reported as primed. */
+  readonly armed: Map<string, { target: ReadonlyArray<ProjectionEntry>; prompt: string; shaped: boolean }>
   /** The provider's cached-token count for the session's last primary or generate request. */
   readonly cached: Map<string, number>
 }
@@ -2278,77 +2292,105 @@ function handoffRoute(deps: ContextDeps, sessionID: string): boolean {
   return typeof (deps.ctx as any)?.session?.generate === "function"
 }
 
-/** Start a prime for a session holding its old projection: the next summary call goes
- * over the new projection. Returns the ticket when the prime started. */
-function primeTicketFor(deps: ContextDeps, sessionID: string, prompt: string): Ticket | undefined {
-  const state = handoffOf(deps)
-  const held = state?.held.get(sessionID)
-  if (state === undefined || held === undefined || !handoffRoute(deps, sessionID)) return undefined
-  const started = state.machine.primeStarted(sessionID, held.ticket)
-  if (!started.ok) return undefined
-  state.armed.set(sessionID, { ticket: held.ticket, prompt, shaped: false })
-  return held.ticket
-}
-
 /** The summary answer's text, trimmed; a non-string or missing text is empty. */
 function answerTextOf(answer: unknown): string {
-  const text = typeof (answer as any)?.text === "string" ? (answer as any).text.trim() : ""
-  return text
+  return typeof (answer as any)?.text === "string" ? (answer as any).text.trim() : ""
 }
 
-/** One summary attempt over the session route when `armed`, else the stateless call. A
- * session route that throws synchronously falls back to the stateless call and reports
- * the fall back, so the prime is not counted as primed. */
-function askSummary(
+/** The projection a session-route summary call carries, and the ticket of the prime it
+ * starts when a hold stands. `undefined` when no projection can be shaped over the host
+ * rows last dispatched and passes the size gate with the prompt: the call then goes to the
+ * stateless route, which never receives the raw transcript through this path. */
+function sessionPlan(
   deps: ContextDeps,
   sessionID: string,
   prompt: string,
+): { target: ReadonlyArray<ProjectionEntry>; ticket: Ticket | undefined } | undefined {
+  const state = handoffOf(deps)
+  const last = state?.last.get(sessionID)
+  if (state === undefined || last === undefined) return undefined
+  const held = state.held.get(sessionID)
+  const target = held !== undefined ? held.ticket.target : last.entries
+  const shaped = applyProjection(last.messages as Message[], target as ProjectionEntry[])
+  if (target.length > 0 && shaped === (last.messages as unknown)) return undefined
+  const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: prompt }] }
+  if (!last.fits([...shaped, promptRow])) return undefined
+  // A prime starts only when a hold stands and the machine accepts its ticket.
+  const ticket = held !== undefined && state.machine.primeStarted(sessionID, held.ticket).ok ? held.ticket : undefined
+  return { target, ticket }
+}
+
+/** One summary attempt. On the session route it is the host's `session.generate` with the
+ * projection written in by the generate hook. A rejection or a synchronous throw falls back
+ * to the stateless call once, and never after the fold stopped waiting or the plugin is
+ * stopping: a cancelled or timed-out fold must not start a second request. */
+function askSession(
+  deps: ContextDeps,
+  sessionID: string,
+  text: string,
   summaryModel: unknown,
-  armed: boolean,
-): { answer: Promise<unknown>; sessionRoute: boolean } {
-  if (armed) {
-    try {
-      return { answer: Promise.resolve((deps.ctx as any).session.generate({ sessionID, prompt })), sessionRoute: true }
-    } catch {
-      // Logged by fact only: the route threw, so the stateless call answers instead.
-      log(`the session route did not start a summary call; using the stateless call`)
-    }
+  onFallback: () => void,
+  wanted: { live: boolean },
+): Promise<unknown> {
+  let started: Promise<unknown>
+  try {
+    started = Promise.resolve((deps.ctx as any).session.generate({ sessionID, prompt: text }))
+  } catch (error) {
+    started = Promise.reject(error)
   }
-  return { answer: Promise.resolve(generateText(deps.ctx, prompt, summaryModel)), sessionRoute: false }
+  return started.catch((error: unknown) => {
+    if (!wanted.live || deps.detached?.stopped === true) throw error
+    onFallback()
+    log("the session route failed; the summary call goes to the stateless route")
+    return generateText(deps.ctx, text, summaryModel)
+  })
 }
 
 /** The summary work for one fold: the first attempt, and at most one retry with the
- * no-tools line when the answer had no text. A prime is settled when the work settles:
- * it is primed when the session route answered with text. */
-async function summaryWork(
+ * no-tools line when the answer had no text. The retry carries the same projection, because
+ * it is the same call on the same route. A prime is settled when the work settles, and it
+ * counts as primed only when the hook wrote the projection and no fallback answered. */
+export async function summaryWork(
   deps: ContextDeps,
   sessionID: string,
   prompt: string,
   summaryModel: unknown,
+  sessionModel: unknown,
+  wanted: { live: boolean },
 ): Promise<unknown> {
   const state = handoffOf(deps)
-  // Every summary call uses the session route when the route is available; a prime is one
-  // such call that also carries the new projection.
-  const sessionRoute = state !== undefined && handoffRoute(deps, sessionID)
-  const ticket = sessionRoute ? primeTicketFor(deps, sessionID, prompt) : undefined
-  let broken = false
-  const ask = (text: string): Promise<unknown> => {
-    const attempt = askSummary(deps, sessionID, text, summaryModel, sessionRoute && !broken)
-    if (sessionRoute && !attempt.sessionRoute) broken = true
-    return attempt.answer
+  if (state === undefined) return generateText(deps.ctx, prompt, summaryModel)
+  // A configured summary model that is not the session's own is a choice the session route
+  // would replace silently, so that call stays on the stateless route with the configured model.
+  const sameModel = modelKey(summaryModel) === modelKey(sessionModel)
+  const plan = sameModel && handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt) : undefined
+  if (plan === undefined) {
+    const ask = (text: string) => Promise.resolve(generateText(deps.ctx, text, summaryModel))
+    let answer = await ask(prompt)
+    if (answerTextOf(answer).length === 0) answer = await ask(prompt + NO_TOOLS_LINE)
+    return answer
+  }
+  const armed = { target: plan.target, prompt, shaped: false }
+  state.armed.set(sessionID, armed)
+  let fellBack = false
+  const onFallback = () => {
+    fellBack = true
   }
   try {
-    let answer = await ask(prompt)
-    if (state !== undefined && answerTextOf(answer).length === 0) {
-      // Exactly one more attempt, with the no-tools line. A second empty answer is an
-      // empty answer, the same as before this retry existed.
-      answer = await ask(prompt + NO_TOOLS_LINE)
+    let answer = await askSession(deps, sessionID, prompt, summaryModel, onFallback, wanted)
+    if (answerTextOf(answer).length === 0) {
+      // Exactly one more attempt, with the no-tools line, on the same route and projection.
+      answer = await askSession(deps, sessionID, prompt + NO_TOOLS_LINE, summaryModel, onFallback, wanted)
     }
-    if (ticket !== undefined) settlePrime(deps, sessionID, ticket, answerTextOf(answer).length > 0 && !broken)
+    if (plan.ticket !== undefined) {
+      settlePrime(deps, sessionID, plan.ticket, answerTextOf(answer).length > 0 && armed.shaped && !fellBack)
+    }
     return answer
   } catch (error) {
-    if (ticket !== undefined) settlePrime(deps, sessionID, ticket, false)
+    if (plan.ticket !== undefined) settlePrime(deps, sessionID, plan.ticket, false)
     throw error
+  } finally {
+    if (state.armed.get(sessionID) === armed) state.armed.delete(sessionID)
   }
 }
 
@@ -2363,33 +2405,42 @@ function reportHandoff(deps: ContextDeps, sessionID: string, reason: string, bef
   })
 }
 
+/** Settle a prime. `ok` is what was passed to the machine: true only for a prime whose
+ * request carried the new projection and answered with text. A successful prime makes the
+ * primed projection the one this session last sent, so the next hold begins from it. */
 function settlePrime(deps: ContextDeps, sessionID: string, ticket: Ticket, ok: boolean): void {
   const state = handoffOf(deps)
   if (state === undefined) return
-  // A prime counts only when its request carried the new projection, not just the prompt.
-  const shaped = state.armed.get(sessionID)?.shaped === true
-  state.armed.delete(sessionID)
   const before = state.machine.stats(sessionID)
   const cachedTokens = state.cached.get(sessionID) ?? 0
-  const result = state.machine.primeSettled(sessionID, ticket, { ok: ok && shaped, cachedTokens })
+  const result = state.machine.primeSettled(sessionID, ticket, { ok, cachedTokens })
   if (!result.ok) return
   state.held.delete(sessionID)
+  if (ok) {
+    // The machine still holds the ended hold until the next call drops it; a commit before then drops it too.
+    state.primedEnded.add(sessionID)
+    const last = state.last.get(sessionID)
+    if (last !== undefined) last.entries = [...ticket.target]
+  }
   reportHandoff(deps, sessionID, ok ? "primed" : "prime-failed", { held: before.held, primed: ok, cachedTokens })
 }
 
 /** Begin a hold after a detached commit. The old projection is what this session last
- * dispatched; the new one is the commit's projection. With no route, no dispatch to
- * hold, or a refusal, nothing is held and the next request switches at once. */
+ * sent; the new one is the commit's projection. A hold that a prime already ended is dropped
+ * first, so this commit can hold on top of the primed projection. With no route, no dispatch
+ * to hold, or a refusal, nothing is held and the next request switches at once. */
 function beginHandoff(deps: ContextDeps, sessionID: string, carried: ReadonlyArray<ProjectionEntry>): void {
   const state = handoffOf(deps)
   if (state === undefined || carried.length === 0 || !handoffRoute(deps, sessionID)) return
   const last = state.last.get(sessionID)
   if (last === undefined) return
-  const begun = state.machine.begin(sessionID, {
-    anchor: last.anchor,
-    newEntries: carried,
-    facts: { ...last.anchor, forked: false, oldFits: true },
-  })
+  const facts = { ...last.anchor, forked: false, oldFits: true }
+  if (state.primedEnded.has(sessionID)) {
+    // An ended hold is dropped by `project` without a request counted against it.
+    state.machine.project(sessionID, facts)
+    state.primedEnded.delete(sessionID)
+  }
+  const begun = state.machine.begin(sessionID, { anchor: last.anchor, newEntries: [...carried], facts })
   if (!begun.ok) return
   const held = state.held.get(sessionID)
   // A second commit during a hold retargets it: the old projection stays the one the hold began on.
@@ -2397,7 +2448,8 @@ function beginHandoff(deps: ContextDeps, sessionID: string, carried: ReadonlyArr
 }
 
 /** The dispatch decision for one foreground request under the handoff. Returns the array
- * to send. Records what was dispatched, so the next commit can begin a hold on it. */
+ * to send. Records what was dispatched, so the next commit and the next summary call know
+ * which projection the provider has seen. */
 function handoffDispatch(
   deps: ContextDeps,
   sessionID: string,
@@ -2423,11 +2475,7 @@ function handoffDispatch(
     oldFits = (held.old.length === 0 || oldArray !== (input.messages as unknown)) && input.fits(oldArray)
   }
   const before = state.machine.stats(sessionID)
-  const decision = state.machine.project(sessionID, {
-    ...anchor,
-    forked: input.event?.forked === true,
-    oldFits,
-  })
+  const decision = state.machine.project(sessionID, { ...anchor, forked: input.event?.forked === true, oldFits })
   if (decision.use === "old" && held !== undefined && oldArray !== undefined) {
     final = oldArray
     shown = held.old
@@ -2437,20 +2485,22 @@ function handoffDispatch(
     reportHandoff(deps, sessionID, decision.reason, { held: before.held, primed: before.primed, cachedTokens: before.cachedTokens })
     state.held.delete(sessionID)
   }
-  state.last.set(sessionID, { anchor, entries: shown })
+  state.primedEnded.delete(sessionID)
+  state.last.set(sessionID, { anchor, entries: [...shown], messages: input.messages, fits: input.fits })
   return final
 }
 
 /** The handoff's hooks, registered only with `handoff: "on"`. The route is marked by the
- * first `http.request`; `http.response` reads the cached-token count from a clone and
- * stores the number, never the body; the generate hook writes the new projection into the
- * prime's request and changes nothing else. */
+ * first `http.request`; `http.response` reads the cached-token count from a clone and stores
+ * the number, never the body; the generate hook writes the projection of the summary call
+ * on the session route into that call's request, and changes nothing else. */
 export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffState> {
   const state: HandoffState = {
     machine: createHandoff(),
     routes: new Set(),
     last: new Map(),
     held: new Map(),
+    primedEnded: new Set(),
     armed: new Map(),
     cached: new Map(),
   }
@@ -2479,10 +2529,10 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
     const prompt = messages[messages.length - 1]
     if (!JSON.stringify(prompt ?? null).includes(armed.prompt)) return
     const host = messages.slice(0, -1)
-    const applied = applyProjection(host, armed.ticket.target as ProjectionEntry[])
-    // The request keeps its own prompt last. A projection that cannot be materialised
-    // leaves the request as the host sent it.
-    if (applied === (host as unknown) && armed.ticket.target.length > 0) return
+    const applied = applyProjection(host, armed.target as ProjectionEntry[])
+    // The request keeps its own prompt last. A projection that cannot be materialised leaves
+    // the request unshaped, and `armed.shaped` stays false, so no prime is reported.
+    if (applied === (host as unknown) && armed.target.length > 0) return
     event.messages = [...applied, prompt]
     armed.shaped = true
   })
@@ -2568,16 +2618,19 @@ async function foldOnce(
       notice.stopped({ reason: "no-answer" })
       return { result: "abandoned", detail: "a summary model call from this session is still running" }
     }
+    const wanted = { live: true }
     const generation = beginGeneration(
       deps,
       sessionID,
       fold.token,
-      summaryWork(deps, sessionID, prompt, summaryModel),
+      summaryWork(deps, sessionID, prompt, summaryModel, model, wanted),
     )
     let generated: any
     try {
       generated = await withTimeout(generation.work, timeoutMs, "the model did not answer")
     } catch (error) {
+      // The turn stopped waiting, so a summary call that fails from here must not start a fallback.
+      wanted.live = false
       // The turn stops waiting; the request does not. Marking it is what makes the
       // answer that still arrives a late landing rather than a discard, and releasing
       // the slot is what keeps a provider that never answers from ending this
