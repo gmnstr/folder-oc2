@@ -52,7 +52,8 @@ fn constraints_title(summary: &str) -> String {
 /// so a bare heading line does not hide the text under it.
 fn first_segment_title(summary: &str) -> String {
     summary
-        .split(['.', '\n'])
+        .lines()
+        .flat_map(sentences)
         .map(|segment| {
             clean_plain(segment)
                 .trim_start_matches(['"', '\'', '`'])
@@ -61,6 +62,24 @@ fn first_segment_title(summary: &str) -> String {
         })
         .find(|title| !title.is_empty())
         .unwrap_or_default()
+}
+
+/// Splits a line after each full stop that ends a sentence, which is one followed by
+/// whitespace or by nothing. The stop inside `src/main.rs` or `v0.1.0` ends nothing,
+/// and cutting there would title a block with half a file name.
+fn sentences(line: &str) -> impl Iterator<Item = &str> {
+    line.split_inclusive(char::is_whitespace)
+        .scan(0, |end, word| {
+            *end += word.len();
+            Some((*end, word.trim_end().ends_with('.')))
+        })
+        .filter_map(|(end, stops)| stops.then_some(end))
+        .chain(std::iter::once(line.len()))
+        .scan(0, move |start, end| {
+            let sentence = line[*start..end].trim();
+            *start = end;
+            Some(sentence.strip_suffix('.').unwrap_or(sentence))
+        })
 }
 
 /// Removes bold markers and a leading heading marker from a plain segment.
@@ -245,6 +264,14 @@ mod tests {
             "Database migration steps failed twice"
         );
         assert_eq!(block_title("Short."), "Short");
+    }
+
+    #[test]
+    fn block_title_keeps_stops_inside_names_and_versions() {
+        assert_eq!(
+            block_title("Fixed src/main.rs for v0.1.0. Next: docs."),
+            "Fixed src/main.rs for v0.1.0"
+        );
     }
 
     #[test]
