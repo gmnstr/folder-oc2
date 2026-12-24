@@ -1174,6 +1174,10 @@ struct Pending {
     /// a rollup carries none, because the text it sends names blocks rather than
     /// rows.
     units: Vec<Unit>,
+    /// The fold JSON this proposal was offered as, kept whole. A standing proposal is
+    /// re-offered from this value, so the token, the prompt and the bounds are the ones
+    /// the summariser was first asked with, and no second record is written for them.
+    offered: serde_json::Value,
 }
 
 /// The transaction a proposal will commit: exactly the moves that need replacement
@@ -5763,6 +5767,10 @@ impl Session {
         // and the policy: every pass below runs or does not run for reasons this
         // turn can see.
         self.fold_state = FoldState::Idle;
+        // A standing proposal leaves only through its lease, a commit or refusal, an
+        // abandon, or a rewrite or new epoch that clears it: a lease that ran out is
+        // released here, before anything else is decided.
+        self.expire_pending();
         let policy = self.policy();
         let limit = policy.ceiling;
         if limit == 0 {
@@ -5782,7 +5790,9 @@ impl Session {
         // band is the caller's number, not a second admission limit.
         let pressured = self.pressure_reached(tokens);
         if !pressured {
-            self.pending = None;
+            // Under the band nothing is offered, but a standing proposal is kept: the
+            // summariser may still be answering it, and falling under the band is not a
+            // reason to abandon a fold whose rows are still there.
             // A stall is about this episode, not forever: the size it recorded
             // described a projection that no longer exists, and keeping it would
             // refuse a fold the next time the window tightens, before any new
@@ -5828,6 +5838,14 @@ impl Session {
         // the request as it stands: an explicit `unsafe`, not a silent retry.
         // New material clears the memory, because the next fold has rows the
         // failed one never saw.
+        // A standing proposal is offered again exactly as it was made: the same token,
+        // the same prompt and bounds, and no new record. A different plan this turn
+        // does not replace it; the standing one leaves only through the events the
+        // lease and rewrite checks name.
+        if let Some(standing) = self.pending.as_ref() {
+            self.fold_state = FoldState::Due;
+            return Ok(Some(standing.offered.clone()));
+        }
         // Over budget and with no reason to stand down: this turn is going to make
         // a proposal, so it is the point where a view is worth issuing.
         let view = self.view()?;
@@ -6058,71 +6076,35 @@ impl Session {
                 return Ok(None);
             }
         }
-        // A proposal that already stands is not replaced: the plugin may still be
-        // waiting on it — in flight, or inside the lease that follows a turn which
-        // stopped waiting — and its token is the one a paid answer can still be
-        // committed under. Minting here would overwrite that token, journal a
-        // proposal the plugin never sees, and turn the answer this turn is waiting
-        // for into a `stale_fold`.
-        //
-        // The planning passes above still ran, because they are what makes two syncs
-        // of the same rows answer the same thing: a caller repeating a send because
-        // its reply was lost gets the standing proposal back, and a turn with nothing
-        // to propose still says why it declined. A plan that is *not* the standing one
-        // means this projection moves a different fold, so that plan replaces the
-        // standing proposal: the old one no longer describes anything due, and holding
-        // it would answer a turn with a proposal about rows it is not folding.
-        let covered = plan.covered_set();
-        let standing = self.pending.as_ref().is_some_and(|pending| {
-            pending.plan.covered_set() == covered
-                && pending.bound == bound
-                && pending.target == target
-                && pending.units.len() == units.len()
-        });
-        // The id the commit will present, minted only when a proposal is actually
-        // created; a re-offer hands back the standing proposal's own id.
-        let mut fresh: Option<u64> = None;
-        let token: String = if standing {
-            // Same rows, same acceptance bound, same ask: the prompt built for them
-            // this pass is the one the standing proposal carries, so the caller is
-            // handed that proposal's token again. No nonce is minted, the id counter
-            // does not move and no `.proposal` record is written — the record for
-            // this token is already in the journal, and a second one would describe a
-            // fold that was never sent.
-            self.pending.as_ref().map(|pending| pending.token.clone()).unwrap_or_default()
-        } else {
-            // Independent random wire token prevents late responses matching a new
-            // proposal after eviction or daemon restart, even if kernel IDs repeat.
-            let mut nonce = [0u8; 16];
-            fs::File::open("/dev/urandom")
-                .and_then(|mut f| f.read_exact(&mut nonce))
-                .map_err(|e| Failure::new("entropy", &format!("cannot mint fold token: {e}")))?;
-            let token: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-            // Recorded before the proposal leaves the daemon: a commit whose reply is
-            // lost must be answerable from committed state alone, and the `.applied`
-            // record is written only after the journal. The record carries the id the
-            // commit will present, so the answer can name *this* proposal rather than
-            // any fold covering the same rows. A rollup names blocks rather than rows,
-            // so it has no span to record.
-            let proposal = self.next_proposal;
-            self.next_proposal += 1;
-            fresh = Some(proposal);
-            // Both shapes are recorded. A rollup covers rows through the children it
-            // merges, so its record names those children instead of a span: the rows
-            // are still what the block stands for, but the journal entry a lost reply
-            // has to be matched against is `Op::Fold` over block ids, not a row range.
-            // Leaving rollups out made every interrupted merge answer `no_fold` on the
-            // replay, which is the one answer a shim cannot act on.
-            match &plan {
-                Plan::Fold { span } => {
-                    self.remember_proposal(&token, &span.covered, &[], proposal)?;
-                }
-                Plan::Rollup { rollup } => {
-                    self.remember_proposal(&token, &rollup.covered, &rollup.children, proposal)?;
-                }
+        // No proposal stands, so this plan is minted now. The token is random, so a late
+        // answer cannot match a later proposal after an eviction or a restart.
+        let mut nonce = [0u8; 16];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut nonce))
+            .map_err(|e| Failure::new("entropy", &format!("cannot mint fold token: {e}")))?;
+        let token: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        // Recorded before the proposal leaves the daemon: a commit whose reply is
+        // lost must be answerable from committed state alone, and the `.applied`
+        // record is written only after the journal. The record carries the id the
+        // commit will present, so the answer can name *this* proposal rather than
+        // any fold covering the same rows. A rollup names blocks rather than rows,
+        // so it has no span to record.
+        let proposal = self.next_proposal;
+        self.next_proposal += 1;
+        // Both shapes are recorded. A rollup covers rows through the children it
+        // merges, so its record names those children instead of a span: the rows
+        // are still what the block stands for, but the journal entry a lost reply
+        // has to be matched against is `Op::Fold` over block ids, not a row range.
+        // Leaving rollups out made every interrupted merge answer `no_fold` on the
+        // replay, which is the one answer a shim cannot act on.
+        match &plan {
+            Plan::Fold { span } => {
+                self.remember_proposal(&token, &span.covered, &[], proposal)?;
             }
-            token
-        };
+            Plan::Rollup { rollup } => {
+                self.remember_proposal(&token, &rollup.covered, &rollup.children, proposal)?;
+            }
+        }
         // The prompt was assembled and measured in the pass that chose this plan, so
         // it is inside the budget `PROTOCOL-V2.md:53` names or this turn would not
         // have a fold.
@@ -6158,17 +6140,6 @@ impl Session {
         } else {
             None
         };
-        if let Some(proposal) = fresh {
-            self.pending = Some(Pending {
-                proposal,
-                token: token.clone(),
-                issued: Instant::now(),
-                plan,
-                bound,
-                target,
-                units,
-            });
-        }
         self.fold_state = FoldState::Due;
         let mut fold = serde_json::json!({
             // Protocol v2 names the proposal by its token and by the ids it
@@ -6192,7 +6163,7 @@ impl Session {
             // repeats the whole proposal, and a rollup states none.
             "units": checkpoints,
             "prompt": prompt,
-            "token": token,
+            "token": token.clone(),
         });
         // Additive on the wire, and absent at the shipped value: a protocol v2
         // reader ignores what it does not know (PROTOCOL-V2.md:41), and a host
@@ -6200,6 +6171,16 @@ impl Session {
         if let Some(facts) = facts {
             fold["span_facts"] = facts;
         }
+        self.pending = Some(Pending {
+            proposal,
+            token,
+            issued: Instant::now(),
+            plan,
+            bound,
+            target,
+            units,
+            offered: fold.clone(),
+        });
         Ok(Some(fold))
     }
 
@@ -9797,6 +9778,7 @@ mod lease_tests {
                 tier: 0,
             } },
             units: Vec::new(),
+            offered: serde_json::Value::Null,
             bound: u64::MAX,
             target: u64::MAX,
         }
@@ -13474,6 +13456,35 @@ mod incremental_tests {
         assert_eq!(settled["reconciliation"]["commit_rev"], again["commit_rev"], "{settled}");
     }
 
+    /// A standing proposal is offered again verbatim: the same token and the same
+    /// prompt, with no new record. Rows appended while the summariser is still due
+    /// do not replace it, because the proposal still names rows the journal holds.
+    #[test]
+    fn a_standing_proposal_is_offered_again_verbatim_after_an_append() {
+        let mut daemon = Daemon::new(scratch("standing-offer"), plain_policy());
+        let request = |rows: &[Row]| {
+            serde_json::json!({
+                "version": 2, "verb": "sync",
+                "session": "ses_standing",
+                "target_tokens": 400,
+                "rows": wire(rows),
+            })
+        };
+        let first = ask(&mut daemon, request(&material(12)));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let prompt = first["fold"]["prompt"].clone();
+        let proposal_before = daemon.sessions.get("ses_standing").expect("session").next_proposal;
+
+        let again = ask(&mut daemon, request(&material(13)));
+        assert_eq!(again["fold"]["token"], serde_json::Value::from(token.clone()), "{again}");
+        assert_eq!(again["fold"]["prompt"], prompt, "the prompt is the one first offered: {again}");
+        assert_eq!(
+            daemon.sessions.get("ses_standing").expect("session").next_proposal,
+            proposal_before,
+            "a re-offer mints no proposal and writes no record"
+        );
+    }
+
     /// An exact host id wins over the sequence readings `m<n>` and a bare decimal
     /// (register L1, `project/src/main.rs:3057-3074`): a host may mint a row id that
     /// is the literal string `m3` or `7`, and the caller naming that row must reach
@@ -13872,15 +13883,26 @@ mod incremental_tests {
         let rows = material(10);
         let full_dir = scratch("c10a-full");
         let mut full = Daemon::new(full_dir.clone(), plain_policy());
+        // A standing proposal is re-offered rather than replaced by the next sync's
+        // plan, so the full run releases the proposal each step leaves before it plans
+        // that step fresh. The incremental run is a new daemon per step and has none.
+        let mut standing: Option<String> = None;
         for upto in 1..=rows.len() {
             let before = scratch(&format!("c10a-clone-{upto}"));
             copy_dir(&full_dir, &before);
+            if let Some(token) = standing.take() {
+                ask(
+                    &mut full,
+                    serde_json::json!({"version": 2, "verb": "abandon", "session": "ses_c10a", "fold": token}),
+                );
+            }
             let whole = ask(
                 &mut full,
                 serde_json::json!({
                     "version": 2, "verb": "sync", "session": "ses_c10a", "limit": 400, "rows": wire(&rows[..upto]),
                 }),
             );
+            standing = whole["fold"]["token"].as_str().map(str::to_string);
             let mut part = Daemon::new(before.clone(), plain_policy());
             let mut request = serde_json::json!({
                 "version": 2, "verb": "sync",
