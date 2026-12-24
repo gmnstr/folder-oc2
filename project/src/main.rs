@@ -1205,6 +1205,15 @@ enum Plan {
     Rollup { rollup: Rollup },
 }
 
+/// The numbers of the plan the last planning pass chose, read by `gate_facts`.
+#[derive(Clone, Copy)]
+struct PlanRelease {
+    eligible: u64,
+    min_release: u64,
+    floor: u64,
+    rollup: bool,
+}
+
 /// What the last budget decision was. The plugin acts on `due` alone; the other
 /// arms exist so a caller can tell "nothing to fold" from "a fold was possible
 /// but the summariser is not reducing the projection".
@@ -1541,6 +1550,9 @@ struct Session {
     /// call and the same request; once a turn makes it larger there is new
     /// material to try on.
     stalled_at: Option<u64>,
+    /// The release numbers of the plan the last planning pass chose. Cleared at the start of
+    /// each pass, so it only ever describes the last sync's own plan.
+    plan_release: Option<PlanRelease>,
     /// The id the kernel will mint next. `History` keeps this privately and exposes
     /// no getter, so the adapter counts it: it is the one value the lineage file has
     /// to record to reopen a store without re-deriving ids the kernel never bound.
@@ -2272,6 +2284,7 @@ impl Session {
             fold_state: FoldState::Idle,
             summary_gain: None,
             stalled_at: None,
+            plan_release: None,
             next_id: 1,
             cleared_transition: false,
             last_used: 0,
@@ -5143,6 +5156,10 @@ impl Session {
         let full = req.get("depth").map(|d| d.as_str() == Some("full")).unwrap_or(false);
         let page = req.get("page").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
         let max_tokens = req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(8_000).max(1) as usize;
+        // The host row ids a block is cut to. Absent on both sides is the whole block.
+        let start_id = optional_row_id(req, "start_id")?;
+        let end_id = optional_row_id(req, "end_id")?;
+        let ranged = start_id.is_some() || end_id.is_some();
         let Some(host) = self.host.as_ref() else {
             return Ok(serde_json::json!({
                 "items": [],
@@ -5169,6 +5186,15 @@ impl Session {
             .strip_prefix("blk:")
             .or_else(|| handle.strip_prefix('b'))
             .and_then(|rest| rest.parse::<u64>().ok());
+        // A range selects rows of a block. On a row handle it has no meaning, so it is
+        // refused rather than ignored: the model would otherwise read the whole row as
+        // if the bounds had been applied.
+        if ranged && block_number.is_none() {
+            return Err(Failure::new(
+                "bad_request",
+                "start_id and end_id select rows of a block: give the block's handle (b<n>) with them, not a row handle",
+            ));
+        }
         if let Some(mut number) = block_number {
             // A retirement is not a disappearance. When a rollup takes two blocks
             // into one, the leaves stop being active, and every handle the model
@@ -5218,9 +5244,51 @@ impl Session {
                 served = Some(format!("b{number}"));
             }
             match state.blocks.get(&BlockId(number)) {
-                None => why = Some(format!("block {number} is not in this projection")),
+                None => {
+                    why = Some(format!(
+                        "block {number} is not in this projection; {}",
+                        active_blocks_for(host)
+                    ))
+                }
                 Some(block) if !block.is_active() => {
-                    why = Some(format!("block {number} has been retired"))
+                    why = Some(format!(
+                        "block {number} has been retired; {}",
+                        active_blocks_for(host)
+                    ))
+                }
+                Some(block) if ranged => {
+                    // The covered rows, cut to the range. Each bound is a host row id that
+                    // must be one of the rows this block covers; a range that starts after
+                    // it ends is refused by `select` with the block's own sequence span.
+                    let rows: Vec<(u64, (String, String))> = covered_rows(host, block.id)
+                        .into_iter()
+                        .map(|(seq, id, text)| (seq, (id, text)))
+                        .collect();
+                    let seq_of = |id: &str| {
+                        if let Some((seq, _)) = rows.iter().find(|(_, (row_id, _))| row_id == id) {
+                            return Ok(*seq);
+                        }
+                        let message = if live_rows(host).iter().any(|item| id_of(&item.content) == id) {
+                            format!("`{id}` is a row, but not one block b{} covers", block.id.0)
+                        } else {
+                            format!("`{id}` names no row in this history")
+                        };
+                        Err(Failure::new("bad_request", &message))
+                    };
+                    let span = expand_range::RowSpan {
+                        start: start_id.as_deref().map(|id| seq_of(id)).transpose()?,
+                        end: end_id.as_deref().map(|id| seq_of(id)).transpose()?,
+                    };
+                    let picked = expand_range::select(&rows, &span)
+                        .map_err(|message| Failure::new("bad_request", &message))?;
+                    for (seq, (_, text)) in picked {
+                        entries.push(serde_json::json!({
+                            "handle": format!("row:{seq}"),
+                            "kind": "row",
+                            "tier": serde_json::Value::Null,
+                            "text": text,
+                        }));
+                    }
                 }
                 Some(block) if full => {
                     // The rows a block stands for are the ones the projection says
@@ -5305,7 +5373,12 @@ impl Session {
                     "tier": serde_json::Value::Null,
                     "text": render_content(&content),
                 })),
-                None => why = Some(format!("`{handle}` names no row in this history")),
+                None => {
+                    why = Some(format!(
+                        "`{handle}` names no row in this history; {}",
+                        active_blocks_for(host)
+                    ))
+                }
             }
         }
 
@@ -5358,6 +5431,32 @@ impl Session {
             return Err(Failure::new("bad_request", "search needs a non-empty query"));
         }
         let limit = req.get("max_results").and_then(|v| v.as_u64()).unwrap_or(10).clamp(1, 50) as usize;
+        // Absent `scope` is the live search below, unchanged. `behind_summary` searches the
+        // rows that stand behind active summaries instead, and is labelled as such.
+        let behind = match req.get("scope") {
+            None => false,
+            Some(serde_json::Value::String(scope)) if scope == "behind_summary" => true,
+            Some(other) => {
+                return Err(Failure::new(
+                    "bad_request",
+                    &format!(
+                        "scope {other} is not known: use \"behind_summary\", or leave scope out for the live search"
+                    ),
+                ))
+            }
+        };
+        if behind {
+            let Some(host) = self.host.as_ref() else {
+                return Ok(behind_search::BehindSearch { hits: Vec::new(), more: false }.to_json());
+            };
+            return behind_search::search(host.kernel.state(), live_rows(host), render_content, query, limit)
+                .map(|found| found.to_json())
+                .map_err(|error| match error {
+                    behind_search::BehindError::EmptyQuery => {
+                        Failure::new("bad_request", "search needs a non-empty query")
+                    }
+                });
+        }
         let Some(host) = self.host.as_ref() else {
             return Ok(serde_json::json!({"matches": []}));
         };
@@ -5394,11 +5493,82 @@ impl Session {
         Ok(serde_json::json!({"matches": matches}))
     }
 
+    /// The facts `fold_gate::verdict` is decided by, read from this session at status time.
+    ///
+    /// Every gate's input is gathered here, so a new gate extends this one function. Status
+    /// is a read and runs no planner, so the plan facts are the last sync's own result:
+    /// `fold_state`, the plan it chose (`plan_release`) and any standing proposal. A fact
+    /// that no sync recorded stays `None`, and the verdict then says it is unknown.
+    ///
+    /// A standing proposal is re-offered before the economic gates run, so it is reported
+    /// with the rollup skip (gates 5 to 7), which is how the sync treats it.
+    fn gate_facts(&self, tokens: u64) -> fold_gate::GateFacts {
+        let policy = self.policy();
+        let stalled = self.summary_gain.is_some_and(|gain| gain <= 0)
+            && self.stalled_at.is_some_and(|size| tokens <= size);
+        let request = tokens.max(self.measured.unwrap_or(0)).saturating_add(self.overhead);
+        let mut facts = fold_gate::GateFacts {
+            projection_tokens: Some(tokens),
+            ceiling_tokens: Some(policy.ceiling),
+            fold_threshold: Some(self.fold_start()),
+            caller_reports_over: self.caller_evidence_reached(),
+            request_tokens: Some(request),
+            // The next request is not known at status time, so no repeat is counted.
+            repeated_sync: false,
+            seam: self.seam_reached(),
+            last_summary_stalled: stalled,
+            ..Default::default()
+        };
+        if let Some(standing) = self.pending.as_ref() {
+            facts.plan_found = Some(true);
+            facts.plan_is_rollup = true;
+            facts.standing_lease_secs =
+                Some(FOLD_LEASE.saturating_sub(standing.issued.elapsed()).as_secs());
+            return facts;
+        }
+        match self.fold_state {
+            FoldState::NoSpan => facts.plan_found = Some(false),
+            FoldState::Due | FoldState::Declined(_) => {
+                facts.plan_found = Some(true);
+                if let Some(release) = self.plan_release {
+                    facts.eligible_tokens = Some(release.eligible);
+                    facts.min_release = Some(release.min_release);
+                    facts.release_floor = Some(release.floor);
+                    facts.plan_is_rollup = release.rollup;
+                }
+            }
+            FoldState::Idle => {}
+        }
+        facts
+    }
+
     fn status(&mut self) -> Result<serde_json::Value, Failure> {
         let view = self.view()?;
         let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
         let state = host.kernel.state();
         let tokens = view_tokens(&view, self.settings.limits.shared_guidance);
+        // The active blocks a handle can name now: what the model may ask `expand` for,
+        // with the title a panel shows. Titles are display text; the summary is what the
+        // projection sends, and nothing here changes it.
+        let extents = covered_extents(host);
+        let blocks: Vec<serde_json::Value> = state
+            .blocks
+            .values()
+            .filter(|block| block.is_active())
+            .map(|block| {
+                let extent = extents.get(&block.id);
+                serde_json::json!({
+                    "handle": format!("b{}", block.id.0),
+                    "tier": block.tier,
+                    "title": block_title::block_title(&block.summary),
+                    "first_id": extent.map(|e| e.1.clone()),
+                    "last_id": extent.map(|e| e.3.clone()),
+                })
+            })
+            .collect();
+        // The same verdict the next `sync` acts on, from the facts this session holds.
+        // A fact no sync recorded is left unknown, and the verdict says so.
+        let gate = fold_gate::verdict(&self.gate_facts(tokens)).to_json();
         Ok(serde_json::json!({
             "messages": host.history.len(),
             "blocks": state.blocks.len(),
@@ -5419,6 +5589,10 @@ impl Session {
             // which pairs may merge, and the projection alone cannot show it. The
             // list carries retired blocks too, so a parent's children can be read
             // after the merge that retired them.
+            // `blocks` is already the count of every block (checks read it as a number), so
+            // the list of active blocks is `block_list`, and the count stays as it was.
+            "block_list": blocks,
+            "gate": gate,
             "tiers": state
                 .blocks
                 .values()
@@ -5777,6 +5951,7 @@ impl Session {
         // and the policy: every pass below runs or does not run for reasons this
         // turn can see.
         self.fold_state = FoldState::Idle;
+        self.plan_release = None;
         // A standing proposal leaves only through its lease, a commit or refusal, an
         // abandon, or a rewrite or new epoch that clears it: a lease that ran out is
         // released here, before anything else is decided.
@@ -6032,6 +6207,14 @@ impl Session {
             };
             return Ok(None);
         };
+        // The release numbers of the plan this pass chose, kept for `gate_facts`. Recorded
+        // before the plan moves into `pending`, so a status read sees what the gates judged.
+        self.plan_release = Some(PlanRelease {
+            eligible: replaced,
+            min_release: policy.min_release,
+            floor,
+            rollup: matches!(plan, Plan::Rollup { .. }),
+        });
         // `bound`, `shown` and `prompt` were fixed by the pass that fitted the prompt
         // to the budget; the gates below judge the plan that pass chose, not the
         // wider one it started from.
@@ -7579,6 +7762,69 @@ fn span_release(view: &RenderView, covered: &[MsgId], shared: bool) -> u64 {
 /// it keeps answering `no longer available`.
 fn live_rows(host: &DurableHost) -> &[Message] {
     host.history.items()
+}
+
+/// A row id a request names, read as a string. Absent or null is no bound. A value
+/// that is not a non-empty string is refused, since no row can carry it.
+fn optional_row_id(req: &serde_json::Value, key: &str) -> Result<Option<String>, Failure> {
+    match req.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Ok(Some(text.clone())),
+        Some(_) => Err(Failure::new("bad_request", &format!("{key} must be a non-empty row id"))),
+    }
+}
+
+/// The rows a block covers, in sequence order: the sequence number, the host row id and
+/// the rendered text, as the projection renders them. "Covers" is the accounting record
+/// `expand` reads for a whole block, so a range and a full read select the same rows.
+fn covered_rows(host: &DurableHost, block: BlockId) -> Vec<(u64, String, String)> {
+    let state = host.kernel.state();
+    live_rows(host)
+        .iter()
+        .filter(|item| state.accounting.get(&item.id).is_some_and(|seen| seen.cover == Some(block)))
+        .map(|item| (item.seq.0, id_of(&item.content), render_content(&item.content)))
+        .collect()
+}
+
+/// First and last covered row of every block that covers any, in one pass over the
+/// history. Each entry is `(first seq, first id, last seq, last id)`. Ids only, so the
+/// status reply does not render any row.
+fn covered_extents(host: &DurableHost) -> BTreeMap<BlockId, (u64, String, u64, String)> {
+    let state = host.kernel.state();
+    let mut extents: BTreeMap<BlockId, (u64, String, u64, String)> = BTreeMap::new();
+    for item in live_rows(host) {
+        let Some(cover) = state.accounting.get(&item.id).and_then(|seen| seen.cover) else {
+            continue;
+        };
+        let id = id_of(&item.content);
+        let seq = item.seq.0;
+        extents
+            .entry(cover)
+            .and_modify(|extent| {
+                extent.2 = seq;
+                extent.3 = id.clone();
+            })
+            .or_insert((seq, id.clone(), seq, id));
+    }
+    extents
+}
+
+/// The active blocks as an unknown-handle refusal lists them, at most twenty. A block
+/// with no covered row has no range to name and is left out.
+fn active_blocks_for(host: &DurableHost) -> String {
+    let state = host.kernel.state();
+    let extents = covered_extents(host);
+    let blocks: Vec<(u64, u8, u64, u64, String)> = state
+        .blocks
+        .values()
+        .filter(|block| block.is_active())
+        .filter_map(|block| {
+            extents.get(&block.id).map(|(first, _, last, _)| {
+                (block.id.0, block.tier, *first, *last, block_title::block_title(&block.summary))
+            })
+        })
+        .collect();
+    expand_range::active_blocks_line(&blocks, 20)
 }
 
 /// Whether the projection can name this row.
@@ -12186,7 +12432,7 @@ mod configured_tests {
         let refused = Lineage::parse(&recorded.to_string())
             .err()
             .expect("a height that is not a whole number is a file someone edited");
-        assert!(refused.contains("growth"), "{refused}");
+        assert!(refused.contains("growth"), "{refused:?}");
     }
 
     #[test]
@@ -13795,7 +14041,188 @@ mod incremental_tests {
         // A handle no row is called still refuses, with the reason it always had.
         let (none, reason) = expanded(&session, "row:9999");
         assert!(none.is_empty(), "a handle no row is called answers with no items: {none:?}");
-        assert_eq!(reason, "no longer available: `row:9999` names no row in this history");
+        // The refusal keeps its wording and now also lists the active blocks (spec item 2),
+        // so the exact text is the old sentence followed by that list.
+        assert!(
+            reason.starts_with("no longer available: `row:9999` names no row in this history; active blocks: "),
+            "the reason keeps its wording and lists the active blocks: {reason}"
+        );
+    }
+
+    /// Eight rows, the first of them folded into block `b1`. The fold's own cover is
+    /// read back through `expand`, so the tests never assume which rows it took.
+    fn folded_range_session(tag: &str) -> Session {
+        let mut session = plain_session(scratch(tag), &format!("ses_{tag}"), 400);
+        let reply = session.sync(&material(8), None, None).expect("sync");
+        let token = reply["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        session.commit("The first six rows, in order.", &token).expect("commit");
+        session
+    }
+
+    /// The host ids of the rows `b1` covers, in order, read from its full page. Row
+    /// `row:N` is host id `msg_{N-1}` in `material`.
+    fn b1_covered_ids(session: &Session) -> Vec<String> {
+        let (rows, reason) = expanded(session, "b1");
+        assert!(!rows.is_empty(), "b1 covers rows: {reason}");
+        rows.iter().map(|(handle, _)| id_for_handle(handle)).collect()
+    }
+
+    fn id_for_handle(handle: &str) -> String {
+        let seq: usize = handle.trim_start_matches("row:").parse().expect("a row handle");
+        format!("msg_{:03}", seq - 1)
+    }
+
+    fn handle_for_id(id: &str) -> String {
+        let index: usize = id.trim_start_matches("msg_").parse().expect("a material id");
+        format!("row:{}", index + 1)
+    }
+
+    fn range_request(start: &str, end: &str) -> serde_json::Value {
+        serde_json::json!({"handle": "b1", "depth": "full", "start_id": start, "end_id": end})
+    }
+
+    #[test]
+    fn a_range_returns_the_covered_rows_inside_it_in_order_across_pages() {
+        let session = folded_range_session("expand-range-cut");
+        let covered = b1_covered_ids(&session);
+        assert!(covered.len() >= 4, "the fold covers enough rows to cut a range: {covered:?}");
+        let expected: Vec<String> = covered[1..=3].iter().map(|id| handle_for_id(id)).collect();
+
+        let whole = session.expand(&range_request(&covered[1], &covered[3])).expect("range answers");
+        let handles: Vec<String> = whole["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|entry| entry["handle"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(handles, expected, "only the covered rows inside the range, in order: {whole}");
+
+        // One row per page: paging still walks the range, and the pages add up to it.
+        let mut paged = Vec::new();
+        let mut page = 1;
+        loop {
+            let reply = session
+                .expand(&serde_json::json!({
+                    "handle": "b1", "depth": "full", "start_id": covered[1], "end_id": covered[3],
+                    "max_tokens": 1, "page": page,
+                }))
+                .expect("paged range answers");
+            paged.extend(
+                reply["items"]
+                    .as_array()
+                    .expect("items")
+                    .iter()
+                    .map(|entry| entry["handle"].as_str().unwrap_or_default().to_string()),
+            );
+            if page >= reply["pages"].as_u64().unwrap_or(0) as usize {
+                break;
+            }
+            page += 1;
+        }
+        assert_eq!(paged, expected, "paging walks the same range, page by page");
+    }
+
+    #[test]
+    fn a_range_on_a_row_handle_is_refused() {
+        let session = folded_range_session("expand-range-row");
+        let covered = b1_covered_ids(&session);
+        let refused = session
+            .expand(&serde_json::json!({"handle": "row:2", "start_id": covered[0], "end_id": covered[1]}))
+            .expect_err("a range on a row handle is refused");
+        assert!(refused.detail.contains("block"), "the refusal says a range names a block: {refused:?}");
+    }
+
+    #[test]
+    fn a_range_with_an_unknown_or_foreign_id_or_a_reversed_span_is_refused() {
+        let session = folded_range_session("expand-range-bad");
+        let covered = b1_covered_ids(&session);
+        let uncovered: String = (0..8)
+            .map(|i| format!("msg_{i:03}"))
+            .find(|id| !covered.contains(id))
+            .expect("a live row the fold does not cover");
+
+        let unknown = session.expand(&range_request("msg_999", &covered[1])).expect_err("unknown id");
+        assert!(unknown.detail.contains("names no row in this history"), "{unknown:?}");
+
+        let foreign = session.expand(&range_request(&uncovered, &covered[1])).expect_err("uncovered id");
+        assert!(foreign.detail.contains("not one block b1 covers"), "{foreign:?}");
+
+        let reversed = session.expand(&range_request(&covered[3], &covered[1])).expect_err("reversed");
+        assert!(reversed.detail.contains("comes after the end"), "{reversed:?}");
+    }
+
+    #[test]
+    fn an_unknown_block_handle_is_refused_with_the_active_blocks_and_their_titles() {
+        let session = folded_range_session("expand-active-list");
+        let (none, reason) = expanded(&session, "b9");
+        assert!(none.is_empty(), "an unknown block answers with no items: {none:?}");
+        assert!(reason.contains("active blocks: b1 (tier "), "the refusal lists the active blocks: {reason}");
+        assert!(reason.contains("The first six rows"), "and names each by its title: {reason}");
+    }
+
+    #[test]
+    fn search_scope_behind_summary_finds_only_rows_behind_active_blocks() {
+        let session = folded_range_session("search-behind-scope");
+        let covered = b1_covered_ids(&session);
+        let covered_handles: Vec<String> = covered.iter().map(|id| handle_for_id(id)).collect();
+
+        let reply = session
+            .search(&serde_json::json!({"query": "lorem", "scope": "behind_summary", "max_results": 50}))
+            .expect("behind-summary search answers");
+        assert_eq!(reply["scope"], serde_json::Value::from("behind_summary"), "{reply}");
+        let hits: Vec<String> = reply["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .map(|entry| entry["handle"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert!(!hits.is_empty(), "a covered row is found behind its summary: {reply}");
+        assert!(hits.iter().all(|handle| covered_handles.contains(handle)), "only covered rows: {hits:?}");
+
+        let plain = session.search(&serde_json::json!({"query": "lorem", "max_results": 50})).expect("live search");
+        assert!(plain.get("scope").is_none(), "an absent scope keeps the live search's shape: {plain}");
+
+        let refused = session
+            .search(&serde_json::json!({"query": "lorem", "scope": "everything"}))
+            .expect_err("an unknown scope is refused");
+        assert!(refused.detail.contains("behind_summary"), "the refusal names the known value: {refused:?}");
+    }
+
+    #[test]
+    fn status_lists_active_blocks_with_titles_and_states_the_gate() {
+        let mut session = folded_range_session("status-blocks-gate");
+        let covered = b1_covered_ids(&session);
+        let status = session.status().expect("status answers");
+
+        assert!(status["blocks"].is_u64(), "blocks stays the count every reader reads: {status}");
+        let entry = status["block_list"]
+            .as_array()
+            .expect("block_list")
+            .iter()
+            .find(|entry| entry["handle"] == serde_json::Value::from("b1"))
+            .expect("the active block is listed");
+        assert_eq!(entry["first_id"], serde_json::Value::from(covered[0].clone()), "{entry}");
+        assert_eq!(entry["last_id"], serde_json::Value::from(covered[covered.len() - 1].clone()), "{entry}");
+        assert!(entry["title"].as_str().unwrap_or_default().contains("The first six rows"), "{entry}");
+
+        assert!(status["gate"]["code"].is_string(), "the gate states its code: {status}");
+        assert!(status["gate"]["line"].is_string(), "and its line: {status}");
+    }
+
+    #[test]
+    fn the_gate_is_within_budget_for_a_small_history_and_open_for_a_standing_proposal() {
+        let mut small = plain_session(scratch("gate-small"), "ses_gate_small", 4000);
+        small.sync(&material(2), None, None).expect("sync");
+        let status = small.status().expect("status answers");
+        assert_eq!(status["gate"]["code"], serde_json::Value::from("within_budget"), "{status}");
+        assert_eq!(status["gate"]["open"], serde_json::Value::from(false), "{status}");
+
+        let mut pressured = plain_session(scratch("gate-standing"), "ses_gate_standing", 400);
+        let reply = pressured.sync(&material(8), None, None).expect("sync");
+        assert!(reply["fold"]["token"].is_string(), "a fold is offered: {reply}");
+        let status = pressured.status().expect("status answers");
+        assert_eq!(status["gate"]["open"], serde_json::Value::from(true), "{status}");
+        assert_eq!(status["gate"]["trigger"], serde_json::Value::from("pressure_threshold"), "{status}");
     }
 
     // A row a fold covers is retired from the projection — the summary takes
@@ -14002,10 +14429,10 @@ mod incremental_tests {
             "rows": rows,
         });
         let refused = ask(&mut daemon, bare.clone());
-        assert_eq!(refused["ok"], serde_json::json!(false), "an unversioned sync is refused: {refused}");
+        assert_eq!(refused["ok"], serde_json::json!(false), "an unversioned sync is refused: {refused:?}");
         assert_eq!(
             refused["error"]["code"], "version_mismatch",
-            "a request that states no version is refused as a version mismatch: {refused}"
+            "a request that states no version is refused as a version mismatch: {refused:?}"
         );
 
         // The same process, the same request, one field added: the daemon is still

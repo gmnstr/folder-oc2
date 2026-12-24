@@ -24,6 +24,26 @@ there was none — see "The journal and its checkpoints". `tiers` gives every bl
 `tier`, `active`, `children` and `covers` count, retired blocks included, because a block's
 generation is what decides which pairs may merge and the projection alone cannot show it.
 
+Three additive fields, protocol version still 2. None changes an existing field.
+
+- `status.block_list` gives each active block: `handle` (`b<n>`), `tier`, `title`, `first_id` and
+  `last_id` (the host ids of its first and last covered row, `null` when it covers none). `title`
+  is display text cut from the summary by `block_title`; the projection sends the summary, never
+  the title. `blocks` stays the count of every block, which readers already rely on.
+- `status.gate` is the verdict the next `sync` acts on: `{open, code, trigger, line}`, computed by
+  `fold_gate::verdict`. `code` is `open` or the first gate that closes the fold (for example
+  `within_budget`, `nudge_declined`, `irreducible`). Status runs no planner, so a plan fact that
+  the last `sync` did not record is unknown, and the verdict says so in `line`.
+- `expand` takes optional `start_id` and `end_id`, host row ids, for a block handle only. Only the
+  rows the block covers inside the range are returned, in order, and `page` and `pages` count
+  over the range. A range on a row handle, an id that is not a row, an id the block does not
+  cover, or a start after the end is refused with `bad_request`. An unknown or retired block
+  handle answers with a `reason` that lists the active blocks (at most 20) with their titles.
+- `search` takes optional `scope`. Absent is the live search, byte for byte as before. The value
+  `"behind_summary"` searches the rows that stand behind active summaries (`behind_search`); each
+  hit and the reply carry `scope: "behind_summary"`. Any other value is refused and names the known
+  value.
+
 `projection` is the request the plugin should send, in order. Each entry is either
 `{"kind":"message","id":…}` — the row with that id — or
 `{"kind":"summary","block":…,"at":…,"text":…,"covers":[…]}`. A summary stands exactly

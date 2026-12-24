@@ -453,7 +453,10 @@ try {
   const absent = await expand("blk:9999", "full", 1, 60)
   check(
     "a handle that names no block in this projection is still refused as absent",
-    texts(absent).length === 0 && String(absent?.reason) === "no longer available: block 9999 is not in this projection",
+    // The refusal keeps its sentence and lists the active blocks after it (protocol status
+    // and expand refusals, `active_blocks_line`), so the sentence is matched as a prefix.
+    texts(absent).length === 0 &&
+      String(absent?.reason).startsWith("no longer available: block 9999 is not in this projection; active blocks: "),
     `reason=${String(absent?.reason)}`,
   )
   const noRow = await expand("row:999999", "full", 1, 60)
