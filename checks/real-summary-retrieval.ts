@@ -26,7 +26,10 @@
  * verdict in the intended direction. A grader that cannot tell a degraded capture
  * from an intact one is not evidence.
  *
- *   bun checks/real-summary-retrieval.ts <capture-dir> [<capture-dir> ...]
+ *   bun checks/real-summary-retrieval.ts [<capture-dir> ...]
+ *
+ * With no argument, as `verify.sh` runs it, it grades the recorded run in
+ * `checks/fixtures/real-summary`.
  *
  * Exit 0 when every control behaves AND no row or fact is lost.
  */
@@ -35,6 +38,7 @@ import {
   factMap,
   loadRunSummary,
   openRun,
+  recordedRun,
   reconstruct,
   tagMentions,
   type Capture,
@@ -378,10 +382,7 @@ function recordsCheck(run: Run): string[] {
 
 function main(): void {
   const dirs = process.argv.slice(2).filter((arg) => !arg.startsWith("--"))
-  if (dirs.length === 0) {
-    console.error("usage: bun checks/real-summary-retrieval.ts <run-dir-or-capture> [<run-dir-or-capture> ...]")
-    process.exit(2)
-  }
+  if (dirs.length === 0) dirs.push(recordedRun())
   let failures = 0
   let ungraded = 0
   for (const dir of dirs) {

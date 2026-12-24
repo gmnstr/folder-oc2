@@ -22,6 +22,7 @@ Bun.plugin({
 const { ACPOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 const { EXPAND_TOOL, PREVIEW_CHARS, SEARCH_TOOL, expand: expandCall, search: searchCall, registerRetrieval } =
   await import("../plugin/retrieval.ts")
+const { LEDGER_TOOL } = await import("../plugin/checkpoint.ts")
 
 // DECISIONS.md D6, verbatim, held here as a literal on purpose: comparing the
 // registered description against the module's own constant would pass even if
@@ -204,7 +205,12 @@ function sentLines(marker: string): any[] {
   const missing = join(root, "no-such-daemon")
   const { added, ctx, expand, search } = await setUp(missing)
   await ACPOpenCode.setup(ctx)
-  check("a second setup registers nothing twice", added.length === 2, `${added.length} tools`)
+  const names = added.map((entry) => entry.name).sort()
+  check(
+    "a second setup registers nothing twice",
+    JSON.stringify(names) === JSON.stringify([EXPAND_TOOL, LEDGER_TOOL, SEARCH_TOOL].sort()),
+    names.join(","),
+  )
   let threw = false
   let expandText = ""
   let searchText = ""

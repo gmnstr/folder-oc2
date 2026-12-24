@@ -21,7 +21,10 @@
  * refused by the same code path that passes the untouched body. A grader that
  * cannot tell a degraded summary from a good one is not evidence.
  *
- *   bun checks/real-summary-fidelity.ts <capture-dir> [<capture-dir> ...]
+ *   bun checks/real-summary-fidelity.ts [<capture-dir> ...]
+ *
+ * With no argument, as `verify.sh` runs it, it grades the recorded run in
+ * `checks/fixtures/real-summary`.
  *
  * Exit 0 when every control is refused AND every graded summary passes.
  */
@@ -30,6 +33,7 @@ import {
   chars,
   factsOfText,
   openRun,
+  recordedRun,
   parseBody,
   parsePromptRows,
   parseSource,
@@ -880,10 +884,7 @@ function printUsage(run: Run): void {
 
 function main(): void {
   const dirs = process.argv.slice(2).filter((arg) => !arg.startsWith("--"))
-  if (dirs.length === 0) {
-    console.error("usage: bun checks/real-summary-fidelity.ts <run-dir|artifact-prefix|capture-dir> [...]")
-    process.exit(2)
-  }
+  if (dirs.length === 0) dirs.push(recordedRun())
   let failures = 0
   let bodyGraded = 0
   let metadataOnly = 0

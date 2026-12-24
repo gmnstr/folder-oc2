@@ -11,9 +11,10 @@
  * Everything here is a pure function of the capture files. No model, no network,
  * no daemon: a grader's verdict must be reproducible from the bytes on disk.
  */
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createHash } from "node:crypto"
-import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 
 // ---------------------------------------------------------------------------
 // Capture records
@@ -210,6 +211,33 @@ export interface Run {
   capture: Capture | null
   /** Why the capture is absent, for the report. */
   captureMiss: string | null
+}
+
+const RECORDED = join(import.meta.dir, "fixtures", "real-summary")
+const RECORDED_FILES = [
+  "capture/rows.jsonl",
+  "capture/summaries.jsonl",
+  "capture/expands.jsonl",
+  "capture/dispatches.jsonl",
+  "run/summary.json",
+  "run/summaries.jsonl",
+  "run/records.jsonl",
+]
+
+/**
+ * Unpack the recorded run the graders use when no directory is named, and return
+ * where it is. See `fixtures/real-summary/README.md` for where it came from. A
+ * missing file throws: a partly recorded run would be graded on less than it claims.
+ */
+export function recordedRun(): string {
+  const dir = mkdtempSync(join(tmpdir(), "real-summary-"))
+  process.on("exit", () => rmSync(dir, { recursive: true, force: true }))
+  for (const file of RECORDED_FILES) {
+    const target = join(dir, file)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, Bun.gunzipSync(readFileSync(join(RECORDED, `${file}.gz`))))
+  }
+  return dir
 }
 
 export function openRun(dir: string): Run {
