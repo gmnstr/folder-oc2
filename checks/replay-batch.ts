@@ -111,10 +111,10 @@ const WORKLOAD = ["--workload", "prose", "--turns", "160", "--context", "128000"
  *  `--frozen-triple`); a run against the frozen pair compares a different engine
  *  revision and has to record a basis of its own.
  *
- *  Re-recorded for seed 1 when the fold prompt moved to v4 (commit 1a4b766, "Prompt
+ *  Re-recorded for seed 1 when the fold prompt moved to v4 ("Prompt
  *  v4, echo removal before storing, output allowance, and block stamps"). The
  *  previous figures, batched 1048556 and frozen 966134, were reproduced to the
- *  character by building the pre-v4 parent (3a8491e kernel, 1a4b766^ daemon) and
+ *  character by building the pre-v4 parent (daemon and kernel both) and
  *  running this same check there: 21 of 21 green. So the move is the v4 change set,
  *  not the harness. Batched 9 calls, frozen 12 calls, both unchanged. The v4 text
  *  alone is about 2.1k characters longer per call, but the stub's later prompts also

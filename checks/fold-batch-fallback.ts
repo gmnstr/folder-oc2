@@ -403,7 +403,7 @@ const oversized = () => [user("u1", "x".repeat(12_000)), assistant("a1", "noted"
 }
 
 // F: the abandonment reason is what buys the fallback. The retry on an empty answer
-// (`7344f5e`) makes each fold ask twice, so two folds make four calls. A daemon that
+// makes each fold ask twice, so two folds make four calls. A daemon that
 // records a refusal for an empty answer (`reason: "empty"`) offers the single-summary fold on the next
 // sync, and after a second empty answer it stands the span down and states no fold at
 // all. Negative control: a sender that omitted the reason leaves the daemon inert, so

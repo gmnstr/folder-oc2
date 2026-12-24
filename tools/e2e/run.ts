@@ -477,7 +477,8 @@ async function main() {
       for (const extra of extraTexts) await awaitPrimary(extra.marker, extra.text)
       if (foldWindows.some((item) => item.t1 !== null)) break
     }
-    const fold = foldWindows.at(-1)
+    // The first fold that finished: another may already be running.
+    const fold = foldWindows.find((item) => item.t1 !== null)
     // The commit reaches the provider on the next request, so one more turn carries it.
     if (fold && fold.t1 !== null) {
       index++
