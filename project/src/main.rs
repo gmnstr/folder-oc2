@@ -61,7 +61,10 @@ use folder_core::kernel::{
     RenderView,
 };
 use folder_core::reestablish::{Detached, ReestablishError};
-use folder_core::selection::{Rollup, SelectedSpan, Selection, SourceMessage};
+use folder_core::economic::{plan_economic, EconomicPlan, EconomicPolicy};
+use folder_core::selection::{
+    rollup_when_due, Rollup, RollupDue, RollupGate, RollupPolicy, SelectedSpan, Selection, SourceMessage,
+};
 use folder_core::store::{DurableHost, FloorFile};
 use folder_core::{
     budget, policy, settings, tiers, BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId,
@@ -1171,6 +1174,37 @@ struct Pending {
     /// verbatim and a fold whose own material moved is refused. `None` when a unit's
     /// rows could not be read at planning time.
     detached: Option<Vec<Detached>>,
+    /// What minted this proposal. An economic proposal is re-offered while the
+    /// projection is under the band, because the trigger that minted it still holds.
+    trigger: FoldTrigger,
+}
+
+/// Why a fold was proposed: the projection reached the pressure band, or the eligible
+/// history reached the economic range (`fold_range_tokens`) while it did not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoldTrigger {
+    Pressure,
+    Economic,
+}
+
+impl FoldTrigger {
+    /// The `trigger` field of the fold JSON.
+    fn code(self) -> &'static str {
+        match self {
+            FoldTrigger::Pressure => "pressure",
+            FoldTrigger::Economic => "economic",
+        }
+    }
+}
+
+/// The economic trigger's settings, read once per turn from the file. `gate` is the
+/// merge gate `rollup_when_due` judges tier thresholds and tier mass share with.
+#[derive(Clone, Copy, Debug)]
+struct EconomicLimits {
+    range: u64,
+    tail: u64,
+    target: u64,
+    gate: RollupGate,
 }
 
 /// The transaction a proposal will commit: exactly the moves that need replacement
@@ -2310,6 +2344,20 @@ impl Session {
     fn configured(mut self, settings: config::Config) -> Session {
         self.settings = settings;
         self
+    }
+
+    /// The economic trigger's settings, as the file states them.
+    fn economic_limits(&self) -> EconomicLimits {
+        let limits = &self.settings.limits;
+        EconomicLimits {
+            range: limits.fold_range_tokens,
+            tail: limits.fold_keep_tail_tokens,
+            target: limits.fold_target_tokens,
+            gate: RollupGate {
+                thresholds: self.settings.settings.tier_nudge_tokens,
+                tier_mass_share: limits.tier_mass_share,
+            },
+        }
     }
 
     /// The numbers one proposal is decided by, resolved once per decision.
@@ -6017,7 +6065,16 @@ impl Session {
         // predicate — `max_context_pressure` against the stated target — so the
         // band is the caller's number, not a second admission limit.
         let pressured = self.pressure_reached(tokens);
+        // The economic trigger is asked under the band, and only when its range is
+        // stated: at 0 the band alone decides, exactly as before.
+        let economic = (!pressured && self.settings.limits.fold_range_tokens > 0).then(|| self.economic_limits());
         if !pressured {
+            // A standing economic proposal is re-offered while the band is quiet. Its
+            // answer may have been lost, and the range that minted it still holds.
+            if let Some(standing) = self.pending.as_ref().filter(|p| p.trigger == FoldTrigger::Economic) {
+                self.fold_state = FoldState::Due;
+                return Ok(Some(standing.offered.clone()));
+            }
             // Under the band nothing is offered, but a standing proposal is kept: the
             // summariser may still be answering it, and falling under the band is not a
             // reason to abandon a fold whose rows are still there.
@@ -6029,8 +6086,10 @@ impl Session {
             // back merely because the projection fits again, and a merge refused
             // over its bound must not be asked for again on the next quiet turn.
             // Only a change to the host's rows ends either.
-            self.stalled_at = None;
-            return Ok(None);
+            if economic.is_none() || self.pending.is_some() {
+                self.stalled_at = None;
+                return Ok(None);
+            }
         }
         // A fold that released nothing is a loop, not a recovery: if the last
         // accepted summary was no smaller than the rows it swallowed and the
@@ -6172,10 +6231,19 @@ impl Session {
             let mut attempt: Option<(Plan, u64, u64, Vec<String>, String, u64, Vec<Unit>)> = None;
             for _ in 0..3 {
                 let narrowed = Policy { prompt_chars: budget, ..reach };
-                let Some(candidate) = plan_for(
-                    host, &view, limit, keep, &self.suppressed, &self.leaf_refusals, &self.ids, &withheld,
-                    &narrowed, merging, floor,
-                ) else {
+                // The economic trigger plans its own span or merge; the pressure path
+                // keeps `plan_for` unchanged.
+                let candidate = match economic {
+                    Some(econ) => economic_plan(
+                        host, &view, &econ, &self.suppressed, &self.leaf_refusals, &self.ids, &withheld,
+                        &narrowed, merging,
+                    ),
+                    None => plan_for(
+                        host, &view, limit, keep, &self.suppressed, &self.leaf_refusals, &self.ids, &withheld,
+                        &narrowed, merging, floor,
+                    ),
+                };
+                let Some(candidate) = candidate else {
                     break;
                 };
                 let replaced = candidate.replaces(&view, host, policy.shared);
@@ -6183,9 +6251,10 @@ impl Session {
                 // has no rows to cut and keeps the empty list. The units are what the
                 // prompt sections, the per-unit bounds and the commit's ops all come
                 // from, so they are decided once, here, before any text exists.
-                let units = match &candidate {
-                    Plan::Fold { span } => self.batch(host, &view, span, limit, &policy),
-                    Plan::Rollup { .. } => Vec::new(),
+                let units = match (&candidate, economic) {
+                    (Plan::Fold { span }, Some(econ)) => vec![economic_unit(&span.covered, replaced, econ.target)],
+                    (Plan::Fold { span }, None) => self.batch(host, &view, span, limit, &policy),
+                    (Plan::Rollup { .. }, _) => Vec::new(),
                 };
                 let (bound, target) = if units.is_empty() {
                     let bound = candidate.bound(limit, replaced, &policy);
@@ -6245,9 +6314,12 @@ impl Session {
             // the history is as compressible as it can be. A plan that existed and
             // was refused says which floor it missed instead, so a caller learns
             // "too little" rather than "nothing".
-            self.fold_state = match declined.or(deferred) {
-                Some(reason) => FoldState::Declined(reason),
-                None => FoldState::NoSpan,
+            // A quiet economic turn is not a history with nothing left to fold: the band
+            // simply did not ask for a fold, so it reports no reason of its own.
+            self.fold_state = match (declined.or(deferred), economic.is_some()) {
+                (Some(reason), _) => FoldState::Declined(reason),
+                (None, true) => FoldState::Idle,
+                (None, false) => FoldState::NoSpan,
             };
             return Ok(None);
         };
@@ -6384,6 +6456,7 @@ impl Session {
         } else {
             None
         };
+        let trigger = if economic.is_some() { FoldTrigger::Economic } else { FoldTrigger::Pressure };
         self.fold_state = FoldState::Due;
         let mut fold = serde_json::json!({
             // Protocol v2 names the proposal by its token and by the ids it
@@ -6418,6 +6491,9 @@ impl Session {
         if let Some(facts) = facts {
             fold["span_facts"] = facts;
         }
+        // Stated on every fold, so a host reads what minted it. The pressure answer is
+        // the shipped one with this one field added.
+        fold["trigger"] = serde_json::json!(trigger.code());
         self.pending = Some(Pending {
             proposal,
             token,
@@ -6428,6 +6504,7 @@ impl Session {
             units,
             offered: fold.clone(),
             detached,
+            trigger,
         });
         Ok(Some(fold))
     }
@@ -10082,6 +10159,7 @@ mod lease_tests {
             units: Vec::new(),
             offered: serde_json::Value::Null,
             detached: None,
+            trigger: FoldTrigger::Pressure,
             bound: u64::MAX,
             target: u64::MAX,
         }
@@ -10468,6 +10546,77 @@ fn summary_target(bound: u64, refused: Option<u64>, policy: &Policy) -> u64 {
     match refused {
         Some(size) if size > 1 => base.saturating_div(2).max(1).min(size.saturating_sub(1).max(1)),
         _ => base,
+    }
+}
+
+/// One economic fold as a single unit: the span the planner chose, asked for the file's
+/// target and accepted up to twice that. The bound never exceeds what the span
+/// releases, because a summary longer than the rows it replaces cannot help.
+///
+/// A single unit is used even where the pressure path would cut the span into several:
+/// the economic span is the one run the planner found due, and its ask is the one number
+/// the file states.
+fn economic_unit(covered: &[MsgId], replaced: u64, target: u64) -> Unit {
+    let bound = target.saturating_mul(2).min(replaced);
+    Unit { covered: covered.to_vec(), replaced, bound, target: target.min(bound) }
+}
+
+/// The economic trigger's plan for one pass, or none.
+///
+/// The oldest leaf run whose eligible mass reaches the range comes first. Only when no
+/// leaf is due, and this pass may merge, does `rollup_when_due` offer a merge under the
+/// tier thresholds and tier mass share. A span or merge already refused for these rows
+/// is not offered again, so a refused answer is not asked forever. The planner keeps the
+/// newest `fold_keep_tail_tokens` out of every run.
+fn economic_plan(
+    host: &DurableHost,
+    view: &RenderView,
+    econ: &EconomicLimits,
+    suppressed: &Suppression,
+    refused: &LeafRefusals,
+    names: &[String],
+    withheld: &BTreeSet<MsgId>,
+    policy: &Policy,
+    merging: bool,
+) -> Option<Plan> {
+    let planned = plan_economic(
+        &host.kernel,
+        &host.history,
+        view,
+        &EconomicPolicy { fold_range_tokens: econ.range, fold_keep_tail_tokens: econ.tail },
+        &budget::CharsPerToken,
+    )
+    .ok()?;
+    let marks = history_marks(&host.history);
+    match planned {
+        EconomicPlan::Due(selection) => {
+            let span = selection.span?;
+            // The run is cut to the prompt budget the pressure path uses. A prefix of the
+            // oldest run keeps its start, so the span is still the one the planner chose.
+            let covered = fit_span(host, span.covered, policy.prompt_chars, policy.min_covered, policy.row_chars, u64::MAX)?;
+            let set: BTreeSet<MsgId> = covered.iter().copied().collect();
+            let plain = covered.iter().all(|id| {
+                named(names, host, *id)
+                    && !withheld.contains(id)
+                    && !matches!(host.kernel.state().accounting.get(id), Some(seen) if seen.cover.is_some())
+            });
+            (plain && whole_groups(&host.history, &covered) && span_foldable_rows(host, &covered) && !refused.exhausted(marks, &set))
+                .then_some(Plan::Fold { span: Span { covered } })
+        }
+        EconomicPlan::NotDue(_) if merging => {
+            let view_tokens = budget::view_tokens(view, &budget::CharsPerToken);
+            let RollupDue::Due(rollup) =
+                rollup_when_due(&host.kernel, &host.history, &RollupPolicy::default(), &econ.gate, view_tokens, &budget::CharsPerToken)
+            else {
+                return None;
+            };
+            let set: BTreeSet<MsgId> = rollup.covered.iter().copied().collect();
+            let fresh = !suppressed.holds(&host.history, &set)
+                && !refused.exhausted(marks, &set)
+                && !set.iter().any(|id| withheld.contains(id));
+            fresh.then_some(Plan::Rollup { rollup })
+        }
+        EconomicPlan::NotDue(_) => None,
     }
 }
 
@@ -18976,5 +19125,156 @@ mod f1_powercut_tests {
         eprintln!("powercut limit {limit}: {cases} crash cases over {} steps, {commits} commits, {deferred_points} deferred points, {lost_bytes_total} lineage bytes dropped in total", steps.len());
         assert!(lost_bytes_total > 0, "at least one case must actually lose deferred lineage bytes");
         let _ = fs::remove_dir_all(&control_dir);
+    }
+}
+
+#[cfg(test)]
+mod economic_tests {
+    //! The economic trigger: a fold due by eligible token mass while the projection is
+    //! far under the pressure band. These drive the same sync and commit calls a shim
+    //! makes, against a window the band does not reach.
+
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-economic-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// The shipped policy with the economic trigger stated: a range of `range` tokens,
+    /// the newest 8 000 kept, and a 2 000-token ask.
+    fn economic(range: u64) -> crate::config::Config {
+        let mut file = shipped_policy();
+        file.settings.max_context_pressure = settings::Ratio::new(1, 10);
+        file.limits.fold_range_tokens = range;
+        file.limits.fold_keep_tail_tokens = 8_000;
+        file.limits.fold_target_tokens = 2_000;
+        file
+    }
+
+    /// Rows of about 405 tokens each: `width` 60 is 1 620 characters.
+    fn material(n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(60)),
+                }),
+            })
+            .collect()
+    }
+
+    fn sources(fold: &serde_json::Value) -> Vec<String> {
+        fold["sources"]
+            .as_array()
+            .expect("a fold states its sources")
+            .iter()
+            .map(|id| id.as_str().expect("a source is an id").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn economic_unit_asks_the_target_and_accepts_twice_it() {
+        let covered = vec![MsgId(1)];
+        let unit = economic_unit(&covered, 30_000, 2_000);
+        assert_eq!(unit.target, 2_000, "the ask is the configured target");
+        assert_eq!(unit.bound, 4_000, "the bound is twice the ask");
+        assert_eq!(unit.replaced, 30_000);
+    }
+
+    #[test]
+    fn economic_unit_bound_never_exceeds_what_the_span_releases() {
+        let covered = vec![MsgId(1)];
+        let unit = economic_unit(&covered, 3_000, 2_000);
+        assert_eq!(unit.bound, 3_000, "a span of 3 000 tokens cannot be asked to write 4 000");
+        assert_eq!(unit.target, 2_000, "and the ask stays at or under the bound");
+        let tight = economic_unit(&covered, 1_500, 2_000);
+        assert!(tight.target <= tight.bound, "the ask never exceeds the bound");
+    }
+
+    #[test]
+    fn fold_triggers_are_named_in_the_fold_json() {
+        assert_eq!(FoldTrigger::Pressure.code(), "pressure");
+        assert_eq!(FoldTrigger::Economic.code(), "economic");
+    }
+
+    /// Eligible history under the range is not offered, whatever the projection is.
+    #[test]
+    fn under_the_range_nothing_is_offered() {
+        let dir = scratch("under-range");
+        let mut session = Session::new(dir, "ses_economic_under", 102_774, economic(20_000));
+        // About 16 000 tokens: eligible mass after the 8 000-token tail is under 20 000.
+        let reply = session.sync(&material(40), None, None).expect("sync");
+        assert!(reply["fold"].is_null(), "no fold under the range: {reply}");
+    }
+
+    /// Past the range a fold is offered, far below the band, and the newest tokens stay
+    /// out of it.
+    #[test]
+    fn past_the_range_a_fold_is_offered_and_the_tail_stays_out() {
+        let dir = scratch("past-range");
+        let mut session = Session::new(dir, "ses_economic_past", 102_774, economic(20_000));
+        let reply = session.sync(&material(150), None, None).expect("sync");
+        let fold = &reply["fold"];
+        assert!(fold.is_object(), "a fold is offered past the range: {reply}");
+        assert_eq!(fold["trigger"], "economic", "and it names its trigger: {fold}");
+        assert!(
+            reply["tokens"].as_u64().unwrap_or(u64::MAX) < session.fold_start(),
+            "the projection is far below the band when it is offered: {reply}"
+        );
+        let ids = sources(fold);
+        assert!(!ids.is_empty(), "the offer covers rows");
+        for newest in 135..150 {
+            let id = format!("msg_{newest:03}");
+            assert!(!ids.contains(&id), "the newest rows are never folded: {id} is in {ids:?}");
+        }
+    }
+
+    /// A standing economic proposal is offered again while the band is quiet, with the
+    /// same token, so a lost reply does not hide it.
+    #[test]
+    fn a_standing_economic_proposal_is_offered_again_under_the_band() {
+        let dir = scratch("standing");
+        let mut session = Session::new(dir, "ses_economic_standing", 102_774, economic(20_000));
+        let rows = material(150);
+        let first = session.sync(&rows, None, None).expect("sync");
+        let token = first["fold"]["token"].as_str().expect("a token").to_string();
+        let again = session.sync(&rows, None, None).expect("sync");
+        assert_eq!(again["fold"]["token"], token, "the same standing proposal is offered again: {again}");
+        assert_eq!(again["fold"]["trigger"], "economic");
+    }
+
+    /// The range at 0 switches the trigger off: nothing is offered under the band, and
+    /// the reply is the shipped one with no economic trigger.
+    #[test]
+    fn a_zero_range_offers_nothing_under_the_band() {
+        let dir = scratch("zero-range");
+        let mut session = Session::new(dir, "ses_economic_zero", 102_774, economic(0));
+        let reply = session.sync(&material(150), None, None).expect("sync");
+        assert!(reply["fold"].is_null(), "with the trigger off, a quiet projection is not folded: {reply}");
+    }
+
+    /// A committed economic fold is not followed by an offer over the same rows.
+    #[test]
+    fn a_committed_economic_fold_is_not_offered_again_over_its_rows() {
+        let dir = scratch("committed");
+        let mut session = Session::new(dir, "ses_economic_commit", 102_774, economic(20_000));
+        let rows = material(150);
+        let first = session.sync(&rows, None, None).expect("sync");
+        let fold = first["fold"].clone();
+        let token = fold["token"].as_str().expect("a token").to_string();
+        let committed = sources(&fold);
+        session.commit("a short summary of the older rows", &token).expect("commit");
+        let next = session.sync(&rows, None, None).expect("sync");
+        if next["fold"].is_object() {
+            let again = sources(&next["fold"]);
+            assert!(
+                again.iter().all(|id| !committed.contains(id)),
+                "the next offer covers only rows the commit did not fold: {again:?}"
+            );
+        }
     }
 }

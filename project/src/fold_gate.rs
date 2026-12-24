@@ -7,27 +7,31 @@
 //! [`GateFacts`] from the fields the daemon reads at each gate; this module reads
 //! no session state.
 //!
-//! The gates, in the order the daemon applies them (`main.rs` line numbers at the
-//! time of writing):
+//! The gates, in the order the daemon applies them. Each is named by the function
+//! that holds it in `main.rs`:
 //!
-//! 1. Window has no ceiling (`limit == 0`, `maybe_propose`, about 5765).
-//! 2. Pressure band (`pressure_reached`, about 5782): capacity or seam. Below the
-//!    band the daemon proposes nothing, so this is the usual "no fold" answer.
-//! 3. Stalled summary (`stalled_at`, about 5800): the last summary gained nothing
-//!    and the projection has not shrunk since.
-//! 4. A plan exists (planner passes, about 5976 and after): if none does, the
-//!    history is irreducible.
-//! 5. Nudge floor (`plan_decline`, `replaced < min_release`, about 5530). Rollups are
+//! 1. Window has no ceiling (`limit == 0`, `Session::maybe_propose`).
+//! 2. Pressure band (`Session::pressure_reached`): capacity or seam. Below the band
+//!    the pressure trigger proposes nothing. The economic trigger
+//!    (`economic_range_tokens`) may still open a fold there, when its eligible mass
+//!    reaches the range. It is switched off at 0, and then the band alone decides.
+//! 3. Stalled summary (`Session::maybe_propose`, `stalled_at`): the last summary
+//!    gained nothing and the projection has not shrunk since.
+//! 4. A plan exists (the planner passes in `Session::maybe_propose`): if none does,
+//!    the history is irreducible.
+//! 5. Nudge floor (`Session::plan_decline`, `replaced < min_release`). Rollups are
 //!    exempt, as they are at the top of `plan_decline`.
-//! 6. Pressure floor (`plan_decline`, `replaced < floor`, about 5530).
-//! 7. Break-even lifetime (`lifetime_decline`, about 6048). Folds only, and it
-//!    stands down when the capacity rule fired or when its inputs are unknown.
-//! 8. A standing proposal (about 6073) is re-offered, not refused. It does not
-//!    close the verdict; it is reported beside an open one.
+//! 6. Pressure floor (`Session::plan_decline`, `replaced < floor`).
+//! 7. Break-even lifetime (`Session::lifetime_decline`). Folds only, and it stands
+//!    down when the capacity rule fired or when its inputs are unknown.
+//! 8. A standing proposal is re-offered, not refused. It does not close the
+//!    verdict; it is reported beside an open one.
 //!
-//! The daemon has no growth gate and no tier-mass gate in this build: both were
-//! bypassed inside the pressure band (`main.rs` lines 106 and 5445-5450) and only
-//! applied before the band was introduced. They are not modelled here.
+//! The daemon has no growth gate and no tier-mass gate in the pressure path: both
+//! were bypassed inside the pressure band and only applied before the band was
+//! introduced. They are not modelled here. The economic trigger's tier-mass share
+//! (`tier_mass_share`) applies to rollups only, and is judged by
+//! `folder_core::selection::rollup_when_due`, not here.
 
 use serde_json::{json, Value};
 
@@ -60,6 +64,13 @@ pub struct GateFacts {
     pub plan_found: Option<bool>,
     /// The plan the planner chose is a rollup (a merge). Rollups skip gates 5 to 7.
     pub plan_is_rollup: bool,
+    /// The economic trigger's range (`fold_range_tokens`). `Some(0)` switches the
+    /// trigger off, so under the threshold nothing economic is asked. `None` means the
+    /// caller did not state it, which the verdict treats the same way.
+    pub economic_range_tokens: Option<u64>,
+    /// Eligible mass of the oldest run `plan_economic` found, in tokens. `None` when
+    /// the planner did not run, or it could not say.
+    pub economic_eligible_tokens: Option<u64>,
     /// Tokens the chosen plan releases (`replaced`).
     pub eligible_tokens: Option<u64>,
     /// The caller's minimum release (`policy.min_release`).
@@ -94,6 +105,9 @@ pub enum Trigger {
     CallerReported,
     /// The caller reported a work seam.
     Seam,
+    /// Eligible history reached the economic range while the projection was under
+    /// the threshold. Capacity did not fire, so the break-even gate still applies.
+    Economic,
 }
 
 impl Trigger {
@@ -103,6 +117,7 @@ impl Trigger {
             Trigger::Threshold => "pressure_threshold",
             Trigger::CallerReported => "pressure_caller",
             Trigger::Seam => "pressure_seam",
+            Trigger::Economic => "economic",
         }
     }
 
@@ -127,6 +142,7 @@ pub enum Reason {
     BenefitBelowFloor,
     ReleaseUnknown,
     LifetimeBelowBreakEven,
+    BelowEconomicRange,
 }
 
 impl Reason {
@@ -145,6 +161,7 @@ impl Reason {
             Reason::BenefitBelowFloor => DECLINED_BENEFIT,
             Reason::ReleaseUnknown => "release_unknown",
             Reason::LifetimeBelowBreakEven => DECLINED_LIFETIME,
+            Reason::BelowEconomicRange => "below_economic_range",
         }
     }
 }
@@ -232,7 +249,10 @@ pub fn verdict(facts: &GateFacts) -> GateVerdict {
             }
             _ => "no fold: under the fold threshold".to_string(),
         };
-        return closed(Reason::WithinBudget, line);
+        match economic(facts, line) {
+            Ok(trigger) => trigger,
+            Err(verdict) => return verdict,
+        }
     } else if over_threshold.is_none() {
         return closed(
             Reason::ProjectionUnknown,
@@ -326,6 +346,14 @@ pub fn verdict(facts: &GateFacts) -> GateVerdict {
             _ => "fold open: the projection is over the fold threshold".to_string(),
         },
         Trigger::Seam => "fold open: the caller reported a work seam".to_string(),
+        Trigger::Economic => match (facts.economic_eligible_tokens, facts.economic_range_tokens) {
+            (Some(eligible), Some(range)) => format!(
+                "fold open: {} eligible tokens reach the {}-token economic range",
+                tokens(eligible),
+                tokens(range),
+            ),
+            _ => "fold open: the eligible history reached the economic range".to_string(),
+        },
     };
     if economics_unchecked {
         line.push_str("; break-even not checked, its inputs are not known");
@@ -335,6 +363,34 @@ pub fn verdict(facts: &GateFacts) -> GateVerdict {
     }
     line.push('.');
     GateVerdict::Open { trigger, line }
+}
+
+/// The economic trigger, asked only when the projection is under the threshold and no
+/// seam was reported. `under` is the line a closed answer keeps: the economic trigger
+/// adds its own reason to it rather than replacing what the band said.
+///
+/// Off at a range of 0, so the band alone decides. Open when the planner's eligible
+/// mass reaches the range (inclusive, as `plan_economic` compares). Otherwise closed
+/// with the number of tokens still missing. An unknown planner result keeps the band's
+/// answer: the verdict cannot say the trigger would fire, and it does not guess.
+fn economic(facts: &GateFacts, under: String) -> Result<Trigger, GateVerdict> {
+    match (facts.economic_range_tokens, facts.economic_eligible_tokens) {
+        (Some(0), _) => Err(closed(
+            Reason::WithinBudget,
+            format!("{under}; the economic trigger is off at fold_range_tokens 0"),
+        )),
+        (Some(range), Some(eligible)) if eligible >= range => Ok(Trigger::Economic),
+        (Some(range), Some(eligible)) => Err(closed(
+            Reason::BelowEconomicRange,
+            format!(
+                "no fold: {} of {} eligible tokens, {} tokens short of the economic trigger",
+                tokens(eligible),
+                tokens(range),
+                tokens(range - eligible),
+            ),
+        )),
+        _ => Err(closed(Reason::WithinBudget, under)),
+    }
 }
 
 fn closed(reason: Reason, line: String) -> GateVerdict {
@@ -451,6 +507,8 @@ mod tests {
             standing_lease_secs: None,
             frontier_size: None,
             frontier_cap: None,
+            economic_range_tokens: None,
+            economic_eligible_tokens: None,
         }
     }
 
@@ -681,6 +739,51 @@ mod tests {
         let verdict = verdict(&facts);
         assert_eq!(verdict.code(), "open");
         assert!(verdict.line().contains("a proposal already waits for its answer with 90 s of lease left"));
+    }
+
+    fn economic_facts(range: Option<u64>, eligible: Option<u64>) -> GateFacts {
+        GateFacts {
+            economic_range_tokens: range,
+            economic_eligible_tokens: eligible,
+            ..quiet_facts()
+        }
+    }
+
+    #[test]
+    fn fold_gate_economic_opens_under_threshold_at_the_range() {
+        let verdict = verdict(&economic_facts(Some(20_000), Some(20_000)));
+        assert_eq!(verdict.code(), "open");
+        assert_eq!(verdict.trigger(), Some(Trigger::Economic));
+        assert_eq!(verdict.line(), "fold open: 20,000 eligible tokens reach the 20,000-token economic range.");
+        assert_eq!(verdict.to_json()["trigger"], "economic");
+    }
+
+    #[test]
+    fn fold_gate_economic_names_the_tokens_still_missing() {
+        let verdict = verdict(&economic_facts(Some(20_000), Some(12_500)));
+        assert_eq!(verdict.code(), "below_economic_range");
+        assert_eq!(
+            verdict.line(),
+            "no fold: 12,500 of 20,000 eligible tokens, 7,500 tokens short of the economic trigger"
+        );
+    }
+
+    #[test]
+    fn fold_gate_economic_is_off_at_zero() {
+        let verdict = verdict(&economic_facts(Some(0), Some(50_000)));
+        assert_eq!(verdict.code(), "within_budget");
+        assert!(verdict.line().ends_with("the economic trigger is off at fold_range_tokens 0"));
+    }
+
+    #[test]
+    fn fold_gate_economic_unknown_keeps_the_band_answer() {
+        assert_eq!(code(&economic_facts(Some(20_000), None)), "within_budget");
+        assert_eq!(code(&economic_facts(None, Some(50_000))), "within_budget");
+    }
+
+    #[test]
+    fn fold_gate_economic_is_not_capacity() {
+        assert_eq!(Trigger::Economic.is_capacity(), false);
     }
 
     #[test]
