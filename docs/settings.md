@@ -1,71 +1,140 @@
 # Policy settings
 
-The daemon's policy is a versioned JSON file, and there is no compiled fallback: the daemon
-refuses to start without `--settings <path>` and reads the file once, before it accepts a
-request (N5/O1). The shim resolves that path — the plugin option `settingsFile`, or the
-shipped `project/settings-v3.json` — to an absolute real path, fails visibly if it is
-missing or is not a regular file, and passes the same path to the daemon, so both sides
-always run one policy. The daemon's state directory is likewise resolved once at setup to an
-absolute path under the host's project directory (`ctx.directory ?? process.cwd()` plus
-`.folder-oc2`), never a bare name the child would resolve against its own working directory.
+The daemon's policy is a versioned JSON file. The daemon has no built-in policy: it refuses to
+start without `--settings <path>`, and it reads the file once, before it answers a request.
+The plugin names the file, checks it, and passes the same absolute path to the daemon, so the
+plugin and the daemon always run one policy.
 
-The file is version 3, flat, and states every field. There are no partial defaults: a policy that leaves a number out is refused rather than
-completed from another policy's values, and `version` must be `3`. A missing field, an unknown field, a value of the wrong
-shape, a non-finite number, a zero divisor or cap, a share outside `(0, 1]`, and a
-`keep_recent` or `min_covered` below 2 all stop the daemon at startup with the field named
-on stderr. The plugin logs `managing nothing: <detail>` at setup and leaves context
-management off for that session — it never falls back to a policy the operator did not
-choose.
+## Profiles
 
-Two loaders read the same file: `plugin/settings.ts` for the shim's budget arithmetic and
-timeouts, and `project/src/config.rs` for the daemon's folding. `checks/settings.ts`
-asserts that they accept and refuse the same documents, and — through the daemon's
-`--print-settings` diagnostic — that they hold the same values, shares included.
+Two profiles ship with the plugin. Pick one with the plugin option `profile`.
 
-**What the kernel owns.** These fields feed the kernel's `Settings`: `nudge_growth_tokens`, `min_growth_floor`,
-`min_growth_ratio`, `tier_nudge_tokens`, `max_context_pressure`,
-`min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` and `selection`. Everything else
-in the file is the daemon's own policy: it bounds what the daemon asks a model to write,
-when it asks, how long it waits and what it reserves, and no kernel code reads it.
+| profile | file | use |
+|---|---|---|
+| `bili` (default) | `project/profiles/bili.json` | The fold baseline. `detached_folds` is `1`, and the economic-trigger fields are set. Those fields are not read by the fold path yet: see Fields. |
+| `pressure` | `project/settings-v3.json` | The policy the daemon shipped before the fold triggers existed. Only the pressure band folds. |
 
-**Shares are decimals in the file, exact fractions in the daemon.** `0.45` is read as the
-literal nine twentieths and held as `Ratio { 9, 20 }`, never as a binary float, because the
-kernel decides a band boundary by exact comparison and the nearest double is not nine
-twentieths. The file may state any decimal; `--print-settings` answers with each share as
-`{ "numerator": 9, "denominator": 20 }`, which is the value the daemon actually compares.
+In the tables below, "bili" and "pressure" name the value each profile states. A field is shipped
+with the value in the table for the profile named.
 
-The complete document this build ships is `project/settings-v3.json` — every field is
-required. Copy it and change the numbers.
+## Plugin options
 
-| field | decides |
+| option | what it does |
 |---|---|
-| `leaf_bound_divisor`, `rollup_bound_divisor` | the share of a window a leaf fold, or a rollup of summaries, may spend on the material it replaces |
-| `frontier_cap` | how many frontier blocks the projection keeps in view. This is a merge's whole eligibility rule: once that many blocks stand and two adjacent ones share a tier, the next proposal is a rollup of that pair, whatever the summaries and the leaf floor say |
-| `max_context_pressure` | the share of the window at which a projection is over budget. The band fires *at* the share, where the shipped ceiling fires strictly over three quarters. The shim states `window × share` as the turn's `target_tokens` (never more than the admission budget), so above the band the daemon keeps being asked to fold — the shipped 0.75 on a 1,048,576 window is a 786,432-token target, and 0.1 is 104,858 |
-| `nudge_growth_tokens`, `min_growth_floor`, `min_growth_ratio` | how much the projection must have grown since the last accepted fold before another is worth proposing: the floor is `max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))` |
-| `tier_nudge_tokens` | the pending mass at a rung that justifies distilling it; a merge is eligible on the frontier alone (see below) |
-| `min_pressure_benefit_tokens`, `min_pressure_benefit_ratio` | the mass a plan must release inside the band before the model call is spent |
-| `selection` | `keep_recent` tail slots never proposed, `min_covered` rows a span must replace, `min_release` gross tokens a span must release |
-| `protected_recent_tokens`, `protected_min_rows` | the tail the planner never proposes, counted in estimated tokens and in rows |
-| `summary_prompt_chars`, `summary_row_chars`, `summary_max_tokens`, `summary_input_share`, `summariser_input_tokens` | what a summariser is asked to read and write: the rendered prompt's bound, one row's bound, the answer's ask, the share of the input budget the material may take, and the input budget itself. `summary_max_tokens` caps the **ask** — the number the prompt tells the model to write to — while `bound_tokens` remains the number a longer answer is refused at, so the two are not the same number and the gap is headroom: an answer that overshoots its ask by a few percent still lands |
-| `span_target_tokens` | the size one work unit aims at when the planner cuts the span it selected. `0` — the shipped value — is the frozen shape: one span, one summariser request, one checkpoint. Positive, the span is cut at deterministic points, derived from the rows alone and never stored, into consecutive units of about this many tokens; a unit runs on to the next turn or lifecycle row before it reaches twice the target, and a row larger than the target is its own unit. One request then asks for one summary per unit — `summary_max_tokens` is split across the units rather than asked once per unit — and the answer commits as one proposal carrying one fold per unit, or nothing at all: a missing, extra, unreadable or oversized section refuses the whole answer, the rows stay as they are, and the same rows are offered once more as a single summary before the session stands down. Units never change what a block stands for: each carries its own `bound_tokens` and its own share of the ask, and `covered`, `served` and expansion read the same either way |
-| `wide_merge_width` | the most neighbouring blocks one merge proposal may consume. `1` — the shipped value — is the frozen pair rule run as its own search, not a narrow run of the wider one: the oldest adjacent pair of one tier in row order, two blocks, one rollup retires them, exactly as before this setting existed. Above one, a merge takes a run of up to this many equally-tiered blocks that stand contiguous in the rows and whose summaries together stay inside the rollup bound (`rollup_bound_divisor`) — the number `split_rollup` splits at, so a wider merge is never proposed above the size that would be taken apart again. That search is a different one: lowest tier first, then the oldest run, then the widest run at that run's left edge, so nothing reads a hash map unsorted and two processes over the same history propose the same merge. A refusal is remembered against the covered set and answered in two steps, the same record the pair rule uses: the first refusal offers the same run again at the smaller ask it implies, and the second stands that run down, so the next turn takes it one narrower from the same left edge — the narrower run is a prefix of the refused one, so a refusal never moves the search off that edge. The pair rule has no narrower prefix: its first refusal is the same pair at the smaller ask, its second stands the pair down. A width above one changes fold scheduling and not only merge width: it reinstates the eager merge under a positive `span_target_tokens`, where the cut otherwise keeps a merge to the last resort, so the merge moves ahead of the leaf fold and is taken whenever the frontier is at the cap. The merged block still stands one tier above its children's, so the tier algebra is unchanged. The selection and the bound are pinned by the daemon's tests |
-| `digest_max_tokens`, `digest_text_chars`, `digest_reasoning_chars`, `digest_tool_input_chars`, `digest_tool_head_chars`, `digest_tool_tail_chars` | the digest's bound, and how much of each part of a row it may carry |
-| `max_folds_per_turn`, `turn_work_budget_ms` | how many folds one turn may land, and how long the daemon may spend choosing them |
-| `summariser_timeout_ms`, `daemon_request_timeout_ms` | the shim's bound on the summary model call and on a daemon request. The host has no timeout of its own, so these are the only ones. A fold is written at the cheapest **variant** of the conversation's own model: when the turn runs a `high` variant and the host's catalogue lists a `low` one for that provider and model, the summary is asked at `low` and the conversation keeps `high`. A model with no `low` variant, a reference already below `high`, and a host that cannot list variants all keep the reference they were given — the variant is never invented |
-| `output_reserve_floor`, `output_floor_tokens`, `admission_margin` | the room a request leaves for the answer: the reserve floor, the smallest answer the adapter accepts, and the margin between an admitted estimate and the window |
-| `estimator_prior_tokens_per_char`, `estimator_safety_factor`, `overflow_step`, `max_consecutive_overflows`, `size_gate` | how a request is measured and admitted: the prior tokens per character, the factor applied to it, the growth per overflow and how many are tolerated, and whether admission demands a provable upper bound or accepts the estimate |
-| `expand_max_tokens` | the budget a retrieval expansion may spend |
-| `models` | per model, keyed `<provider>/<model>`: `kind` (`bounded`, `validated` or `unbounded`), `framing_bytes` and a written `derivation`. A `bounded` model is refused without one, and the table may not be empty |
+| `profile` | The name of a shipped profile, `bili` or `pressure`. Absent means `bili`. An unknown name is refused, and the error lists the known names. |
+| `settingsFile` | The path to a policy file of your own. It is resolved to a real path, and it must be a regular file. |
+| `stateDir` | The state directory. It is resolved once, at setup, to an absolute path. The default is `.folder-oc2` under the project directory. |
+| `handoff` | `"on"` or `"off"`. The default is `"off"`. See below. |
 
-Tiers keep the numbers they are stored with: a leaf is tier `0`, and the policy's rungs
-start above it — a stored tier `n` is judged at rung `n + 1`, so leaves are judged by `t1`
-and a merge of leaves by `t2`. Rungs deeper than the policy names are judged by `t3`; the
-stored ids never move.
+`profile` and `settingsFile` cannot be given together. The plugin refuses both with
+`name a settings profile or a settings file, not both`.
 
-The growth baseline lives in the `.lineage` sidecar as `growth`: the projection size the
-last accepted fold left, written in the same step that records the fold. A restart measures
-growth from that number rather than from zero, a sidecar written before the field existed
-opens with no baseline and records one at the next fold, and `reset` retires it with the
-rest of the session.
+If the policy file cannot be read or checked, the plugin logs `managing nothing: <detail>` at
+setup and leaves context management off for that session. It does not fall back to another policy.
 
+### handoff
+
+With `handoff: "on"`, the plugin keeps the provider's prompt cache warm after a fold, because a fold makes the next request shorter and the cache misses once. While a hold stands, the plugin keeps sending the old projection, and one background request sends the new projection so the provider caches it; the conversation then switches, and a hold ends after at most 24 requests. The plugin reads only the cached-token count from each response, and it never stores or logs the response body.
+
+## Validation
+
+The file is version 3, flat, and states every field. A file is refused when:
+
+- `version` is not `3`;
+- a field is missing, or an unknown field is present;
+- a value has the wrong shape, or a number is not finite;
+- a value is below its minimum, for example `keep_recent` or `min_covered` below 2;
+- a share is outside its range, or a divisor or cap is zero.
+
+The daemon names the field on stderr and stops. The plugin's loader in `plugin/settings.ts` and
+the daemon's loader in `project/src/config.rs` read the same file under the same rules.
+`checks/settings.ts` asserts that both accept the shipped files and refuse the same invalid
+fixtures.
+
+Shares are decimals in the file, such as `0.45`. The daemon keeps each share as an exact fraction,
+so `0.45` is nine twentieths. `--print-settings` prints each share as `{"numerator", "denominator"}`.
+
+## Fields
+
+Each field is in the table once. The value columns give the shipped value in each profile.
+
+| field | bili | pressure | decides |
+|---|---|---|---|
+| `version` | 3 | 3 | The file format. Must be `3`. |
+| `leaf_bound_divisor` | 4 | 4 | The share of a window that one leaf fold may spend on the material it replaces. |
+| `rollup_bound_divisor` | 3 | 3 | The same share, for a rollup of summaries. |
+| `frontier_cap` | 2 | 2 | The number of frontier blocks at which the planner offers a merge. |
+| `nudge_growth_tokens` | 8000 | 8000 | The pending mass needed before a nudge is worth making. |
+| `min_growth_floor` | 8000 | 8000 | The least growth since the last accepted fold. |
+| `min_growth_ratio` | 0.45 | 0.45 | With `min_growth_floor`: the growth needed is `max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))`. Inside the pressure band the growth gates are bypassed. |
+| `tier_nudge_tokens` | `t1` 8000, `t2` 8000, `t3` 20000 | same | The pending mass at a rung that justifies distilling it. `t1`, `t2` and `t3` are the thresholds for rungs 1, 2 and 3. A rung above 3 has none. |
+| `max_context_pressure` | 0.75 | 0.75 | The share of the window at which the pressure band starts. The band starts at the share, not above it. |
+| `min_pressure_benefit_tokens` | 5000 | 5000 | The least tokens a fold must release inside the band before a model call is made. |
+| `min_pressure_benefit_ratio` | 0.01 | 0.01 | The least benefit is the larger of `min_pressure_benefit_tokens` and this share of the window. |
+| `selection` | `keep_recent` 3, `min_covered` 2, `min_release` 0 | same | `keep_recent`: the newest slots never proposed. `min_covered`: the fewest rows a span may replace, at least 2. `min_release`: the fewest tokens a span must release, gross. |
+| `protected_recent_tokens` | 20000 | 20000 | The tail the planner never proposes, in estimated tokens. |
+| `protected_min_rows` | 4 | 4 | The tail the planner never proposes, in rows. |
+| `summary_prompt_chars` | 120000 | 120000 | The bound on the summary prompt, in characters. |
+| `summary_row_chars` | 40000 | 40000 | The most characters of one row that go into a summary prompt. A longer row is cut in the prompt. The stored row is not changed. |
+| `span_target_tokens` | 0 | 0 | The size of one unit when a span is cut. `0` proposes the span as one unit. Above `0`, one summary per unit is asked for in one request. |
+| `wide_merge_width` | 1 | 1 | The most neighbouring blocks one merge may consume. `1` is the pair rule. |
+| `summary_max_tokens` | 4000 | 4000 | The most a summary may be asked to write, in tokens. |
+| `summary_input_share` | 0.75 | 0.75 | The share of the input budget the summary material may take. |
+| `summariser_input_tokens` | 200000 | 200000 | The input budget of the summary model. |
+| `digest_max_tokens` | 2000 | 2000 | The bound on a row's digest. |
+| `digest_text_chars` | 4000 | 4000 | How much of a text part a digest may carry. |
+| `digest_reasoning_chars` | 2000 | 2000 | How much of a reasoning part a digest may carry. |
+| `digest_tool_input_chars` | 2000 | 2000 | How much of a tool input a digest may carry. |
+| `digest_tool_head_chars` | 1200 | 1200 | The start of a tool result a digest may carry. |
+| `digest_tool_tail_chars` | 600 | 600 | The end of a tool result a digest may carry. |
+| `max_folds_per_turn` | 8 | 8 | The most folds one turn may land. |
+| `turn_work_budget_ms` | 90000 | 90000 | How long one turn may spend choosing folds. |
+| `summariser_timeout_ms` | 120000 | 120000 | The plugin's bound on a summary model call. |
+| `daemon_request_timeout_ms` | 120000 | 120000 | The plugin's bound on one daemon request. |
+| `output_reserve_floor` | 8192 | 8192 | The room a request leaves for the answer. |
+| `output_floor_tokens` | 1024 | 1024 | The smallest answer the plugin accepts. |
+| `admission_margin` | 2048 | 2048 | The margin between an admitted estimate and the window. |
+| `estimator_prior_tokens_per_char` | 0.3125 | 0.3125 | The tokens per character the estimate starts from. |
+| `estimator_safety_factor` | 1.05 | 1.05 | The factor applied to the estimate. |
+| `overflow_step` | 1.1 | 1.1 | The growth applied to the estimate after an overflow. |
+| `max_consecutive_overflows` | 3 | 3 | The overflows tolerated in a row. |
+| `shared_guidance` | 0 | 0 | `0` keeps the retrieval guidance in each checkpoint. `1` puts it once per projection. It changes the rendered bytes only. |
+| `size_gate` | `"estimate"` | `"estimate"` | `"estimate"` admits a request on the estimate. `"upper_bound"` demands a provable bound. |
+| `expand_max_tokens` | 8000 | 8000 | The budget one retrieval expansion may spend. |
+| `auto_compression` | 0 | 0 | `1` gives the host the facts it needs to decide whether a ledger can stand in for a span. `0` leaves the proposal unchanged. |
+| `detached_folds` | 1 | 0 | `1`: a fold the plugin is offered is started in the background, and the turn does not wait for it. The result lands on a later turn. `0`: the fold is awaited on the turn. The plugin reads this field. |
+| `fold_range_tokens` | 20000 | 0 | The mass of eligible history that makes a fold due with no pressure. `0` turns the trigger off. **Not read by the fold path in this tree**: see below. |
+| `fold_keep_tail_tokens` | 8000 | 0 | The newest mass that a range fold never touches. **Not read by the fold path in this tree.** |
+| `fold_target_tokens` | 2000 | 0 | The writing target in the summary prompt, in tokens. `0` keeps the share rule. **Not read by the fold path in this tree.** |
+| `fold_output_floor_tokens` | 12000 | 12000 | The smallest output allowance a summary call may carry. The daemon uses it for `output_allowance_tokens`. |
+| `tier_mass_share` | 0.35 | 0 | The least share of the view the summaries of one tier must hold before a merge. **Not read by the fold path in this tree.** |
+| `models` | see below | see below | Per model, keyed `<provider>/<model>`. |
+
+The fields marked "not read by the fold path in this tree" are checked when the file loads and
+shown by `--print-settings`. The economic planner in the kernel (`crates/folder-core`, file
+`src/economic.rs`) takes `fold_range_tokens` and `fold_keep_tail_tokens`, and the tier rule in
+`src/selection.rs` takes `tier_mass_share`. The daemon does not call them in this tree, so these
+four values have no effect yet. `fold_target_tokens` is loaded and is not read by the prompt.
+
+### models
+
+`models` is a table keyed `<provider>/<model>`. The table must have at least one entry. Each entry has:
+
+- `kind`: `bounded`, `validated` or `unbounded`;
+- `framing_bytes`: the bytes the request adds around the rows, per request;
+- `derivation`: a non-empty sentence that says where the numbers came from.
+
+The bili profile and the pressure profile both name `openai/gpt-5.1` (`unbounded`) and
+`anthropic/claude-opus-4-6` (`validated`, 16 framing bytes).
+
+## Tiers
+
+A summary of rows is a block of tier 0. A rollup of two blocks of one tier is one tier higher. The
+tier numbers are the ones the kernel stores, and `status` reports them in `tiers`.
+
+## State kept with the policy
+
+The growth baseline is stored in the `.lineage` sidecar as `growth`. It is the projection size
+that the last accepted fold left. A restart measures growth from that number. A sidecar written
+before the field existed starts with no baseline, and it records one at the next fold. `reset`
+retires the baseline with the rest of the session.

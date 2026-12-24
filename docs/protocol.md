@@ -1,282 +1,475 @@
 # Wire protocol
 
-The detailed protocol between the OpenCode shim and `folder-oc2d`. The overview is in the README.
+This is the reference for a client of `folder-oc2d`, the daemon the OpenCode plugin starts.
+The overview is in the [README](../README.md). The policy file the daemon reads is in
+[settings.md](settings.md), and the daemon's internals are in [internals.md](internals.md).
 
-One JSON object per line in, one per line out, in order. `sync` carries the current
-projection and returns what to fold; `commit` carries the model-written summary and
-applies it; `abandon` releases a matching uncommitted fold; `status` reads state without
-proposing; `reset` retires a damaged store and starts again. Fold IDs are opaque strings;
-callers must return the exact ID on `commit` or `abandon`.
+Every example below is a real reply, from a daemon built from this tree and started on a
+state directory of its own. The policy was the `bili` profile with four gates set to 1:
+`nudge_growth_tokens`, `min_growth_floor`, `min_pressure_benefit_tokens` and `tier_nudge_tokens`.
+That is the change `checks/policy.ts` makes, so that a small test history can fold. The other
+values are the shipped ones. Long strings and long lists are shortened and marked with `…`.
+Fold tokens and digests are shortened in the same way.
 
-```jsonc
-{"op":"sync","session":"ses_…","limit":1500,"rows":[{"id":"msg_…","type":"assistant","raw":{…}}]}
-{"op":"ok","tokens":724,"budget":{…},"fold":{"id":"4f8a…","first_n":3,"parent":false,"prompt":"…"}}
-{"op":"commit","session":"ses_…","fold":"4f8a…","summary":"…"}
-{"op":"ok","tokens":2898,"summary_gain":534,"accept":"committed","projection":[{"kind":"summary","block":1,"at":"msg_…","text":"…","covers":["msg_…"]},{"kind":"message","id":"msg_…"}]}
-{"op":"reset","session":"ses_…","rows":[…]}
-{"op":"ok","ok":true,"stale":"<state>/ses_….stale-1793…","messages":4}
+## Framing
+
+The daemon reads one JSON object per line on stdin. It writes one JSON object per line on
+stdout, in the same order. Calls are answered one at a time.
+
+Every request states `"version": 2`. The daemon refuses any other version, or none, with
+`version_mismatch`. The plugin adds the version to every request itself.
+
+A reply is a success or a refusal.
+
+- A success has `"ok": true`, `"version": 2` and the `verb` it answered, plus the verb's own
+  fields.
+- A refusal has `"ok": false`, `"version": 2` and `verb` when the verb was read. It carries the
+  error twice: as `code` and `detail` at the top level, and as `error: {code, detail}`. Read
+  `error.code`.
+
+```json
+{"code":"no_fold","detail":"commit needs a fold token","error":{"code":"no_fold","detail":"commit needs a fold token"},"ok":false,"verb":"commit","version":2}
 ```
 
-`status` answers with the session's shape rather than a proposal: `messages`, `blocks`,
-`active_blocks`, `epoch`, `commit_rev`, `history_rev`, `tokens`, `headroom`,
-`pending_fold`, `compaction` and `tiers`. `compaction` is the last checkpoint, or the reason
-there was none — see "The journal and its checkpoints". `tiers` gives every block's `id`,
-`tier`, `active`, `children` and `covers` count, retired blocks included, because a block's
-generation is what decides which pairs may merge and the projection alone cannot show it.
+A line that is not JSON is refused with `bad_json` and no `verb`. A request with no `verb` is
+refused with `no_verb`. An unknown verb is refused with `unknown_verb`, and the name is in
+`detail`.
 
-Three additive fields, protocol version still 2. None changes an existing field.
+Fold tokens are opaque strings. Send back the exact token that the `fold` object carried, on
+`commit` or `abandon`.
 
-- `status.block_list` gives each active block: `handle` (`b<n>`), `tier`, `title`, `first_id` and
-  `last_id` (the host ids of its first and last covered row, `null` when it covers none). `title`
-  is display text cut from the summary by `block_title`; the projection sends the summary, never
-  the title. `blocks` stays the count of every block, which readers already rely on.
-- `status.gate` is the verdict the next `sync` acts on: `{open, code, trigger, line}`, computed by
-  `fold_gate::verdict`. `code` is `open` or the first gate that closes the fold (for example
-  `within_budget`, `nudge_declined`, `irreducible`). Status runs no planner, so a plan fact that
-  the last `sync` did not record is unknown, and the verdict says so in `line`.
-- `expand` takes optional `start_id` and `end_id`, host row ids, for a block handle only. Only the
-  rows the block covers inside the range are returned, in order, and `page` and `pages` count
-  over the range. A range on a row handle, an id that is not a row, an id the block does not
-  cover, or a start after the end is refused with `bad_request`. An unknown or retired block
-  handle answers with a `reason` that lists the active blocks (at most 20) with their titles.
-- `search` takes optional `scope`. Absent is the live search, byte for byte as before. The value
-  `"behind_summary"` searches the rows that stand behind active summaries (`behind_search`); each
-  hit and the reply carry `scope: "behind_summary"`. Any other value is refused and names the known
-  value.
+The verbs are `sync`, `commit`, `abandon`, `expand`, `search`, `status`, `reset` and `adopt`.
 
-`projection` is the request the plugin should send, in order. Each entry is either
-`{"kind":"message","id":…}` — the row with that id — or
-`{"kind":"summary","block":…,"at":…,"text":…,"covers":[…]}`. A summary stands exactly
-where the rows it covers stood; it is never hoisted to the head and never placed in the
-system slot, because that would move what the model reads after them. The kernel renders
-one summary per standing block, so a projection may carry several. `at` is the row the
-kernel rendered the block at — the earliest row the block covers — and the daemon checks
-it against `covers[0]` before sending: the shim places the summary there and never has to
-assume that the first cover is the earliest emission position. A summary without `at`, or
-whose `at` row this request does not carry, is refused with the whole projection.
+## sync
 
-A third entry kind, `{"kind":"marker","at":…,"text":…,"covers":[…]}` (N8), names an exchange
-the daemon withheld rather than summarised: `text` is a plain statement of what was left out
-and the `expand(row:<seq>)` handle that retrieves it, rendered as an ordinary `user` message
-with no checkpoint envelope, and `covers` are the withheld rows. Unlike a summary's `at`, a
-marker's `at` is a *retained* row — the record is placed in front of the first row that
-survives the withheld run — while `covers` names rows that are absent from the projection by
-definition. Every cover must be an id this request carries and every entry must be
-well-formed, or the projection is refused whole.
+`sync` sends the current rows. The reply says whether the projection fits, and it may offer a
+fold: a summary to write for a run of rows.
 
-The reply states that sequence a second way, as `projection_digest`: a SHA-256 over a
-canonical spelling of exactly the entries it carries, computed from the same list it sends
-and from nothing else (`project/src/projection_digest.rs`). Two readers holding the same
-entries see the same 64 lowercase hex characters, and any change in order, content or kind
-gives a different one, so a caller can ask "did the projection move?" without comparing
-arrays. The canonical spelling is fixed and documented in that module: the frame
-`acp-oc2/projection-digest/1 <count>\n`, then each entry's canonical form and a newline;
-object members sorted by the UTF-8 bytes of their names, arrays in the order given, strings
-as their UTF-8 bytes with only `\"`, `\\` and `\u00xx` for bytes below 0x20 escaped, and
-numbers as the exact literal text the entry carried. It is generic: it does not enumerate
-entry kinds and no field of any entry is outside it, so a new kind is covered the day it is
-added. It is not `held` — `held.digest` names the stored rows the session already holds,
-`projection_digest` names what the model is shown — and a message entry carries only its id,
-so editing a row's text moves `held.digest` while `projection_digest` stays where it was.
+### Request
 
-A summary body is untrusted text — a summariser reading tool output can be told to emit a
-closing `</conversation-checkpoint>` and end the record early. The envelope therefore
-neutralises every `<` that could begin an opening or closing delimiter (case- and
-spacing-insensitive) with a zero-width space before the body is wrapped, deterministically
-and idempotently, and an envelope that carries a second such delimiter is not treated as an
-envelope. Only the rendered, model-visible copy is transformed: the stored summary bytes are
-authoritative and `fold_expand` returns them unchanged. The daemon applies the same transform
-when it renders and bills a summary, so the two sides count the same characters. `keep`
-and `drop` are still reported for diagnostics, and name the same rows.
+| field | meaning |
+|---|---|
+| `session` | The session name. It must be a safe name (see [internals.md](internals.md#the-lineage-sidecar)). |
+| `target_tokens` | The window the projection should fit, in tokens. `limit` is read in its place. |
+| `rows` | The messages in order. Each is `{"id", "type", "raw"}`. `id` is required. `type` is the role, `user`, `assistant` or `tool`. A row without `type` did not fold in a test run. `raw` is the message as the host holds it. |
+| `want_base` | `true` asks for `rows_base` in the reply. |
+| `base` | `{"token", "count"}`, from an earlier `rows_base`. It names the rows the daemon kept. Send only the rows after `count`. If the daemon no longer holds them, it answers `resync`. |
+| `held` | `{"count", "digest"}`, the prefix the caller believes the daemon holds. Only the rows after it are sent. A wrong count or digest gets a `resync` answer that gives the daemon's own `held`. `held` and `base` cannot both be sent. |
+| `fold_token` | A fold token from a commit whose reply was lost. The reply says whether that fold was applied. |
+| `augmentation` | An array of `{"kind", "slot", "text"}`. When present it replaces the whole set. `[]` clears it. |
+| `measured`, `overhead`, `deficit`, `evidence` | The plugin's measurements of the request it dispatched, and the caller's own evidence of overshoot. The daemon keeps them for the next fold decision. The test runs did not exercise them. |
 
-A fold is also reported twice, once to each reader, and both reports carry the same
-numbers. For the agent, the envelope states what the projection did on its own line —
-`This projection replaced 3 rows: estimated 120000 → 41000 tokens.` — placed between the
-notice and the body, so the operator-owned notice wording is untouched and a multi-record
-projection states it once. For the human, the turn writes one `notice` event to
-`plugin-events.jsonl` (kind `fold`, with rows, before, after, handles and whether a chat
-surface was available) and, when the evaluation has one, calls the host's chat surface:
-`ui.toast.show({message, variant:"info", sessionID})`. That surface exists only in the TUI
-process, so the plugin declares `tui: true` and its TUI-side evaluation watches the same
-event log and raises one toast per new notice; the server-side evaluation has no `ui`, no
-`client` and no publish path, and records `shown: false` rather than claiming a human saw
-it. Nothing is fabricated: no assistant message, no history rewrite, and no notice on a
-turn that folded nothing.
+### Reply
 
-The same reply reports what the decision cost and what it left out. `headroom` is the
-ceiling minus `tokens`. `withheld` carries `rows` and `tokens` for the payload rows the
-projection leaves out, and names them in `ids` only when this request carries an id for
-them — a promise the shim cannot see is a promise it cannot keep. `views` is how many render
-views the session has asked the kernel for, ever: a view is a reference a decision holds, so
-a turn that only asks "does this fit?" leaves the number where it was, which is how a check
-can see that measuring took no view and that nothing may therefore be evicted under it. The
-counter belongs to the open session and is not persisted, and `status` takes a view too.
+| field | meaning |
+|---|---|
+| `state` | `within` when the projection fits `target_tokens`, otherwise `over`. |
+| `terminal` | `{"kind"}`, the state of this turn. The test runs showed `within`. |
+| `tokens`, `est_tokens` | The projection's size estimate. Both carry the same number. |
+| `target_tokens` | The target the daemon used. |
+| `projection` | The entries to send, in order. See below. |
+| `projection_digest` | A SHA-256 over the projection entries, as 64 lowercase hex characters. Two projections with the same entries give the same digest. |
+| `held` | `{"count", "digest"}`, the rows the daemon now holds. |
+| `keep`, `drop` | The message ids kept as they are, and the ids replaced by a summary. |
+| `moves` | The actions planned this turn. Each is `{"kind":"fold","span":[first, last]}`. |
+| `fold` | The fold offered, or `null`. See below. |
+| `rewrite` | Present when a row changed under the same id. Its fields are `changed`, `dropped`, `blocks_dropped`, `blocks_kept`, `epoch` and `reproject`, which is `{"messages", "commit_rev", "mode"}`. |
+| `rows_base` | `{"token", "count"}`, when `want_base` was sent. |
+| `reconciliation` | `{"fold_token", "applied", "commit_rev"}`, when `fold_token` was sent. |
+| `views` | How many render views the session has asked the kernel for. |
 
-`fold.prompt` carries the rows a fold would cover, whole. A row is never shortened to
-make the prompt fit: the daemon renders each covered message in full, and if one row — or
-the body as a whole — would exceed what a summary prompt can carry (`EXCERPT_ROW_CHARS`
-per row, `EXCERPT_TOTAL_CHARS` over the prompt), no fold is offered at all and the
-budget says so (`fold:"none"` with the note `the rows this fold would cover are larger
-than a summary prompt can carry in full; they are left verbatim rather than half-read`).
-A truncated prompt would let the summary delete the part of the row the model never saw,
-and nothing downstream could tell that it had.
+A projection entry is one of two kinds.
 
+- `{"kind":"message","id":…}` is the row with that id.
+- `{"kind":"summary","block":…,"at":…,"covers":[…],"text":…}` is a summary. It stands where its
+  rows stood. `at` is the first row it covers, and the plugin places the summary there.
 
-The projection names rows; it never names a gap. A message that arrived without an id (a
-notice, a checkpoint, an unattributed tool result) is not addressed by the projection at
-all — the plugin carries it where it stood, because nothing could attribute it to a row a
-block covered, and dropping content on a guess is the one thing a projection may not do.
-An id the request does not carry, an empty id, an id the request carries more than once, a
-blank summary, a summary none of whose rows this request carries, or a materialisation
-that would strip a tool result of the call it answers refuses the whole projection: the
-request is sent as the host built it, and the shim logs that it did. A summary is the only
-entry that replaces content, so a summary the adapter cannot place would either drop the
-rows it covers without saying so or put a historical summary where the newest content
-belongs — both are guesses about a conversation the daemon was meant to describe. On the
-daemon side a projected row with no host id, two rows answering to one host id, or an id
-map that has drifted from the rows is a hard failure (`kind:"id_gap"`), not an empty name —
-the shim would have to guess which copy an entry meant, and a projection is the one place
-guessing is not allowed.
+The `fold` object:
 
-`tokens` is an estimate `chars / 4` over the rows this daemon holds (rendered rows and
-summaries), and `budget.basis` says so in the same reply (`"basis":"chars/4 estimate"`)
-rather than leaving the number to be mistaken for a provider count. `budget.scope` names
-what that number covers: `"hook-visible messages"` — the rows and the summary, not the whole
-request.
+| field | meaning |
+|---|---|
+| `token` | The token to send on `commit` or `abandon`. |
+| `sources` | The ids of the rows the summary covers, in order. |
+| `span` | `[first, last]` of `sources`. |
+| `bound_tokens` | The most a summary may be. A longer answer is refused with `over_bound`. |
+| `summary_target_tokens` | The length the prompt asks the model to write. It is below `bound_tokens`. |
+| `output_allowance_tokens` | The cap on what the model may emit. It is `summary_target_tokens` plus a fixed headroom, and never below `fold_output_floor_tokens`. It is not a length to write to. |
+| `units` | One entry per checkpoint: `{"sources", "span", "bound_tokens", "summary_target_tokens"}`. A fold without batching has one unit that repeats the whole fold. |
+| `prompt` | The instruction to the summariser, with the rows it covers. Each row is cut to `summary_row_chars` characters in the prompt. The stored row is not changed. |
 
-`safe` is scoped the same way. Every reply carries `budget.request_safety` beside a
-`request_note`, because the host lowers the prompt and the tool schemas itself and the
-hook's JSON is not the wire: in the turn tabulated in
-`system/Meta/reports/acp-oc2-runtime-integration-20261031/evidence/EVIDENCE-frozen-k3732412.md`
-the hook carried 8592 characters of `system` against 8497 on the wire, and 13117
-characters of `tools` against 13813 (that file's prose quotes 8594 for the same turn — the
-prompt moved between the probe and the rerun, so treat the `system` pair as one measurement,
-not a constant). That is one measured turn, not a ratio. The two
-encodings differ in both directions (the hook is larger for `system`, smaller for `tools`),
-so neither bounds the other. `request_safety` is
-therefore `unsafe` or `soft` when the estimate is already past the window or the ceiling,
-`under` when it fits, and `unknown` when the turn reported no sizes — never `safe`.
-`safe` about the messages is not a promise about the request, and the two are separate
-fields so they cannot be read as one.
+A fold is offered only when the gate is open. The gate is reported by `status`.
 
-`budget.dispatch` is the verdict over the messages the daemon can see: `safe` (the
-`chars/4` estimate is within the working ceiling — it is an estimate, so it is only as
-safe as the estimate), `soft` (over the ceiling, still inside the provider window),
-`unsafe` (over the window — the provider will refuse, because OC2's own overflow
-recovery is disabled alongside its compaction), `unknown` (no limit was reported).
+`trigger`: a fold will carry a `trigger` field, `economic` or `pressure`, as another change adds
+it. This tree does not put it on the fold yet. The status gate already reports
+`gate.trigger`, with the values in the table below.
 
-The verdicts are not the enforcement; the moves are. OC2 enforces a budget by acting
-on it: while the projection is over its ceiling it takes legal, text-free moves —
-exclude a tool payload outside the kept tail, split an oversized block back into its
-children — and in one sync it keeps taking them. The loop is bounded by the state rather
-than by a constant: every move that lets it continue either omits rows that can never
-render again (an exclusion is permanent) or shrinks the projection, and the loop leaves
-whenever a move does neither, so it runs at most once per rendered row plus once per
-block. If that bound is reached with the projection still over, the reply carries
-`exhausted: true` and the daemon stops there — it does not claim it had no moves left
-when it merely ran out of bound. What it will not do is make a move that changes what
-the user or the assistant wrote, drop a row a block did not cover, or split a tool
-exchange: those would trade a size problem for a correctness one.
-The verdicts describe what is left after that work — `safe`, `soft`, `unsafe` — and none
-of them is a promise that the provider will accept the request, because the provider's
-window and tokenizer cannot be measured from here. What the daemon reports, the shim acts
-on: after applying the projection it measures the exact array it is about to dispatch, adds
-the prompt and tool schemas it sized this turn, and if the sum is over the window it refuses
-the turn with an error that carries both parts and the daemon's reason, instead of sending a
-request the provider can only reject. The window is the one the daemon named; when the reply
-names none — an error reply, or a projection reported without a budget — it falls back to
-the number this hook itself handed the daemon at the top of the turn, which is a stated
-window and not a guess at the provider's. It refuses only on that evidence, its own
-measurement against a stated window, never on the daemon's estimate alone: with no window
-from either side, a daemon that could not be reached, or a model that failed, the request is
-left as the host built it and the turn keeps running. That is the budget enforcement, and it
-is the one place this adapter is allowed to fail closed: a refusal the user sees costs one
-turn, and a provider rejection after a full dispatch costs the same turn plus the round trip.
+### Standing proposals
 
-When the shim refuses, nothing else has happened: no projection is applied further, no
-commit is made, and the size it measured is what the next turn reports as `observed`, so
-the daemon sees the same number the provider would have. OC2 itself does not truncate a row,
-drop a message's text, or cancel a turn to fit an estimate: a refusal with every in-scope
-move taken and reported is recoverable, and a silently shortened conversation is not.
+A fold stands until it ends. While it stands, every later `sync` offers the same fold again: the
+same token, the same `sources` and the same prompt. Rows that arrive while it stands do not
+replace it.
 
+A fold ends in one of these ways.
 
-`budget.tokens` counts rows and `budget.dispatch_tokens` is what that verdict was
-computed on. `budget.observed` is the shim's measurement of the request it dispatched on
-the previous turn (`chars`, `tokens`, `messages`, `"taken":"previous turn"`) — the array
-the provider actually received for the messages, including id-less messages that survive
-a fold because they were never attributed to a dropped row. It is a floor, not a
-description of the current turn: the next request may differ, and a commit moves the
-history past it, so the observation is stamped with the commit revision and lapses when a
-fold lands. A report that claims no messages, or fewer tokens than its own `chars / 4`
-implies, is refused rather than believed, and a refused report leaves the previous
-observation standing. The shim measures after it applies the projection and hands the
-number back on the next `sync`; that direction is the only one available — a previous-turn
-size can make a verdict more careful, never safer. The price is one turn: a fold that
-preserves an id-less message is dispatched before the daemon holds a measurement of it, so
-that turn's `dispatch` can still read `safe`; from the next turn the floor applies. And
-content that never had a row cannot be folded away — no verdict here makes it smaller, it
-only stops the reply from calling it small.
+- Its lease runs out. The lease is 180 seconds from the offer. In a test, a sync at 0 seconds and
+  again at 0 seconds gave the same token. A sync at 185 seconds gave a new token.
+- The plugin abandons it, with `abandon`.
+- It is committed, or it is refused.
+- A row it covers changes. The next `sync` then offers a new token. A commit with the old token
+  is refused with `stale_fold`.
 
-`budget.overhead` is this turn's other half: the sizes of the `system` parts and the
-`tools` schemas the hook carried (`"taken":"this turn"`), counted by the shim and sent as
-three numbers — no prompt text and no schema ever crosses the boundary. It is evidence,
-not a constant: the host may hand a different tool set next turn, so an absent report
-means `unknown`, never a remembered number and never zero. `budget.request_tokens` is the
-`dispatch_tokens` floor plus `ceil(system/4)` plus `ceil(tools/4)`; that addition assumes
-the hook's `messages` and these bytes do not overlap (the wire carries the messages plus a
-separate system message built from `system`), so nothing is counted twice — an assumption
-about the host's lowering, not something this plugin observes. A report whose parts do not
-add up to its own total is refused like an unbelievable measurement.
+A commit builds on the rows that arrived meanwhile. In a test, the rows grew from 14 to 18
+while a fold over the first 11 stood. The commit of that fold left rows 12 to 18 after the
+summary, so the rows that arrived meanwhile stay as they are.
 
-Rows carry the OC2 message as it is (`raw`), not a rendering of it, and the daemon stores
-`{oc2id}\u{1f}{raw json}` so it can render, classify and compare from one copy. A tool
-result is forwarded whole — nothing is clipped at a field boundary — and reasoning parts
-are kept, counted in the budget and rendered for the summary. That means a change anywhere
-in a row, including past the fourth kilobyte of a tool result the shim used to cut at, is
-visible as drift.
+### Examples
 
-The budget bills what it can see: the display rendering lists attachments by count and
-shortens no field, while the accounting renders the row whole, and any row or part whose
-shape this daemon does not model
-is billed from its raw JSON rather than as nothing, because a shape it cannot read is still
-content the provider receives — billing it as zero is the one direction that would report
-`safe` for a request the provider refuses. Content that never had a row is billed the same
-way: the projection leaves an id-less message in place unless the summary that replaced its
-owner is named in `covers`, and the shim's measurement is what tells the daemon how large that leaves the
-request; the prompt and the tool schemas are billed from the shim's same-turn sizes for the
-same reason.
+First request, with a window over target. The daemon offers a fold over three rows.
 
-An unnamed row is also a barrier for the daemon's own moves, not only for the projection. Because
-the shim carries it verbatim and no entry can address it, covering it with a block would leave its
-text in the request *and* inside a summary — content the kernel excluded reappearing through the
-summary's own words — and an `Op::Exclude` naming it would remove nothing while the daemon believed
-it gone. So such a row is never a fold member, never an exclusion candidate, and never named in
-`projection`, `keep` or `drop`; a fold stops in front of it and starts again behind it. Diagnostics
-that count a decision about a row the projection cannot address would be a claim the request does
-not support.
-
-Rows are compared on `(id, raw)` pairs, not ids alone. An unchanged prefix plus new
-trailing rows is a plain append; anything else — a rewritten payload under the same id,
-reordering, a shrink, a row that vanished — becomes a history rewrite:
-
-```jsonc
-{"op":"ok","tokens":1243,"rewrite":{"changed":1,"dropped":0,"blocks_dropped":2,"blocks_kept":0,
-  "epoch":2,"reproject":{"messages":24,"commit_rev":4,"mode":"committed"}},"fold":{…}}
+```json
+{"drop":[],"est_tokens":1690,"fold":{"bound_tokens":500,"output_allowance_tokens":12000,"prompt":"This is an internal request from the context manager. It is not from the user…","sources":["msg_001","msg_002","msg_003"],"span":["msg_001","msg_003"],"summary_target_tokens":375,"token":"325935…","units":[{"bound_tokens":500,"sources":["msg_001","msg_002","msg_003"],"span":["msg_001","msg_003"],"summary_target_tokens":375}]},"held":{"count":6,"digest":"9e9a189a…"},"keep":["msg_001","msg_002","…"],"moves":[{"kind":"fold","span":["msg_001","msg_003"]}],"ok":true,"projection":[{"id":"msg_001","kind":"message"},{"id":"msg_002","kind":"message"},"…"],"projection_digest":"09033e17…","state":"within","target_tokens":2000,"terminal":{"kind":"within"},"tokens":1690,"verb":"sync","version":2,"views":1}
 ```
 
-`changed` counts carried rows whose text moved, `dropped` the ids the host stopped
-reporting. Blocks whose sources moved are dropped by the kernel and everything else
-survives; `reproject` reports the follow-up commit that re-accounts the rows the
-invalidation orphaned (`mode:"committed"`, with its `commit_rev`), or that the kernel
-already matched what it would write (`mode:"unchanged"`, `commit_rev:null`). A re-projection
-the kernel refuses while rows are still unaccounted fails the call (`kind:"reproject"`)
-rather than serving a projection the kernel never accepted. Rows with no id are appended
-fresh — an id-less row cannot be carried. The kernel closes invalidation over the
-consumption edge (`folder` `8c1187d`), so a rewrite that drops a block also drops the
-retired children naming it; that is why no retained mode is needed.
+The same rows again. The reply carries the same token.
 
-`commit` reports the kernel's verdict as `accept`: `committed` for a new block,
-`duplicate` for a proposal the kernel already holds, `noop` when the accounting was
-already what the proposal asked for. The shim logs the last two at info level and applies
-the reply either way.
+```json
+{"drop":[],"est_tokens":1690,"fold":{"bound_tokens":500,"output_allowance_tokens":12000,"prompt":"This is an internal request from the context manager. It is not from the user…","sources":["msg_001","msg_002","…"],"span":["msg_001","msg_003"],"summary_target_tokens":375,"token":"325935…","units":[{"bound_tokens":500,"sources":["msg_001","msg_002","…"],"span":["msg_001","msg_003"],"summary_target_tokens":375}]},"held":{"count":6,"digest":"9e9a189a…"},"keep":["msg_001","msg_002","…"],"moves":[{"kind":"fold","span":["msg_001","msg_003"]}],"ok":true,"projection":[{"id":"msg_001","kind":"message"},{"id":"msg_002","kind":"message"},"…"],"projection_digest":"09033e17…","state":"within","target_tokens":2000,"terminal":{"kind":"within"},"tokens":1690,"verb":"sync","version":2,"views":1}
+```
 
+A sync after a row the fold covers has changed. The reply carries a new token and a `rewrite`.
+
+```json
+{"drop":[],"est_tokens":3669,"fold":{"bound_tokens":705,"output_allowance_tokens":12000,"prompt":"This is an internal request from the context manager. It is not from the user…","sources":["msg_001","msg_002","…"],"span":["msg_001","msg_011"],"summary_target_tokens":529,"token":"9fcc531d…","units":[{"bound_tokens":705,"sources":["msg_001","msg_002","…"],"span":["msg_001","msg_011"],"summary_target_tokens":529}]},"held":{"count":14,"digest":"2a03a909…"},"keep":["msg_001","msg_002","…"],"moves":[{"kind":"fold","span":["msg_001","msg_011"]}],"ok":true,"projection":[{"id":"msg_001","kind":"message"},{"id":"msg_002","kind":"message"},"…"],"projection_digest":"06365945…","rewrite":{"blocks_dropped":1,"blocks_kept":0,"changed":1,"dropped":0,"epoch":2,"reproject":{"commit_rev":3,"messages":14,"mode":"committed"}},"state":"over","target_tokens":2000,"tokens":3669,"verb":"sync","version":2,"views":11}
+```
+
+A sync that names a prefix the daemon holds, with `want_base`. Only the rows after the prefix are
+sent. The reply gives `rows_base` for the next sync.
+
+```json
+{"drop":["msg_001","msg_002","…"],"est_tokens":1889,"fold":{"bound_tokens":500,"output_allowance_tokens":12000,"prompt":"This is an internal request from the context manager. It is not from the user…","sources":["msg_004","msg_005","…"],"span":["msg_004","msg_006"],"summary_target_tokens":375,"token":"38d3d781…"},"held":{"count":9,"digest":"22013297…"},"keep":["msg_004","msg_005","…"],"moves":[{"kind":"fold","span":["msg_004","msg_006"]}],"ok":true,"projection":[{"at":"msg_001","block":1,"covers":["msg_001","msg_002","msg_003"],"kind":"summary","text":"A short summary of the first three rows."},{"id":"msg_004","kind":"message"},"…"],"projection_digest":"a3a1adc7…","rows_base":{"count":9,"token":"18d14071…"},"state":"within","target_tokens":2000,"terminal":{"kind":"within"},"tokens":1889,"verb":"sync","version":2,"views":2}
+```
+
+A `held` that does not match the daemon's prefix. The daemon answers `resync` and says what it holds.
+
+```json
+{"error":{"code":"resync","detail":"the daemon holds 11 rows and this shim names 9; send every row again"},"held":{"count":11,"digest":"ffc1b642…"},"ok":false,"resync":true,"verb":"sync","version":2}
+```
+
+A `fold_token` from a commit whose reply was lost. The fold was applied, so `fold` is `null`.
+
+```json
+{"drop":["msg_001","msg_002","…"],"est_tokens":2447,"fold":null,"held":{"count":11,"digest":"ffc1b642…"},"keep":["msg_004","msg_005","…"],"ok":true,"projection":[{"at":"msg_001","block":1,"covers":["msg_001","msg_002","msg_003"],"kind":"summary","text":"A short summary of the first three rows."},{"id":"msg_004","kind":"message"},"…"],"projection_digest":"0ba4cd35…","reconciliation":{"applied":true,"commit_rev":1,"fold_token":"0cf90cda…"},"state":"over","target_tokens":2000,"tokens":2447,"verb":"sync","version":2,"views":3}
+```
+
+### Errors for sync
+
+| code | when |
+|---|---|
+| `no_rows` | `rows` is missing. |
+| `bad_row` | A row has no `id`. |
+| `bad_request` | `held` and `base` are both sent, or a field has the wrong shape. |
+| `resync` | `base` names rows the daemon does not keep, or `held` does not match. The reply has `resync: true`, and the caller sends every row again. |
+| `recovery`, `io`, `lineage` and other internal codes | The daemon could not read or write its state. The `detail` names the step. |
+
+## commit
+
+`commit` applies the summary for a fold. The summary replaces the rows the fold covers.
+
+### Request
+
+| field | meaning |
+|---|---|
+| `session` | The session name. |
+| `fold` | The token from the `fold` object of the `sync` reply. |
+| `summary` | The text that replaces the covered rows. It must not be empty, and it must fit `bound_tokens`. |
+
+### Reply
+
+| field | meaning |
+|---|---|
+| `accept` | `committed` for a new block. |
+| `applied` | `true` when this call wrote the fold. `false` when it was already applied. |
+| `commit_rev` | The revision the fold was written at. |
+| `projection`, `projection_digest`, `keep`, `drop`, `tokens` | The projection after the commit, in the same form as `sync`. |
+| `fold` | `null`, because the fold is no longer offered. |
+| `reconciliation` | `{"fold_token", "applied", "commit_rev"}`. |
+| `unresolved` | `false` in the repeat reply that was seen. |
+| `detail` | A sentence, in a repeat reply. |
+| `views` | Render views, as in `sync`. |
+
+### Examples
+
+A commit that is accepted.
+
+```json
+{"accept":"committed","applied":true,"commit_rev":1,"drop":["msg_001","msg_002","…"],"fold":null,"keep":["msg_004","msg_005","…"],"ok":true,"projection":[{"at":"msg_001","block":1,"covers":["msg_001","msg_002","msg_003"],"kind":"summary","text":"A short summary of the first three rows."},{"id":"msg_004","kind":"message"},"…"],"projection_digest":"20ac7a45…","tokens":1044,"verb":"commit","version":2,"views":2}
+```
+
+The same token again, after it applied. Nothing is written. The reply repeats the state.
+
+```json
+{"applied":false,"commit_rev":1,"detail":"this fold was already applied; the reply is repeated and nothing was written again","drop":["msg_001","msg_002","…"],"fold":null,"keep":["msg_004","msg_005","…"],"ok":true,"projection":[{"at":"msg_001","block":1,"covers":["msg_001","msg_002","msg_003"],"kind":"summary","text":"A short summary of the first three rows."},{"id":"msg_004","kind":"message"},"…"],"projection_digest":"20ac7a45…","reconciliation":{"applied":true,"commit_rev":1,"fold_token":"325935…"},"tokens":1044,"unresolved":false,"verb":"commit","version":2,"views":2}
+```
+
+A commit whose token is not the pending fold, because the rows changed after the offer.
+
+```json
+{"code":"stale_fold","detail":"the requested fold is not the pending one","error":{"code":"stale_fold","detail":"the requested fold is not the pending one"},"ok":false,"verb":"commit","version":2}
+```
+
+A commit that arrives after a `sync` has moved on, with the rows that arrived meanwhile kept after
+the summary. The summary covers the eleven rows of the fold, and the rows 12 to 18 stay as they
+were.
+
+```json
+{"accept":"committed","applied":true,"commit_rev":5,"drop":["msg_001","msg_002","…"],"fold":null,"keep":["msg_012","msg_013","…"],"ok":true,"projection":[{"at":"msg_001","block":2,"covers":["msg_001","msg_002","msg_003","msg_004","msg_005","msg_006","msg_007","msg_008","msg_009","msg_010","msg_011"],"kind":"summary","text":"Summary of the first rows."},{"id":"msg_012","kind":"message"},"…"],"projection_digest":"779358b3…","tokens":2176,"verb":"commit","version":2,"views":14}
+```
+
+### Errors for commit
+
+| code | when |
+|---|---|
+| `no_fold` | `fold` is missing, or no fold is pending. The detail says which. |
+| `no_summary` | `summary` is missing. |
+| `empty_summary` | `summary` is empty. The refusal counts against the rows, as below. |
+| `over_bound` | The summary is longer than `bound_tokens`. The detail gives both numbers. |
+| `stale_fold` | The token is not the pending fold, because the rows changed. |
+| `post_commit` | The commit was written at `commit_rev`, and the step after it failed. The detail names the step. See below. |
+| `fold_moved` | The pending fold no longer matches the history when it is committed. The daemon drops the proposal. Ask for a new one with `sync`. |
+| `bad_request` | The session was reclaimed before the commit arrived. No fold was applied. |
+
+A refused summary, either empty or over bound, counts against the rows the fold covers. In a
+test, an empty answer was followed by a new fold over the same six rows, with a new token. An
+over-bound answer to that second fold followed. After those two refusals, the same six rows were
+not offered again, and `status` gave the gate `irreducible`.
+
+`post_commit` means the fold is in the journal. In a test the applied-fold record could not be
+written, so the commit returned `post_commit` with `commit_rev` 1 in the detail. The plugin
+repairs it by asking again with the same token. The repeat is answered from the record, as in
+the repeat example above, with `applied: false` and `reconciliation.applied: true`.
+
+```json
+{"code":"post_commit","detail":"the commit was accepted at revision 1 and is durable; the step after it failed with code applied_record: the applied-fold record could not be written: cannot replace …","error":{"code":"post_commit","detail":"the commit was accepted at revision 1 and is durable; the step after it failed with code applied_record: the applied-fold record could not be written: cannot replace …"},"ok":false,"verb":"commit","version":2}
+```
+
+`duplicate: true` is the kernel's answer when it already holds the same proposal and the daemon
+has no record of it. Then `applied` is `false` and nothing is written again. This answer was not
+produced in the test runs. The repeat reply above is what a retry normally gets.
+
+## abandon
+
+`abandon` gives a fold back. The rows it covers are offered again on their own merits.
+
+### Request
+
+| field | meaning |
+|---|---|
+| `session` | The session name. |
+| `fold` | The pending token. |
+| `reason` | Optional. `empty` says the summariser returned nothing. The daemon records that against the rows, as a refusal. Any other word, or none, records nothing. |
+
+### Reply
+
+`dropped` is `true` when the token was pending and is now cleared. It is `false` when the token
+was not pending. A second abandon of the same token gives `false`.
+
+```json
+{"dropped":true,"ok":true,"verb":"abandon","version":2}
+```
+
+### Errors for abandon
+
+`no_session` when `session` is missing. `no_fold` when `fold` is missing.
+
+## expand
+
+`expand` returns the text behind a handle. It reads and does not change state.
+
+### Handles
+
+- `b<n>` or `blk:<n>` names a block.
+- `row:<n>`, a bare sequence number, or `m<n>` names a row.
+
+### Request
+
+| field | meaning |
+|---|---|
+| `session` | The session name. |
+| `handle` | The handle to expand. Required. |
+| `depth` | `"full"` returns the rows a block covers, not its summary. |
+| `page` | The page, counted from 1. Default 1. |
+| `max_tokens` | The budget for one page. Default 8000. |
+| `start_id`, `end_id` | Row ids that bound the rows of a block. Only a block handle takes them. Both are optional. |
+
+### Reply
+
+`items` holds the entries. A block entry is `{"handle", "kind":"block", "tier", "text"}`, and
+`stamp` is added when the block has one. A row entry is `{"handle", "kind":"row", "text", "tier"}`.
+`page` and `pages` count the pages. When nothing is returned, `reason` says why. An unknown block
+is not an error. The reason then lists the active blocks, at most 20 of them.
+
+A block handle with no `depth`:
+
+```json
+{"items":[{"handle":"b1","kind":"block","stamp":{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"4607e9f8…","template_version":"v4"},"text":"A short summary of the first three rows.","tier":0}],"ok":true,"page":1,"pages":1,"verb":"expand","version":2}
+```
+
+A block handle with a row range:
+
+```json
+{"items":[{"handle":"row:2","kind":"row","text":"message 2 lorem ipsum dolor sit amet…","tier":null}],"ok":true,"page":1,"pages":1,"verb":"expand","version":2}
+```
+
+A block that was retired by a later merge:
+
+```json
+{"items":[],"ok":true,"reason":"no longer available: block 1 has been retired; active blocks: b2 (tier 0, m00001–m00011) \"Summary of the first rows\"","verb":"expand","version":2}
+```
+
+### Errors for expand
+
+`bad_request` when `handle` is missing. It is also returned when `start_id` or `end_id` is sent
+with a row handle, when the start comes after the end, and when an id is not covered by the
+block. Its `detail` says which.
+
+```json
+{"code":"bad_request","detail":"start_id and end_id select rows of a block: give the block's handle (b<n>) with them, not a row handle","error":{"code":"bad_request","detail":"start_id and end_id select rows of a block: give the block's handle (b<n>) with them, not a row handle"},"ok":false,"verb":"expand","version":2}
+```
+
+## search
+
+`search` finds rows by text.
+
+### Request
+
+| field | meaning |
+|---|---|
+| `session` | The session name. |
+| `query` | The text to find. Must not be empty. |
+| `max_results` | Between 1 and 50. Default 10. |
+| `scope` | Absent is the live search. `"behind_summary"` searches only the rows that stand behind an active summary. Any other value is refused. |
+
+### Reply
+
+`matches` holds `{"handle", "row", "excerpt", "tier"}`. A behind-summary search adds `block` to
+each match, and its reply carries `scope` and `more`.
+
+```json
+{"matches":[{"excerpt":"message 9 lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem…","handle":"row:9","row":"msg_009","tier":null}],"ok":true,"verb":"search","version":2}
+```
+
+```json
+{"matches":[{"block":"b2","excerpt":"message 2 lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem…","handle":"row:2","row":2,"scope":"behind_summary","tier":0}],"more":false,"ok":true,"scope":"behind_summary","verb":"search","version":2}
+```
+
+### Errors for search
+
+`bad_request` when `query` is missing or empty, and when `scope` is not a known value.
+
+```json
+{"code":"bad_request","detail":"scope \"elsewhere\" is not known: use \"behind_summary\", or leave scope out for the live search","error":{"code":"bad_request","detail":"scope \"elsewhere\" is not known: use \"behind_summary\", or leave scope out for the live search"},"ok":false,"verb":"search","version":2}
+```
+
+## status
+
+`status` reads the session's state. It proposes nothing and changes nothing.
+
+### Reply
+
+| field | meaning |
+|---|---|
+| `state` | `within` or `over`. |
+| `tokens`, `messages` | The projection's size, and the number of rows held. |
+| `blocks`, `active_blocks` | The blocks ever made, and the ones still standing. |
+| `block_list` | Each active block: `handle` (`b<n>`), `tier`, `title`, `first_id` and `last_id`. |
+| `tiers` | Each block: `id`, `tier`, `active`, `children` and `covers`. Retired blocks are included. |
+| `commit_rev`, `history_rev`, `epoch` | The last commit's revision, the history's revision, and the epoch. |
+| `stamps` | One record per block a commit created: `block`, `commit_rev`, `policy_digest`, `template_digest` and `template_version`. |
+| `compaction` | The last journal checkpoint, or `null`. |
+| `pending_fold` | The pending token, or `null`. |
+| `gate` | The verdict the next `sync` acts on: `open`, `code`, `line` and `trigger`. |
+| `open` | The number of sessions this daemon holds. |
+| `state_dir`, `lock` | The absolute state directory, and `lock: {path, held}`. |
+| `events` | `{path, seq}` for the trace log. `path` is `null` when tracing is off. |
+
+Gate codes: `open`, `within_budget`, `irreducible`, `plan_unknown`, `no_ceiling`,
+`ceiling_unknown`, `projection_unknown`, `release_unknown`, `nudge_declined`,
+`stalled_summary_gain`, `benefit_below_floor` and `lifetime_below_break_even`.
+`gate.trigger` is `pressure_threshold`, `pressure_caller`, `pressure_seam` or `null`.
+
+```json
+{"active_blocks":1,"block_list":[{"first_id":"msg_001","handle":"b1","last_id":"msg_003","tier":0,"title":"A short summary of the first three rows"}],"blocks":1,"commit_rev":1,"compaction":null,"epoch":1,"events":{"path":null,"seq":0},"gate":{"code":"within_budget","line":"no fold: 1,044 of 1,500 tokens, under the fold threshold","open":false,"trigger":null},"history_rev":6,"lock":{"held":true,"path":"/tmp/oc2doc-AMKlkK/.lock"},"messages":6,"ok":true,"open":1,"pending_fold":null,"stamps":[{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"4607e9f8…","template_version":"v4"}],"state":"within","state_dir":"/tmp/oc2doc-AMKlkK","tiers":[{"active":true,"children":[],"covers":3,"id":1,"tier":0}],"tokens":1044,"verb":"status","version":2}
+```
+
+While a fold stands, `gate` is open and its `line` gives the seconds left on the lease:
+
+```json
+{"gate":{"code":"open","line":"fold open: 1,690 tokens is over the 1,500-token fold threshold; a proposal already waits for its answer with 179 s of lease left.","open":true,"trigger":"pressure_threshold"},"pending_fold":"325935…"}
+```
+
+### Errors for status
+
+`no_session` when `session` is missing.
+
+## reset
+
+`reset` moves the session's journal aside and starts again from the rows sent. It is the only
+verb that retires a journal. The daemon does not reset on its own.
+
+### Request
+
+`session`, and `rows` (optional). Without `rows`, the session starts empty.
+
+### Reply
+
+`messages` is the number of rows written. `stale` is the path the old journal was moved to, named
+`<session>.stale-<millis>` in the state directory.
+
+```json
+{"messages":3,"ok":true,"stale":"/tmp/oc2doc-AMKlkK/ses_doc.stale-1798123688639","verb":"reset","version":2}
+```
+
+## adopt
+
+`adopt` is a read-only report on a session's state directory. It changes nothing. A caller can
+use it to decide whether to take over a store another process left.
+
+### Reply
+
+`adoptable`, `journaled` (the number of journaled rows), `row_count` (the rows sent),
+`unaccounted_rows` and `unaccounted` (the ids of rows the journal does not hold), and `reason`.
+
+With no journal in the state directory, the store is adoptable and empty.
+
+```json
+{"adoptable":true,"journaled":0,"ok":true,"reason":"no journal in the state directory: there is nothing to adopt over","row_count":3,"session":"ses_new","unaccounted":["msg_001","msg_002","msg_003"],"unaccounted_rows":3,"verb":"adopt","version":2}
+```
+
+With a journal that the daemon cannot bind to its lineage, `adopt` refuses with `recovery`:
+
+```json
+{"code":"recovery","detail":"the bound history is still in its first epoch, so it cannot differ from the lineage: refusing to rebuild","error":{"code":"recovery","detail":"the bound history is still in its first epoch, so it cannot differ from the lineage: refusing to rebuild"},"ok":false,"verb":"adopt","version":2}
+```
+
+## Error codes
+
+| code | from | meaning |
+|---|---|---|
+| `bad_json` | any line | The line is not a JSON object. |
+| `version_mismatch` | any request | The version is not 2, or is missing. |
+| `no_verb` | any request | The request has no `verb`. |
+| `unknown_verb` | any request | The `verb` is not one of the eight. |
+| `bad_request` | several | A field is missing or has the wrong shape. The `detail` says which. |
+| `no_session` | several | `session` is missing. |
+| `no_rows`, `bad_row` | `sync` | `rows` is missing, or a row has no `id`. |
+| `resync` | `sync` | The prefix the caller named does not match. Send every row again. |
+| `no_fold` | `commit`, `abandon` | No token, or no pending fold. |
+| `no_summary`, `empty_summary` | `commit` | No summary, or an empty one. |
+| `over_bound` | `commit` | The summary is longer than `bound_tokens`. |
+| `stale_fold` | `commit` | The token is not the pending fold. |
+| `post_commit` | `commit` | The fold was written, and a later step failed. Ask again with the same token. |
+| `fold_moved` | `commit` | The pending fold no longer matches the history. |
+| `recovery`, `io`, `lineage` and others | any | An internal step failed. The `detail` names it. |
+
+The daemon may send other internal codes. Treat any code this table does not list as a failed
+step, and read its `detail`.
