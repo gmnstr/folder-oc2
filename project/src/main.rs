@@ -67,10 +67,15 @@ use folder_core::{
     Seq, StoreId, ViewId,
 };
 
+mod behind_search;
+mod block_title;
 mod config;
 // The digest is the model-free leaf move: `digest_oversized` reaches it from
 // `structure()` when a row is larger than a summary prompt should carry.
 mod digest;
+mod expand_range;
+mod fold_gate;
+mod fold_prompt;
 mod former;
 // The projection digest names the materialised projection as one string, so two
 // readers can tell they hold the same entries without comparing the entries.
