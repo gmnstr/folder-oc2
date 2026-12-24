@@ -186,7 +186,8 @@ const rows = (n: number) =>
   check("the refusal does not replay the claimed work", elapsed < 2_000, `${elapsed}ms`)
 }
 
-// Intermediate rewrites carry all minted IDs, even when the final set is empty.
+// Recovery restores the recorded counters and replays nothing, so a record of 100,000 rewrites is
+// answered at once. Its journal is empty, so the answer is a refusal.
 {
   const session = "ses_replay_intermediate"
   writeFileSync(join(dir, `${session}.store`), "0".repeat(32))
@@ -194,7 +195,7 @@ const rows = (n: number) =>
   writeFileSync(join(dir, `${session}.lineage`), JSON.stringify({next_id:100001, epoch:100000, rev:199999, items:[]}))
   const one = daemon()
   const reply = await Promise.race([one.call({version:2, verb:"sync", session, limit:LIMIT, rows:rows(2)}), new Promise<any>(resolve => setTimeout(() => resolve({ok:false, verb:"sync", error:{code:"timeout", detail:"the daemon did not answer within 2 000 ms"}}), 2000))])
-  check("intermediate replay work is bounded", reply.ok === false && /bound/.test(String(reply.error?.detail)), JSON.stringify(reply))
+  check("a record of 100,000 rewrites is answered without replaying them", reply.ok === false && reply.error?.code === "recovery", JSON.stringify(reply))
   await one.stop()
 }
 

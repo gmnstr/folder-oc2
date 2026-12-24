@@ -509,6 +509,8 @@ const shownIds = (reply: any) =>
   const huge = "y".repeat(45_000) // past the shipped summary_row_chars (40,000)
   const incoming = [
     { id: "msg_ex_0", type: "user", raw: { type: "user", text: huge } },
+    // Answered, so it is history: a request still waiting for its answer is never digested.
+    { id: "msg_ex_a", type: "assistant", raw: { type: "assistant", content: [{ type: "text", text: "Read." }] } },
     ...rows(3).map((entry: any) => ({ ...entry, id: entry.id.replace("msg_", "msg_ex_") })),
   ]
   const synced = await call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: incoming })
