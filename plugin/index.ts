@@ -700,11 +700,70 @@ interface RowsBase {
   readonly token: string
   readonly texts: ReadonlyArray<string>
 }
-const rowsBases = new WeakMap<object, Map<string, RowsBase>>()
+/** #44: the row texts are kept for the life of a backend, so the store is bounded. A
+ * session past either cap loses its base and the next sync sends every row, which the
+ * daemon answers exactly as it answers a first sync: an eviction costs bytes, never a
+ * wrong projection. The session cap is the daemon's own `SESSION_CAP`: a session it has
+ * dropped gets no base from here either. The character budget bounds memory when a few
+ * sessions carry very long histories. */
+const ROWS_BASE_SESSIONS = 32
+const ROWS_BASE_CHARS = 8_000_000
+
+/** Least recently used first. Insertion order is recency: a read or a write moves the
+ * session to the end, and the front is evicted while either cap is exceeded. */
+class RowsBases {
+  private readonly sessions = new Map<string, { base: RowsBase; chars: number }>()
+  private chars = 0
+
+  constructor(
+    private readonly maxSessions: number,
+    private readonly maxChars: number,
+  ) {}
+
+  get(sessionID: string): RowsBase | undefined {
+    const kept = this.sessions.get(sessionID)
+    if (kept === undefined) return undefined
+    this.sessions.delete(sessionID)
+    this.sessions.set(sessionID, kept)
+    return kept.base
+  }
+
+  set(sessionID: string, base: RowsBase): void {
+    this.delete(sessionID)
+    const chars = base.texts.reduce((sum, text) => sum + text.length, 0)
+    // A history larger than the whole budget is not kept at all: keeping it would
+    // evict every other session for one that cannot stay anyway.
+    if (chars > this.maxChars) return
+    this.sessions.set(sessionID, { base, chars })
+    this.chars += chars
+    while (this.sessions.size > this.maxSessions || this.chars > this.maxChars) {
+      const oldest = this.sessions.keys().next().value as string
+      this.delete(oldest)
+    }
+  }
+
+  delete(sessionID: string): void {
+    const kept = this.sessions.get(sessionID)
+    if (kept === undefined) return
+    this.chars -= kept.chars
+    this.sessions.delete(sessionID)
+  }
+}
+
+const rowsBases = new WeakMap<object, RowsBases>()
+
+function basesOf(backend: object): RowsBases {
+  let sessions = rowsBases.get(backend)
+  if (sessions === undefined) {
+    sessions = new RowsBases(ROWS_BASE_SESSIONS, ROWS_BASE_CHARS)
+    rowsBases.set(backend, sessions)
+  }
+  return sessions
+}
 
 /** The longest prefix of `texts` the daemon is known to hold, with the token naming it. */
 function baseFor(backend: object, sessionID: string, texts: ReadonlyArray<string>): { token: string; count: number } | undefined {
-  const kept = rowsBases.get(backend)?.get(sessionID)
+  const kept = basesOf(backend).get(sessionID)
   if (kept === undefined) return undefined
   const limit = Math.min(kept.texts.length, texts.length)
   let count = 0
@@ -715,24 +774,48 @@ function baseFor(backend: object, sessionID: string, texts: ReadonlyArray<string
 function rememberBase(backend: object, sessionID: string, stated: unknown, texts: ReadonlyArray<string> | undefined): void {
   const token = (stated as { token?: unknown } | null | undefined)?.token
   const count = (stated as { count?: unknown } | null | undefined)?.count
-  let sessions = rowsBases.get(backend)
   if (typeof token !== "string" || texts === undefined || count !== texts.length) {
-    sessions?.delete(sessionID)
+    basesOf(backend).delete(sessionID)
     return
   }
-  if (sessions === undefined) {
-    sessions = new Map()
-    rowsBases.set(backend, sessions)
-  }
-  sessions.set(sessionID, { token, texts })
+  basesOf(backend).set(sessionID, { token, texts })
 }
 
 function forgetBase(backend: object, sessionID: string): void {
-  rowsBases.get(backend)?.delete(sessionID)
+  basesOf(backend).delete(sessionID)
 }
 
 /** Perf prototype: a request may carry its `rows` already serialised. */
-const PREBUILT_ROWS = Symbol("acp-oc2.rows-text")
+export const PREBUILT_ROWS = Symbol("acp-oc2.rows-text")
+
+/** #45: the queue bounds. A sync-class request may hold at most `QUEUE_SYNC_REQUESTS`
+ * places and `QUEUE_SYNC_BYTES` of rows; `commit` and `abandon` may use the whole of
+ * `QUEUE_ALL_REQUESTS` and `QUEUE_ALL_BYTES`, so syncs can never starve a settlement. */
+const QUEUE_SYNC_REQUESTS = 4
+const QUEUE_SYNC_BYTES = 4_000_000
+const QUEUE_ALL_REQUESTS = 8
+const QUEUE_ALL_BYTES = 8_000_000
+
+/** #45: a request refused because the backend's queue is full. It is not a
+ * `DaemonError` on purpose: the turn takes the path an unavailable daemon takes, which
+ * is the one the caller already handles. */
+export class QueueFull extends Error {
+  readonly code = "queue_full"
+
+  constructor(message: string) {
+    super(message)
+    this.name = "QueueFull"
+  }
+}
+
+/** The rows bytes a request carries, read without serialising anything. Only a
+ * prebuilt rows text has a size known before the send; any other request counts as
+ * zero bytes and is bounded by the request count alone. */
+function prebuiltBytes(request: unknown): number {
+  if (request === null || typeof request !== "object") return 0
+  const text = (request as Record<symbol, unknown>)[PREBUILT_ROWS]
+  return typeof text === "string" ? text.length : 0
+}
 
 /** `JSON.stringify({ version: 2, ...request })` when the rows text is attached and
  * `rows` is a plain own property; `undefined` sends the caller to the original path. */
@@ -768,6 +851,9 @@ export class Backend {
    * session's daemon. Once set, no successor is spawned and the turn fails by name. */
   private disposed = false
   private queue: Promise<unknown> = Promise.resolve()
+  /** #45: admitted requests not yet settled, and the rows bytes they carry. */
+  private pending = 0
+  private pendingBytes = 0
   private buffer = ""
   private waiters: Waiter[] = []
   /** A predecessor's retirement, awaited once before the first spawn. The exit is the
@@ -788,12 +874,35 @@ export class Backend {
    * The round trip is timed around this request alone, after the queue wait: what a
    * slow turn costs in the daemon has to be tellable from what it costs in the
    * provider, and a duration measured from before the queue would carry the previous
-   * request's time. The verb is the protocol's own word — a shape, never a payload. */
+   * request's time. The verb is the protocol's own word — a shape, never a payload.
+   *
+   * #45: the queue is bounded. A request over the bound is refused here, before
+   * anything is serialised, with `QueueFull`. `commit` and `abandon` settle a paid
+   * summary, so they may use the whole bound; every other request stops at the smaller
+   * sync bound and leaves the rest of it free for them. A request is counted from
+   * admission until its own send has settled, whatever the outcome, so the counters
+   * return to zero once the queue drains. */
   call(request: unknown, timeoutMs: number): Promise<Reply> {
     const verb =
       typeof request === "object" && request !== null && typeof (request as Record<string, unknown>).verb === "string"
         ? String((request as Record<string, unknown>).verb)
         : "request"
+    const bytes = prebuiltBytes(request)
+    const settles = verb === "commit" || verb === "abandon"
+    const maxRequests = settles ? QUEUE_ALL_REQUESTS : QUEUE_SYNC_REQUESTS
+    const maxBytes = settles ? QUEUE_ALL_BYTES : QUEUE_SYNC_BYTES
+    // A single request larger than the byte bound is admitted into an empty queue: it
+    // would otherwise never run at all. It is only ever refused behind other work.
+    if (this.pending >= maxRequests || (this.pending > 0 && this.pendingBytes + bytes > maxBytes)) {
+      return Promise.reject(
+        new QueueFull(
+          `the backend already holds ${this.pending} request(s) and ${this.pendingBytes} bytes; ` +
+            `the ${verb} is refused before it is sent`,
+        ),
+      )
+    }
+    this.pending += 1
+    this.pendingBytes += bytes
     const run = this.queue.then(async () => {
       const started = Date.now()
       try {
@@ -801,10 +910,17 @@ export class Backend {
       } finally {
         // Both outcomes, because a failed call still spent the turn's time.
         info(`backend ${verb}: ${Date.now() - started} ms`)
+        this.pending -= 1
+        this.pendingBytes -= bytes
       }
     })
     this.queue = run.catch(() => undefined)
     return run
+  }
+
+  /** The requests the backend holds, admitted and not yet settled, and their bytes. */
+  get queued(): { requests: number; bytes: number } {
+    return { requests: this.pending, bytes: this.pendingBytes }
   }
 
   /** Be told about a predecessor's retirement on the same state directory, and wait for
@@ -2186,9 +2302,11 @@ async function commitFold(
     }
   } catch (error) {
     if (isDaemonError(error)) {
-      // A floor persistence error is emitted after the commit was applied. The
-      // token must be reconciled before this session can prepare another fold.
-      if (error.code === "commit_unresolved" || error.code === "floor") {
+      // A floor persistence error is emitted after the commit was applied, and
+      // `post_commit` is any failure after the commit became durable: the fold landed
+      // whatever the reply said. The token must be reconciled before this session can
+      // prepare another fold, so none of these is an abandonment.
+      if (error.code === "commit_unresolved" || error.code === "floor" || error.code === "post_commit") {
         notice.unknown()
         return { result: "unresolved" }
       }
