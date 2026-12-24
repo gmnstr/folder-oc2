@@ -34,7 +34,11 @@ setup and leaves context management off for that session. It does not fall back 
 
 ### handoff
 
-With `handoff: "on"`, the plugin keeps the provider's prompt cache warm after a fold, because a fold makes the next request shorter and the cache misses once. While a hold stands, the plugin keeps sending the old projection, and one background request sends the new projection so the provider caches it; the conversation then switches, and a hold ends after at most 24 requests. The plugin reads only the cached-token count from each response, and it never stores or logs the response body.
+A fold makes the start of the next request new, so the provider's prompt cache misses once. With `handoff: "on"`, the plugin avoids that miss. After a background fold commits, the conversation keeps its old, already cached view. New messages are added to that view as they arrive. The next fold's summary request then goes through the session itself and carries the new view, so the provider caches it. When that request has finished, the conversation switches to the new view.
+
+The conversation also switches, without the warm-up, when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails, or after 24 requests. The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once. The number of cached tokens in the `handoff` event is the one OpenCode reports for the summary request. The plugin reads no provider response.
+
+While a hold stands, the requests are larger than they would be without the handoff.
 
 ## Validation
 
