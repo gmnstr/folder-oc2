@@ -321,7 +321,7 @@ export const CATEGORIES: Record<string, string[]> = {
  * `checks/replay-prod.ts` runs group "a", `checks/replay-prod-b.ts` runs group
  * "b", both through the same engine with the same assertions.
  *
- * Measured debug wall time per arm (CT104, jobs 4) that set the partition:
+ * Measured debug wall time per arm (<test-host>, jobs 4) that set the partition:
  * tools-60k 698 s, toolheavy-200k 808 s, tools-200k-seed2 381 s, tools-200k
  * 333 s, faults-200k 336 s, default-wiring-200k 325 s, omit-60k 232 s,
  * faults-commit-200k 125 s, prose-128k 59 s, envelope-breakout-128k 58 s,

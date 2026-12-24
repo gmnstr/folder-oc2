@@ -1,6 +1,6 @@
 // Survey the live OC2 store for the shapes `project/src/rows.rs` models.
 //
-// Run: bun checks/fixtures/oc2-v2/capture.ts
+// Run: bun checks/fixtures/oc2-v2/capture.ts <opencode-db>
 //
 // Read-only: opens the database with `readonly: true` and never writes to it.
 // Redacted: every string is replaced by its length before anything leaves this
@@ -14,7 +14,11 @@
 
 import { Database } from "bun:sqlite"
 
-const DB = "/var/opencode-db/opencode.db"
+const DB = process.argv[2]
+if (!DB) {
+  console.error("usage: bun checks/fixtures/oc2-v2/capture.ts <opencode-db>")
+  process.exit(2)
+}
 const OUT_DIR = "/tmp/work/oc2-v2"
 const OUT = `${OUT_DIR}/shapes.json`
 

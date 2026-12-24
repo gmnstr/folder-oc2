@@ -5,7 +5,7 @@ before `bun checks/ledger-replay.ts` was executed once in this worktree. The
 hashes below are the instrument as it stood at that moment; a later edit to any
 of them makes this record stale, and the report must say which hash moved and why.
 
-Pearl `prl-bdb2c9` (ACP-OC2 A5). Worktree `/mnt/vault/workspaces/acp-oc2.worktrees/a5`,
+Task (ACP-OC2 A5). Worktree `<sibling-repo>/a5`,
 branch `feat/a5-replay-auto-compress`, base `master` @ `0130222`.
 
 ## 1. Objective

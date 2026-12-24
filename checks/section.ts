@@ -131,7 +131,7 @@ function start(dir: string): Daemon {
 // the daemon only sends a section when it is strictly shorter, so a fixture of
 // short lines would exercise the refusal path instead of the section.
 
-const PATH = "/mnt/vault/workspaces/folder-oc2/project/src/rows.rs"
+const PATH = "/example/repo/project/src/rows.rs"
 
 function body(version: number, count: number): string[] {
   return Array.from({ length: count }, (_, index) => {

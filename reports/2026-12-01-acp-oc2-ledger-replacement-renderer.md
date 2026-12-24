@@ -1,8 +1,8 @@
 # Ledger replacement renderer: a span replaced from the ledger head, in two shapes
 
-Ticket `prl-23ce7c`, lane A2 of the ACP-OC2 deterministic ledger-backed auto-compression workstream.
+Task, lane A2 of the ACP-OC2 deterministic ledger-backed auto-compression workstream.
 Branch `feat/a2-ledger-replacement-renderer`, cut from `master` @ `8517756`. Worktree
-`/mnt/vault/workspaces/acp-oc2.worktrees/a2`.
+`<sibling-repo>/a2`.
 
 Status: implemented and verified; no new reds against the base tree. The acp-rust daemon and
 `project/` are untouched (`git diff --stat master -- project/` is empty).
@@ -187,7 +187,7 @@ finding carrying an evidence pointer must not render `verified`.
 
 ## 9. Verification performed
 
-All commands were run in this worktree, and the check sweep and typecheck were run inside CT104
+All commands were run in this worktree, and the check sweep and typecheck were run inside <test-host>
 through the lane runner (the vault host has no TypeScript compiler and cannot spawn the daemon).
 
 | Command | Result |

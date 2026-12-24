@@ -4,12 +4,12 @@ Status: template only. No probes written, no corpus selected, **no thresholds se
 threshold field is blank and operator-owned (PLAN §4.2 line 450: "The quality rubric, corpus, and
 thresholds (§4.2) … The numbers above are proposals.").
 
-- Governs: `/mnt/vault/system/Meta/reports/2026-11-11-acp-oc2-production-readiness/PLAN.md` §4.2
+- Governs: `<private-notes>` §4.2
   (lines 346–354) and contract §3C in
-  `/mnt/vault/system/Meta/reports/acp-oc2-replacement-contract/fixtures/acp-oc2-replacement-readiness-candidate.md`.
-- Corpus source: exports from `/mnt/vault/workspaces/acp-oc2/reports/quality-corpus.ts`
+  `<private-notes>`.
+- Corpus source: exports from `<repo>/reports/quality-corpus.ts`
   (`--export`) — ordered JSONL rows `{seq, id, type, raw}`, plus `manifest.json` with per-session
-  sha256. See `/mnt/vault/workspaces/acp-oc2/reports/quality-corpus.md`.
+  sha256. See `<repo>/reports/quality-corpus.md`.
 
 ## 0. Rules that apply to every probe
 
@@ -252,7 +252,7 @@ cover, and how many probes per stratum per question. Neither is set here.
 probe:        Q4-example-001
 question:     Q4
 stratum:      <operator-defined>
-session:      ses_f27602b46ffekKlNHUnVQr82ej
+session:      ses_example000660000000000
 source span:  seq 90..140  (export sha256 9293d7305d27217d8e5a9e86337c7714c71f2c429d6fb754ef4e7cb4dba486db,
               manifest rows 90..140)
 source quote: "const EXCERPT_ROW_CHARS = 40_000"

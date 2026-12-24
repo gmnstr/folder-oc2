@@ -36,7 +36,7 @@ bun reports/quality-corpus.ts --export <ids-file> <out-dir>
 
 `<ids-file>` is one session id per line; `<out-dir>` receives `<session>.jsonl` plus
 `manifest.json` (schema `acp-oc2-quality-corpus/v1`, per-session `sha256`, `rows`, `chars`).
-The export opens `/var/opencode-db/opencode.db` read-only (`create: false`) and writes the
+The export opens `<opencode-db>` read-only (`create: false`) and writes the
 full recorded transcript — treat the output as sensitive, keep it under the isolated run dir.
 
 Strata (D9, `DECISIONS.md:98-110`): `long-with-tools`, `overflow-boundary`, `tool-heavy`,
@@ -75,11 +75,11 @@ Hard requirements, checked before the run:
 
 1. No `acp-oc2d` process of the lab profile is alive:
    `pgrep -af acp-oc2d` must return nothing matching the lab state dir.
-2. The live instance on `:4096`, `/var/opencode-db` and operator workspaces are never
+2. The live instance on `:4096`, `<opencode-db>` and operator workspaces are never
    used by the run. Dedicated `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
    `OPENCODE_CONFIG_DIR` and a dedicated state dir per arm.
 3. The live DB row count is recorded before and after:
-   `SELECT count(*) FROM session_message;` against `/var/opencode-db/opencode.db`
+   `SELECT count(*) FROM session_message;` against `<opencode-db>`
    **read-only**. Any change means the boundary was crossed; the run is void.
 4. No network beyond loopback for the unspent half. The stub binds `127.0.0.1:0`.
 
@@ -111,7 +111,7 @@ Per pair, per arm the driver walks the corpus turn by turn:
    not fabricated.
 
 **The replay engine drives no daemon.** `project/target/debug/acp-oc2d` is stale relative
-to `project/src` and `/var/opencode-db` is out of bounds for WP16, so no fold, commit,
+to `project/src` and `<opencode-db>` is out of bounds for WP16, so no fold, commit,
 summary or restore path is exercised. In replay output `folds`, `commits` are `0` and
 `commit_unresolved` / `authoritative_loss` are `false` unless a negative control plants
 them. `engine.json` carries that fact and the analyser prints it in the report header:

@@ -7,7 +7,7 @@
 // `assertCheckGroups()` refuses to run when the groups are not a partition of
 // the matrix (a dropped arm, a duplicated arm or an unknown name).
 //
-// Measured debug-daemon wall times (CT104, 4 cores) that motivated the split:
+// Measured debug-daemon wall times (<test-host>, 4 cores) that motivated the split:
 //   group a ~700-830 s (tools-60k, tools-200k, tools-200k-seed2, toolheavy-200k)
 //   group b ~300-350 s (the other 14 arms, including the config and planted controls)
 // Release-daemon times are ~9x lower; the budget is set by the debug build.

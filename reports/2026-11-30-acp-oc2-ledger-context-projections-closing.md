@@ -1,27 +1,27 @@
 # ACP-OC2 — Ledger-informed, cache-aware context projections: workstream close
 
-Spec: `system/Meta/reports/2026-11-30-acp-oc2-ledger-context-projections/spec.md`
-Plan: `system/plans/2026-11-30-acp-oc2-ledger-context-projections-atomic.md`
-Pearl: `prl-c07250` (ten child tickets, T1–T10)
-Merged tree: `workspaces/acp-oc2` `master` at `1a8ded1`
-Pinned kernel: `workspaces/acp-rust` `ec4c5f3a12aa9fd93808694f3df0d6bd1afa4373`, kernel worktree `3e4b2cbf4c561b60b5d8416cc9040ff94948e21d` (untouched throughout)
+Spec: `<private-notes>`
+Plan: `<private-notes>`
+Tasks (ten child tickets, T1–T10)
+Merged tree: `<repo>` `master` at `1a8ded1`
+Pinned kernel: `<sibling-repo>` `ec4c5f3a12aa9fd93808694f3df0d6bd1afa4373`, kernel worktree `3e4b2cbf4c561b60b5d8416cc9040ff94948e21d` (untouched throughout)
 
 This report rolls up the ten atomic tickets. Each ticket has its own report or, where it shipped code and a check without prose, its check and module headers; this one says what the workstream established, what it deliberately did not, and how each of the specification's 29 user stories was served.
 
 ## 1. What was built
 
-| Ticket | Pearl | Merge | Deliverable |
+| Ticket | Merge | Deliverable |
 |---|---|---|---|
-| T1 | `prl-6fc420` | `21e6755` | Non-ledger baseline matrix: five arms on one history, `checks/baseline-sweep.ts`, `checks/support/cache-floor.ts` |
-| T2 | `prl-b044a2` | `e540b10` | Wire-level capture proxy and route cache-behaviour probes, `tools/wire-capture/*` |
-| T3 | `prl-9bc1b6` | `a7b0f01` | Ledger reader, epistemic-status derivation, deterministic differential adapter: `tools/ledger-adapter.ts`, `tools/ledger-store.ts`, `checks/ledger-adapter.ts` |
-| T4 | `prl-40c79d` | `5b4b286` | Prefactor: projection dispatch, daemon billing and eligibility seams opened without behaviour change |
-| T5 | `prl-3173a2` | `0ba3007` | External augmentation projection entry, materialisation at the head slot, token billing |
-| T6 | `prl-9ca8d5` | `82369e3` | Canonical materialised-projection digest over transcript and augmentation entries |
-| T7 | `prl-827db6` | `b135622` | Event-driven checkpoint eligibility and the break-even `L*` policy gate |
-| T8 | `prl-78c7c3` | `1a8ded1` | Ledger-augmented multi-arm replay and supersession fidelity grading |
-| T9 | `prl-ff4e63` | `145cf62` | Operational checkpoint expectations delivered inside ledger tool responses |
-| T10 | `prl-b79473` | — | Conditional historical prefix registry: closed on the negative finding, not built |
+| T1 | `21e6755` | Non-ledger baseline matrix: five arms on one history, `checks/baseline-sweep.ts`, `checks/support/cache-floor.ts` |
+| T2 | `e540b10` | Wire-level capture proxy and route cache-behaviour probes, `tools/wire-capture/*` |
+| T3 | `a7b0f01` | Ledger reader, epistemic-status derivation, deterministic differential adapter: `tools/ledger-adapter.ts`, `tools/ledger-store.ts`, `checks/ledger-adapter.ts` |
+| T4 | `5b4b286` | Prefactor: projection dispatch, daemon billing and eligibility seams opened without behaviour change |
+| T5 | `0ba3007` | External augmentation projection entry, materialisation at the head slot, token billing |
+| T6 | `82369e3` | Canonical materialised-projection digest over transcript and augmentation entries |
+| T7 | `b135622` | Event-driven checkpoint eligibility and the break-even `L*` policy gate |
+| T8 | `1a8ded1` | Ledger-augmented multi-arm replay and supersession fidelity grading |
+| T9 | `145cf62` | Operational checkpoint expectations delivered inside ledger tool responses |
+| T10 | — | Conditional historical prefix registry: closed on the negative finding, not built |
 
 Seven of the ten shipped a report under `reports/2026-11-30-acp-oc2-*`; T3 shipped its module contract and `checks/ledger-adapter.ts` header without a separate report, and T10 by definition has nothing to build.
 

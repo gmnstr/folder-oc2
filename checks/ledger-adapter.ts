@@ -389,7 +389,9 @@ check("render: the rendering has no trailing newline", !multiItem.endsWith("\n")
 // inventing anything, not that this machine happens to hold a store. (The fixture sections
 // above are the gate; this section is the extra assurance that the real vocabulary is
 // covered, and it says so when it cannot run.)
-const vaultStore = "/mnt/vault/.git/ledger"
+// Set LEDGER_REAL_STORE to a ledger directory to run this section. There is no default:
+// unset, the section is skipped and says so.
+const vaultStore = process.env.LEDGER_REAL_STORE ?? ""
 function checkRealStore() {
   try {
     const realRead = store.readStore(vaultStore)
@@ -422,8 +424,8 @@ function checkRealStore() {
   }
 }
 
-if (existsSync(join(vaultStore, "events.jsonl"))) checkRealStore()
-else console.log(`skip real: no vault store at ${join(vaultStore, "events.jsonl")}`)
+if (vaultStore !== "" && existsSync(join(vaultStore, "events.jsonl"))) checkRealStore()
+else console.log(vaultStore === "" ? "skip real: LEDGER_REAL_STORE is not set" : "skip real: no events.jsonl in LEDGER_REAL_STORE")
 
 
 

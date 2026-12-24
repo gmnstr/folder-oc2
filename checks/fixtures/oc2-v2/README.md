@@ -7,7 +7,7 @@ recorded here or in any file in this directory. Regenerate with:
     bun checks/fixtures/oc2-v2/make.ts      # writes rows.json (deterministic)
     bun checks/fixtures/oc2-v2/capture.ts   # surveys the live store, writes /tmp/work only
 
-`capture.ts` opens `/var/opencode-db/opencode.db` read-only, replaces every string
+`capture.ts` opens `<opencode-db>` read-only, replaces every string
 with its length, and writes `/tmp/work/oc2-v2/shapes.json`. That file is not part
 of the repository; only the counts below are recorded.
 

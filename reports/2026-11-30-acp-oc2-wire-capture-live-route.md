@@ -1,7 +1,7 @@
 # ACP-OC2 — live-route wire cache probe
 
-Ticket `prl-810ff5`. Parent campaign `prl-c07250`. Parent spec:
-`/mnt/vault/system/Meta/reports/2026-11-30-acp-oc2-ledger-context-projections/spec.md`
+Task. Parent spec:
+`<private-notes>`
 (line 87 gates the historical prefix registry `P = K ⊕ Δ` on empirical wire cache probes;
 line 102 requires wire-level captures and provider-reported cache usage for every live
 claim).
@@ -203,7 +203,7 @@ The suite is green with the fix and red without it, which is the criterion for a
 | command | outcome |
 | --- | --- |
 | `bun checks/wire-capture.ts` | `PASS`, 56 assertions, 22 records vs 22 requests |
-| `bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh t2 'bun checks/typecheck.ts'` | `PASS`, tsc 7.0.2, 115 files, 0 diagnostics |
+| `bash <scratch>/lane-run.sh t2 'bun checks/typecheck.ts'` | `PASS`, tsc 7.0.2, 115 files, 0 diagnostics |
 | `bun checks/pin.ts` | `FAIL` — `expected=3e4b2cbf4c561b60b5d8416cc9040ff94948e21d actual=ec4c5f3a12aa9fd93808694f3df0d6bd1afa4373` (see §9) |
 
 ## 8. What these numbers do not support
@@ -223,7 +223,7 @@ The suite is green with the fix and red without it, which is the criterion for a
 
 `bun checks/pin.ts` fails: `project/acp-rust.rev` names `3e4b2cbf4c561b60b5d8416cc9040ff94948e21d`
 ("Drop the kernel's unused tier-share gate") while the sibling checkout
-`/mnt/vault/workspaces/acp-rust` sits at `ec4c5f3a12aa9fd93808694f3df0d6bd1afa4373`
+`<sibling-repo>` sits at `ec4c5f3a12aa9fd93808694f3df0d6bd1afa4373`
 ("tests: pin the multi-op batch contract and its durable-failure behavior", reflog entry
 `2026-11-18 08:14:52 merge feat/perf-prototype`). The checkout is clean; it was moved on
 2026-11-18, before this ticket, by kernel work. `project/` and the pinned checkout are

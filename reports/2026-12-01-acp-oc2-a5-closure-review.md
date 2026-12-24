@@ -1,6 +1,6 @@
 # A5 closure review — four-arm replay and negative-controlled fidelity grading
 
-Ticket: `prl-bdb2c9` (ACPOC2-A5). Reviewed range: `0130222..e2da2b4`
+Task: ACPOC2-A5. Reviewed range: `0130222..e2da2b4`
 (`feat/a5-replay-auto-compress`, seven files, +1110/−118).
 Reviewer: `judge`, one shot, read-only, independent of the author's report.
 
@@ -13,7 +13,7 @@ falsification of the pre-registered prediction is sound and honestly disclosed.
 
 ## What the reviewer reproduced
 
-`bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a5 'bun checks/ledger-replay.ts'`
+`bash <scratch>/lane-run.sh a5 'bun checks/ledger-replay.ts'`
 → `35 ok, 0 failed`, exit 0, ~11.6 s, matching the report exactly: five proposals
 per switched arm, zero resolved, zero committed, zero saved, on both histories;
 refusal histogram `uncovered-span 4 / no-span-facts 1`; grading 3/3 facts, 3/3

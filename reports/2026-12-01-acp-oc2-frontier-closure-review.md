@@ -1,9 +1,9 @@
 # ACP-OC2 frontier closure review — A1, A2, A3
 
 Bounded closure review of the auto-compression frontier, one shot, Critical/High blocking.
-Reviewer: `judge` (`opencode-go/glm-5.3-flash#low`), session `ses_dcef1069affe7aeLiSjxdFHNsH`, read-only.
+Reviewer: `judge` (`opencode-go/glm-5.3-flash#low`), session `ses_example000020000000000`, read-only.
 Range: `8517756..c9a3859` on `master` (16 files, 2344 insertions, 11 deletions).
-Spec: `system/Meta/reports/2026-12-01-acp-oc2-ledger-auto-compression/spec.md`.
+Spec: `<private-notes>`.
 
 ## Verdict
 
@@ -31,13 +31,13 @@ Main's own sweep on the same tree (lane `a3`, all 79 top-level `checks/*.ts`): `
 
 ## Scope
 
-No edits to `project/acp-rust.rev`, `workspaces/acp-rust`, or `tools/ledger-adapter.ts`. The resolver imports only the adapter and the adapter did not learn about the resolver, so the module boundary holds. No scope widening found.
+No edits to `project/acp-rust.rev`, `<sibling-repo>`, or `tools/ledger-adapter.ts`. The resolver imports only the adapter and the adapter did not learn about the resolver, so the module boundary holds. No scope widening found.
 
 ## Per-ticket verdicts
 
-- **A1 `prl-5b871f` — PASS.** Resolver is pure, mechanically ordered, fails closed on every named condition; all four mandated span classes (linked, uncovered, superseded/invalidated, unknown epistemic status) tested.
-- **A2 `prl-23ce7c` — PASS.** Deterministic, non-blank, delimiter-neutralised, provenance-linked, epistemic-honest (no upgrade), never freezes superseded claim text.
-- **A3 `prl-ae8f03` — PASS.** Seam split with an opt-in switch defaulting off and shipped off; byte-identical-when-off proved structurally plus by the seam/summariser shape-equality test in both switch states; pinned tree untouched.
+- **A1 — PASS.** Resolver is pure, mechanically ordered, fails closed on every named condition; all four mandated span classes (linked, uncovered, superseded/invalidated, unknown epistemic status) tested.
+- **A2 — PASS.** Deterministic, non-blank, delimiter-neutralised, provenance-linked, epistemic-honest (no upgrade), never freezes superseded claim text.
+- **A3 — PASS.** Seam split with an opt-in switch defaulting off and shipped off; byte-identical-when-off proved structurally plus by the seam/summariser shape-equality test in both switch states; pinned tree untouched.
 
 ## Residual carried into A4
 

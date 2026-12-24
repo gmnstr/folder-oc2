@@ -1,7 +1,7 @@
 # ACP-OC2 T9 follow-up — production ledger tool on the checkpoint-expectation seam, and a live-model adherence arm
 
-Task: Pearls `prl-008eb5` (campaign `prl-c07250`). Checkout `/mnt/vault/workspaces/acp-oc2`, branch `master`, base HEAD `1f25562`.
-Spec: `/mnt/vault/system/Meta/reports/2026-11-30-acp-oc2-ledger-context-projections/spec.md` — "deliver concise operational checkpoint expectations inside ledger tool responses (in the ledger tool layer) rather than via unsolicited mid-task nudges, and log signal delivery separately from resulting actions."
+Task: ACP-OC2 T9 (parent campaign). Checkout `<repo>`, branch `master`, base HEAD `1f25562`.
+Spec: `<private-notes>` — "deliver concise operational checkpoint expectations inside ledger tool responses (in the ledger tool layer) rather than via unsolicited mid-task nudges, and log signal delivery separately from resulting actions."
 
 Status of the two halves: the production path is **built and wired**; the adherence column moves from `null/unmeasured` to **observed on a live route**, with the limits stated in §5. Nothing was committed.
 
@@ -48,17 +48,17 @@ ledger-checkpoint: 35 ok, 0 failed (/tmp/work/acp-ledger-checkpoint-cQRxxb)
 
 Covered: (i) a reply carrying `deferred{reason:"lifetime_below_break_even", …}` installs the trigger, a later reply without it clears it, a different reason and a zero-turn lifetime install nothing; (ii) the registered tool is one spec with the expected name/description/schema/options, a second registration does not double-add, and a live trigger appends the line exactly once with `channel:"ledger_tool_response"`, `tool:"acp_ledger"`, `appended_chars === line.length + 1`; (iii) the silent body equals the store body byte for byte and the treated body is `store body + "\n" + line`; (iv) ids are stable per `(session, invocation, tool)` and change with the invocation or the tool name; (v) logging cannot change the body (identical with and without the event log) and a log-less session still records delivery; (vi) `tally().acted === null` with `action_source.kind === "unobservable"` and `noteAction` throwing; (vii) an unreadable store answers instead of throwing.
 
-`bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh t9 'bun checks/typecheck.ts'` → `PASS` (`tsc Version 7.0.2`, 123 files scanned, `tsc exit 0, 0 diagnostic(s)`), run after every edit in this task.
+`bash <scratch>/lane-run.sh t9 'bun checks/typecheck.ts'` → `PASS` (`tsc Version 7.0.2`, 123 files scanned, `tsc exit 0, 0 diagnostic(s)`), run after every edit in this task.
 
 Two checks are red in this checkout. Both are **PRE-EXISTING** — neither file this change touches is read by either check, and both predate the work by days:
 
 - **PRE-EXISTING: `bun checks/pin.ts`** →
   `pin: FAIL expected=3e4b2cbf4c561b60b5d8416cc9040ff94948e21d actual=ec4c5f3a12aa9fd93808694f3df0d6bd1afa4373`.
-  Evidence: the sibling kernel `/mnt/vault/workspaces/acp-rust` is clean at `ec4c5f3 tests: pin the multi-op batch contract and its durable-failure behavior`, whose parent is exactly `3e4b2cbf…` — the sibling advanced one test-only commit while `project/acp-rust.rev` stayed at the merge base. Per the parent's instruction it was **not** re-pinned and `acp-rust` was not touched; re-pinning changes what the build compiles and is an operator decision.
+  Evidence: the sibling kernel `<sibling-repo>` is clean at `ec4c5f3 tests: pin the multi-op batch contract and its durable-failure behavior`, whose parent is exactly `3e4b2cbf…` — the sibling advanced one test-only commit while `project/acp-rust.rev` stayed at the merge base. Per the parent's instruction it was **not** re-pinned and `acp-rust` was not touched; re-pinning changes what the build compiles and is an operator decision.
 - **PRE-EXISTING: `bun checks/checkpoint-signal.ts` in this checkout** stops after its 8 pure-section assertions at
   `[acp-oc2d] refusing to start: settings file /tmp/work/acp-oc2-policy-pKWMe8/settings-checkpoint-signal.json is not usable: version 3 is not supported; this build reads version 2`, then `EPIPE: broken pipe, send` from `checks/checkpoint-signal.ts:160`.
   Evidence: `project/target/debug/acp-oc2d` has mtime **2026-11-16 08:54:44**, while `project/settings-v3.json` was committed **2026-11-18 08:02:42** (`f537d4d`) — the debug binary predates the settings format it is now handed by `checks/policy.ts`. This change adds no file the daemon reads (the daemon is Rust; the plugin is TypeScript loaded by the host), so it cannot be the cause.
-  The same check against a current daemon is green: in lane t9, whose checkout carries a daemon built **2026-11-30 21:41:33**, it printed `checkpoint-signal: 34 ok, 0 failed (/mnt/vgate-scratch/lanes/t9/tmp/acp-checkpoint-signal-M8GwYc)`. The local failure is a stale build artefact, not a broken check; rebuilding the binary in the pinned checkout is a Rust toolchain operation outside this task's authority (and outside this host by policy).
+  The same check against a current daemon is green: in lane t9, whose checkout carries a daemon built **2026-11-30 21:41:33**, it printed `checkpoint-signal: 34 ok, 0 failed (<scratch>/lanes/t9/tmp/acp-checkpoint-signal-M8GwYc)`. The local failure is a stale build artefact, not a broken check; rebuilding the binary in the pinned checkout is a Rust toolchain operation outside this task's authority (and outside this host by policy).
 
 ## 4. The live arm
 

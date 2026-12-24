@@ -1,10 +1,10 @@
 # ACP-OC2 A5 — four-arm replay of automatic compression
 
 **Date:** 2026-12-01
-**Pearl:** `prl-bdb2c9` (ACP-OC2 A5)
-**Worktree:** `/mnt/vault/workspaces/acp-oc2.worktrees/a5`, branch `feat/a5-replay-auto-compress`, base `master` @ `0130222`
-**Entry:** `bun checks/ledger-replay.ts` (via `bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a5 '<cmd>'`)
-**Run artifacts:** `/mnt/vgate-scratch/lanes/a5/tmp/acp-ledger-replay-aMfgIx/` (8 arm directories, one `summary.json` + `summaries.jsonl` + `records.jsonl` + `state/plugin-events.jsonl` each)
+**Task:** ACP-OC2 A5
+**Worktree:** `<sibling-repo>/a5`, branch `feat/a5-replay-auto-compress`, base `master` @ `0130222`
+**Entry:** `bun checks/ledger-replay.ts` (via `bash <scratch>/lane-run.sh a5 '<cmd>'`)
+**Run artifacts:** `<scratch>/lanes/a5/tmp/acp-ledger-replay-aMfgIx/` (8 arm directories, one `summary.json` + `summaries.jsonl` + `records.jsonl` + `state/plugin-events.jsonl` each)
 
 ## 1. Result in one paragraph
 
@@ -160,7 +160,7 @@ The ledger arm does **not** beat the bar on either history: `live28` shipped 5 f
 
 ## 9. Verification matrix
 
-All via the lane (`bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a5 '<cmd>'`):
+All via the lane (`bash <scratch>/lane-run.sh a5 '<cmd>'`):
 
 | command | result |
 |---|---|
@@ -186,4 +186,4 @@ Matrix: 8 of 8 arms green under `REPLAY MATRIX PASS`; engine sha256 unchanged be
 | `checks/support/auto-compress-controls.ts` | new — three seam controls and two positives, each paired so no refusal is vacuous |
 | `checks/ledger-replay.ts` | rewritten as two histories × four arms: per-history host-signature and citation checks, switch checks, one table per history with activation, single-section share and top fallback, histogram lines, per-history A1/grading/T1, seam controls in the gate |
 
-Not touched: `project/acp-rust.rev`, `tools/ledger-adapter.ts`, `/mnt/vault/workspaces/acp-rust`.
+Not touched: `project/acp-rust.rev`, `tools/ledger-adapter.ts`, `<sibling-repo>`.

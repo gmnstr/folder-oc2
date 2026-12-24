@@ -1,6 +1,6 @@
 # acp-oc2 T5: the augmentation entry — a caller's text beside the transcript
 
-Ticket `prl-3173a2` (ACP-OC2 T5), branch `feat/t5-wave2`, branch point `master`
+Task (ACP-OC2 T5), branch `feat/t5-wave2`, branch point `master`
 `21e6755`. No `acp-rust` change: `project/acp-rust.rev` stays
 `3e4b2cbf4c561b60b5d8416cc9040ff94948e21d` and `bun checks/pin.ts` reports
 `pin: PASS 3e4b2cbf4c561b60b5d8416cc9040ff94948e21d`.
@@ -102,7 +102,7 @@ claim covers the live path separately.
 
 ## Verification
 
-Run in CT104 through `lane-run.sh t5`, one serialised call, from the worktree
+Run in <test-host> through `lane-run.sh t5`, one serialised call, from the worktree
 root unless stated. Every exit code is the command's own, captured from a
 redirection rather than a pipe.
 

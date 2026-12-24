@@ -22,7 +22,7 @@
 // exits non-zero; it is never reported as a kill.
 //
 // No Rust toolchain on the host is the one benign case: every row is skipped
-// with the reason printed, because the daemon half builds only inside CT104
+// with the reason printed, because the daemon half builds only inside <test-host>
 // (see the workspace rule and tools/ct.sh). A skip is not a pass either, and the
 // summary says how many rows were measured.
 
@@ -371,7 +371,7 @@ function selfTest(noCargo: string | null): number {
   }
 
   if (noCargo !== null) {
-    console.log(`skip self-test (${noCargo}; the runner builds the daemon, which needs CT104)`)
+    console.log(`skip self-test (${noCargo}; the runner builds the daemon, which needs <test-host>)`)
     return 0
   }
 
@@ -440,7 +440,7 @@ if (SELF_TEST) {
 }
 
 if (noCargo !== null) {
-  for (const mutant of MUTANTS) console.log(`skip ${mutant.id} (${noCargo}; the daemon half builds only inside CT104)`)
+  for (const mutant of MUTANTS) console.log(`skip ${mutant.id} (${noCargo}; the daemon half builds only inside <test-host>)`)
   console.log(`mutants-rust: 0/0 killed, ${MUTANTS.length} skipped, 0 errors, 0 survivors`)
   console.log("scope: nothing was measured — a skip is owed work, not a pass")
   process.exit(0)

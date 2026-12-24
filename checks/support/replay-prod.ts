@@ -444,7 +444,7 @@ function workload(name: string, turns: number, scale: number, seed: number): Ste
           : name === "omit"
             ? { stepsMin: 2, stepsMax: 4, toolChars: [300, 600], textChars: [40, 200], userChars: [80, 300], wideEvery: 3, wideChars: 48000 }
             // `live28` follows the shape of the managed production session
-            // `ses_e2e535a9cffe0YO4lAuCUoelco`: 28 admissions (one user row and
+            // `ses_example000140000000000`: 28 admissions (one user row and
             // one tool-carrying assistant row per turn), ~17 KB of rendered text
             // per admission, so a 1 M window at `max_context_pressure: 0.1`
             // crosses the pressure target (~102 774 billed tokens) a few turns

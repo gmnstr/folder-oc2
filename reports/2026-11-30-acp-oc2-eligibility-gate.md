@@ -1,6 +1,6 @@
 # acp-oc2: the checkpoint-eligibility gate
 
-Ticket `prl-827db6`, item `acp-oc2-t7-eligibility`, branch `feat/t7-wave2`, base `master` @
+Task, item `acp-oc2-t7-eligibility`, branch `feat/t7-wave2`, base `master` @
 `21e6755`, head is the commit that carries this report. `project/acp-rust.rev` unchanged at
 `3e4b2cbf4c561b60b5d8416cc9040ff94948e21d`; no `acp-rust` edit, no new settings key.
 
@@ -176,7 +176,7 @@ nothing, and a sweep that counts files would have scored it as a passing check.
 ## Verification
 
 All commands ran against the branch worktree through
-`bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh t7 '<cmd>'` (LXC CT104; the lane mirrors
+`bash <scratch>/lane-run.sh t7 '<cmd>'` (LXC <test-host>; the lane mirrors
 the worktree, symlinks `project/target` to the lane `CARGO_TARGET_DIR`, points `TMPDIR` inside
 the lane scratch, and guarantees the sibling `acp-rust` checkout at the pinned revision). One
 invocation, so no two runs shared the lane.

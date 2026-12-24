@@ -41,7 +41,7 @@ The sweep the numbers below come from:
 ```
 bun checks/support/replay-prod.ts --matrix \
   --only baseline-shipped,baseline-band-soft,baseline-band-hard,baseline-lazy,baseline-batch \
-  --base /mnt/vgate-scratch/lanes/t1/sweep-run2
+  --base <scratch>/lanes/t1/sweep-run2
 ```
 
 which prints, and the check reprints, the provenance:
@@ -163,10 +163,10 @@ Two run-to-run failures were investigated rather than annotated, and both had a 
 
   ```
   FAIL the checkout was not replaced under the run the checkout changed while the sweep ran (the engine's content changed) — a concurrent re-staging of this lane deletes the tree under the children, so a missing verdict line is a harness failure and not an arm result; let this lane run alone
-  baseline-sweep: 7 ok, 1 failed (/mnt/vgate-scratch/lanes/t1/mut-g1) — the run was destroyed by a concurrent re-staging of this checkout; nothing was measured
+  baseline-sweep: 7 ok, 1 failed (<scratch>/lanes/t1/mut-g1) — the run was destroyed by a concurrent re-staging of this checkout; nothing was measured
   ```
 
-  reproduced on a second, independent run (`/mnt/vgate-scratch/lanes/t1/guard-1554393`, same two lines), with `engine before: ce3159b56b19` and `engine after: ca6194f1cc78` on the earlier of the two and exit status 1 in both. The mutation was applied to the lane's staged copy only; the committed file was never touched. It also fired once on its own earlier, during a period when another lane re-staged the checkout. In each case the run was discarded and no number reached this report — which is the point: a missing verdict line is now attributed to the harness instead of being counted as a red arm. Lane work must still be serialised.
+  reproduced on a second, independent run (`<scratch>/lanes/t1/guard-1554393`, same two lines), with `engine before: ce3159b56b19` and `engine after: ca6194f1cc78` on the earlier of the two and exit status 1 in both. The mutation was applied to the lane's staged copy only; the committed file was never touched. It also fired once on its own earlier, during a period when another lane re-staged the checkout. In each case the run was discarded and no number reached this report — which is the point: a missing verdict line is now attributed to the harness instead of being counted as a red arm. Lane work must still be serialised.
 
 The engine also reads its policy file exactly once and takes the provenance hash over those same bytes, so the printed `engine sha256` and policy hashes describe the bytes the oracles actually parsed.
 

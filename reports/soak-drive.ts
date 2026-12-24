@@ -13,7 +13,7 @@
  *
  * What is *not* real, and must be read as such: the adapter's own bookkeeping.
  * No daemon is driven — `project/target/debug/acp-oc2d` is stale relative to
- * `project/src`, and `/var/opencode-db` is off limits — so `folds`, `commits`,
+ * `project/src`, and `<opencode-db>` is off limits — so `folds`, `commits`,
  * `commit_unresolved` and `authoritative_loss` are 0/false in the replay engine
  * unless a negative control plants them. The run manifest records
  * `engine: "replay"`, and the analyser prints the engine on every report so a

@@ -23,7 +23,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const DEFAULT_DB = "/var/opencode-db/opencode.db";
+const DEFAULT_DB = "./opencode.db";
 const ROW_CHARS_LIMIT = 40_000;
 
 /** Characters the daemon counts for one row. Copied verbatim from

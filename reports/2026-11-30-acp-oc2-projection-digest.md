@@ -1,6 +1,6 @@
 # acp-oc2 T6: the canonical materialised-projection digest
 
-Ticket `prl-9ca8d5` (ACP-OC2 T6), branch `feat/t6-wave2`, branch point
+Task (ACP-OC2 T6), branch `feat/t6-wave2`, branch point
 `5b4b286` ("Merge T4 prefactor of the projection dispatch and daemon billing/eligibility
 regions"). No `acp-rust` change: `project/acp-rust.rev` stays
 `3e4b2cbf4c561b60b5d8416cc9040ff94948e21d` and `bun checks/pin.ts` reports
@@ -97,8 +97,8 @@ never enters the projection. Editing a row's text therefore moves `held.digest` 
 
 ## Verification
 
-Everything ran in lane `t6` through `bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh t6
-'<cmd>'` (CT104, `/mnt/vgate-scratch/lanes/t6/acp-oc2`, `CARGO_TARGET_DIR` on the scratch
+Everything ran in lane `t6` through `bash <scratch>/lane-run.sh t6
+'<cmd>'` (<test-host>, `<scratch>/lanes/t6/acp-oc2`, `CARGO_TARGET_DIR` on the scratch
 volume). The vault host has no cargo/rustc/tsc, so the lane is the only place these run.
 
 - `cd project && cargo build --offline` → `Finished \`dev\` profile [optimized + debuginfo]
@@ -133,7 +133,7 @@ each proven by re-running it alone through the same runner:
 | `checks/worktree-watch.ts` | `ENOSPC: no space left on device, mkdtemp '/tmp/work/acp-watch-l6kLAT'` |
 | `checks/tiers.ts` | timed out at 240 s under the sweep; **`PASS` on a serialised 900 s rerun** |
 
-smoke, soak and worktree-watch each hardcode `/tmp/work` on CT104's root filesystem
+smoke, soak and worktree-watch each hardcode `/tmp/work` on <test-host>'s root filesystem
 (`checks/smoke.ts:157`, `checks/soak.ts:45`, `checks/worktree-watch.ts:5`), which is
 `/dev/loop1 49G 47G 0 100% /`; the probe `mkdir /tmp/work/rerun-probe-t6` returns
 `No space left on device` too. `checks/tiers.ts` honours `TMPDIR`, so its red was the sweep's
@@ -210,10 +210,10 @@ sessions (`ed3f947a…`), the held prefix digest is not.
 ## Deviations and residual risks
 
 - **Lane blocker, orchestration defect now fixed.** The first lane runs failed before
-  executing anything because CT104's root filesystem was full: `pct push 104` left a
+  executing anything because <test-host>'s root filesystem was full: `pct push 104` left a
   0-byte tarball and the extractor died with `gzip: stdin: unexpected end of file` /
   `tar: Child returned status 1` / `tar: Error is not recoverable: exiting now`, at
-  `/dev/loop1 49G 47G 0 100% /` with 25G of stale tarballs under CT104's `/tmp`. Reported
+  `/dev/loop1 49G 47G 0 100% /` with 25G of stale tarballs under <test-host>'s `/tmp`. Reported
   to main rather than reclaimed (removing them is an operator decision). The lane runner
   was then fixed to stage through `$REMOTE` on the scratch volume. Every number above
   came from the fixed standard runner.

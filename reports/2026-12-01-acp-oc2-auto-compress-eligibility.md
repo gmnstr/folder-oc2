@@ -1,6 +1,6 @@
 # acp-oc2: auto-compression eligibility from the ledger alone
 
-Ticket `prl-5b871f`, item `acp-oc2-a1-auto-compress-eligibility`, branch
+Task, item `acp-oc2-a1-auto-compress-eligibility`, branch
 `feat/a1-auto-compress-eligibility`, base `master` @ `8517756`, head is `a5d3f01` plus the
 commit that carries this report. `project/acp-rust.rev` unchanged at
 `3e4b2cbf4c561b60b5d8416cc9040ff94948e21d`; no `acp-rust` edit, no `project/` change
@@ -13,7 +13,7 @@ Commits on the branch:
 | `a5d3f01` | Decide auto-compression eligibility from the ledger alone — the resolver, its check, the typecheck include entry, and the pre-existing `checks/ledger-checkpoint.ts` typecheck repair |
 | (orchestrator-applied) | This report |
 
-`git commit` is denied to the implementing agent (`system/opencode/config/cli/AGENTS.md` §4),
+`git commit` is denied to the implementing agent (`<private-notes>` §4),
 so both commits are applied by the orchestrator under the approved-action fallback; the work
 was staged and the message texts prepared in `/tmp/work/opencode/a1/`.
 
@@ -81,7 +81,7 @@ The check proves both by permuting the record array, the `data` key order and th
 
 An auto-compressed step writes no summariser output, so its `C_step` is zero: the step pays
 only the cached input it already pays. The alternative the ticket measures against is the
-ledger-as-additive-layer work of `prl-c07250`, which paid for every fold and gained +0.15%
+ledger-as-additive-layer work of the campaign, which paid for every fold and gained +0.15%
 fidelity — on a cheap-cache route summariser output costs 30–50× cached input, so that trade
 had the arithmetic backwards for any span whose findings were already recorded. Eligibility is
 the gate that turns "already recorded" into "no output to buy".
@@ -159,8 +159,8 @@ which is the safe direction.
 
 ## Verification
 
-Every command ran in the lane (`bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a1 '<cmd>'`,
-LXC CT104, `/usr/bin/tsc` 7.0.2), because the vault host has no `tsc` on PATH and no
+Every command ran in the lane (`bash <scratch>/lane-run.sh a1 '<cmd>'`,
+LXC <test-host>, `/usr/bin/tsc` 7.0.2), because the vault host has no `tsc` on PATH and no
 `package.json` to resolve one from; the lane is the runner every prior acp-oc2 report used.
 
 | command | result |

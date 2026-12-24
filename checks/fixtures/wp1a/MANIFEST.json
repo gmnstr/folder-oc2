@@ -1,6 +1,6 @@
 {
   "generatedBy": "checks/oracle-live.ts",
-  "source": "/mnt/vault/system/Meta/reports/2026-11-11-acp-oc2-production-readiness/evidence/wp1a",
+  "source": "recorded 2026-11-11",
   "sourceManifest": "SHA256SUMS",
   "sourceSha256": "9cae4b7a039742c9f00dd84e60ce2fdaf32beec74834028fb8c1388124fef2f7",
   "captureCount": 19,
@@ -8,79 +8,79 @@
   "files": [
     {
       "name": "p1-inv1-req002.json",
-      "sha256": "b46f5046600fd95f20f403de160d2f7884943b5be43e6aed4f5df8142e79133b"
+      "sha256": "35f9773f82d963a25d68caa77303f8dab87a60f67f353bb9e0c2c2dbc88c66f4"
     },
     {
       "name": "p1-inv2-req003.json",
-      "sha256": "48975abf0f6cce87af216db74f54cee00313a4a7d607e0f6aca6b2f04c7549cc"
+      "sha256": "343daa1fcbe605d233df1d9f27ec5e8af859b36fa1aa645ef3a6c0f15ad08911"
     },
     {
       "name": "p10-inv17-req026.json",
-      "sha256": "0a0e7c6d525c2771fce90d9def7d9b1f476b34c62e3242b52a4b6c132ef1316b"
+      "sha256": "0ceece184aaaaa6244e857f9b99d456f68d1195fdce8bf435917752919af1f1f"
     },
     {
       "name": "p10b-inv18-req028.json",
-      "sha256": "64151fe7bb49f63f35e2a43c1cf0bed3b75d300ca50f689956d02a3137c3c17b"
+      "sha256": "b5d791ceb864d719afbcece706e73f848684957cb66b827e2e8ee8e0179fa5ae"
     },
     {
       "name": "p10c-inv19-req030.json",
-      "sha256": "a725a03fb976c3f55c001ab4a2132492aa8aade6d14042b2a0bd0dd840745a8f"
+      "sha256": "d01da754d1664f092213716fa5f1f84c51d7ba1b4799dc052f4b6af8b677620d"
     },
     {
       "name": "p11-inv20-req032.json",
-      "sha256": "069cc4b49a6c62386461daf665558b4fde751b00417d18a6cd18efaa7ca40901"
+      "sha256": "59ea3c0fb8a89cba422c1d9ab22e08b4dc60ba72454ce0dd6f6d259d26c58d34"
     },
     {
       "name": "p2-inplace-inv3-req005.json",
-      "sha256": "07889d48af32e974302343e8c7400b154f35a417463c29550d348bda46276eb2"
+      "sha256": "165e0b1b50c55a907f0b6a099b127421b31585da9b355d65da738378814b377d"
     },
     {
       "name": "p2-inplace-inv4-req006.json",
-      "sha256": "c6b9bb2b9872b9ef6cfd7862f0ee7ccd5941c71a1d0089064069eb1838681a29"
+      "sha256": "75070d0ce9b0482eea727cd9e8374ebbddf715e55882c274916b83378bc76d83"
     },
     {
       "name": "p2-reassign-inv5-req008.json",
-      "sha256": "46f9bec92abeec5886cca847b4ddb2839d3fe0aca8ba9c58f1533ac208709cc1"
+      "sha256": "55e65b4686835b4903d0a81972d29846e286d278cecd394330f1a36be78f509e"
     },
     {
       "name": "p2-reassign-inv6-req009.json",
-      "sha256": "7d595b2adc3c4c820cda820d8e553594ab78973e5830e22bc17a49a2c6c95b15"
+      "sha256": "c5e69309aae9a3e82fb8fd53d1a9b3a00d2521b00b0cb2767e9b4248bbbc322f"
     },
     {
       "name": "p3-inv7-req011.json",
-      "sha256": "dcde03d4d22b2e346aa345471bd050a524ff6f2d0c2a6e4c44b3a5335acac5ab"
+      "sha256": "5475cce3a40239994d66d2668826a14756cb48bae53d5038a2b027f7c61fe284"
     },
     {
       "name": "p6-inv9-req014.json",
-      "sha256": "bf07d5f18748695948ee6cca2876289ce36f88d8fd4868bb9c9a11bbf81ea874"
+      "sha256": "ab4dc316a76c8f5ce114ac57ad128e23438f9fd8f343879a7491f48524990549"
     },
     {
       "name": "p6-inv10-req015.json",
-      "sha256": "bf07d5f18748695948ee6cca2876289ce36f88d8fd4868bb9c9a11bbf81ea874"
+      "sha256": "ab4dc316a76c8f5ce114ac57ad128e23438f9fd8f343879a7491f48524990549"
     },
     {
       "name": "p7-inv11-req017.json",
-      "sha256": "2f846a1eaa490f429384e0982e94fd1a888cb7286e7f173d7711ea9fb9e9668d"
+      "sha256": "c8ebce99c5640d05610cdaf48f530988cc739a3854b4779c3e200da5460cb049"
     },
     {
       "name": "p7-inv12-req018.json",
-      "sha256": "5b45c7efad0f98553b3e5cfe8911180883af2332265c32a2920f501c06986749"
+      "sha256": "1a8b6f5e5d190ea8342b440a2f30b3fb6023b187c03eceda56e8c7106551f6d8"
     },
     {
       "name": "p8-inv13-req020.json",
-      "sha256": "59ba7762752f652a4ffe321b737ba586f92088bd4fd4db382d53bfa7feaa92f2"
+      "sha256": "791cca0fa54948ee9d834e12a41cb3576423d7dcc2d7da64e3d7d5fdaf65cf7d"
     },
     {
       "name": "p8-inv14-req021.json",
-      "sha256": "e670e96e62a8a74c3a1d12e7e95954b29bee4215872fb64b9e8a1c8c0e2f30d0"
+      "sha256": "baf7f441cc2c3b54e5ff841e9681fb77fa441d0d957cd714df67e2411a4c40ab"
     },
     {
       "name": "p9-inv15-req023.json",
-      "sha256": "317b0cf2ce975698c439f028607de678ed309382304a91ecdc1a087fdd73a346"
+      "sha256": "5bf2f4ee49ca768961b6f846cc48453eb5b23c2a4b6e3486352a4de4b5875a5a"
     },
     {
       "name": "p9-inv16-req024.json",
-      "sha256": "49d2a76ea7eb263af27a2944c219ade52ce8177a24d925817b05544acc80a738"
+      "sha256": "56aea27694b1799b7fb8666a85bce433603dfb9a0287d1d9fc4dc05a7c8b0383"
     }
   ],
   "ledgerUsed": [

@@ -1,7 +1,7 @@
 # ACP-OC2 Wave 2 closure review — A4, zero-LLM auto-compression
 
-Scope: commit `621723c` on `master`, range `ad64771..621723c`, Pearl `prl-d93970`.
-Reviewer: `judge` (`opencode-go/glm-5.3-flash#low`), session `ses_dceb3592effenkl3qwVoa0UyMn`,
+Scope: commit `621723c` on `master`, range `ad64771..621723c`.
+Reviewer: `judge` (`opencode-go/glm-5.3-flash#low`), session `ses_example000010000000000`,
 one shot, read-only. Verdict recorded below verbatim in substance; the Medium gap it raises was
 closed by main's own run of the same suite (see "The gap the reviewer could not close").
 
@@ -53,7 +53,7 @@ rather than reading them as "clear", and unestablished state travels as `{unobse
 Main ran the suite itself in lane `a4` on the reviewed commit:
 
 ```
-bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a4 'cd project && cargo test --offline --bin acp-oc2d'
+bash <scratch>/lane-run.sh a4 'cd project && cargo test --offline --bin acp-oc2d'
 test result: ok. 235 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.33s
 ```
 

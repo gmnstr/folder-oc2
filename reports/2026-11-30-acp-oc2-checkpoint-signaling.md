@@ -1,6 +1,6 @@
 # Operational checkpoint signalling inside ledger responses
 
-Ticket ACP-OC2 T9 · Pearl `prl-ff4e63` · branch `feat/t9-wave3` · base `b135622`
+Ticket ACP-OC2 T9 · branch `feat/t9-wave3` · base `b135622`
 ("Merge T7 event-driven checkpoint eligibility and break-even gate").
 
 Status: **DONE-WITH-DEVIATIONS.** The delivery seam and the silence/placement evidence are
@@ -178,7 +178,7 @@ literal zeros and are never read by this check
 
 ## 5. Reproduction
 
-In this lane (`bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh t9 '<cmd>'`):
+In this lane (`bash <scratch>/lane-run.sh t9 '<cmd>'`):
 
 ```
 bun checks/checkpoint-signal.ts              → checkpoint-signal: 34 ok, 0 failed   (12 s)

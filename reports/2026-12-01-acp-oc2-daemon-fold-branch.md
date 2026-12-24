@@ -1,6 +1,6 @@
 # The daemon fold branch: a seam for a resolved fold, and a switch that is off
 
-Ticket `prl-ae8f03`, lane A3. Branch `feat/a3-daemon-fold-branch`, cut from `master` @ `8517756`.
+Task, lane A3. Branch `feat/a3-daemon-fold-branch`, cut from `master` @ `8517756`.
 A prefactor: it isolates the seam a deterministic fold lands in and adds the opt-in switch, and it
 implements no auto-compression. With the switch off — the shipped value — the daemon plans and
 replies exactly what it planned and replied before.
@@ -114,21 +114,21 @@ the other refuses cannot exist.
 Commands, each one lane-run invocation:
 
 ```
-bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a3 'cd project && cargo build --offline 2>&1 | tail -40'
+bash <scratch>/lane-run.sh a3 'cd project && cargo build --offline 2>&1 | tail -40'
   → Finished `dev` profile [optimized + debuginfo] target(s) in 10.66s
 
-bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a3 'cd project && cargo test --offline --bin acp-oc2d 2>&1 | tail -45'
+bash <scratch>/lane-run.sh a3 'cd project && cargo test --offline --bin acp-oc2d 2>&1 | tail -45'
   → test result: ok. 234 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 29.01s
   (baseline at 8517756: test result: ok. 230 passed; 0 failed)
 
-bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a3 'cd project/.. && bun checks/typecheck.ts 2>&1 | tail -20'
+bash <scratch>/lane-run.sh a3 'cd project/.. && bun checks/typecheck.ts 2>&1 | tail -20'
   → ok   no @ts-ignore or @ts-expect-error in the covered files 128 file(s) scanned
     FAIL the shim typechecks with no diagnostics tsc exit 1, 4 diagnostic(s)   (base reds, §5)
 
-bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a3 'cd project/.. && bun checks/pin.ts 2>&1 | tail -10'
+bash <scratch>/lane-run.sh a3 'cd project/.. && bun checks/pin.ts 2>&1 | tail -10'
   → pin: PASS 3e4b2cbf4c561b60b5d8416cc9040ff94948e21d
 
-bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a3 'cd project/.. && for f in checks/*.ts; do … bun "$f" …; done'
+bash <scratch>/lane-run.sh a3 'cd project/.. && for f in checks/*.ts; do … bun "$f" …; done'
   → SWEEP total=106 red=6
 ```
 
@@ -137,7 +137,7 @@ bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a3 'cd project/.. && for f in 
 Verbatim, because it costs a run to learn: the lane runs the command with cwd = the mirrored repo
 root (`$REMOTE/acp-oc2`), so every command must be prefixed `cd project &&` for cargo; a bare
 `cargo build --offline` fails with
-``error: could not find `Cargo.toml` in `/mnt/vgate-scratch/lanes/a3/acp-oc2` or any parent directory``.
+``error: could not find `Cargo.toml` in `<scratch>/lanes/a3/acp-oc2` or any parent directory``.
 The runner's shell is `sh` (dash), so bash-isms such as `${PIPESTATUS[0]}` print
 `/bin/sh: 1: Bad substitution` and are harmless. Every run also prints
 `hostfile_replace_entries: mkstemp: Read-only file system` twice, from ssh, and it is noise.

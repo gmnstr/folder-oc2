@@ -1,7 +1,7 @@
 # Zero-LLM auto-compression: the ledger-backed fold
 
 Date: 2026-12-01
-Lane: A4 (`prl-d93970`), worktree `/mnt/vault/workspaces/acp-oc2.worktrees/a4`,
+Lane: A4, worktree `<sibling-repo>/a4`,
 branch `feat/a4-zero-llm-auto-compress`, based on `ad64771`.
 
 The switch `settings.auto_compression` already existed and did nothing: its only
@@ -141,7 +141,7 @@ resolver's closed set, verbatim.
 | AC4 | `expand` recovers the original rows verbatim | `cargo test --bin acp-oc2d auto_compression` → `a_ledger_replacement_expands_to_the_rows_it_stood_for` passes. Two identical sessions, one committing a ledger-shaped text and one a model summary under the same span; `expand({handle:"b1", depth:"full"})` is byte-equal between them, has one item per covered row, and each text equals that row's `raw["text"]` |
 | AC5 | telemetry per attempt | `auto_fold` events, asserted by exact key set in arm A (see below) |
 | AC6 | switch off is unchanged | `the_switch_decides_whether_span_facts_are_stated` (off ⇒ no `span_facts` key, identical `sources`); check arm B (off ⇒ one summariser call, model text committed, no `auto_fold` line); `cargo test --bin acp-oc2d` → 235 passed, 0 failed |
-| AC7 | the pinned kernel and the adapter untouched | `git status --short` lists only the five files above plus the two new ones; `project/acp-rust.rev`, `/mnt/vault/workspaces/acp-rust` and `tools/ledger-adapter.ts` are unmodified; no settings key was added |
+| AC7 | the pinned kernel and the adapter untouched | `git status --short` lists only the five files above plus the two new ones; `project/acp-rust.rev`, `<sibling-repo>` and `tools/ledger-adapter.ts` are unmodified; no settings key was added |
 
 ## Telemetry
 
@@ -224,8 +224,8 @@ that reason.
 
 ## Commands and results
 
-All Rust runs through `bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a4 '<cmd>'`
-(LXC 104, mirror `/mnt/vgate-scratch/lanes/a4/acp-oc2`). Every invocation prints
+All Rust runs through `bash <scratch>/lane-run.sh a4 '<cmd>'`
+(<test-host>, mirror `<scratch>/lanes/a4/acp-oc2`). Every invocation prints
 `hostfile_replace_entries: mkstemp: Read-only file system`, which is the lane's
 own harmless noise.
 

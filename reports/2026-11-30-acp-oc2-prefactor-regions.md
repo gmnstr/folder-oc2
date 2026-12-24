@@ -1,6 +1,6 @@
 # acp-oc2 prefactor: six named regions
 
-Ticket `prl-40c79d`, item `acp-oc2-t4-prefactor`, branch `feat/t4-prefactor-regions`, base
+Task, item `acp-oc2-t4-prefactor`, branch `feat/t4-prefactor-regions`, base
 `master` @ `241d273`, head `da03b2d`. Pure refactor: zero behaviour change, no new
 dependency, no new settings key, no renamed protocol field, no `acp-rust` change
 (`project/acp-rust.rev` = `3e4b2cbf4c561b60b5d8416cc9040ff94948e21d`, `bun checks/pin.ts` PASS).

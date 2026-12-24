@@ -1,6 +1,6 @@
 # Ledger-augmented replay and supersession fidelity grading (T8)
 
-Ticket: ACP-OC2 T8 (Pearl `prl-78c7c3`). Tree: worktree `acp-oc2.worktrees/t8`, branch `feat/t8-wave3`, based on `2e2ddcf` ("Correct the report line citations to the merged tree", master after T1–T7) plus the changes listed in §9. Entry: `checks/ledger-replay.ts`, runnable from the repo root as `bun checks/ledger-replay.ts [--base <dir>]`.
+Ticket: ACP-OC2 T8. Tree: worktree `acp-oc2.worktrees/t8`, branch `feat/t8-wave3`, based on `2e2ddcf` ("Correct the report line citations to the merged tree", master after T1–T7) plus the changes listed in §9. Entry: `checks/ledger-replay.ts`, runnable from the repo root as `bun checks/ledger-replay.ts [--base <dir>]`.
 
 The ledger arm is the T5 augmentation channel carrying the T3 canonical ledger projection: `plugin/index.ts` places it in the sync request, `project/src/main.rs` accepts it as a whole-set field, and `plugin/projection.ts` renders it as the user head of every dispatch. Nothing in this report prices a cache, because the replay harness cannot measure one (`summary.cache` is literal zeros) and no live route was captured; see §5.
 
@@ -111,12 +111,12 @@ ok the augmentation file is reachable only from a caller that builds the context
 | `bun checks/typecheck.ts` | PASS (tsc 7.0.2, strict, 125 files, 0 diagnostics) |
 | `bun checks/ledger-replay.ts --base $REMOTE/lr-final3` | `ledger-replay: 16 ok, 0 failed` (figures below re-confirmed on `lr-final4` after the fixture's evidence digests were pinned to the true digests of the files they name) |
 | `bun checks/notice-grading.ts` | PASS (N11 grader still rejects the pre-change violations: 21 fed in, 0 not rejected) — extended, not forked |
-| `bun checks/ledger-adapter.ts` | PASS (render order, multi-line, no trailing newline; `skip real: no vault store at /mnt/vault/.git/ledger/events.jsonl`) |
+| `bun checks/ledger-adapter.ts` | PASS (render order, multi-line, no trailing newline; `skip real: no vault store at <private-notes>`) |
 | `bun checks/replay-prod.ts` | `REPLAY MATRIX PASS`, `G9 replay group a finished in 37.3s with exit 0` |
 | `bun checks/replay-prod-b.ts` | `REPLAY MATRIX PASS`, `G9 replay group b finished in 26.1s with exit 0`, including `ok ledger-augmented-200k — expected REPLAY PASS, got REPLAY PASS in 2s` |
 | `bun checks/baseline-sweep.ts` | `baseline-sweep: 12 ok, 0 failed` |
 | `bun checks/real-summary-fidelity.ts` | not exercised: unmodified, and it requires a capture argument (`usage: … <run-dir\|artifact-prefix\|capture-dir>`) |
-| pins | `/mnt/vault/workspaces/acp-rust` at `ec4c5f3a12aa9fd93808694f3df0d6bd1afa4373`; pinned kernel worktree `acp-oc2.worktrees/acp-rust` at `3e4b2cb`; both untouched |
+| pins | `<sibling-repo>` at `ec4c5f3a12aa9fd93808694f3df0d6bd1afa4373`; pinned kernel worktree `acp-oc2.worktrees/acp-rust` at `3e4b2cb`; both untouched |
 
 The matrix runs in the entry are a six-arm subset (`--jobs 1`); the group runs above exercise the full 28-arm matrix, so the new arm is verified both inside this entry and in the discovered suite. The engine's staged content is guarded inside the entry (`the checkout was not replaced under the run … engine at 27ec26be581c`).
 

@@ -1,7 +1,7 @@
 # ACP-OC2 — wire-level capture boundary and route cache probes
 
-Ticket `prl-b044a2`. Parent spec:
-`/mnt/vault/system/Meta/reports/2026-11-30-acp-oc2-ledger-context-projections/spec.md`
+Parent spec:
+`<private-notes>`
 (user stories 24 and 26; the implementation decision at line 73). This report gates T10.
 
 Status of this document: **the boundary, the record format and the probe harness are
@@ -245,7 +245,7 @@ placement and the provider's own usage. Four requests is the minimum that can an
 question: A-repeat measures the consecutive hit, B measures the divergence, and the final A
 measures whether the route served a non-consecutive prefix after an intervening request.
 
-**Host-side aggregates are not a substitute and are not used below.** `/var/opencode-db/opencode.db`
+**Host-side aggregates are not a substitute and are not used below.** `<opencode-db>`
 (`session_v2`, rows with `tokens_input > 0`) reports, for example,
 `deepseek/deepseek-flash` 1189 sessions with input 568,253,770, cache_read 27,553,305,778,
 cache_write 3,672; `anthropic/claude-haiku-5-5 variant=low` 385 sessions with input
@@ -295,7 +295,7 @@ Two further caveats the decision must carry once measured:
 | `bun checks/transport.ts` | PASS |
 | `bun checks/hook.ts` | PASS |
 
-`checks/typecheck.ts` must run in the lane (CT104 has `/usr/bin/tsc`); the vault host has
+`checks/typecheck.ts` must run in the lane (<test-host> has `/usr/bin/tsc`); the vault host has
 none, and the check correctly fails there rather than silently skipping.
 
 Captured artifacts are written under a temp directory per check run and removed on exit; no

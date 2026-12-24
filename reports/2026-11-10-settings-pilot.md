@@ -11,7 +11,7 @@ The acp-oc2 settings integration in the worktree is implemented in:
 - `plugin/index.ts` — optional `settingsFile` option passed to the daemon.
 - `checks/settings.ts` — checks empty/missing settings paths and preserves legacy argv when the option is absent.
 
-The pilot used a temporary test-only JSON file in CT104 scratch, not a checked-in or live OC2 config:
+The pilot used a temporary test-only JSON file in <test-host> scratch, not a checked-in or live OC2 config:
 
 ```json
 {
@@ -40,11 +40,11 @@ The pilot used a temporary test-only JSON file in CT104 scratch, not a checked-i
 
 ## Setup and method
 
-- Read the live OpenCode SQLite database read-only: `/var/opencode-db/opencode.db`.
-- Session: `ses_f27602b46ffekKlNHUnVQr82ej`.
+- Read the live OpenCode SQLite database read-only: `<opencode-db>`.
+- Session: `ses_example000660000000000`.
 - Excluded the unanswered user row at seq 55. Selected the latest 50 complete exchanges: four before seq 55 plus all 46 after, chronological seq range 35–362 (last selected user row seq 342).
 - Input: 326 message rows (50 user, 276 assistant), 423 tool parts, 799,874 rendered characters. No transcript text was printed and no recorded command was executed.
-- Ran a temporary CT104 replay driver against the staged acp-oc2 daemon, with one isolated state directory per run and the settings file supplied as `--settings`. The invocation pattern was `bun /tmp/work/pilot/pilot.ts trace-b.json settings.json state-<label> <limit> <label>`.
+- Ran a temporary <test-host> replay driver against the staged acp-oc2 daemon, with one isolated state directory per run and the settings file supplied as `--settings`. The invocation pattern was `bun /tmp/work/pilot/pilot.ts trace-b.json settings.json state-<label> <limit> <label>`.
 - Summary output was a deterministic local placeholder: `min(bound - 8, max(40, 20% of replaced))` tokens. It was not an LLM or provider call. The temporary harness, JSON, trace copies, metrics, and state were removed after the run; the harness source is not retained in this repository.
 - Trace SHA-256: `450d4057ce63a109e1db52f8754db128eff561d93dbc689889d5c41716a1efb0`.
 - Settings JSON SHA-256: `857d6c2435f5fd16070844d5609acf924ccb3a5dc2b190b99c629601c36fee7f`.
@@ -66,10 +66,10 @@ At 60,000, three folds replaced 97,819 estimated tokens with 19,564 summary toke
 
 ## Verification and cleanup
 
-The integration gate `ACP_OC2_ALLOW_DIRTY=1 ./verify.sh --oc2` passed in CT104 in 225 seconds: Lean build, 439 axiom checks, kernel tests, acp-oc2 build, and 36/36 OC2 checks. The direct acp-oc2 crate suite passed 50/50. The pilot itself made no source or live-config changes. The pre-existing worktree changes remain uncommitted.
+The integration gate `ACP_OC2_ALLOW_DIRTY=1 ./verify.sh --oc2` passed in <test-host> in 225 seconds: Lean build, 439 axiom checks, kernel tests, acp-oc2 build, and 36/36 OC2 checks. The direct acp-oc2 crate suite passed 50/50. The pilot itself made no source or live-config changes. The pre-existing worktree changes remain uncommitted.
 
-CT104 pilot scratch, host tarballs, local trace copies, the temporary JSON/driver, and local metrics were removed. No provider/network access, deployment, restart, commit, or release occurred.
+<test-host> pilot scratch, host tarballs, local trace copies, the temporary JSON/driver, and local metrics were removed. No provider/network access, deployment, restart, commit, or release occurred.
 
 ## Separate diagnostic fix
 
-In `/mnt/vault/workspaces/acp-rust/verify.sh:341`, the failure branch now tails `"$stage/check-$f.log"` rather than `"$1/check-$f.log"`; after `shift 2`, `$1` is the check name. `bash -n verify.sh` passed. A disposable shell probe confirmed the corrected path resolves to the stage log; the full verifier was not run for this one-line change.
+In `<sibling-repo>/verify.sh:341`, the failure branch now tails `"$stage/check-$f.log"` rather than `"$1/check-$f.log"`; after `shift 2`, `$1` is the check name. `bash -n verify.sh` passed. A disposable shell probe confirmed the corrected path resolves to the stage log; the full verifier was not run for this one-line change.

@@ -10,5 +10,5 @@ directory, which is how `verify.sh` starts them.
 - It is a recording, so it tests the graders and this one run. It does not test
   what the current summary prompt or model writes. For that, record a new run and
   pass its directory.
-- Source: `system/Meta/reports/2026-11-16-acp-oc2-batched-release-readiness/measure/paid-matrix/runs/batched/s2`
+- Source: `<private-notes>`
   in the vault. The files are unchanged apart from compression.

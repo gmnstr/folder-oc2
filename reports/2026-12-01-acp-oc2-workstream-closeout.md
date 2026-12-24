@@ -1,7 +1,7 @@
 # ACP-OC2 workstream closeout — deterministic ledger-backed auto-compression
 
-Parent Pearl: `prl-f37492`. Spec:
-`system/Meta/reports/2026-12-01-acp-oc2-ledger-auto-compression/spec.md`.
+Parent spec:
+`<private-notes>`.
 Base: `master` @ `8517756`. Closed at `c99026c`.
 
 ## What was asked
@@ -17,11 +17,11 @@ a four-arm replay and negative-controlled fidelity grading.
 
 | Ticket | Deliverable | Commit |
 | --- | --- | --- |
-| A1 `prl-5b871f` | `tools/auto-compress.ts` — mechanical span-to-ledger eligibility resolver, thirteen fail-closed reasons | `a5d3f01` |
-| A2 `prl-23ce7c` | `tools/ledger-replacement.ts` — deterministic, delimiter-neutralised, provenance-linked replacement | `f47814d` |
-| A3 `prl-ae8f03` | opt-in `auto_compression` switch, `plan_for` split into dispatcher plus `summariser_plan` | `c9a3859` |
-| A4 `prl-d93970` | daemon states `span_facts`; host resolves, renders and commits under the daemon's token | `621723c` |
-| A5 `prl-bdb2c9` | 2×2 replay on two histories, deterministic grader, seam controls | `e2da2b4` |
+| A1 | `tools/auto-compress.ts` — mechanical span-to-ledger eligibility resolver, thirteen fail-closed reasons | `a5d3f01` |
+| A2 | `tools/ledger-replacement.ts` — deterministic, delimiter-neutralised, provenance-linked replacement | `f47814d` |
+| A3 | opt-in `auto_compression` switch, `plan_for` split into dispatcher plus `summariser_plan` | `c9a3859` |
+| A4 | daemon states `span_facts`; host resolves, renders and commits under the daemon's token | `621723c` |
+| A5 | 2×2 replay on two histories, deterministic grader, seam controls | `e2da2b4` |
 
 Reviews: `reports/2026-12-01-acp-oc2-frontier-closure-review.md`,
 `…-a4-closure-review.md`, `…-a5-closure-review.md` — all PASS, no Critical or
@@ -80,7 +80,7 @@ byte-identical to the freeze. The reviewer recomputed all twelve.
 
 ## Verification
 
-Lane (`bash /tmp/work/opencode/acp-oc2-lanes/lane-run.sh a5 '<cmd>'`, LXC CT104):
+Lane (`bash <scratch>/lane-run.sh a5 '<cmd>'`, LXC <test-host>):
 `checks/ledger-replay.ts` 35 ok / 0 failed with all eight arms green and the
 engine sha unchanged; `checks/typecheck.ts` 0 diagnostics over 136 files;
 `checks/pin.ts`, `checks/settings.ts`, `checks/ledger-replacement.ts` pass;
@@ -90,7 +90,7 @@ engine sha unchanged; `checks/typecheck.ts` 0 diagnostics over 136 files;
 The replay entry needs a built daemon, so it runs in the lane; a bare host run
 reports `22 ok, 13 failed` with `0 fold(s), 0 call(s)` per arm, which is an
 absent-backend artifact and not a measurement. The evidence manifest
-(`system/Meta/tasks/evidence/prl-bdb2c9.json`) recreates the lane worktree if it
+(`<private-notes>`) recreates the lane worktree if it
 is absent, so the matrix command stays reproducible.
 
 `project/acp-rust.rev` is unchanged at
