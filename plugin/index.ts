@@ -54,7 +54,7 @@ import { chatNotifier, FoldTurn, foldNoticeText, watchNotices } from "./notice"
 import type { ChatNotifier } from "./notice"
 import { DEFAULT_MAX_RESULTS, registerRetrieval } from "./retrieval"
 import { EventLog } from "./events"
-import { registerCheckpoint, rememberTrigger } from "./checkpoint"
+import { registerCheckpoint, rememberTrigger, writeSession } from "./checkpoint"
 import { expectationOf } from "../tools/checkpoint-signal"
 import { FALLBACK_REASONS } from "../tools/auto-compress"
 import { readStore } from "../tools/ledger-store"
@@ -200,6 +200,9 @@ export interface Unresolved {
 }
 
 /** By session: one plugin process talks to one daemon about many sessions. */
+/** The obligation, not a cache: a record is written only when a commit's reply is lost, and it is
+ * removed only when that session's next sync reconciles it. It is never evicted, so the number of
+ * records is the number of sessions with a commit still unreconciled. */
 const UNRESOLVED = new Map<string, Unresolved>()
 
 function lostCommits(deps: ContextDeps): Map<string, Unresolved> {
@@ -2230,29 +2233,14 @@ function knownBlocks(deps: ContextDeps, sessionID: string): Set<string> {
   return new Set(detachedOf(deps).known.get(sessionID) ?? [])
 }
 
-/** Sessions each per-session map of the detached state keeps: `owed`, `failed`, `known` and
- * `sent`. The entry written longest ago is forgotten first, except for a session with a fold
- * running or a handoff hold standing. A forgotten `known` is rebuilt by that session's next sync,
- * and a forgotten `sent` costs one estimate. A forgotten `failed` lets its token be offered again.
- * A forgotten `owed` loses the completion notice of a session that no request has shown for
- * the last 256 sessions to write; that loss is accepted. */
-const DETACHED_SESSIONS = 256
-
-/** Keeps a per-session map of the detached state within `DETACHED_SESSIONS`. */
-function boundSessions<V>(deps: ContextDeps, map: Map<string, V>): void {
-  const state = detachedOf(deps)
-  for (const key of map.keys()) {
-    if (map.size <= DETACHED_SESSIONS) return
-    if (state.running.has(key) || deps.handoffState?.machine.current(key) != null) continue
-    map.delete(key)
-  }
-}
-
-/** Writes a session's entry as its newest, then bounds the map. */
+/** Writes a session's entry in one of the detached state's maps, as its newest. The entry written
+ * longest ago is forgotten first, beyond `SESSION_CAP`, except for a session with a fold running or
+ * a handoff hold standing. A forgotten `known` is rebuilt by that session's next sync, and a
+ * forgotten `sent` costs one estimate. A forgotten `failed` lets its token be offered again. A
+ * forgotten `owed` loses the completion notice of a session that no request has shown for the last
+ * 256 sessions to write; that loss is accepted. */
 function rememberSession<V>(deps: ContextDeps, map: Map<string, V>, sessionID: string, value: V): void {
-  map.delete(sessionID)
-  map.set(sessionID, value)
-  boundSessions(deps, map)
+  writeSession(map, sessionID, value, (key) => detachedOf(deps).running.has(key) || deps.handoffState?.machine.current(key) != null)
 }
 
 /** Record the handles a projection carries, for `knownBlocks`. The set is replaced, not
@@ -3528,7 +3516,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       model: key,
     })
     const sized = sizes()
-    deps.measured?.set(sessionID, {
+    if (deps.measured !== undefined) writeSession(deps.measured, sessionID, {
       ...sized.counted,
       overhead: sized.overhead,
       idless: sized.idless,
@@ -3873,7 +3861,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     rememberSent(sent)
     if (deps.measured === undefined) return
     try {
-      deps.measured.set(sessionID, { ...measureWithBody(sent, bodyOf(sent), partsOf.get(sent)), overhead: overhead.chars, idless: carried, ids: identity })
+      writeSession(deps.measured, sessionID, { ...measureWithBody(sent, bodyOf(sent), partsOf.get(sent)), overhead: overhead.chars, idless: carried, ids: identity })
     } catch {
       // An array the measurement cannot walk is not a measurement; leaving the
       // previous entry would be worse than having none.
@@ -4234,7 +4222,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       rememberBase(deps.backend, sessionID, (reply as { rows_base?: unknown }).rows_base, rowTexts)
       // The daemon states what it now holds; the next sync echoes exactly this.
       const pair = heldOf(reply)
-      if (pair !== undefined) deps.held?.set(sessionID, pair)
+      if (pair !== undefined && deps.held !== undefined) writeSession(deps.held, sessionID, pair)
       else deps.held?.delete(sessionID)
       // T9: the daemon's latest lifetime statement replaces the one before it, and
       // a reply that states none clears it — the expectation travels on the next

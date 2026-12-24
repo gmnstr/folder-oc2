@@ -58,14 +58,34 @@ export interface CheckpointBase {
 const TRIGGERS = new Map<string, Trigger>()
 const INVOCATIONS = new Map<string, number>()
 const LOGS = new Map<string, SignalLog>()
-/** Signals already written to the event log, so a retried call cannot double-log. */
-const RECORDED = new Set<string>()
+/** Signals already written to the event log, per session, so a retried call cannot double-log. */
+const RECORDED = new Map<string, Set<string>>()
+
+/** The sessions a per-session cache of the plugin keeps. */
+export const SESSION_CAP = 256
+
+/** Writes a session's entry as its newest, then forgets the entries written longest ago while more
+ * than `SESSION_CAP` sessions are kept. An entry `keep` protects is passed over. Reads do not
+ * refresh an entry: the order is the order of writes. */
+export function writeSession<V>(map: Map<string, V>, session: string, value: V, keep: (session: string) => boolean = () => false): void {
+  map.delete(session)
+  map.set(session, value)
+  for (const key of map.keys()) {
+    if (map.size <= SESSION_CAP) return
+    if (!keep(key)) map.delete(key)
+  }
+}
+
+/** Entry counts of the module-level maps, for the checks. */
+export function checkpointSizes(): Record<string, number> {
+  return { triggers: TRIGGERS.size, invocations: INVOCATIONS.size, logs: LOGS.size, recorded: RECORDED.size }
+}
 
 /** Install the latest statement, or clear it when a later reply carries none. */
 export function rememberTrigger(session: string, trigger: Trigger | null): void {
   if (session === "") return
   if (trigger === null) TRIGGERS.delete(session)
-  else TRIGGERS.set(session, trigger)
+  else writeSession(TRIGGERS, session, trigger)
 }
 
 export function triggerOf(session: string): Trigger | null {
@@ -93,7 +113,7 @@ export function resetCheckpoints(): void {
 
 function invocationOf(session: string): number {
   const next = (INVOCATIONS.get(session) ?? 0) + 1
-  INVOCATIONS.set(session, next)
+  writeSession(INVOCATIONS, session, next)
   return next
 }
 
@@ -101,7 +121,7 @@ function logFor(session: string): SignalLog {
   const existing = LOGS.get(session)
   if (existing !== undefined) return existing
   const log = openLog({ kind: "unobservable", blocker: ACTION_BLOCKER })
-  LOGS.set(session, log)
+  writeSession(LOGS, session, log)
   return log
 }
 
@@ -138,8 +158,10 @@ function recordDelivery(
   trigger: Trigger,
   delivery: Delivery,
 ): void {
-  if (RECORDED.has(delivery.signal)) return
-  RECORDED.add(delivery.signal)
+  const seen = RECORDED.get(session) ?? new Set<string>()
+  if (seen.has(delivery.signal)) return
+  seen.add(delivery.signal)
+  writeSession(RECORDED, session, seen)
   const log = logFor(session)
   noteOpportunity(log, {
     id: delivery.opportunity,
