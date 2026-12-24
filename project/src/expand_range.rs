@@ -6,10 +6,6 @@
 
 use std::fmt::Write as _;
 
-/// The largest sequence number a row can carry. Named in the overflow message so the
-/// model sees the limit instead of a bare parse failure.
-const MAX_SEQ: u64 = u64::MAX;
-
 /// An inclusive span of row sequence numbers. `None` on a side is open: `start: None`
 /// runs from the first row, `end: None` runs to the last one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,26 +15,6 @@ pub struct RowSpan {
 }
 
 impl RowSpan {
-    /// Reads the `startId` and `endId` the model passed. Both missing is no range at all,
-    /// so the caller answers with the whole block as it does today.
-    pub fn parse(start: Option<&str>, end: Option<&str>) -> Result<Option<RowSpan>, String> {
-        let start = start.map(parse_row).transpose()?;
-        let end = end.map(parse_row).transpose()?;
-        if start.is_none() && end.is_none() {
-            return Ok(None);
-        }
-        if let (Some(from), Some(to)) = (start, end) {
-            if from > to {
-                return Err(format!(
-                    "the range starts at {} and ends at {}: the start comes after the end",
-                    label(from),
-                    label(to)
-                ));
-            }
-        }
-        Ok(Some(RowSpan { start, end }))
-    }
-
     fn contains(&self, seq: u64) -> bool {
         self.start.is_none_or(|from| seq >= from) && self.end.is_none_or(|to| seq <= to)
     }
@@ -51,34 +27,6 @@ impl RowSpan {
             (None, None) => "the whole block".to_string(),
         }
     }
-}
-
-/// Reads one row handle: `row:<seq>`, `m<seq>` (leading zeros allowed) or a bare decimal.
-/// A block handle gets its own message, because the model needs to know the range takes
-/// rows and that a block is expanded by its handle alone.
-fn parse_row(text: &str) -> Result<u64, String> {
-    let text = text.trim();
-    let block_form = text
-        .strip_prefix("blk:")
-        .or_else(|| text.strip_prefix('b'))
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
-    if block_form {
-        return Err(format!(
-            "`{text}` names a block, not rows: give row handles (m<seq>, row:<seq> or a bare number) for the range, or expand the block by its handle alone"
-        ));
-    }
-    let digits = text
-        .strip_prefix("row:")
-        .or_else(|| text.strip_prefix('m'))
-        .unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!(
-            "`{text}` is not a row handle: use row:<seq>, m<seq> or a bare sequence number"
-        ));
-    }
-    digits
-        .parse::<u64>()
-        .map_err(|_| format!("`{text}` is past the largest row number, {MAX_SEQ}"))
 }
 
 /// The `mNNNNN` label for a sequence number: at least five digits, more when the number
@@ -154,69 +102,6 @@ mod tests {
 
     fn seqs(picked: &[&(u64, String)]) -> Vec<u64> {
         picked.iter().map(|row| row.0).collect()
-    }
-
-    #[test]
-    fn expand_range_accepts_every_row_form() {
-        for text in ["42", "row:42", "m42", "m00042", "row:00042", "00042"] {
-            assert_eq!(
-                RowSpan::parse(Some(text), Some(text)).unwrap(),
-                Some(RowSpan { start: Some(42), end: Some(42) }),
-                "form {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn expand_range_none_when_both_ends_missing() {
-        assert_eq!(RowSpan::parse(None, None).unwrap(), None);
-    }
-
-    #[test]
-    fn expand_range_open_ends() {
-        assert_eq!(
-            RowSpan::parse(Some("m00010"), None).unwrap(),
-            Some(RowSpan { start: Some(10), end: None })
-        );
-        assert_eq!(
-            RowSpan::parse(None, Some("42")).unwrap(),
-            Some(RowSpan { start: None, end: Some(42) })
-        );
-    }
-
-    #[test]
-    fn expand_range_rejects_reversed() {
-        let err = RowSpan::parse(Some("m00050"), Some("m00010")).unwrap_err();
-        assert!(err.contains("m00050") && err.contains("m00010"), "{err}");
-        assert!(err.contains("after the end"), "{err}");
-    }
-
-    #[test]
-    fn expand_range_rejects_block_handles() {
-        for text in ["b7", "blk:7"] {
-            let err = RowSpan::parse(Some(text), None).unwrap_err();
-            assert!(err.contains("names a block"), "{text}: {err}");
-        }
-    }
-
-    #[test]
-    fn expand_range_rejects_junk() {
-        for text in ["", "m", "row:", "m1x", "-3", "+3", "bogus", "row:m3"] {
-            let err = RowSpan::parse(Some(text), None).unwrap_err();
-            assert!(err.contains("is not a row handle"), "{text}: {err}");
-        }
-    }
-
-    #[test]
-    fn expand_range_reports_u64_overflow() {
-        let err = RowSpan::parse(Some("18446744073709551616"), None).unwrap_err();
-        assert!(err.contains("past the largest row number"), "{err}");
-        let err = RowSpan::parse(None, Some("m99999999999999999999999")).unwrap_err();
-        assert!(err.contains("past the largest row number"), "{err}");
-        assert_eq!(
-            RowSpan::parse(Some("18446744073709551615"), None).unwrap(),
-            Some(RowSpan { start: Some(u64::MAX), end: None })
-        );
     }
 
     #[test]

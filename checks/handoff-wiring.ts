@@ -70,7 +70,8 @@ function daemon() {
     committed: 0,
     offer: true,
     token: "f1",
-    prompt: "Condense the two rows.",
+    // Real prompts span lines and carry quotes, which a JSON rendering would escape.
+    prompt: "Condense the two rows.\nKeep \"exact\" values.",
     call: async (request: any): Promise<any> => {
       if (request.verb === "abandon") return { version: 2, ok: true, verb: "abandon", dropped: true }
       if (request.verb === "commit") {

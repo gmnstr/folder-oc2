@@ -2297,6 +2297,15 @@ function answerTextOf(answer: unknown): string {
   return typeof (answer as any)?.text === "string" ? (answer as any).text.trim() : ""
 }
 
+/** Whether a hook message is the user message that carries this summary prompt. The text is
+ * compared as text: a JSON rendering escapes line breaks and quotes, and never matches. */
+function carriesPrompt(message: Message | undefined, prompt: string): boolean {
+  if (message?.role !== "user") return false
+  const content: unknown = message.content
+  if (typeof content === "string") return content.includes(prompt)
+  return Array.isArray(content) && content.some((part: any) => typeof part?.text === "string" && part.text.includes(prompt))
+}
+
 /** The projection a session-route summary call carries, and the ticket of the prime it
  * starts when a hold stands. `undefined` when no projection can be shaped over the host
  * rows last dispatched and passes the size gate with the prompt: the call then goes to the
@@ -2527,12 +2536,15 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
     if (armed === undefined || !Array.isArray(event?.messages) || event.messages.length === 0) return
     const messages = event.messages as Message[]
     const prompt = messages[messages.length - 1]
-    if (!JSON.stringify(prompt ?? null).includes(armed.prompt)) return
+    if (!carriesPrompt(prompt, armed.prompt)) return
     const host = messages.slice(0, -1)
     const applied = applyProjection(host, armed.target as ProjectionEntry[])
-    // The request keeps its own prompt last. A projection that cannot be materialised leaves
-    // the request unshaped, and `armed.shaped` stays false, so no prime is reported.
-    if (applied === (host as unknown) && armed.target.length > 0) return
+    // The request keeps its own prompt last. A projection that cannot be materialised must
+    // not leave the raw transcript in the request: the throw rejects this one call (OC2 runs
+    // the hook inside the request, as with `context`), and `askSession` falls back.
+    if (applied === (host as unknown) && armed.target.length > 0) {
+      throw new Error("the summary request could not carry the projection")
+    }
     event.messages = [...applied, prompt]
     armed.shaped = true
   })
