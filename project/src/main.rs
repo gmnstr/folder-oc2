@@ -10621,7 +10621,7 @@ fn economic_plan(
         EconomicPlan::NotDue(_) if merging => {
             let view_tokens = budget::view_tokens(view, &budget::CharsPerToken);
             let RollupDue::Due(rollup) =
-                rollup_when_due(&host.kernel, &host.history, &RollupPolicy::default(), &econ.gate, view_tokens, &budget::CharsPerToken)
+                rollup_when_due(&host.kernel, &host.history, &RollupPolicy { max_children: 2 }, &econ.gate, view_tokens, &budget::CharsPerToken)
             else {
                 return None;
             };
