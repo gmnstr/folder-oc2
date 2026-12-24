@@ -788,13 +788,16 @@ function forgetBase(backend: object, sessionID: string): void {
 /** Perf prototype: a request may carry its `rows` already serialised. */
 export const PREBUILT_ROWS = Symbol("acp-oc2.rows-text")
 
-/** #45: the queue bounds. A sync-class request may hold at most `QUEUE_SYNC_REQUESTS`
+/** #45: the queue bounds. One backend serves every session of a state directory, and a
+ * session has one sync waiting at a time, so the request bound is the daemon's session
+ * cap: a burst of parallel subagents waits its turn, and only a queue that has stopped
+ * draining is refused. A sync-class request may hold at most `QUEUE_SYNC_REQUESTS`
  * places and `QUEUE_SYNC_BYTES` of rows; `commit` and `abandon` may use the whole of
  * `QUEUE_ALL_REQUESTS` and `QUEUE_ALL_BYTES`, so syncs can never starve a settlement. */
-const QUEUE_SYNC_REQUESTS = 4
-const QUEUE_SYNC_BYTES = 4_000_000
-const QUEUE_ALL_REQUESTS = 8
-const QUEUE_ALL_BYTES = 8_000_000
+export const QUEUE_SYNC_REQUESTS = ROWS_BASE_SESSIONS
+export const QUEUE_SYNC_BYTES = 32_000_000
+const QUEUE_ALL_REQUESTS = QUEUE_SYNC_REQUESTS + 8
+const QUEUE_ALL_BYTES = QUEUE_SYNC_BYTES + 8_000_000
 
 /** #45: a request refused because the backend's queue is full. It is not a
  * `DaemonError` on purpose: the turn takes the path an unavailable daemon takes, which
@@ -2308,7 +2311,7 @@ async function commitFold(
       // prepare another fold, so none of these is an abandonment.
       if (error.code === "commit_unresolved" || error.code === "floor" || error.code === "post_commit") {
         notice.unknown()
-        return { result: "unresolved" }
+        return { result: "unresolved", detail: `the daemon answered ${error.code}: ${error.message}` }
       }
       log("the daemon refused the commit")
       info(
@@ -2323,7 +2326,7 @@ async function commitFold(
     // only the next sync's reconciliation can say, and no admission may happen
     // before that answer.
     notice.unknown()
-    return { result: "unresolved" }
+    return { result: "unresolved", detail: detailOf(error) }
   }
 }
 
@@ -3620,8 +3623,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
               })
               const refusal = new Refusal(
                 "commit_unresolved",
-                `a commit of fold ${reply.fold.token} was sent and no reply arrived within ` +
-                  `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; nothing is admitted on ` +
+                `a commit of fold ${reply.fold.token} was sent and its outcome was not confirmed, so ` +
+                  `whether it landed is unknown; nothing is admitted on ` +
                   `this projection, and the next attempt reconciles it with a sync first`,
                 {
                   fold_token: reply.fold.token,
@@ -3870,8 +3873,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         if (folds < settings.max_folds_per_turn) {
           await takeFold(
             reply.fold,
-            `a commit of fold ${reply.fold.token} was sent and no reply arrived within ` +
-              `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; nothing is admitted on ` +
+            `a commit of fold ${reply.fold.token} was sent and its outcome was not confirmed, so ` +
+              `whether it landed is unknown; nothing is admitted on ` +
               `this projection, and the next attempt reconciles it with a sync first`,
           )
           deficit = Math.max(deficit, need)
@@ -3949,8 +3952,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       } else {
         await takeFold(
           reply.fold,
-          `a commit of fold ${reply.fold.token} was sent and no reply arrived within ` +
-            `${settings.daemon_request_timeout_ms}ms, so whether it landed is unknown; no further move is taken, ` +
+          `a commit of fold ${reply.fold.token} was sent and its outcome was not confirmed, so ` +
+            `whether it landed is unknown; no further move is taken, ` +
             `nothing is admitted on this projection, and the next attempt reconciles it with a sync first`,
         )
         // The daemon measured this turn's array in its own basis; `verdict.deficit` is

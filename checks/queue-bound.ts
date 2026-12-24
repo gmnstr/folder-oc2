@@ -11,7 +11,7 @@
 //   - the counters return to zero after success, a timeout and dispose, and a
 //     refused session's next request is admitted.
 //
-// The stub answers every line after 200 ms, so a queue of requests stays queued.
+// The stub answers every line after 100 ms, so a queue of requests stays queued.
 
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -23,7 +23,7 @@ const STUB = `${DIR}/stub.ts`
 writeFileSync(
   STUB,
   `#!/usr/bin/env bun
-// Stub child: answers each line after 200 ms, in order, with the protocol version.
+// Stub child: answers each line after 100 ms, in order, with the protocol version.
 const decoder = new TextDecoder()
 let buffer = ""
 const reader = Bun.stdin.stream().getReader()
@@ -36,7 +36,7 @@ for (;;) {
     buffer = buffer.slice(nl + 1)
     if (!line.trim()) continue
     const verb = JSON.parse(line).verb
-    setTimeout(() => process.stdout.write(JSON.stringify({ version: 2, ok: true, verb }) + "\\n"), 200)
+    setTimeout(() => process.stdout.write(JSON.stringify({ version: 2, ok: true, verb }) + "\\n"), 100)
   }
 }
 `,
@@ -54,7 +54,7 @@ Bun.plugin({
 })
 
 const module = (await import("../plugin/index.ts")) as any
-const { Backend, PREBUILT_ROWS } = module
+const { Backend, PREBUILT_ROWS, QUEUE_SYNC_REQUESTS, QUEUE_SYNC_BYTES } = module
 const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
 
 let failures = 0
@@ -75,25 +75,26 @@ function syncOf(bytes: number, tag: string) {
 
 const settle = (promise: Promise<unknown>): Promise<any> => promise.then(() => "ok", (error: any) => error)
 
-// 1. The request bound: four syncs are admitted, the fifth is refused at once.
+// 1. The request bound: a sync for each session the daemon keeps is admitted, one more is
+// refused at once.
 {
   const started: Promise<unknown>[] = []
-  for (let n = 0; n < 4; n++) started.push(settle(backend.call({ verb: "sync", session: `s${n}`, rows: [] }, 5_000)))
+  for (let n = 0; n < QUEUE_SYNC_REQUESTS; n++) started.push(settle(backend.call({ verb: "sync", session: `s${n}`, rows: [] }, 5_000)))
   let serialised = 0
   const rowsProbe = { toJSON() { serialised++; return [] } }
   const t0 = Date.now()
-  const fifth: any = await settle(backend.call({ verb: "sync", session: "s4", rows: rowsProbe }, 5_000))
+  const extra: any = await settle(backend.call({ verb: "sync", session: "extra", rows: rowsProbe }, 5_000))
   const elapsed = Date.now() - t0
   check(
     "a sync over the request bound is refused with QueueFull",
-    fifth?.code === "queue_full",
-    fifth instanceof Error ? `${fifth.name}: ${fifth.message}` : "resolved",
+    extra?.code === "queue_full",
+    extra instanceof Error ? `${extra.name}: ${extra.message}` : "resolved",
   )
   check("the refusal is immediate, not behind the queue", elapsed < 100, `${elapsed} ms`)
   check("the refused request's rows are never serialised", serialised === 0, `serialised=${serialised}`)
   check(
     "the admitted requests are counted",
-    backend.queued.requests === 4,
+    backend.queued.requests === QUEUE_SYNC_REQUESTS,
     JSON.stringify(backend.queued),
   )
 
@@ -107,21 +108,21 @@ const settle = (promise: Promise<unknown>): Promise<any> => promise.then(() => "
 
 // 3. The byte bound: a sync that would exceed the bytes waiting is refused, one that fits is not.
 {
-  const first = settle(backend.call(syncOf(3_000_000, "big"), 5_000))
-  const second = await settle(backend.call(syncOf(2_000_000, "over"), 5_000))
+  const first = settle(backend.call(syncOf(QUEUE_SYNC_BYTES * 0.75, "big"), 5_000))
+  const second = await settle(backend.call(syncOf(QUEUE_SYNC_BYTES * 0.5, "over"), 5_000))
   check(
     "a sync that would push the waiting bytes over the bound is refused",
     second?.code === "queue_full",
     second instanceof Error ? second.message : "resolved",
   )
-  const third = settle(backend.call(syncOf(500_000, "fits"), 5_000))
+  const third = settle(backend.call(syncOf(QUEUE_SYNC_BYTES * 0.125, "fits"), 5_000))
   check("a sync that fits the bytes bound is admitted", (await third) === "ok")
   check("the first large sync settles", (await first) === "ok")
 }
 
 // 4. A single request larger than the bytes bound runs when nothing is waiting.
 {
-  const alone = await settle(backend.call(syncOf(5_000_000, "alone"), 5_000))
+  const alone = await settle(backend.call(syncOf(QUEUE_SYNC_BYTES * 1.25, "alone"), 5_000))
   check("a request larger than the bytes bound is admitted into an empty queue", alone === "ok", String(alone))
 }
 

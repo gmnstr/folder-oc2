@@ -2,7 +2,8 @@ folder-oc2
 Copyright 2026 Daniel Lindqvist
 
 The fold prompt (project/src/fold_prompt.rs) and the title rules derive from billion-context,
-which is licensed under the MIT License:
+https://github.com/ranxianglei/billion-context,
+which is licensed under the MIT License with one additional term:
 
 MIT License
 
@@ -25,3 +26,24 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Additional Term — Attribution on Product Surfaces
+
+In addition to the conditions above, if you use or incorporate the Software
+(including its kernels, e.g. acp-kernel) in a product or service that end
+users can see or interact with — whether commercial or open source — you
+must make attribution clearly visible in at least one of the following places:
+
+  1. the product's home page;
+  2. its documentation; or
+  3. its "About" / "Credits" / "Acknowledgements" page.
+
+The attribution must state that the product uses billion-context (and
+acp-kernel, where applicable) and include a link to
+https://github.com/ranxianglei/billion-context (and
+https://github.com/ranxianglei/acp-kernel, where applicable).
+
+For purely server-side or embedded uses with no user-facing surface, carrying
+these notices in the shipped documentation satisfies this term.
