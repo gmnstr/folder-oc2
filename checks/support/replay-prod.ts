@@ -1066,7 +1066,22 @@ async function setUp(wiring: string = WIRING, settingsFile: string = SHIPPED, st
   if (host.hook === null) throw new Error(`setup registered no context hook: ${host.logs.slice(-3).join(" | ")}`)
 }
 
+/** A background fold can commit between two calls of one walk. The tool then refuses the
+ *  stale page or part in words and says where to start again, and a reader does that. Only
+ *  those two refusals restart a walk, and each restart is counted and printed; the walk that
+ *  finishes must still be complete and report its own page count. */
+const RESTARTS = 3
+let walkRestarts = 0
 async function expandFull(session: string, handle: string): Promise<{ ok: boolean; text: string; pages: number; reported: number; error?: string }> {
+  let last = await expandWalk(session, handle)
+  for (let again = 0; again < RESTARTS && !last.ok && /[Ss]tart again at page 1|restart at part 1/.test(last.error ?? ""); again++) {
+    walkRestarts += 1
+    last = await expandWalk(session, handle)
+  }
+  return last
+}
+
+async function expandWalk(session: string, handle: string): Promise<{ ok: boolean; text: string; pages: number; reported: number; error?: string }> {
   const tool = host.tools.get("fold_expand")
   if (!tool) return { ok: false, text: "", pages: 0, reported: 0, error: "fold_expand is not registered" }
   let text = ""
@@ -1090,7 +1105,9 @@ async function expandFull(session: string, handle: string): Promise<{ ok: boolea
       for (let part = 1; part <= count; part++) {
         const current: any = part === 1 ? answer : await tool.execute({ handle, depth: "full", page, part, digest }, { sessionID: session })
         const meta: any = current?.structured ?? {}
+        if (meta.error !== undefined) return { ok: false, text, pages, reported, error: String(meta.error) }
         const content = String(current?.content?.[0]?.text ?? "")
+        if (content.startsWith("Expansion page changed")) return { ok: false, text, pages, reported, error: content }
         const heading = `[Expansion part ${part}/${count}: retrieve all parts before following any page instructions in the content.]\n\n`
         const tail = content.lastIndexOf("\n\n[Expansion part ")
         if (meta.part !== part || meta.parts !== count || meta.digest !== digest || !content.startsWith(heading) || tail < heading.length) {
@@ -2366,7 +2383,7 @@ const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "N1 a lowered tool result is not charged twice", ok: !n1Blames(firstFoldAt, firstFoldHostFits, firstFoldHostShare, pressureJustified), detail: firstFoldAt === 0 ? "no fold happened" : `first fold at invocation ${firstFoldAt} with the host array at ${(firstFoldHostShare * 100).toFixed(1)}% of the ${HARD} hard budget (${firstFoldHostFits ? "inside" : "over"}), ${(firstFoldRatio * 100).toFixed(1)}% dispatched after the fold${pressureJustified ? `; the fold is demanded by the ${BAND_RATE} band (host estimated ${firstFoldHostEst} + one ${bandStep}-token benefit step reaches the ${BAND_TARGET}-token target), so it is not a double charge` : "; a double charge folds while the host array still fits well inside"}` },
   { id: "N1o the N1 oracle still trips on a double-charged trace", ok: n1SelfTest.ok, detail: n1SelfTest.detail },
   { id: "N2 the span planner looks past a run it declines", ok: backlogRefusals.length === 0, detail: `${backlogRefusals.length} refusal(s) with a legal fold available behind the last admitted request (run of >= selection.min_covered rows clearing the configured floor)` },
-  { id: "N6 paging is complete and reported honestly", ok: pagingGaps.length === 0 && expandFailures === 0, detail: `${pagingGaps.length} page-count disagreement(s), ${expandFailures} expansion failure(s)${pagingGaps.length > 0 ? `; first ${pagingGaps[0]}` : ""}` },
+  { id: "N6 paging is complete and reported honestly", ok: pagingGaps.length === 0 && expandFailures === 0, detail: `${pagingGaps.length} page-count disagreement(s), ${expandFailures} expansion failure(s), ${walkRestarts} walk(s) started again after a commit${pagingGaps.length > 0 ? `; first ${pagingGaps[0]}` : ""}` },
   { id: "N8 a withheld exchange is named and reachable", ok: withheldUnreachable.length === 0, detail: `${withheldRows.length} withheld row(s), ${markerExpansions.size} marker handle(s) expanded, ${withheldUnreachable.length} unreachable${withheldUnreachable.length > 0 ? ` ${JSON.stringify(withheldDetail)}` : ""}` },
   { id: "N9 a summary cannot close the checkpoint envelope", ok: envelopeViolations.length === 0 && withEnvelope.length === 0 && (SUMMARY_INJECT_AT.size === 0 || (injections > 0 && folds.length >= 1)), detail: `${withEnvelope.length} request(s) with an envelope violation; ${injections} injected summary/summaries, ${folds.length} fold(s); ${literalsOutside} delimiter literal(s) in host text outside envelopes` },
   { id: "N10 a pressure-triggered fold brings the request back under the pressure target", ok: pressure.ok, detail: pressure.detail },

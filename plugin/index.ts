@@ -158,25 +158,17 @@ function adoptStateDir(named: string | undefined, bin: string, ctx: any): void {
 /** A rename under a lock that is never waited for; the bound is for a binary that hangs. */
 const ADOPT_TIMEOUT_MS = 5_000
 
-/** The daemon's policy file, when the operator named none. Both sides read the
- * same file; the plugin carries the path only, and reads it with the same strictness
- * the daemon does. */
-function defaultSettingsFile(): string {
-  return join(import.meta.dir, "..", "project", "settings-v3.json")
-}
-
 /** O1: the one absolute path both sides read.
  *
- * `options.settingsFile` is the operator's override; otherwise the plugin's own
- * shipped `project/settings-v3.json`. The path is resolved against the working
+ * `options.settingsFile` is the operator's own file; otherwise `options.profile` names
+ * one of the shipped files (`profileFile`). Both sides read the same file. The path is resolved against the working
  * directory, then through `realpath`, so the daemon is spawned with an absolute
  * path that does not depend on the cwd it happens to inherit. `--settings` is
  * mandatory on the daemon side (N5/O1), so a file that cannot be resolved is a
  * refusal to manage the session, named with the path — never a silent fall back to
  * the daemon's compiled constants, which is a policy nobody chose. */
-export function resolveSettingsFile(named?: string): string {
-  const candidate = named ?? defaultSettingsFile()
-  const absolute = resolve(candidate)
+export function resolveSettingsFile(named: string): string {
+  const absolute = resolve(named)
   let real: string
   try {
     real = realpathSync(absolute)
