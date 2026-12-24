@@ -48,7 +48,7 @@ After a background fold commits, the conversation keeps its old view for now. Ne
 
 Two things are separate here. Delivery is the plugin sending the new view in the summary request. Cache reuse is the provider reading that view from its cache. The plugin counts a summary as primed when its request carried the new view, its answer had text, and no fallback answered. That is delivery, not reuse. The plugin reads no provider response, so it cannot confirm reuse itself. The `handoff` event reports the cached tokens OpenCode reports for the summary request. That number is measured, and it can be 0.
 
-The conversation switches without the warm-up when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails, does not fit the window or falls back to the stateless call, or after 24 requests. The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once.
+The conversation switches without the warm-up when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails, takes longer than `summariser_timeout_ms`, does not fit the window or falls back to the stateless call, or after 24 requests. The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once.
 
 While a hold stands, the requests are larger than they would be without the handoff.
 

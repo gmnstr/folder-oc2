@@ -140,8 +140,14 @@ Context management needs the host's own compaction turned off, because two compa
 about the same transcript. Set the plugin option `nativeCompaction: "off"` (or `false`). Where the host
 has an effective config reader, `compaction.auto: false` is also accepted.
 
-The summary model call is bounded by `summariser_timeout_ms`. If the call fails or runs long, the request
-goes to the model unchanged. This is the same as running without the plugin.
+The summary model call is bounded by `summariser_timeout_ms`. A call that fails or runs long changes
+nothing that is already committed: earlier summaries stay in the view, and the rows this fold covered stay
+as they were.
+
+- A background fold: the turn that started it was sent before the summary was done, so nothing waits. The
+  fold is offered again later.
+- A turn that needs the fold to fit the window: the plugin asks the daemon for another move. If the request
+  still does not fit when no move is left, the turn is refused, with the reason.
 
 ## Former names
 

@@ -209,6 +209,35 @@ function holdSession(state: any, session: string, newEntries: unknown[]) {
   check("a stale held target is not sent in the summary call", planned === 0, `planned target length ${planned}`)
 }
 
+// 10. A hold ends when the summary request that should carry its new view cannot, or is given up.
+{
+  for (const reason of ["fit", "extend"] as const) {
+    const w = await world({ routed: true })
+    const state = w.state
+    holdSession(state, SID, [{ kind: "message", id: reason === "extend" ? "a-row-the-host-no-longer-has" : "u1" }])
+    state.last.set(SID, { anchor: ANCHOR, entries: [], messages: [user("u1", "alpha"), user("u2", "beta")], fits: () => reason !== "fit" })
+    await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
+    check(`${reason}: the hold ends`, state.machine.stats(SID).state === "idle" && !state.held.has(SID), JSON.stringify(state.machine.stats(SID)))
+    check(`${reason}: the summary is still asked for, with the prompt alone`, w.stub.sessionEvents.at(-1)?.messages?.length === 1)
+    const next = state.machine.project(SID, { ...ANCHOR, forked: false, oldFits: true })
+    check(`${reason}: the next request uses the new view`, next.use === "new" && next.reason === "prime-failed", JSON.stringify(next))
+  }
+}
+{
+  const w = await world({ routed: true })
+  const state = w.state
+  holdSession(state, SID, [{ kind: "message", id: "u1" }])
+  state.last.set(SID, { anchor: ANCHOR, entries: [], messages: [user("u1", "alpha")], fits: () => true })
+  w.stub.ctx.session.generate = (() => new Promise(() => {})) as any
+  const wanted: any = { live: true }
+  void summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, wanted, 12_000)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  check("a running prime keeps the hold", state.machine.stats(SID).state === "priming", state.machine.stats(SID).state)
+  wanted.live = false
+  wanted.release()
+  check("a prime the fold stopped waiting for ends the hold", state.machine.stats(SID).state === "idle" && !state.held.has(SID))
+}
+
 // ---------------------------------------------------------------------------
 // The size gate kept for background planning does not write to a foreground request.
 // ---------------------------------------------------------------------------

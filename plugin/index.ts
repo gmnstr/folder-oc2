@@ -2437,6 +2437,8 @@ interface SummaryCall {
   readonly fold?: string
   /** The request in flight. A fold that stops waiting takes it, so its late end is not reported twice. */
   open?: SummaryAttempt
+  /** Gives back what the running call holds. Called when the fold stops waiting for it. */
+  release?: () => void
   /** Told once about every request that ended while the fold waited for it. */
   readonly settled?: (attempt: SummaryAttempt, result: { answer: unknown } | { error: unknown }) => void
 }
@@ -2462,9 +2464,15 @@ interface ArmedSummary {
  * runs the generate hook, which is the one place an output limit can be set. */
 export interface SummaryRoute {
   readonly armed: Map<string, ArmedSummary>
+  /** The start of the last prompt a session's fold stopped waiting for. A host that builds that
+   * request only now must not send it: unshaped, it would carry the whole conversation. */
+  readonly abandoned: Map<string, string>
   /** Bounded: see `noteSummaryRoom`. */
   readonly rooms: Map<string, SummaryRoom>
 }
+
+/** How much of an abandoned prompt is kept to recognise it by. */
+const ABANDONED_PREFIX = 400
 
 /** Sessions the summary route remembers a window for. */
 const SUMMARY_ROOMS_MAX = 256
@@ -2574,12 +2582,18 @@ function sessionPlan(
   const held = state.held.get(sessionID)
   const current = held !== undefined && state.machine.current(sessionID) === held.ticket ? held : undefined
   const target = current !== undefined ? current.ticket.target : last.entries
+  // A hold waits for a summary request that carries its new view. When this one cannot, the hold
+  // ends here and the conversation switches on its next request.
+  const cannotCarry = (): undefined => {
+    if (current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok) settlePrime(deps, sessionID, current.ticket, false)
+    return undefined
+  }
   const entries = target.length === 0 ? [] : extendProjection(target, last.messages)
-  if (entries === undefined) return undefined
+  if (entries === undefined) return cannotCarry()
   const shaped = applyProjection(last.messages as Message[], entries)
-  if (target.length > 0 && shaped === (last.messages as unknown)) return undefined
+  if (target.length > 0 && shaped === (last.messages as unknown)) return cannotCarry()
   const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: prompt }] }
-  if (!last.fits([...shaped, promptRow])) return undefined
+  if (!last.fits([...shaped, promptRow])) return cannotCarry()
   // A prime starts only when a hold stands and the machine accepts its ticket.
   const ticket = current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok ? current.ticket : undefined
   return { target, ticket }
@@ -2687,6 +2701,13 @@ export async function summaryWork(
     return askSession(deps, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
   }
   route.armed.set(sessionID, armed)
+  wanted.release = () => {
+    // A call that never ends would hold its prompt and projection for the life of the process, and
+    // keep a hold waiting for a prime that nobody counts on any more.
+    if (route.armed.get(sessionID) === armed) route.armed.delete(sessionID)
+    writeSession(route.abandoned, sessionID, prompt.slice(0, ABANDONED_PREFIX))
+    if (plan?.ticket !== undefined) settlePrime(deps, sessionID, plan.ticket, false)
+  }
   try {
     let answer = await ask(prompt)
     // Exactly one more attempt, with the no-tools line, on the same route and projection.
@@ -2829,15 +2850,19 @@ function handoffDispatch(
 /** The hooks that shape a summary call on the session route. They touch a request only when it is
  * the call this plugin has armed for that session, and leave every other request alone. */
 export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<void> {
-  const route: SummaryRoute = { armed: new Map(), rooms: new Map() }
+  const route: SummaryRoute = { armed: new Map(), abandoned: new Map(), rooms: new Map() }
   try {
     await ctx.session.hook("generate", (event: any) => {
       const sessionID = String(event?.sessionID ?? "")
-      const armed = route.armed.get(sessionID)
-      if (armed === undefined || !Array.isArray(event?.messages) || event.messages.length === 0) return
+      if (!Array.isArray(event?.messages) || event.messages.length === 0) return
       const messages = event.messages as Message[]
       const prompt = messages[messages.length - 1]
-      if (!carriesPrompt(prompt, armed.prompt)) return
+      const armed = route.armed.get(sessionID)
+      if (armed === undefined || !carriesPrompt(prompt, armed.prompt)) {
+        const abandoned = route.abandoned.get(sessionID)
+        if (abandoned !== undefined && carriesPrompt(prompt, abandoned)) throw new Error("the fold stopped waiting for this summary before it was sent")
+        return
+      }
       const attempt = armed.attempt
       // Cleared at the end: a throw below means this request never left.
       if (attempt !== undefined) attempt.withheld = true
@@ -3009,6 +3034,7 @@ async function foldOnce(
     } catch (error) {
       // The turn stopped waiting, so a summary call that fails from here must not start a fallback.
       wanted.live = false
+      wanted.release?.()
       // The turn stops waiting; the request does not. Marking it is what makes the
       // answer that still arrives a late landing rather than a discard, and releasing
       // the slot is what keeps a provider that never answers from ending this
@@ -3513,6 +3539,20 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     const unknownWindowStructure = validateStructure(messages)
     if (!unknownWindowStructure.ok) {
       const refusal = hostInvalid(unknownWindowStructure.violations, messages)
+      log(refusal.message)
+      throw refusal
+    }
+    // Without a window there is no target to sync against, so a commit whose reply was lost cannot be
+    // reconciled on this model, and nothing is admitted over it here either.
+    const unresolved = lostCommits(deps).get(sessionID)
+    if (unresolved !== undefined) {
+      const refusal = new Refusal(
+        "commit_unresolved",
+        `fold ${unresolved.fold_token} was committed and its reply never arrived, and no context window is known for ` +
+          `${key}, so it cannot be reconciled here; send the next turn on a model whose window is known, or set the ` +
+          `plugin's contextLimit`,
+        { fold_token: unresolved.fold_token, span: unresolved.span ?? null, outstanding: true, model: key },
+      )
       log(refusal.message)
       throw refusal
     }

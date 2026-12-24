@@ -425,6 +425,23 @@ for (const [label, error, landed] of [
   check("the request that shows both names both, once", notices.length === 1 && notices[0].detail.handles.length === 2 && deps.detached?.owed.has(sid) === false, JSON.stringify(notices.map((n: any) => n.detail)))
 }
 
+{
+  // The user changes to a model with no known window while a commit is unresolved. There is no
+  // target to sync against, so the turn is refused; back on a known model it reconciles.
+  const model = scriptedModel()
+  const backend = daemon({ projections: [[A]] })
+  const { deps } = harness("unknown-window", ON, backend, model)
+  const sid = "ses_unknown_window"
+  const elsewhere = () => ({ ...event(FITS(), sid), model: { providerID: "nowhere", id: "unlisted" } })
+  let before = "admitted"
+  await handleContext(deps, elsewhere()).catch((error: any) => (before = error.code))
+  check("a model with no known window is admitted while nothing is unresolved", before === "admitted", before)
+  deps.unresolved.set(sid, { fold_token: "f-lost" })
+  let code = "admitted"
+  await handleContext(deps, elsewhere()).catch((error: any) => (code = error.code))
+  check("with a commit unresolved it is refused, and the record stays", code === "commit_unresolved" && deps.unresolved.has(sid), code)
+}
+
 // ---------------------------------------------------------------------------
 // 5. A sync queued before a commit lost its reply is not used. The sync that carries the token
 //    is the one whose reply is used, and no fold starts before it.
