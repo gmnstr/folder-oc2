@@ -430,6 +430,35 @@ for (const mode of ["fits", "detached", "forced", "never"] as const) {
 }
 
 // ---------------------------------------------------------------------------
+// 5b: many other sessions stop waiting too. The record of a call whose proposal can still be offered
+//     stays, and the ones past that make room.
+// ---------------------------------------------------------------------------
+{
+  const summariser = stalled()
+  const backend = standingDaemon()
+  const { deps } = depsFor(backend, summariser, "crowded", 60) as { deps: any }
+  const eyes = capture()
+  try {
+    await turn(deps, "ses_first")
+    await until(() => deps.detached?.late.has("ses_first"), 1_000)
+    const { late } = deps.detached
+    const first = late.get("ses_first")
+    for (let i = 0; i < 300; i++) late.set(`ses_past_${i}`, { ...first, offeredUntil: 0 })
+    await turn(deps, "ses_other")
+    await until(() => late.has("ses_other"), 1_000)
+    check("a call whose proposal can still be offered stays on record", late.get("ses_first") === first)
+    check("records past that make room", late.size === 256, `${late.size}`)
+    const calls = summariser.calls.length
+    deps.windows.set(KEY, 40_000)
+    backend.fault.abandon = true
+    await turn(deps, "ses_first", [...rows(), user("u4", "a question")]).catch(() => undefined)
+    check("and no second call is bought for it", summariser.calls.length === calls, `${summariser.calls.length - calls} more call(s)`)
+  } finally {
+    eyes.restore()
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 6: two commits of one session lose their replies. Each is reconciled, the older loss first.
 // ---------------------------------------------------------------------------
 {

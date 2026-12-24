@@ -1706,12 +1706,16 @@ function carriedChars(messages: ReadonlyArray<Message>): number {
  * P6: after a transport retry the host asks again with the same body, and the
  * shim must not take a second move for it. Session, body length and a 64-bit hash
  * of the body — a collision would have to repeat the session and the exact length
- * as well, which a retry cannot do and a different request will not. */
-function preparedKey(sessionID: string, body: string | null): string {
+ * as well, which a retry cannot do and a different request will not.
+ *
+ * A retry also repeats the model, agent, system prompt, tools and fork. A request that changes
+ * one of them is another request, even over the same messages: a handoff may have to switch on it. */
+function preparedKey(sessionID: string, body: string | null, model: string, event: any): string {
   // A body that cannot be serialised has no bytes to key on; the retry arm gets
   // the empty body's key, exactly as it did when the serialiser wrote `""`.
   const text = body ?? ""
-  return `${sessionID}\u0000${text.length}\u0000${Bun.hash(text).toString(16)}`
+  const facts = digestOf([model, event?.agent, event?.system, event?.tools, event?.forked === true])
+  return `${sessionID}\u0000${text.length}\u0000${Bun.hash(text).toString(16)}\u0000${facts}`
 }
 
 /** The one entry kind an envelope wraps.
@@ -1963,6 +1967,8 @@ interface Generation {
   readonly work: Promise<unknown>
   /** Set when the turn stopped waiting. A settlement after this is late. */
   given: boolean
+  /** Until when the daemon may still offer the proposal, set together with `given`. */
+  offeredUntil?: number
   /** Ends when the call has settled and a late answer has been committed or dropped. */
   ended: Promise<void>
   /** Set when the daemon confirmed that the proposal has ended. A late answer is then dropped. */
@@ -1970,6 +1976,9 @@ interface Generation {
 }
 
 const generations = new Map<string, Generation>()
+
+/** How long the daemon keeps a proposal that is not committed: its `FOLD_LEASE`. */
+const FOLD_LEASE_MS = 180_000
 
 /** Register the call as this session's one generation, and settle it if the turn
  * had already stopped waiting.
@@ -3081,7 +3090,13 @@ async function foldOnce(
       // second writer. The daemon-side proposal is deliberately left standing — see
       // `landLateAnswer` — so the answer this call paid for can still be committed.
       generation.given = true
-      if (wanted.open !== undefined) rememberSession(deps, detachedOf(deps).late, sessionID, generation)
+      // While the daemon may still offer the proposal, this record is what keeps a second call from
+      // being bought for it, so no other session's record takes its place before then.
+      generation.offeredUntil = Date.now() + FOLD_LEASE_MS
+      if (wanted.open !== undefined) {
+        const { late } = detachedOf(deps)
+        writeSession(late, sessionID, generation, (id) => (late.get(id)?.offeredUntil ?? 0) > Date.now())
+      }
       if (generations.get(sessionID) === generation) generations.delete(sessionID)
       throw error
     }
@@ -3978,7 +3993,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   // An unconfirmed commit disables the memo: the remembered array was admitted on a
   // projection whose daemon state is now unknown, so replaying it would rest on the
   // one thing this attempt may not trust.
-  const requestKey = preparedKey(sessionID, body)
+  const requestKey = preparedKey(sessionID, body, key, event)
   //
   // Only the last request of a session is remembered. Any other one in between means that the
   // history moved, and the daemon with it, so even a body seen before is a new question.

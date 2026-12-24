@@ -5544,8 +5544,10 @@ impl Session {
         let mut markers: HashMap<MsgId, Vec<serde_json::Value>> = HashMap::new();
         if self.obligations.same_history(&host.history) {
             for (rows, _) in self.obligations.sets.iter() {
-                let Some(first) = rows.iter().next().copied() else { continue };
-                let last = rows.iter().next_back().copied().unwrap_or(first);
+                // In history order, which after a rewrite need not be the order of the ids.
+                let mut members: Vec<&Message> = rows.iter().filter_map(|row| host.history.get(*row)).collect();
+                members.sort_by_key(|message| message.seq);
+                let (Some(first), Some(last)) = (members.first().map(|m| m.id), members.last().map(|m| m.id)) else { continue };
                 let standing = |index: usize| {
                     let row = &host.history.items()[index];
                     !withheld.contains(&row.id)
@@ -5571,18 +5573,23 @@ impl Session {
                 } else {
                     label
                 };
-                let mut covers = Vec::with_capacity(rows.len());
-                for row in rows.iter() {
-                    covers.push(self.oc2_id(host, *row)?);
+                let mut covers = Vec::with_capacity(members.len());
+                for message in &members {
+                    covers.push(self.oc2_id(host, message.id)?);
                 }
+                // A row handle answers with one row, so the marker names each of them.
+                let handles: Vec<String> = members.iter().map(|message| format!("expand(row:{})", message.seq.0)).collect();
                 markers.entry(at).or_default().push(serde_json::json!({
                     "kind": "marker",
                     "at": self.oc2_id(host, at)?,
                     "covers": covers,
                     "text": format!(
-                        "the daemon withheld this exchange ({label}) from the projection here: {} row{} kept, not discarded. This marker carries none of its text; expand(row:{seq}) reads the stored rows back verbatim.",
-                        rows.len(),
-                        if rows.len() == 1 { "" } else { "s" },
+                        "the daemon withheld this exchange ({label}) from the projection here: {} row{} kept, not discarded. This marker carries none of its text; {} read{} the stored row{} back.",
+                        members.len(),
+                        if members.len() == 1 { "" } else { "s" },
+                        handles.join(", "),
+                        if members.len() == 1 { "s" } else { "" },
+                        if members.len() == 1 { "" } else { "s, one each" },
                     ),
                 }));
             }
@@ -9774,14 +9781,12 @@ fn history_from_binding(binding: &Binding, next_id: u64) -> Result<History, Fail
         return Err(Failure::new("recovery", &format!("next id {next_id} is past {COUNTER_LIMIT}: refusing to rebuild")));
     }
     let items = binding.items.iter().map(|message| (message.id, message.content.clone(), message.group)).collect();
-    restored(binding.epoch.0, next_id, items)
+    restored(binding.epoch, binding.history_rev, next_id, items)
 }
 
-/// The history with these counters and rows. The revision is the highest that they allow: a file
-/// may name a lower one than the journal was bound at, and never a higher one.
-fn restored(epoch: u64, next_id: u64, items: Vec<(MsgId, String, Option<GroupId>)>) -> Result<History, Failure> {
-    let rev = next_id.saturating_sub(1).saturating_add(epoch.saturating_sub(1));
-    History::restore(Epoch(epoch), HistoryRev(rev), next_id, items)
+/// The history with these recorded counters and rows.
+fn restored(epoch: Epoch, rev: HistoryRev, next_id: u64, items: Vec<(MsgId, String, Option<GroupId>)>) -> Result<History, Failure> {
+    History::restore(epoch, rev, next_id, items)
         .map_err(|error| Failure::new("recovery", &format!("the recorded history cannot be restored: {error:?}")))
 }
 
@@ -10559,7 +10564,7 @@ impl Lineage {
 
     /// Rebuild the history the kernel was bound to.
     ///
-    /// Ids, order, content, groups and epoch come back as recorded, and `Kernel::check_binding`
+    /// Ids, order, content, groups, epoch and revision come back as recorded, and `Kernel::check_binding`
     /// refuses anything this file misdescribes. The cost follows the rows it holds.
     fn replay(&self) -> Result<History, Failure> {
         let items = self
@@ -10567,7 +10572,7 @@ impl Lineage {
             .iter()
             .map(|item| (MsgId(item.id), item.content.clone(), item.group.map(GroupId)))
             .collect();
-        restored(self.epoch, self.next_id, items)
+        restored(Epoch(self.epoch), HistoryRev(self.rev), self.next_id, items)
     }
 }
 
@@ -18965,6 +18970,47 @@ mod withheld_tests {
         assert!(!answer["items"].as_array().cloned().unwrap_or_default().is_empty(), "the bytes are still stored: {answer}");
     }
 
+    /// The call and its result need not stand together. The marker names both rows, in order, and
+    /// following its handles gives back everything that was withheld.
+    #[test]
+    fn a_marker_names_every_withheld_row() {
+        let mut session = plain_session(scratch("marker-rows"), "ses_marker_rows", 4_000).configured(policy());
+        let result = "line of tool output ".repeat(60);
+        let mut rows = sized_rows(0..2);
+        rows.push(row("msg_call", serde_json::json!({
+            "type": "assistant",
+            "content": [{ "type": "tool-call", "id": "call_p", "name": "read" }],
+        })));
+        rows.push(row("msg_between", serde_json::json!({ "type": "user", "text": "meanwhile" })));
+        rows.push(row("msg_result", serde_json::json!({
+            "type": "tool",
+            "content": [{ "type": "tool-result", "id": "call_p", "result": { "output": result.clone() } }],
+        })));
+        rows.extend(sized_rows(2..5));
+        session.sync(&rows, None, None).expect("the first turn");
+        session.limit = 400;
+        let reply = session.sync(&rows, None, None).expect("the withholding turn");
+        let marker = reply["projection"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["kind"] == "marker"))
+            .unwrap_or_else(|| panic!("a withheld exchange leaves a marker: {reply}"));
+        assert_eq!(marker["covers"], serde_json::json!(["msg_call", "msg_result"]), "{marker}");
+        let text = marker["text"].as_str().expect("a marker states its fact");
+        let handles: Vec<&str> =
+            text.split("expand(").skip(1).filter_map(|rest| rest.split_once(')').map(|(handle, _)| handle)).collect();
+        assert_eq!(handles, ["row:3", "row:5"], "{text}");
+        let read: String = handles
+            .iter()
+            .map(|handle| {
+                let answer = session
+                    .expand(&serde_json::json!({ "handle": handle, "depth": "full", "max_tokens": 100_000 }))
+                    .expect("expand answers the marker's handle");
+                answer["items"][0]["text"].as_str().expect("a row").to_string()
+            })
+            .collect();
+        assert!(read.contains(&result), "the result comes back with the call: {read}");
+    }
+
     #[test]
     fn a_withheld_exchange_leaves_a_marker_the_projection_can_use() {
         let mut session = plain_session(scratch("marker"), "ses_withheld", 400)
@@ -20915,6 +20961,43 @@ mod f1_powercut_tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The history that comes back is the one that was recorded, its revision included. A rewrite
+    /// that gives out new ids advances the revision by one, however many ids it gives out.
+    #[test]
+    fn a_reopened_session_has_the_history_it_recorded() {
+        let _guard = serial();
+        let name = "ses_same_history";
+        let history = |daemon: &Daemon| daemon.sessions[name].host.as_ref().expect("open").history.clone();
+        for interrupted in [false, true] {
+            let dir = scratch(&format!("same-history-{interrupted}"));
+            let mut daemon = Daemon::new(dir.clone(), plain_policy());
+            assert_eq!(ask(&mut daemon, quiet_sync(name, &material(3)))["ok"], true);
+            let rows = changed_rows(5, &[0, 2]);
+            FAULT_REPROJECT.store(interrupted, Ordering::SeqCst);
+            assert_eq!(ask(&mut daemon, quiet_sync(name, &rows))["ok"], !interrupted);
+            if !interrupted {
+                daemon.sessions[name].flush_lineage().expect("the flush");
+            }
+            let recorded = daemon.sessions[name].host.as_ref().map(|host| host.history.clone());
+            drop(daemon);
+            for _ in 0..2 {
+                let mut daemon = Daemon::new(dir.clone(), plain_policy());
+                let reopened = ask(&mut daemon, quiet_sync(name, &rows));
+                assert_eq!(reopened["ok"], true, "{reopened}");
+                let reopened = history(&daemon);
+                // The sync after an interrupted rewrite completes it with one more rewrite.
+                let counters = if interrupted { (3, 5) } else { (2, 4) };
+                assert_eq!((reopened.epoch().0, reopened.rev().0), counters, "interrupted: {interrupted}");
+                assert!(interrupted || recorded.as_ref() == Some(&reopened), "the history is the one recorded");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Two rows appended are two revisions, so this file states what never was.
+        let items = [1, 2].map(|id| LineageItem { id, content: format!("row {id}"), group: None }).to_vec();
+        let damaged = Lineage { next_id: 3, epoch: 1, rev: 1, items, merge_memory: None, obligations: None, growth: None };
+        assert!(damaged.replay().is_err(), "a revision that cannot be is damage");
     }
 
     /// The first request after an interrupted rewrite repeats a commit, with no sync before it. The

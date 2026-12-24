@@ -145,9 +145,10 @@ pub fn render(kind: PromptKind, target: u64, bound: u64, replaced: u64, sections
 
 /// Remove replies' echoes of the tool ban from their `Constraints:` blocks.
 ///
-/// A block starts at a line `Constraints:` that opens the text, or that follows a
-/// `=== section N of M ===` line (batched answers), and ends at `End constraints.`,
-/// the next section header, or the end of the text. Inside a block, an item whose
+/// A block starts at a line `Constraints:`, wherever it stands: an answer may open with a
+/// sentence of its own. It ends at `End constraints.`, the next `=== section N of M ===`
+/// line (batched answers), or the end of the text. Markdown emphasis or a heading mark
+/// around either line is ignored. Inside a block, an item whose
 /// label is `rule`, `allowed` or `lifted` and whose text contains a tool ban is
 /// dropped. A block left with no items says `- none`. Every other byte is unchanged,
 /// and a summary with nothing to drop is returned borrowed.
@@ -157,7 +158,6 @@ pub fn render(kind: PromptKind, target: u64, bound: u64, replaced: u64, sections
 pub fn drop_echoes(summary: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(summary.len());
     let mut changed = false;
-    let mut expect_block = true;
     let mut block: Option<Block> = None;
 
     for line in summary.split_inclusive('\n') {
@@ -165,11 +165,10 @@ pub fn drop_echoes(summary: &str) -> Cow<'_, str> {
         if is_section_header(body) {
             close_block(&mut out, &mut block, &mut changed);
             out.push_str(line);
-            expect_block = true;
             continue;
         }
         if let Some(open) = block.as_mut() {
-            if body.trim() == CONSTRAINTS_END {
+            if bare(body) == CONSTRAINTS_END {
                 close_block(&mut out, &mut block, &mut changed);
                 out.push_str(line);
             } else if is_echo(body) {
@@ -183,7 +182,7 @@ pub fn drop_echoes(summary: &str) -> Cow<'_, str> {
             }
             continue;
         }
-        if expect_block && body.trim_end() == CONSTRAINTS_HEADER {
+        if bare(body) == CONSTRAINTS_HEADER {
             out.push_str(line);
             block = Some(Block {
                 newline: if line.ends_with("\r\n") { "\r\n" } else { "\n" },
@@ -191,11 +190,7 @@ pub fn drop_echoes(summary: &str) -> Cow<'_, str> {
                 items: 0,
                 dropped: false,
             });
-            expect_block = false;
             continue;
-        }
-        if !body.trim().is_empty() {
-            expect_block = false;
         }
         out.push_str(line);
     }
@@ -228,6 +223,11 @@ fn close_block(out: &mut String, block: &mut Option<Block>, changed: &mut bool) 
             *changed = true;
         }
     }
+}
+
+/// A line without the markdown a model may put around it.
+fn bare(body: &str) -> &str {
+    body.trim().trim_start_matches('#').trim_matches(|c: char| c == '*' || c == '_' || c.is_whitespace())
 }
 
 /// A batched answer's section header, as the answer must reproduce it.
@@ -400,8 +400,18 @@ mod tests {
         assert!(matches!(drop_echoes(&after_end), Cow::Borrowed(_)));
         let no_block = format!("- Notes first.\n{}", ECHOES[0]);
         assert!(matches!(drop_echoes(&no_block), Cow::Borrowed(_)));
-        let mid_text = format!("Some preamble\nConstraints:\n{}\n", ECHOES[0]);
-        assert_eq!(drop_echoes(&mid_text), mid_text);
+    }
+
+    #[test]
+    fn a_block_after_a_preamble_is_read_too() {
+        for header in ["Constraints:", "**Constraints:**", "## Constraints:"] {
+            let text = |items: &str| {
+                format!("Here is the requested summary.\n\n{header}\n{items}\nEnd constraints.\nGoal: finish the migration.\n{}\n", ECHOES[1])
+            };
+            assert_eq!(drop_echoes(&text(ECHOES[0])), text("- none"), "{header}");
+            assert_eq!(drop_echoes(&text(&format!("{}\n{REAL}", ECHOES[0]))), text(REAL), "{header}");
+            assert!(matches!(drop_echoes(&text(REAL)), Cow::Borrowed(_)), "{header}");
+        }
     }
 
     #[test]

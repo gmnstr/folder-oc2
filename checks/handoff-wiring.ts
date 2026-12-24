@@ -285,6 +285,30 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
   check("a changed model switches at once", summaryIn(changed), JSON.stringify(changed.map((m: any) => m.id)))
   check("the changed model ends the hold as model-changed", handoffLines(w).some((line) => line.reason === "model-changed"), JSON.stringify(handoffLines(w)))
 }
+// The same request again is a retry and keeps what it was sent. With one of these facts changed it is
+// another request, though its messages are the same.
+{
+  const w = await committedWorld("retry-same")
+  await turn(w, hostRows(["after"]))
+  const before = JSON.stringify(handoffLines(w))
+  check("an identical retry during a hold keeps the old projection", !summaryIn(await turn(w, hostRows(["after"]))) && JSON.stringify(handoffLines(w)) === before)
+}
+for (const [reason, change] of [
+  ["model-changed", { model: MODEL2 }],
+  ["agent-changed", { agent: "plan" }],
+  ["system-changed", { system: [{ type: "text", text: "another system prompt" }] }],
+  ["tools-changed", { tools: { read: { description: "another tool list" } } }],
+  ["forked", { forked: true }],
+] as const) {
+  const w = await committedWorld(`same-rows-${reason}`)
+  const held = await turn(w, hostRows(["after"]))
+  const messages = hostRows(["after"])
+  w.stub.current = messages
+  const event = { ...turnEvent(messages, w.sid), ...change }
+  await handleContext(w.deps, event)
+  check(`${reason}: the same messages switch at once`, !summaryIn(held) && summaryIn(event.messages), JSON.stringify((event.messages as any[]).map((m: any) => m.id)))
+  check(`${reason}: the hold ends for that reason`, handoffLines(w).some((line) => line.reason === reason), JSON.stringify(handoffLines(w)))
+}
 {
   const w = await committedWorld("edit")
   const edited = hostRows(["after"])

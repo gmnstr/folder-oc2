@@ -115,8 +115,10 @@ A fold ends in one of these ways.
   again at 0 seconds gave the same token. A sync at 185 seconds gave a new token.
 - The plugin abandons it, with `abandon`.
 - It is committed, or it is refused.
-- A row it covers changes. The next `sync` then offers a new token. A commit with the old token
-  is refused with `stale_fold`.
+- The history is rewritten: a row is edited, moved or removed, also one the fold does not cover.
+  Rows added at the end are not a rewrite. The `sync` that brings the rewrite offers another fold,
+  with a new token, only if one is due then. A commit with the old token is refused with
+  `stale_fold` when another fold stands, and with `no_fold` when none does.
 - The request is still over the ceiling after every other structural step, and the last step needs a
   row the fold covers. The reply's `structural.ended_proposal` then gives the token and the reason,
   and a commit with that token is refused with `proposal_ended`. Structural steps leave the fold's
@@ -330,7 +332,15 @@ A block handle with a row range:
 {"items":[{"handle":"row:2","kind":"row","text":"message 2 lorem ipsum dolor sit amet…","tier":null}],"ok":true,"page":1,"pages":1,"verb":"expand","version":2}
 ```
 
-A block that was retired by a later merge:
+A block that a later merge took in is answered by the active block that holds its rows now, and
+`served` names that block:
+
+```json
+{"items":[{"handle":"b1","kind":"block","text":"Summary of the first rows","tier":0},{"handle":"b2","kind":"block","text":"Summary of the next rows","tier":0}],"ok":true,"page":1,"pages":1,"served":"b3","verb":"expand","version":2}
+```
+
+A block that is retired, with no active block in its place, has no items. `reason` says so and lists
+the active blocks:
 
 ```json
 {"items":[],"ok":true,"reason":"no longer available: block 1 has been retired; active blocks: b2 (tier 0, m00001–m00011) \"Summary of the first rows\"","verb":"expand","version":2}
