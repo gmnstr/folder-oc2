@@ -145,7 +145,7 @@ export const MATRIX: ArmSpec[] = [
     name: "pressure-1m",
     args: ["--workload", "live28", "--turns", "28", "--context", "1048576", "--output", "32000", "--pressure", "0.1"],
     expect: "pass",
-    note: "live shape: 28 admissions of ~17 KB each against a 1 M window at max_context_pressure 0.1; README.md:551 makes the target the share of the window, 0.1 x 1048576 = 104858 estimated tokens (ceiling 109858 with one 5000-token benefit step); a pressured fold must bring the dispatched request back under it, no dispatch may fall below the 16799-daemon-token structural floor, and the fold must leave one notice for a human and one admission line per request",
+    note: "live shape: 28 admissions of ~17 KB each against a 1 M window at max_context_pressure 0.1; docs/settings.md makes the target the share of the window, 0.1 x 1048576 = 104858 estimated tokens (ceiling 109858 with one 5000-token benefit step); a pressured fold must bring the dispatched request back under it, no dispatch may fall below the 16799-daemon-token structural floor, and the fold must leave one notice for a human and one admission line per request",
   },
   {
     name: "control-pressure-nofold",

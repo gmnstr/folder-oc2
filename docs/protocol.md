@@ -252,8 +252,7 @@ the repeat example above, with `applied: false` and `reconciliation.applied: tru
 ```
 
 `duplicate: true` is the kernel's answer when it already holds the same proposal and the daemon
-has no record of it. Then `applied` is `false` and nothing is written again. This answer was not
-produced in the test runs. The repeat reply above is what a retry normally gets.
+has no record of it. Then `applied` is `false` and nothing is written again. The repeat reply above is what a retry normally gets.
 
 ## abandon
 
