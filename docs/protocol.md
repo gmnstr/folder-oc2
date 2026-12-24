@@ -419,6 +419,11 @@ While a fold stands, `gate` is open and its `line` gives the seconds left on the
 `reset` moves the session's journal aside and starts again from the rows sent. It is the only
 verb that retires a journal. The daemon does not reset on its own.
 
+A reset is a new history. Everything derived from the old one is dropped: withheld rows, refusals,
+pending and committed proposals, the receipts that name them, stamps, and the caller's
+augmentation. The session keeps its name, its window and its policy. A proposal token from
+before the reset is refused, and it cannot be reconciled against the new store.
+
 ### Request
 
 `session`, and `rows` (optional). Without `rows`, the session starts empty.

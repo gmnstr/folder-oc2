@@ -2307,9 +2307,16 @@ impl Session {
     }
 
     fn new(dir: PathBuf, id: &str, limit: u64, settings: config::Config) -> Session {
+        Session::named(dir, sanitize(id), limit, settings)
+    }
+
+    /// A session with no history, under a name that is already sanitized. Every field
+    /// that is derived from a history starts empty here, so a reset that rebuilds from
+    /// this constructor cannot leave one behind.
+    fn named(dir: PathBuf, name: String, limit: u64, settings: config::Config) -> Session {
         Session {
             dir,
-            name: sanitize(id),
+            name,
             store: None,
             limit,
             host: None,
@@ -3394,15 +3401,16 @@ impl Session {
     /// the floor and store id that belonged to it are dropped, so the fresh store is
     /// not fenced by another namespace's position. The reply names the side file.
     fn reset(&mut self, rows: &[Row]) -> Result<serde_json::Value, Failure> {
-        // A measurement of the request the old store dispatched says nothing about
-        // the one this reset bootstraps.
         fs::create_dir_all(&self.dir).map_err(|e| Failure::new("io", &e.to_string()))?;
-        // The retire below removes the lineage file, so the cached record of what it
-        // holds describes a file that no longer exists. Dropping it makes the
-        // bootstrap write a fresh log — header and one base record, the compacted
-        // shape — which is what a reset is.
-        self.lineage.replace(None);
         let aside = self.retire(&self.journal_path())?;
+        // A reset is a new history, so the session is rebuilt from its constructor:
+        // withholding, refusals, pending and paid work, caches, counters of positions
+        // and the lineage cache all start over, and a field added later is reset too.
+        // Only configuration and identity carry over: the directory, the name, the
+        // window, the policy, the test-only move cap, and the daemon's own bookkeeping.
+        let (last_used, views_issued, move_cap) = (self.last_used, self.views_issued, self.move_cap);
+        *self = Session::named(self.dir.clone(), self.name.clone(), self.limit, self.settings.clone());
+        (self.last_used, self.views_issued, self.move_cap) = (last_used, views_issued, move_cap);
         let history = build_history(rows)?;
         self.bootstrap(&history, rows)?;
         Ok(serde_json::json!({
@@ -3413,8 +3421,10 @@ impl Session {
     }
 
     /// Move an unmatched journal aside instead of deleting it, and drop the files
-    /// that described the store it belonged to. The stamps go too: block numbers start
-    /// over in the new store, and an old stamp must not describe a new block.
+    /// that described the store it belonged to. The stamps and both receipt files go
+    /// too: block numbers start over in the new store, and an old stamp or receipt must
+    /// not describe a new block or a new token. The session's own state is not touched
+    /// here; the reset that calls this rebuilds it.
     fn retire(&mut self, path: &Path) -> Result<Option<PathBuf>, Failure> {
         let mut aside = None;
         if path.exists() {
@@ -3451,17 +3461,6 @@ impl Session {
                 }
             }
         }
-        self.host = None;
-        self.floor = None;
-        self.store = None;
-        self.ids.clear();
-        self.pending = None;
-        self.summary_gain = None;
-        // A reset is a new history: growth measured against the projection of the
-        // retired store would be growth against a conversation that no longer
-        // exists, so the baseline starts over with everything else.
-        self.growth = None;
-        self.next_id = 1;
         Ok(aside)
     }
 
@@ -17922,6 +17921,45 @@ mod withheld_tests {
 
         assert!(shrunk["fold"].is_object(), "the next sync offers a new fold: {shrunk}");
         assert_ne!(shrunk["fold"]["token"], serde_json::Value::from(token), "and it is a new proposal");
+    }
+
+    /// A reset starts a new history with the same number of rows. The retired history
+    /// withheld its exchange at rows 1 and 2, and the replacement has ordinary rows at
+    /// those positions: every replacement row must be visible, straight after the reset
+    /// and after the session is reopened.
+    #[test]
+    fn a_reset_forgets_the_withholding_of_the_retired_history() {
+        let dir = scratch("reset-withheld");
+        let mut session = plain_session(dir.clone(), "ses_reset_withheld", 400).configured(policy());
+        let before = session.sync(&rows(), None, None).expect("the withholding turn");
+        assert_eq!(before["structural"]["kind"], "omit", "{before}");
+
+        let replacement: Vec<Row> = (1..=6)
+            .map(|i| row(&format!("msg_{i}"), serde_json::json!({ "type": "user", "text": format!("replacement row {i}") })))
+            .collect();
+        session.reset(&replacement).expect("reset");
+        session.limit = 100_000;
+        let after = session.sync(&replacement, None, None).expect("the sync after the reset");
+        assert_all_visible(&after, &replacement);
+
+        drop(session);
+        let mut reopened = plain_session(dir.clone(), "ses_reset_withheld", 100_000).configured(policy());
+        let again = reopened.sync(&replacement, None, None).expect("the reopened sync");
+        assert_all_visible(&again, &replacement);
+    }
+
+    fn assert_all_visible(reply: &serde_json::Value, rows: &[Row]) {
+        let visible: Vec<String> = reply["projection"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| entry["kind"] == "message")
+            .filter_map(|entry| entry["id"].as_str().map(str::to_string))
+            .collect();
+        for row in rows {
+            assert!(visible.contains(&row.id), "replacement row {} is not in the projection: {reply}", row.id);
+        }
     }
 
     /// A withheld row is not a live search hit, and its handle still expands to its bytes.
