@@ -1560,6 +1560,10 @@ struct Augmentation {
 struct Session {
     dir: PathBuf,
     name: String,
+    /// The store the journal in `dir` belongs to, once one is attached. The receipt
+    /// files (`.applied`, `.proposal`) are read as proof only when they name this
+    /// store; see [`Session::receipts`].
+    store: Option<StoreId>,
     limit: u64,
     host: Option<DurableHost>,
     floor: Option<FloorFile>,
@@ -2306,6 +2310,7 @@ impl Session {
         Session {
             dir,
             name: sanitize(id),
+            store: None,
             limit,
             host: None,
             floor: None,
@@ -3346,6 +3351,7 @@ impl Session {
     }
 
     fn attach(&mut self, host: DurableHost, store: StoreId) -> Result<(), Failure> {
+        self.store = Some(store);
         self.floor = Some(FloorFile::new(&self.floor_path(), store));
         // A proposal token is spent for the lifetime of the store, and the kernel
         // refuses a reused one (`Fault::TokenReused`). The counter therefore has to
@@ -3431,6 +3437,8 @@ impl Session {
             self.lineage_path(),
             self.inflight_path(),
             self.stamps_path(),
+            self.applied_path(),
+            self.proposal_path(),
         ] {
             match fs::remove_file(&side) {
                 Ok(()) => {}
@@ -3445,6 +3453,7 @@ impl Session {
         }
         self.host = None;
         self.floor = None;
+        self.store = None;
         self.ids.clear();
         self.pending = None;
         self.summary_gain = None;
@@ -3690,25 +3699,47 @@ impl Session {
     /// committed; only the journal can say nothing was applied, so this record
     /// is written after the journal, never before it.
     fn applied(&self) -> Vec<(String, u64)> {
-        let Ok(text) = fs::read_to_string(self.applied_path()) else {
+        self.receipts(&self.applied_path())
+            .iter()
+            .filter_map(|entry| {
+                let token = entry.get(0)?.as_str()?.to_string();
+                let rev = entry.get(1)?.as_u64()?;
+                Some((token, rev))
+            })
+            .collect()
+    }
+
+    /// The entries of a receipt file, but only when the file names this session's
+    /// store. A file from another store is not proof of anything, and neither is one
+    /// written before receipts named a store: both read as empty, and the journal
+    /// answers instead. Reset deletes both files, so this check is a second guard
+    /// against a file that survived.
+    fn receipts(&self, path: &Path) -> Vec<serde_json::Value> {
+        let Some(store) = self.store else {
+            return Vec::new();
+        };
+        let Ok(text) = fs::read_to_string(path) else {
             return Vec::new();
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
             return Vec::new();
         };
-        value
-            .as_array()
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|entry| {
-                        let token = entry.get(0)?.as_str()?.to_string();
-                        let rev = entry.get(1)?.as_u64()?;
-                        Some((token, rev))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        if value.get("store").and_then(|named| named.as_str()) != Some(store_tag(store).as_str()) {
+            return Vec::new();
+        }
+        match value.get("entries") {
+            Some(serde_json::Value::Array(entries)) => entries.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Writes a receipt file naming the store it belongs to.
+    fn write_receipts(&self, path: &Path, entries: Vec<serde_json::Value>) -> Result<(), Failure> {
+        let store = self
+            .store
+            .ok_or_else(|| Failure::new("io", "no store is attached, so a receipt cannot name one"))?;
+        let body = serde_json::json!({ "store": store_tag(store), "entries": entries });
+        write_atomic(path, body.to_string().as_bytes())
     }
 
     fn proposal_path(&self) -> PathBuf {
@@ -3766,23 +3797,14 @@ impl Session {
             let excess = kept.len() - 64;
             kept.drain(..excess);
         }
-        let body = serde_json::Value::Array(kept);
-        write_atomic(&self.proposal_path(), body.to_string().as_bytes()).map_err(|error| {
+        self.write_receipts(&self.proposal_path(), kept).map_err(|error| {
             Failure::new("proposal_record", &format!("the proposal record could not be written: {}", error.detail))
         })
     }
 
     /// Every proposal this session still remembers, oldest first.
     fn remembered_proposals(&self) -> Vec<serde_json::Value> {
-        let Ok(text) = fs::read_to_string(self.proposal_path()) else {
-            return Vec::new();
-        };
-        match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(serde_json::Value::Array(entries)) => entries,
-            // A record written by an earlier build held one proposal as an object.
-            Ok(value @ serde_json::Value::Object(_)) => vec![value],
-            _ => Vec::new(),
-        }
+        self.receipts(&self.proposal_path())
     }
 
     /// The span a remembered proposal stated, the children it named (empty for a
@@ -4538,8 +4560,7 @@ impl Session {
             .iter()
             .map(|(token, rev)| serde_json::json!([token, rev]))
             .collect();
-        let bytes = serde_json::Value::Array(body).to_string();
-        write_atomic(&self.applied_path(), bytes.as_bytes())
+        self.write_receipts(&self.applied_path(), body)
             .map_err(|error| Failure::new("applied_record", &format!("the applied-fold record could not be written: {}", error.detail)))
     }
 
@@ -10201,7 +10222,12 @@ impl Lineage {
 }
 
 fn write_store(path: &Path, store: StoreId) -> Result<(), Failure> {
-    write_atomic(path, format!("{:032x}", store.0).as_bytes())
+    write_atomic(path, store_tag(store).as_bytes())
+}
+
+/// The store id as the text the store file and the receipt files carry.
+fn store_tag(store: StoreId) -> String {
+    format!("{:032x}", store.0)
 }
 
 /// The body of the in-flight marker. Only the stage is recorded: what matters is
@@ -14606,13 +14632,13 @@ mod incremental_tests {
         // so the journal alone can answer.
         let session = daemon.sessions.get("ses_legacy").expect("session");
         let text = fs::read_to_string(session.proposal_path()).expect("the proposal record");
-        let mut entries: Vec<serde_json::Value> = serde_json::from_str(&text).expect("a JSON array");
-        for entry in entries.iter_mut() {
+        let mut record: serde_json::Value = serde_json::from_str(&text).expect("the record is JSON");
+        for entry in record["entries"].as_array_mut().expect("its entries").iter_mut() {
             if let Some(object) = entry.as_object_mut() {
                 object.remove("units");
             }
         }
-        fs::write(session.proposal_path(), serde_json::Value::Array(entries).to_string()).expect("rewrite");
+        fs::write(session.proposal_path(), record.to_string()).expect("rewrite");
         let _ = fs::remove_file(session.applied_path());
 
         let settled = ask(
@@ -14623,6 +14649,73 @@ mod incremental_tests {
             }),
         );
         assert_eq!(settled["reconciliation"]["applied"], serde_json::Value::from(true), "{settled}");
+    }
+
+    /// A reset starts a new history, so a receipt of the retired store is not proof
+    /// that a token landed in the new one. The receipt files are restored over the
+    /// fresh store here, as a surviving file would be, and neither the reconciliation
+    /// nor a repeated commit reports the old token applied, before or after a restart.
+    #[test]
+    fn a_receipt_from_a_retired_store_is_not_proof_after_reset() {
+        let dir = scratch("retired-receipt");
+        let rows = material(12);
+        let sync = |rows: &[Row]| {
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_retired", "target_tokens": 400, "rows": wire(rows),
+            })
+        };
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let first = ask(&mut daemon, sync(&rows));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let committed = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "commit", "session": "ses_retired", "fold": token,
+                "summary": "A short summary standing for the twelve rows.",
+            }),
+        );
+        assert_eq!(committed["applied"], serde_json::Value::from(true), "{committed}");
+        let applied_path = dir.join("ses_retired.applied");
+        let proposal_path = dir.join("ses_retired.proposal");
+        let old_applied = fs::read(&applied_path).expect("the applied record");
+        let old_proposal = fs::read(&proposal_path).expect("the proposal record");
+
+        // Same count, different content: every replacement row is a new message.
+        let replacement: Vec<Row> = (0..12)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({ "type": "user", "text": format!("a different row {i}") }),
+            })
+            .collect();
+        let reset = ask(
+            &mut daemon,
+            serde_json::json!({ "version": 2, "verb": "reset", "session": "ses_retired", "rows": wire(&replacement) }),
+        );
+        assert_eq!(reset["ok"], serde_json::Value::from(true), "{reset}");
+        fs::write(&applied_path, &old_applied).expect("the old applied record survives");
+        fs::write(&proposal_path, &old_proposal).expect("the old proposal record survives");
+
+        let reconcile = |daemon: &mut Daemon| {
+            let reply = ask(
+                daemon,
+                serde_json::json!({
+                    "version": 2, "verb": "sync", "session": "ses_retired", "target_tokens": 400,
+                    "rows": wire(&replacement), "fold_token": token,
+                }),
+            );
+            assert_ne!(reply["reconciliation"]["applied"], serde_json::Value::from(true), "{reply}");
+            let repeat = ask(
+                daemon,
+                serde_json::json!({
+                    "version": 2, "verb": "commit", "session": "ses_retired", "fold": token,
+                    "summary": "A short summary standing for the twelve rows.",
+                }),
+            );
+            assert_ne!(repeat["applied"], serde_json::Value::from(true), "{repeat}");
+        };
+        reconcile(&mut daemon);
+        let mut restarted = Daemon::new(dir.clone(), plain_policy());
+        reconcile(&mut restarted);
     }
 
     /// A commit that is durable but whose stamp was never written gets that stamp
@@ -14719,8 +14812,8 @@ mod incremental_tests {
         fs::remove_file(session.stamps_path()).expect("the stamps file is removed");
         let mut record: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(session.proposal_path()).expect("the proposal record")).expect("JSON");
-        let named = record[0]["provenance"]["first_block"].as_u64().expect("a first block");
-        record[0]["provenance"]["first_block"] = serde_json::Value::from(named - 1);
+        let named = record["entries"][0]["provenance"]["first_block"].as_u64().expect("a first block");
+        record["entries"][0]["provenance"]["first_block"] = serde_json::Value::from(named - 1);
         fs::write(session.proposal_path(), record.to_string()).expect("rewrite");
         let shifted = ask(&mut daemon, token_sync);
         assert!(shifted["reconciliation"].get("stamp_missing").is_none(), "{shifted}");
