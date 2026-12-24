@@ -942,7 +942,10 @@ impl Daemon {
             object.insert("applied".into(), serde_json::Value::from(true));
         }
         if let Some(rev) = reply.get("commit_rev").and_then(|v| v.as_u64()) {
-            session.record_applied(proposal, rev)?;
+            // The commit is durable before this write, so a failure here is reported
+            // as `post_commit`: the fold landed, and a repeated commit or a sync with
+            // this token answers from the kernel's own record (`reconciled`).
+            session.record_applied(proposal, rev).map_err(|e| after_commit(Some(rev), e))?;
         }
         Ok(reply)
     }
@@ -6699,7 +6702,8 @@ impl Session {
         // offered again on the next sync — one wasted call per turn, forever —
         // while the projection is still over budget. It is cleared only when the
         // projection fits again (see `maybe_propose`).
-        let mut reply = self.report()?;
+        let rev_number = commit_rev.map(|rev| rev.0);
+        let mut reply = self.report().map_err(|e| after_commit(rev_number, e))?;
         if let Some(object) = reply.as_object_mut() {
             object.insert("accept".into(), serde_json::Value::from(accept));
             // The commit's own number, stated by the reply that made it durable.
@@ -6723,7 +6727,7 @@ impl Session {
             // not from the one it started at, and a write that failed has to be
             // reported rather than leave a baseline the store does not agree with.
             self.growth = Some(after);
-            self.write_lineage()?;
+            self.write_lineage().map_err(|e| after_commit(rev_number, e))?;
         }
         Ok(reply)
     }
@@ -7372,6 +7376,23 @@ impl Session {
 /// The kernel answers three ways and only one of them publishes: an identical
 /// proposal is a duplicate, a proposal that would change nothing is a no-op, and
 /// neither carries a commit revision for the floor to follow.
+/// A failure after a commit was accepted and made durable. The commit stands: the
+/// journal holds it and the reply says where, so the failure keeps its own code and
+/// text in the detail and travels under `post_commit`. A failure before the commit
+/// (`rev` is `None`) is returned unchanged.
+fn after_commit(rev: Option<u64>, failure: Failure) -> Failure {
+    match rev {
+        None => failure,
+        Some(rev) => Failure::new(
+            "post_commit",
+            &format!(
+                "the commit was accepted at revision {rev} and is durable; the step after it failed with code {}: {}",
+                failure.kind, failure.detail
+            ),
+        ),
+    }
+}
+
 fn apply(host: &mut DurableHost, prepared: Prepared) -> Result<(String, Option<CommitRev>), Failure> {
     let (outcome, commit_rev) = host
         .accept(&prepared)
@@ -13391,6 +13412,66 @@ mod incremental_tests {
             serde_json::Value::from(false),
             "coverage of the span is not evidence that this token's fold landed: {stale}"
         );
+    }
+
+    /// A commit that is durable but whose applied-fold record cannot be written is
+    /// reported as `post_commit`, and the detail keeps the original code and text.
+    /// The token still reconciles: the kernel holds the fold, so a repeated commit
+    /// and a sync with the same token both answer `applied: true` at the commit's
+    /// revision, and the record stays unwritten rather than being faked.
+    #[test]
+    fn a_durable_commit_whose_record_cannot_be_written_is_post_commit_and_still_reconciles() {
+        let mut daemon = Daemon::new(scratch("post-commit"), plain_policy());
+        let rows = material(12);
+        let request = |token: Option<&str>| {
+            let mut body = serde_json::json!({
+                "version": 2, "verb": "sync",
+                "session": "ses_post_commit",
+                "target_tokens": 400,
+                "rows": wire(&rows),
+            });
+            if let Some(token) = token {
+                body["fold_token"] = serde_json::Value::from(token);
+            }
+            body
+        };
+        let first = ask(&mut daemon, request(None));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+
+        // The applied-fold record is a directory, so its atomic write cannot land.
+        let record = daemon.sessions.get("ses_post_commit").expect("the session exists").applied_path();
+        fs::create_dir_all(&record).expect("a directory where the record goes");
+
+        let commit = |daemon: &mut Daemon| {
+            ask(
+                daemon,
+                serde_json::json!({
+                    "version": 2, "verb": "commit",
+                    "session": "ses_post_commit",
+                    "fold": token,
+                    "summary": "A short summary standing for the twelve rows.",
+                }),
+            )
+        };
+        let failed = commit(&mut daemon);
+        assert_eq!(failed["ok"], serde_json::Value::from(false), "{failed}");
+        assert_eq!(failed["error"]["code"], serde_json::Value::from("post_commit"), "{failed}");
+        let detail = failed["error"]["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("applied_record"), "the original code is kept: {failed}");
+        assert!(detail.contains("could not be written"), "the original text is kept: {failed}");
+        assert!(detail.contains("revision"), "the reply says the commit is durable: {failed}");
+
+        // The repeated commit is answered from the kernel's record, not from the file.
+        let again = commit(&mut daemon);
+        assert_eq!(again["ok"], serde_json::Value::from(true), "{again}");
+        assert_eq!(again["applied"], serde_json::Value::from(false), "{again}");
+        assert!(again["commit_rev"].as_u64().is_some(), "the repeat names the commit's revision: {again}");
+        assert_eq!(again["reconciliation"]["applied"], serde_json::Value::from(true), "{again}");
+
+        // And a sync with the same token agrees.
+        let settled = ask(&mut daemon, request(Some(&token)));
+        assert_eq!(settled["reconciliation"]["applied"], serde_json::Value::from(true), "{settled}");
+        assert_eq!(settled["reconciliation"]["commit_rev"], again["commit_rev"], "{settled}");
     }
 
     /// An exact host id wins over the sequence readings `m<n>` and a bare decimal
