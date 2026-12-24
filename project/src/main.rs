@@ -904,6 +904,9 @@ impl Daemon {
             }
         }
         let session = self.session(req)?;
+        // A repeat of a token from before a restart is answered from the store on disk,
+        // so that store is attached first. Nothing is created for a session with none.
+        session.attach_existing()?;
         let summary = req
             .get("summary")
             .and_then(|v| v.as_str())
@@ -962,6 +965,7 @@ impl Daemon {
         search: bool,
     ) -> Result<serde_json::Value, Failure> {
         let session = self.session_allowing_eviction(req, false)?;
+        session.attach_existing()?;
         if search {
             session.search(req)
         } else {
@@ -1019,6 +1023,7 @@ impl Daemon {
         let mut reply = {
             // Looking is not using: a status request never evicts another session.
             let session = self.session_allowing_eviction(req, false)?;
+            session.attach_existing()?;
             session.status()?
         };
         // How many sessions this daemon is holding: the value the eviction cap acts
@@ -3137,36 +3142,53 @@ impl Session {
         }
         fs::create_dir_all(&self.dir).map_err(|e| Failure::new("io", &e.to_string()))?;
         if self.journal_path().exists() {
-            let store = self.read_meta()?;
-            let lineage = self.read_lineage()?;
-            let history = lineage.replay()?;
-            self.next_id = lineage.next_id;
-            self.ids = lineage.items.iter().map(|item| id_of(&item.content)).collect();
-            // A split or a refused merge under this history is still in force after a
-            // restart: the rule ends when the host's rows change, not when the
-            // process does. The epoch and length in the record say whether the
-            // replayed history is the one it was written against.
-            self.suppressed = lineage.suppression();
-            // The same holds for the payload rows withheld from the projection: a
-            // crash between the record and the reply must not leave a projection the
-            // shim was told about and then never received, nor one it was not told
-            // about at all.
-            self.obligations = lineage.obligations();
-            // The growth baseline a configured gate counts from. A lineage written
-            // before the field existed has none, and `None` is the honest reading:
-            // the whole projection counts as growth, so a recovered session proposes
-            // on its first over-budget turn instead of waiting for a threshold it may
-            // already have passed.
-            self.growth = lineage.growth();
-            let host = self.try_recover(store, &history)?;
-            self.attach(host, store)?;
-            // The lineage is the record a restart trusts; protocol v2 has no
-            // second copy for a hook to read, so nothing else has to be brought
-            // in step here.
-            return Ok(());
+            return self.recover_existing();
         }
         let history = build_history(rows)?;
         self.bootstrap(&history, rows)
+    }
+
+    /// Attaches the store this session already has on disk, so that a request which
+    /// answers about a token or the history can read the journal. It never creates a
+    /// store: with no journal on disk there is nothing to attach, and the caller answers
+    /// from what it holds, which is nothing.
+    fn attach_existing(&mut self) -> Result<(), Failure> {
+        if self.host.is_some() || !self.journal_path().exists() {
+            return Ok(());
+        }
+        self.recover_existing()
+    }
+
+    /// Recovers the store on disk into this session. Shared by the first sync after a
+    /// restart and by the reads that attach without a sync.
+    fn recover_existing(&mut self) -> Result<(), Failure> {
+        let store = self.read_meta()?;
+        let lineage = self.read_lineage()?;
+        let history = lineage.replay()?;
+        self.next_id = lineage.next_id;
+        self.ids = lineage.items.iter().map(|item| id_of(&item.content)).collect();
+        // A split or a refused merge under this history is still in force after a
+        // restart: the rule ends when the host's rows change, not when the
+        // process does. The epoch and length in the record say whether the
+        // replayed history is the one it was written against.
+        self.suppressed = lineage.suppression();
+        // The same holds for the payload rows withheld from the projection: a
+        // crash between the record and the reply must not leave a projection the
+        // shim was told about and then never received, nor one it was not told
+        // about at all.
+        self.obligations = lineage.obligations();
+        // The growth baseline a configured gate counts from. A lineage written
+        // before the field existed has none, and `None` is the honest reading:
+        // the whole projection counts as growth, so a recovered session proposes
+        // on its first over-budget turn instead of waiting for a threshold it may
+        // already have passed.
+        self.growth = lineage.growth();
+        let host = self.try_recover(store, &history)?;
+        self.attach(host, store)?;
+        // The lineage is the record a restart trusts; protocol v2 has no
+        // second copy for a hook to read, so nothing else has to be brought
+        // in step here.
+        Ok(())
     }
 
     /// What stands between the projection and its target, in counts.
@@ -14731,6 +14753,80 @@ mod incremental_tests {
             }),
         );
         assert_eq!(settled["reconciliation"]["applied"], serde_json::Value::from(true), "{settled}");
+    }
+
+    /// A commit that is the first request after a restart reports the revision of the
+    /// first attempt, whether or not the applied record survived: the store is attached
+    /// from disk before the repeat is judged.
+    #[test]
+    fn a_repeated_commit_as_the_first_request_after_a_restart_reports_its_revision() {
+        for remove_applied in [false, true] {
+            let dir = scratch(if remove_applied { "cold-replay-unrecorded" } else { "cold-replay" });
+            let rows = material(12);
+            let sync = serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_cold", "target_tokens": 400, "rows": wire(&rows),
+            });
+            let commit = |token: &str| {
+                serde_json::json!({
+                    "version": 2, "verb": "commit", "session": "ses_cold", "fold": token,
+                    "summary": "A short summary standing for the twelve rows.",
+                })
+            };
+            let mut daemon = Daemon::new(dir.clone(), plain_policy());
+            let first = ask(&mut daemon, sync.clone());
+            let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+            let committed = ask(&mut daemon, commit(&token));
+            assert_eq!(committed["applied"], serde_json::Value::from(true), "{committed}");
+            drop(daemon);
+            if remove_applied {
+                fs::remove_file(dir.join("ses_cold.applied")).expect("the applied record");
+            }
+
+            let mut restarted = Daemon::new(dir.clone(), plain_policy());
+            let replay = ask(&mut restarted, commit(&token));
+            assert_eq!(replay["applied"], serde_json::Value::from(false), "remove_applied={remove_applied}: {replay}");
+            assert_eq!(replay["commit_rev"], committed["commit_rev"], "remove_applied={remove_applied}: {replay}");
+        }
+    }
+
+    /// After a restart, a token the store never issued is still `no_fold`.
+    #[test]
+    fn an_unknown_token_after_a_restart_is_no_fold() {
+        let dir = scratch("cold-unknown");
+        let rows = material(12);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let first = ask(
+            &mut daemon,
+            serde_json::json!({ "version": 2, "verb": "sync", "session": "ses_unknown", "target_tokens": 400, "rows": wire(&rows) }),
+        );
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let committed = ask(
+            &mut daemon,
+            serde_json::json!({ "version": 2, "verb": "commit", "session": "ses_unknown", "fold": token, "summary": "A short summary." }),
+        );
+        assert_eq!(committed["applied"], serde_json::Value::from(true), "{committed}");
+        drop(daemon);
+
+        let mut restarted = Daemon::new(dir.clone(), plain_policy());
+        let unknown = ask(
+            &mut restarted,
+            serde_json::json!({ "version": 2, "verb": "commit", "session": "ses_unknown", "fold": "0123456789abcdef", "summary": "A short summary." }),
+        );
+        assert_eq!(unknown["error"]["code"], serde_json::Value::from("no_fold"), "{unknown}");
+    }
+
+    /// A commit for a session that never existed is `no_fold` and writes nothing.
+    #[test]
+    fn a_commit_for_a_session_that_never_existed_creates_no_files() {
+        let dir = scratch("cold-ghost");
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let reply = ask(
+            &mut daemon,
+            serde_json::json!({ "version": 2, "verb": "commit", "session": "ses_ghost", "fold": "0123456789abcdef", "summary": "x" }),
+        );
+        assert_eq!(reply["error"]["code"], serde_json::Value::from("no_fold"), "{reply}");
+        let entries = fs::read_dir(&dir).expect("the scratch directory").count();
+        assert_eq!(entries, 0, "no file was created for a session with no store");
     }
 
     /// A reset starts a new history, so a receipt of the retired store is not proof
