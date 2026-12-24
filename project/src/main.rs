@@ -6730,15 +6730,12 @@ impl Session {
         }))
     }
 
-    /// The material a proposal hands the model, in full.
+    /// The material a proposal hands the model.
     ///
-    /// Every covered row is rendered whole and every summary section is handed
-    /// over whole. There is no length cap here: the old 40,000-character row
-    /// limit and 160,000-character body limit turned one large tool output into
-    /// "no fold at all" for the rest of the conversation (F1), because a row the
-    /// summariser was not shown would be material the fold silently dropped. A
-    /// prompt that is too large for the model is the model's refusal to make; the
-    /// daemon's job is to hand over exactly what the fold claims to stand for.
+    /// Every covered row and every summary section is in it. A row longer than
+    /// `summary_row_chars` is cut to its start and end (`clip_chars`), so one large tool
+    /// output does not stop the rest of the history from folding. The stored row keeps its
+    /// text, and `expand` returns it.
     fn excerpt(&self, host: &DurableHost, plan: &Plan, units: &[Unit]) -> Result<(Vec<String>, String), Failure> {
         let mut shown = Vec::new();
         let mut body = String::new();
@@ -10547,7 +10544,7 @@ impl Plan {
 /// measured that behaviour — 11,758 and 13,128 tokens against a stated 11,562, both
 /// refused, each after a minute and a half of a blocked turn — because the prompt's
 /// number was the acceptance limit itself. So the ask holds a quarter of the bound
-/// back as headroom, and the operator's `summary_max_tokens` (`README.md:571`,
+/// back as headroom, and the operator's `summary_max_tokens` (`docs/settings.md`,
 /// "the answer's bound") caps it for the same reason: a shorter answer is also a
 /// shorter model call.
 ///
@@ -14649,7 +14646,7 @@ mod incremental_tests {
         let target = fold["summary_target_tokens"].as_u64().expect("an ask");
         assert!(bound > 7, "the structural bound is above the cap in this fixture: {reply}");
         // `summary_max_tokens` was parsed and read nowhere; a setting that does
-        // not reach the prompt is documentation, not a limit (README.md:571).
+        // not reach the prompt is documentation, not a limit (docs/settings.md).
         assert_eq!(target, 7, "`summary_max_tokens` caps the ask, not just the answer: {reply}");
     }
 

@@ -99,9 +99,8 @@ The `fold` object:
 
 A fold is offered only when the gate is open. The gate is reported by `status`.
 
-`trigger`: a fold will carry a `trigger` field, `economic` or `pressure`, as another change adds
-it. This tree does not put it on the fold yet. The status gate already reports
-`gate.trigger`, with the values in the table below.
+`trigger` says what made the fold due: `pressure`, or `economic` when the eligible history reached
+`fold_range_tokens` while the projection was under the pressure band.
 
 ### Standing proposals
 
@@ -392,10 +391,10 @@ each match, and its reply carries `scope` and `more`.
 | `state_dir`, `lock` | The absolute state directory, and `lock: {path, held}`. |
 | `events` | `{path, seq}` for the trace log. `path` is `null` when tracing is off. |
 
-Gate codes: `open`, `within_budget`, `irreducible`, `plan_unknown`, `no_ceiling`,
+Gate codes: `open`, `within_budget`, `below_economic_range`, `irreducible`, `plan_unknown`, `no_ceiling`,
 `ceiling_unknown`, `projection_unknown`, `release_unknown`, `nudge_declined`,
 `stalled_summary_gain`, `benefit_below_floor` and `lifetime_below_break_even`.
-`gate.trigger` is `pressure_threshold`, `pressure_caller`, `pressure_seam` or `null`.
+`gate.trigger` is `pressure_threshold`, `pressure_caller`, `pressure_seam`, `economic` or `null`.
 
 ```json
 {"active_blocks":1,"block_list":[{"first_id":"msg_001","handle":"b1","last_id":"msg_003","tier":0,"title":"A short summary of the first three rows"}],"blocks":1,"commit_rev":1,"compaction":null,"epoch":1,"events":{"path":null,"seq":0},"gate":{"code":"within_budget","line":"no fold: 1,044 of 1,500 tokens, under the fold threshold","open":false,"trigger":null},"history_rev":6,"lock":{"held":true,"path":"/tmp/oc2doc-AMKlkK/.lock"},"messages":6,"ok":true,"open":1,"pending_fold":null,"stamps":[{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"4607e9f8…","template_version":"v4"}],"state":"within","state_dir":"/tmp/oc2doc-AMKlkK","tiers":[{"active":true,"children":[],"covers":3,"id":1,"tier":0}],"tokens":1044,"verb":"status","version":2}

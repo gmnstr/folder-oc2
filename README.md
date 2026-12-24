@@ -106,7 +106,7 @@ For that container run, `VERIFY_REMOTE`, `VERIFY_CT` and `VERIFY_SSH_KEY` are re
 ## Known limits
 
 - A single message larger than the window cannot be folded. The turn is refused, with both sizes in the error, when it is still over the window after every legal fold.
-- A row too large for a summariser is not summarised. It stays verbatim, so the request stays large.
+- A very long row is cut in the summary prompt, so the summariser reads only its start and end. The stored row is not changed, and `fold_expand` returns all of it.
 - One writer per state directory. The daemon does not fence other processes.
 - Token counts are a `chars / 4` estimate, not a provider's tokenizer.
 - Recovery is exact or refused. A host that really removed rows must `reset` the session.

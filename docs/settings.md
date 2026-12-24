@@ -11,7 +11,7 @@ Two profiles ship with the plugin. Pick one with the plugin option `profile`.
 
 | profile | file | use |
 |---|---|---|
-| `bili` (default) | `project/profiles/bili.json` | The fold baseline. `detached_folds` is `1`, and the economic-trigger fields are set. Those fields are not read by the fold path yet: see Fields. |
+| `bili` (default) | `project/profiles/bili.json` | The fold baseline. `detached_folds` is `1`, and the economic-trigger fields are set. |
 | `pressure` | `project/settings-v3.json` | The policy the daemon shipped before the fold triggers existed. Only the pressure band folds. |
 
 In the tables below, "bili" and "pressure" name the value each profile states. A field is shipped
@@ -103,18 +103,16 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `expand_max_tokens` | 8000 | 8000 | The budget one retrieval expansion may spend. |
 | `auto_compression` | 0 | 0 | `1` gives the host the facts it needs to decide whether a ledger can stand in for a span. `0` leaves the proposal unchanged. |
 | `detached_folds` | 1 | 0 | `1`: a fold the plugin is offered is started in the background, and the turn does not wait for it. The result lands on a later turn. `0`: the fold is awaited on the turn. The plugin reads this field. |
-| `fold_range_tokens` | 20000 | 0 | The mass of eligible history that makes a fold due with no pressure. `0` turns the trigger off. **Not read by the fold path in this tree**: see below. |
-| `fold_keep_tail_tokens` | 8000 | 0 | The newest mass that a range fold never touches. **Not read by the fold path in this tree.** |
-| `fold_target_tokens` | 2000 | 0 | The writing target in the summary prompt, in tokens. `0` keeps the share rule. **Not read by the fold path in this tree.** |
+| `fold_range_tokens` | 20000 | 0 | The mass of eligible history that makes a fold due with no pressure. `0` turns the trigger off, and then only the pressure band starts a fold. |
+| `fold_keep_tail_tokens` | 8000 | 0 | The newest mass that a range fold never touches. A pressure fold keeps `protected_recent_tokens` instead. |
+| `fold_target_tokens` | 2000 | 0 | The writing target in the summary prompt, in tokens. It applies to range folds, and the answer is accepted up to twice this, but never above what the fold replaces. Required when `fold_range_tokens` is above 0. A pressure fold uses the share rule. |
 | `fold_output_floor_tokens` | 12000 | 12000 | The smallest output allowance a summary call may carry. The daemon uses it for `output_allowance_tokens`. |
-| `tier_mass_share` | 0.35 | 0 | The least share of the view the summaries of one tier must hold before a merge. **Not read by the fold path in this tree.** |
+| `tier_mass_share` | 0.35 | 0 | The least share of the view the summaries of one tier must hold before a range merge. The tier's `tier_nudge_tokens` threshold must be met too. |
 | `models` | see below | see below | Per model, keyed `<provider>/<model>`. |
 
-The fields marked "not read by the fold path in this tree" are checked when the file loads and
-shown by `--print-settings`. The economic planner in the kernel (`crates/folder-core`, file
-`src/economic.rs`) takes `fold_range_tokens` and `fold_keep_tail_tokens`, and the tier rule in
-`src/selection.rs` takes `tier_mass_share`. The daemon does not call them in this tree, so these
-four values have no effect yet. `fold_target_tokens` is loaded and is not read by the prompt.
+`fold_range_tokens`, `fold_keep_tail_tokens`, `fold_target_tokens` and `tier_mass_share` drive the
+trigger that works without pressure. Above the pressure band, the pressure rules decide alone.
+Range merges join two neighbours of one tier and stop after the third tier; pressure merges go on.
 
 ### models
 

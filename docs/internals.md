@@ -189,7 +189,11 @@ The checks are in `checks/`. Each file opens with a header that says what it che
   binding. A missing or tampered lineage, or a binding the rows cannot rebuild, is refused with
   `code: "recovery"`. A host that really removed rows should `reset`.
 - Token counts are estimates from character counts. They are not a provider's tokenizer count.
-- The fold trigger values `fold_range_tokens`, `fold_keep_tail_tokens`, `fold_target_tokens` and
-  `tier_mass_share` are loaded and not yet used by the fold path. See [settings.md](settings.md).
-- The daemon's `duplicate` answer to `commit` was not reproduced in the test runs. See
-  [protocol.md](protocol.md#commit).
+- At most 32 sessions stay resident. Past that, the least recently used session without a pending fold
+  is dropped and reopens on its next `sync`. If every resident session has a pending fold, a new
+  session is refused with `session_capacity`.
+- The lineage file is written whole on each changed sync, so its cost grows with the history.
+- The pressure target is best effort. The daemon aims at `target_tokens`, and a history whose
+  protected tail is larger than the target cannot reach it.
+- A tool call and its result are folded together or not at all, so a call whose result is still in the
+  protected tail also holds back the rows between them.

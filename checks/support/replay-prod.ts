@@ -1369,7 +1369,7 @@ const HARD = CONTEXT - reserve - Number(settings.admission_margin) - overheadEst
 // dispatcher estimates in and the same units the window is declared in.
 const daemonOfEst = (tokens: number) => tokens / (4 * RATIO)
 // Contract: `max_context_pressure` is "the share of the window at which a
-// projection is over budget" (README.md:551), so the target is a share of the
+// projection is over budget" (docs/settings.md), so the target is a share of the
 // window the model advertises — not of the admission budget, not of the
 // effective input, and not of the daemon's `target_tokens`. For the live
 // profile (1,048,576 tokens at 0.1) that is 104,857.6 -> 104,858 tokens.
