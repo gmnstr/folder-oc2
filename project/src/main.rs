@@ -810,7 +810,8 @@ impl Daemon {
         let landed = req
             .get("fold_token")
             .and_then(|v| v.as_str())
-            .map(|token| (token, session.reconciled(token)));
+            .map(|token| session.reconciled(token).map(|rev| (token, rev)))
+            .transpose()?;
         let mut reply = if landed.is_some() {
             // A request that carries a token is a question about a commit reply
             // the shim lost, and the answer may not carry a new move: this entry
@@ -846,10 +847,10 @@ impl Daemon {
         // has attached the history, ask again — the record is a list, so this
         // second look cannot be misled by a proposal minted during this request.
         session.complete_owed_stamps();
-        let landed = landed.map(|(token, rev)| {
-            let rev = rev.or_else(|| session.reconciled(&token));
-            (token, rev)
-        });
+        let landed = match landed {
+            Some((token, None)) => Some((token, session.reconciled(token)?)),
+            known => known,
+        };
         if let Some((token, landed)) = landed {
             // A commit can be durable with its stamp missing, after a failed write or a
             // crash before it. Reconciling the token is where that is completed. A stamp
@@ -917,7 +918,7 @@ impl Daemon {
         // says the fold itself is in the journal. The reply repeats the
         // projection the first attempt produced, because a shim that lost the
         // first reply needs the state, not an acknowledgement.
-        if let Some(rev) = session.reconciled(proposal) {
+        if let Some(rev) = session.reconciled(proposal)? {
             let mut reply = session.report()?;
             if let Some(object) = reply.as_object_mut() {
                 object.insert("applied".into(), serde_json::Value::from(false));
@@ -3403,8 +3404,10 @@ impl Session {
         // counter also resumes above every id the proposal record holds: that record is
         // written before each offer is answered, and its newest entry carries the
         // largest id issued, because ids only grow.
+        // A record that cannot be read refuses the attach: a counter that did not see it
+        // could issue an id twice.
         let offered = self
-            .remembered_proposals()
+            .remembered_proposals()?
             .iter()
             .filter_map(|entry| entry.get("proposal")?.as_u64())
             .max()
@@ -3424,7 +3427,12 @@ impl Session {
         // them.
         self.commits_since_compact = COMPACT_EVERY.saturating_sub(1);
         self.host = Some(host);
-        self.recover_owed_stamps();
+        // Without this scan a stamp lost in a crash would never be owed again, so a session
+        // that could not make it is not attached, and the next request tries again.
+        if let Err(failure) = self.recover_owed_stamps() {
+            self.host = None;
+            return Err(failure);
+        }
         Ok(())
     }
 
@@ -3699,17 +3707,20 @@ impl Session {
         self.dir.join(format!("{}.stamps", self.name))
     }
 
-    fn stamps(&self) -> Vec<serde_json::Value> {
-        let Ok(bytes) = fs::read(self.stamps_path()) else {
-            return Vec::new();
+    fn stamps(&self) -> Result<Vec<serde_json::Value>, Failure> {
+        let path = self.stamps_path();
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(Failure::new("stamps", &format!("cannot read {}: {error}", path.display()))),
         };
         // One damaged line must not hide the stamps around it.
-        String::from_utf8_lossy(&bytes).lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+        Ok(String::from_utf8_lossy(&bytes).lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
     }
 
     /// The stamp of a block, if a commit made it under this build.
-    fn stamp_of(&self, block: BlockId) -> Option<serde_json::Value> {
-        self.stamps().into_iter().rev().find(|stamp| stamp["block"].as_u64() == Some(block.0))
+    fn stamp_of(&self, block: BlockId) -> Result<Option<serde_json::Value>, Failure> {
+        Ok(self.stamps()?.into_iter().rev().find(|stamp| stamp["block"].as_u64() == Some(block.0)))
     }
 
     /// Appends one line per created block: the block, the revision of the commit that
@@ -3760,7 +3771,7 @@ impl Session {
             .map_err(|error| Failure::new("stamps", &format!("cannot write {}: {error}", path.display())))?;
         // The write is not done until each stamp reads back from the file. A stamp that does
         // not is an error, so the caller keeps its obligation.
-        let read_back = self.stamps();
+        let read_back = self.stamps()?;
         for block in blocks {
             let found = read_back.iter().any(|stamp| {
                 stamp["block"].as_u64() == Some(block.0) && stamp["commit_rev"].as_u64() == Some(commit_rev)
@@ -3780,15 +3791,16 @@ impl Session {
     /// again must answer `applied: false` with the revision the first attempt
     /// committed; only the journal can say nothing was applied, so this record
     /// is written after the journal, never before it.
-    fn applied(&self) -> Vec<(String, u64)> {
-        self.receipts(&self.applied_path())
+    fn applied(&self) -> Result<Vec<(String, u64)>, Failure> {
+        Ok(self
+            .receipts(&self.applied_path())?
             .iter()
             .filter_map(|entry| {
                 let token = entry.get(0)?.as_str()?.to_string();
                 let rev = entry.get(1)?.as_u64()?;
                 Some((token, rev))
             })
-            .collect()
+            .collect())
     }
 
     /// The entries of a receipt file, but only when the file names this session's
@@ -3796,50 +3808,39 @@ impl Session {
     /// written before receipts named a store: both read as empty, and the journal
     /// answers instead. Reset deletes both files, so this check is a second guard
     /// against a file that survived.
-    fn receipts(&self, path: &Path) -> Vec<serde_json::Value> {
+    ///
+    /// A file that is there and cannot be read or parsed is an error, never an empty list.
+    /// Its entries are unknown: an answer built on them would be a guess, and a rewrite
+    /// would drop them.
+    fn receipts(&self, path: &Path) -> Result<Vec<serde_json::Value>, Failure> {
+        let unreadable = |problem: String| {
+            Failure::new(
+                "recovery",
+                &format!("receipt {} {problem}; its entries are unknown, so nothing is answered or written from it", path.display()),
+            )
+        };
         let Some(store) = self.store else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let Ok(text) = fs::read_to_string(path) else {
-            return Vec::new();
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(unreadable(format!("cannot be read: {error}"))),
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return Vec::new();
-        };
+        let value = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|error| unreadable(format!("is not JSON: {error}")))?;
         if value.get("store").and_then(|named| named.as_str()) != Some(store_tag(store).as_str()) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         match value.get("entries") {
-            Some(serde_json::Value::Array(entries)) => entries.clone(),
-            _ => Vec::new(),
+            Some(serde_json::Value::Array(entries)) => Ok(entries.clone()),
+            _ => Err(unreadable("holds no list of entries".to_string())),
         }
     }
 
-    /// A receipt file that exists but cannot be read or parsed. It is neither absent nor
-    /// another store's: its entries are unknown, so an answer built on it would be a guess.
-    fn receipt_unreadable(path: &Path) -> Option<Failure> {
-        if !path.exists() {
-            return None;
-        }
-        let problem = match fs::read_to_string(path) {
-            Err(error) => format!("cannot be read: {error}"),
-            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Err(error) => format!("is not JSON: {error}"),
-                Ok(_) => return None,
-            },
-        };
-        Some(Failure::new(
-            "recovery",
-            &format!("receipt {} {problem}; its entries are unknown, so nothing is answered or written from it", path.display()),
-        ))
-    }
-
-    /// Writes a receipt file naming the store it belongs to. A read-modify-write refuses to
-    /// overwrite a receipt it cannot read, since the rewrite would drop its entries.
+    /// Writes a receipt file naming the store it belongs to. The entries are the ones
+    /// `receipts` read, changed: a caller that could not read them does not get here.
     fn write_receipts(&self, path: &Path, entries: Vec<serde_json::Value>) -> Result<(), Failure> {
-        if let Some(failure) = Self::receipt_unreadable(path) {
-            return Err(failure);
-        }
         let store = self
             .store
             .ok_or_else(|| Failure::new("io", "no store is attached, so a receipt cannot name one"))?;
@@ -3889,7 +3890,9 @@ impl Session {
         // answer for that token is looked up afterwards. Capped like `.applied`,
         // for the same reason: a token older than the last sixty-four proposals
         // cannot still be in flight.
-        let mut kept = self.remembered_proposals();
+        let mut kept = self.remembered_proposals().map_err(|error| {
+            Failure::new("proposal_record", &format!("the proposal record could not be read: {}", error.detail))
+        })?;
         kept.push(serde_json::json!({
             "token": token,
             "span": span,
@@ -3916,7 +3919,7 @@ impl Session {
     }
 
     /// Every proposal this session still remembers, oldest first.
-    fn remembered_proposals(&self) -> Vec<serde_json::Value> {
+    fn remembered_proposals(&self) -> Result<Vec<serde_json::Value>, Failure> {
         self.receipts(&self.proposal_path())
     }
 
@@ -3928,9 +3931,7 @@ impl Session {
     /// it cannot prove that this token's own proposal is the one in the journal;
     /// it answers `None` rather than guessing from coverage. The same legacy record
     /// reads as a leaf fold, which is what that build could mint.
-    fn remembered_proposal(&self, token: &str) -> Option<(Vec<MsgId>, Vec<BlockId>, u64)> {
-        let entries = self.remembered_proposals();
-        let entry = entries.iter().find(|entry| entry.get("token").and_then(|v| v.as_str()) == Some(token))?;
+    fn remembered_proposal(entry: &serde_json::Value) -> Option<(Vec<MsgId>, Vec<BlockId>, u64)> {
         let span = entry
             .get("span")?
             .as_array()?
@@ -3962,11 +3963,30 @@ impl Session {
     /// rows while this token's own fold never landed, and answering `applied: true`
     /// from that would tell a shim to stop retrying a fold that is not in the
     /// journal (M3 in the review register).
-    fn reconciled(&self, token: &str) -> Option<u64> {
-        if let Some((_, rev)) = self.applied().iter().find(|(seen, _)| seen == token) {
-            return Some(*rev);
+    ///
+    /// `None` says that the fold is not in the journal, or that both records were read and
+    /// neither knows the token. When a record that could decide it cannot be read, the answer
+    /// is an error: a client that is told "not applied" goes on without a fold that may be there.
+    fn reconciled(&self, token: &str) -> Result<Option<u64>, Failure> {
+        let receipt = self.applied();
+        if let Ok(applied) = &receipt {
+            if let Some((_, rev)) = applied.iter().find(|(seen, _)| seen == token) {
+                return Ok(Some(*rev));
+            }
         }
-        let (span, children, proposal) = self.remembered_proposal(token)?;
+        if let Some(entry) = self.remembered_entry(token)? {
+            // A whole record beside an open journal decides it either way: the journal holds
+            // every fold that landed.
+            if self.host.is_some() && Session::remembered_proposal(&entry).is_some() {
+                return Ok(self.journaled(&entry));
+            }
+        }
+        receipt.map(|_| None)
+    }
+
+    /// The revision at which the journal holds the fold of this proposal record, if it does.
+    fn journaled(&self, entry: &serde_json::Value) -> Option<u64> {
+        let (span, children, proposal) = Session::remembered_proposal(entry)?;
         let host = self.host.as_ref()?;
         let applied = host.kernel.state().applied.get(&ProposalId(proposal))?;
         let (start, end) = (span.first()?, span.last()?);
@@ -3979,7 +3999,7 @@ impl Session {
         // A record that names its units is answered by the whole sequence of them: a
         // batch commits one `FoldRange` per unit, so no single operation spans the rows.
         // A record without units, or a rollup, keeps the single-operation match.
-        let units = self.remembered_units(token);
+        let units = Session::remembered_units(entry);
         let folds_this_span = if units.is_empty() {
             applied.proposal.ops.iter().any(|op| match op {
                 Op::FoldRange { range, .. } => match (&range.start, &range.end) {
@@ -3996,10 +4016,11 @@ impl Session {
     }
 
     /// The record entry for one token, if this session still remembers it.
-    fn remembered_entry(&self, token: &str) -> Option<serde_json::Value> {
-        self.remembered_proposals()
+    fn remembered_entry(&self, token: &str) -> Result<Option<serde_json::Value>, Failure> {
+        Ok(self
+            .remembered_proposals()?
             .into_iter()
-            .find(|entry| entry.get("token").and_then(|v| v.as_str()) == Some(token))
+            .find(|entry| entry.get("token").and_then(|v| v.as_str()) == Some(token)))
     }
 
     /// The provenance a commit's stamps carry, fixed when the proposal is made: the
@@ -4046,9 +4067,9 @@ impl Session {
     /// At attach, a record with provenance whose commit has no complete stamp is owed
     /// and completed. This is what recovers a commit whose stamps were lost in a crash:
     /// the daemon's in-memory state is gone, and the record is what remains.
-    fn recover_owed_stamps(&mut self) {
+    fn recover_owed_stamps(&mut self) -> Result<(), Failure> {
         let tokens: Vec<String> = self
-            .remembered_proposals()
+            .remembered_proposals()?
             .iter()
             .filter(|entry| entry.get("provenance").is_some_and(|value| value.is_object()))
             .filter_map(|entry| entry.get("token")?.as_str().map(str::to_string))
@@ -4057,6 +4078,7 @@ impl Session {
             self.owe_stamp(&token);
         }
         self.complete_owed_stamps();
+        Ok(())
     }
 
     /// Writes the stamp of every block a landed commit made and that has no stamp yet.
@@ -4070,7 +4092,7 @@ impl Session {
     /// reconciled. A record without provenance, written by an earlier build, has
     /// nothing to complete from and is left alone.
     fn complete_stamps(&self, token: &str) -> Result<(), Failure> {
-        let Some(entry) = self.remembered_entry(token) else { return Ok(()) };
+        let Some(entry) = self.remembered_entry(token)? else { return Ok(()) };
         let Some(provenance) = entry.get("provenance").filter(|value| value.is_object()) else { return Ok(()) };
         let (Some(first), Some(proposal)) = (
             provenance.get("first_block").and_then(|v| v.as_u64()),
@@ -4102,18 +4124,18 @@ impl Session {
             return Err(Failure::new("stamps_unknown", "the blocks this commit made cannot be told apart in the journal"));
         };
         let created: Vec<BlockId> = (start..).take(written.len()).map(BlockId).collect();
-        let unstamped: Vec<BlockId> = created.into_iter().filter(|block| self.stamp_of(*block).is_none()).collect();
+        let stamped = self.stamps()?;
+        let unstamped: Vec<BlockId> = created
+            .into_iter()
+            .filter(|block| !stamped.iter().any(|stamp| stamp["block"].as_u64() == Some(block.0)))
+            .collect();
         self.write_stamps(&unstamped, applied.commit_rev.0, provenance)
     }
 
     /// The first and last row of each unit the remembered proposal named, in the order
     /// its prompt presented them. Empty for a record written before units were kept,
     /// and for a rollup, which names blocks rather than rows.
-    fn remembered_units(&self, token: &str) -> Vec<(MsgId, MsgId)> {
-        let entries = self.remembered_proposals();
-        let Some(entry) = entries.iter().find(|entry| entry.get("token").and_then(|v| v.as_str()) == Some(token)) else {
-            return Vec::new();
-        };
+    fn remembered_units(entry: &serde_json::Value) -> Vec<(MsgId, MsgId)> {
         entry
             .get("units")
             .and_then(|value| value.as_array())
@@ -4263,31 +4285,20 @@ impl Session {
     /// A file that declares a format version this daemon does not know yields
     /// `None`, not a shorter reading: its facts would be skipped silently and the
     /// rows they stand for would look absent, so the caller refuses the file.
-    /// The held file as it is on disk, for a read-modify-write. A file that is absent is empty;
-    /// one that cannot be read is refused, because an empty reading would rewrite it without
-    /// the facts it holds.
-    fn held_existing(path: &Path) -> Result<String, Failure> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Ok(text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(error) => Err(Failure::new(
-                "recovery",
-                &format!("held file {} cannot be read: {error}; nothing is written over it", path.display()),
-            )),
-        }
-    }
-
-    /// The facts a held file holds, for a read-modify-write. A non-empty file that does not
-    /// parse is refused, for the same reason as an unreadable one.
-    fn held_disk(existing: &str) -> Result<Vec<(String, String)>, Failure> {
-        match Session::held_replay(existing) {
-            Some(facts) => Ok(facts),
-            None if existing.trim().is_empty() => Ok(Vec::new()),
-            None => Err(Failure::new(
-                "recovery",
-                "held file is not a reading this daemon can replay; nothing is written over it",
-            )),
-        }
+    /// The held-row file as text, or `None` when there is none. A file that cannot be read is
+    /// refused, because it may hold rows, or a format, that this daemon must not write over.
+    /// A line that is not UTF-8, such as a last line cut inside a character, stands as one
+    /// line that does not parse, which replay skips; the lines around it are kept as they are.
+    fn held_text(path: &Path) -> Result<Option<String>, Failure> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(Failure::new("held_record", &format!("the held-row log {} cannot be read: {error}", path.display())))
+            }
+        };
+        let lines: Vec<&str> = bytes.split(|byte| *byte == b'\n').map(|line| std::str::from_utf8(line).unwrap_or("?")).collect();
+        Ok(Some(lines.join("\n")))
     }
 
     fn held_replay(text: &str) -> Option<Vec<(String, String)>> {
@@ -4439,16 +4450,16 @@ impl Session {
         existing > HELD_COMPACT_BYTES.max(4 * snapshot)
     }
 
-    /// The rows the held-row file on disk stands for, or `None` when it cannot be
-    /// read at all.
+    /// The rows the held-row file on disk stands for, or `None` when there is
+    /// none.
     ///
-    /// A file that declares a version this daemon does not read is refused, not
-    /// answered short: replay skips facts it does not know, so the rows those facts
+    /// A file that cannot be read, or that declares a version this daemon does not read is refused,
+    /// not answered short: replay skips facts it does not know, so the rows those facts
     /// stand for would look absent, and every caller below would then speak for
     /// fewer rows than the file holds — the shim would be told it holds less than
     /// it does, and `{"keep":n}` on the next write would cut the difference.
     fn held_from_disk(&self) -> Result<Option<Vec<(String, String)>>, Failure> {
-        let Ok(text) = std::fs::read_to_string(self.held_path()) else {
+        let Some(text) = Session::held_text(&self.held_path())? else {
             return Ok(None);
         };
         Session::held_refuse_newer(Session::held_declared_version(&text))?;
@@ -4497,10 +4508,10 @@ impl Session {
         let trusted = matches!((slot.as_ref(), current), (Some(mirror), Some(now)) if mirror.stamp == Some(now));
         if !trusted {
             *slot = None;
-            let existing = Session::held_existing(path)?;
+            let existing = Session::held_text(path)?.unwrap_or_default();
             let declared = Session::held_declared_version(&existing);
             Session::held_refuse_newer(declared)?;
-            let disk = Session::held_disk(&existing)?;
+            let disk = Session::held_replay(&existing).unwrap_or_default();
             *slot = Some(proto::HeldMirror {
                 stamp: current,
                 is_log: existing.trim_start().starts_with('{'),
@@ -4672,11 +4683,11 @@ impl Session {
     /// file to check that it does.
     #[cfg(test)]
     fn held_write(path: &Path, now: &[(String, String)]) -> Result<(), Failure> {
-        let existing = Session::held_existing(path)?;
+        let existing = Session::held_text(path)?.unwrap_or_default();
         let is_log = existing.trim_start().starts_with('{');
         let declared = Session::held_declared_version(&existing);
         Session::held_refuse_newer(declared)?;
-        let disk = Session::held_disk(&existing)?;
+        let disk = Session::held_replay(&existing).unwrap_or_default();
         let snapshot = Session::held_snapshot(now);
         let upgrade = Session::held_former_name(&existing)
             || matches!(declared, Some(version) if version < HELD_VERSION);
@@ -4731,7 +4742,9 @@ impl Session {
     /// this daemon, and the journal remains the authority for what the daemon cannot
     /// say here.
     fn record_applied(&self, token: &str, rev: u64) -> Result<(), Failure> {
-        let mut entries = self.applied();
+        let mut entries = self.applied().map_err(|error| {
+            Failure::new("applied_record", &format!("the applied-fold record could not be written: {}", error.detail))
+        })?;
         if entries.iter().any(|(seen, _)| seen == token) {
             return Ok(());
         }
@@ -5762,8 +5775,11 @@ impl Session {
                         "tier": block.tier,
                         "text": block.summary,
                     });
-                    if let Some(stamp) = self.stamp_of(block.id) {
-                        entry["stamp"] = stamp;
+                    // The text is the answer; a stamp file that cannot be read shows as null.
+                    match self.stamp_of(block.id) {
+                        Ok(Some(stamp)) => entry["stamp"] = stamp,
+                        Ok(None) => {}
+                        Err(_) => entry["stamp"] = serde_json::Value::Null,
                     }
                     entries.push(entry);
                 }
@@ -6037,7 +6053,8 @@ impl Session {
             "active_blocks": state.blocks.values().filter(|block| block.is_active()).count(),
             // The stamps the commits of this session wrote, oldest first; empty for a
             // session with no stamps file.
-            "stamps": self.stamps(),
+            // Null when the file cannot be read: an empty list would say that no fold is stamped.
+            "stamps": self.stamps().ok(),
             "epoch": state.epoch.0,
             "commit_rev": state.commit_rev.0,
             "history_rev": host.history.rev().0,
@@ -7329,7 +7346,7 @@ impl Session {
                 self.pending = None;
                 self.fold_state = FoldState::Idle;
                 let rev = self
-                    .reconciled(proposal)
+                    .reconciled(proposal)?
                     .ok_or_else(|| Failure::new("fold_moved", "the fold is applied, but no revision is recorded for it"))?;
                 let mut reply = self.report()?;
                 if let Some(object) = reply.as_object_mut() {
@@ -15152,8 +15169,8 @@ mod incremental_tests {
         let shifted = ask(&mut daemon, token_sync);
         assert!(shifted["reconciliation"].get("stamp_missing").is_none(), "{shifted}");
         let session = daemon.sessions.get("ses_stamp_complete").expect("session");
-        assert!(session.stamp_of(BlockId(named)).is_some(), "the commit's own block is stamped");
-        assert!(session.stamp_of(BlockId(named - 1)).is_none(), "and no other");
+        assert!(session.stamp_of(BlockId(named)).expect("the stamps").is_some(), "the commit's own block is stamped");
+        assert!(session.stamp_of(BlockId(named - 1)).expect("the stamps").is_none(), "and no other");
     }
 
     /// Commits whose stamps could not be written, for the three tests below: the stamps
@@ -15191,7 +15208,7 @@ mod incremental_tests {
     /// A receipt that exists but cannot be parsed is not rewritten, and a replay is still
     /// answered from the journal's own record, which is definite.
     #[test]
-    fn an_unreadable_receipt_refuses_the_replay_and_is_not_rewritten() {
+    fn a_damaged_receipt_is_left_alone_and_the_journal_answers() {
         let dir = scratch("unreadable-receipt");
         let rows = material(12);
         let mut daemon = Daemon::new(dir.clone(), plain_policy());
@@ -15215,6 +15232,59 @@ mod incremental_tests {
         assert_eq!(replay["commit_rev"], committed["commit_rev"], "{replay}");
         assert_eq!(fs::read(&path).expect("the file"), b"{ not json", "the damaged receipt is left alone");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The proposal record cannot be read while a stamp is owed from it. No new proposal is
+    /// written over it, no token is called unapplied on the strength of it, a restart does not
+    /// open the session past it, and once it reads again the stamp is written from it.
+    #[test]
+    fn a_proposal_record_that_cannot_be_read_is_kept_and_never_taken_for_empty() {
+        let dir = scratch("damaged-proposals");
+        let name = "ses_damaged";
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let stamps = dir.join(format!("{name}.stamps"));
+        fs::create_dir_all(&stamps).expect("a directory where the stamps file goes");
+        let commit = |token: &str| {
+            serde_json::json!({
+                "version": 2, "verb": "commit", "session": name, "fold": token,
+                "summary": "A short summary standing for the rows.",
+            })
+        };
+        let offered = ordinary_sync(&mut daemon, name, &material(12));
+        let token = offered["fold"]["token"].as_str().expect("a fold is offered").to_string();
+        let landed = ask(&mut daemon, commit(&token));
+        assert_eq!(landed["error"]["code"], serde_json::Value::from("post_commit"), "{landed}");
+
+        let record = dir.join(format!("{name}.proposal"));
+        let whole = fs::read(&record).expect("the proposal record");
+        let damaged = b"{ not json".to_vec();
+        fs::write(&record, &damaged).expect("the record is damaged");
+        let _ = fs::remove_file(dir.join(format!("{name}.applied")));
+
+        let refused = ordinary_sync(&mut daemon, name, &material(12 + 9));
+        assert_eq!(refused["ok"], serde_json::Value::from(false), "no proposal is offered unrecorded: {refused}");
+        assert_eq!(fs::read(&record).expect("the record"), damaged, "the record is not written over");
+        for reopen in [false, true] {
+            if reopen {
+                daemon = Daemon::new(dir.clone(), plain_policy());
+            }
+            let asked = ask(&mut daemon, serde_json::json!({
+                "version": 2, "verb": "sync", "session": name, "target_tokens": 400,
+                "rows": wire(&material(12 + 9)), "fold_token": token,
+            }));
+            assert_eq!(asked["ok"], serde_json::Value::from(false), "nothing is known, so nothing is said: {asked}");
+            assert_eq!(asked["error"]["code"], serde_json::Value::from("recovery"), "{asked}");
+            let repeated = ask(&mut daemon, commit(&token));
+            assert_ne!(repeated["error"]["code"], serde_json::Value::from("no_fold"), "{repeated}");
+        }
+
+        fs::write(&record, &whole).expect("the record is back");
+        fs::remove_dir_all(&stamps).expect("the blocking directory is removed");
+        let settled = ordinary_sync(&mut daemon, name, &material(12 + 9));
+        assert_eq!(settled["ok"], serde_json::Value::from(true), "{settled}");
+        let session = &daemon.sessions[name];
+        let rev = session.reconciled(&token).expect("the records").expect("the fold is in the journal");
+        assert!(session.stamps().expect("the stamps").iter().any(|stamp| stamp["commit_rev"] == rev), "the stamp is written from the kept record");
     }
 
     fn held_pending(token: &str) -> Pending {
@@ -15309,7 +15379,7 @@ mod incremental_tests {
         let text = fs::read_to_string(session.stamps_path()).expect("the stamp is written by the sync");
         assert_eq!(text.lines().count(), 1, "one block was made, so one stamp: {text}");
         let stamp: serde_json::Value = serde_json::from_str(text.lines().next().expect("a line")).expect("JSON");
-        let rev = session.reconciled(&token).expect("the commit is in the journal");
+        let rev = session.reconciled(&token).expect("the records").expect("the commit is in the journal");
         assert_eq!(stamp["commit_rev"], serde_json::Value::from(rev), "{stamp}");
         assert_eq!(stamp["template_digest"], serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)), "{stamp}");
         assert_eq!(stamp["policy_digest"], serde_json::Value::from(policy_at_offer), "{stamp}");
@@ -15469,14 +15539,14 @@ mod incremental_tests {
             assert_eq!(failed["error"]["code"], serde_json::Value::from("post_commit"), "round {round}: {failed}");
             last = token;
         }
-        assert!(daemon.sessions[session].remembered_entry(&last).is_some(), "the newest proposal is recorded");
+        assert!(daemon.sessions[session].remembered_entry(&last).expect("the record").is_some(), "the newest proposal is recorded");
 
         fs::remove_dir_all(&stamps).expect("the blocking directory is removed");
         let rows = material(12 + 9 * 65);
         let settled = ordinary_sync(&mut daemon, session, &rows);
         assert_eq!(settled["ok"], serde_json::Value::from(true), "{settled}");
         let session_state = &daemon.sessions[session];
-        let rev = session_state.reconciled(&last).expect("the newest commit is in the journal");
+        let rev = session_state.reconciled(&last).expect("the records").expect("the newest commit is in the journal");
         let text = fs::read_to_string(session_state.stamps_path()).expect("the stamps are written");
         let newest: serde_json::Value = serde_json::from_str(text.lines().last().expect("a stamp")).expect("JSON");
         assert_eq!(newest["commit_rev"], serde_json::Value::from(rev), "the newest commit has its stamp: {text}");
@@ -15497,7 +15567,7 @@ mod incremental_tests {
                     .remember_proposal(&format!("later_{i}"), &[MsgId(1)], &[], &[], &serde_json::json!({}), 10_000 + i)
                     .expect("a later proposal is remembered");
             }
-            assert!(session.remembered_entry(&token).is_some(), "the owed record is still held");
+            assert!(session.remembered_entry(&token).expect("the record").is_some(), "the owed record is still held");
         }
         fs::remove_dir_all(&stamps).expect("the blocking directory is removed");
         let reply = ordinary_sync(&mut daemon, "ses_evicted", &rows);
@@ -17423,7 +17493,7 @@ mod rollup_identity_tests {
         }
         let (token, rev) = lost.expect("a rollup is offered once two blocks stand");
         assert_eq!(
-            session.reconciled(&token),
+            session.reconciled(&token).expect("the records"),
             Some(rev),
             "a replay of the merge that committed at revision {rev} is recognised from the block \
              it consumed; answering `no_fold` would tell the caller its merge never landed"
@@ -19895,7 +19965,7 @@ mod empty_answer_tests {
 
         // Nothing wrote the applied record, which is the window a crash leaves open.
         assert_eq!(
-            session.reconciled(&token),
+            session.reconciled(&token).expect("the records"),
             Some(rev),
             "a committed batch answers for its own token from the journal"
         );
@@ -20132,13 +20202,37 @@ mod held_file_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The held-row log ends inside a character after a crash. The rows before the cut are
+    /// still held, and the next write goes on from them.
+    #[test]
+    fn a_log_cut_inside_a_character_keeps_the_rows_before_it() {
+        let dir = scratch("held-torn");
+        let path = dir.join("ses_torn.held");
+        let now: Vec<(String, String)> = (0..3).map(|i| (format!("m{i}"), format!("m{i}\u{1f}möte {i}"))).collect();
+        Session::held_write(&path, &now[..2]).expect("the file is written");
+        let whole = fs::read(&path).expect("the log");
+        let line = serde_json::json!({ "append": [{ "id": now[2].0, "content": now[2].1 }] }).to_string();
+        let inside = line.find('ö').expect("the character") + 1;
+        let mut torn = whole.clone();
+        torn.extend_from_slice(&line.as_bytes()[..inside]);
+        fs::write(&path, &torn).expect("the torn log");
+        let text = Session::held_text(&path).expect("it reads").expect("it is there");
+        assert_eq!(Session::held_replay(&text).expect("replays"), now[..2]);
+        Session::held_write(&path, &now).expect("the next write goes on");
+        let bytes = fs::read(&path).expect("the log");
+        assert!(bytes.starts_with(&whole), "the rows before the cut are kept as they were");
+        let text = Session::held_text(&path).expect("it reads").expect("it is there");
+        assert_eq!(Session::held_replay(&text).expect("replays"), now);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The version 1 array is replaced, not appended to — appending a header to it
     /// would leave a file no reader can replay.
     #[test]
     fn the_array_format_is_replaced() {
         let dir = scratch("array");
         let path = dir.join("ses_b.held");
-        fs::write(&path, r#"[{"id":"m1","content":"m1\u001fold"}]"#).expect("seed");
+        fs::write(&path, r#"[{"id":"m1","content":"m1\u{1f}old"}]"#).expect("seed");
         let now = named(2);
         Session::held_write(&path, &now).expect("the file is written");
         let text = read(&path);
@@ -20466,7 +20560,7 @@ mod f1_powercut_tests {
         }));
         assert_eq!(settled["ok"], serde_json::Value::from(true), "{settled}");
         let session = daemon.sessions.get("ses_floor_owed").expect("session");
-        let rev = session.reconciled(&token).expect("the fold is in the journal");
+        let rev = session.reconciled(&token).expect("the records").expect("the fold is in the journal");
         let text = fs::read_to_string(session.stamps_path()).expect("the stamp is written");
         assert_eq!(text.lines().count(), 1, "{text}");
         let stamp: serde_json::Value = serde_json::from_str(text.lines().next().expect("a line")).expect("JSON");

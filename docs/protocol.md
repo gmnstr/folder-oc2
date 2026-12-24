@@ -311,7 +311,7 @@ was not pending. A second abandon of the same token gives `false`.
 ### Reply
 
 `items` holds the entries. A block entry is `{"handle", "kind":"block", "tier", "text"}`, and
-`stamp` is added when the block has one. A row entry is `{"handle", "kind":"row", "text", "tier"}`.
+`stamp` is added when the block has one, and is null when the stamp file cannot be read. A row entry is `{"handle", "kind":"row", "text", "tier"}`.
 `page` and `pages` count the pages. When nothing is returned, `reason` says why. An unknown block
 is not an error. The reason then lists the active blocks, at most 20 of them.
 
@@ -391,7 +391,7 @@ each match, and its reply carries `scope` and `more`.
 | `block_list` | Each active block: `handle` (`b<n>`), `tier`, `title`, `first_id` and `last_id`. |
 | `tiers` | Each block: `id`, `tier`, `active`, `children` and `covers`. Retired blocks are included. |
 | `commit_rev`, `history_rev`, `epoch` | The last commit's revision, the history's revision, and the epoch. |
-| `stamps` | One record per block a commit created: `block`, `commit_rev`, `policy_digest`, `template_digest` and `template_version`. |
+| `stamps` | One record per block a commit created: `block`, `commit_rev`, `policy_digest`, `template_digest` and `template_version`. Null when the stamp file cannot be read. |
 | `compaction` | The last journal checkpoint, or `null`. |
 | `pending_fold` | The standing proposal's token while its lease runs, or `null`. |
 | `gate` | The verdict the next `sync` acts on: `open`, `code`, `line` and `trigger`. |
