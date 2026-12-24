@@ -163,6 +163,23 @@ try {
   )
   await rival.stop()
 
+  // --- 3b. The child answers once, closes its input, and exits a moment later. The next
+  // write fails first, and the caller still gets the reason the exit gives.
+  const leaving = join(dir, "leaving")
+  writeFileSync(leaving, `#!/bin/sh\nread line\necho '{"version":2,"ok":true}'\nexec 0<&-\nsleep 0.6\nexit 3\n`)
+  chmodSync(leaving, 0o755)
+  const refused = new Backend(leaving, join(dir, "leaving-state"), SHIPPED_SETTINGS)
+  await refused.call(sync("ses_share_leaving", "first"), CALL_TIMEOUT_MS)
+  await Bun.sleep(200)
+  let reason: any = undefined
+  try {
+    await refused.call(sync("ses_share_leaving", "second"), CALL_TIMEOUT_MS)
+  } catch (error) {
+    reason = error
+  }
+  check("a failed write waits for the reason the exit gives", reason instanceof DaemonError && reason.code === "state_dir_locked", String(reason?.code ?? reason))
+  await refused.stop()
+
   // --- 4. A stale lock file is diagnostic only ----------------------------------
   // The `.lock` file records `pid <n> started <unix seconds>` for an operator to read;
   // it must never be read to decide, and a file left behind by a dead daemon must not

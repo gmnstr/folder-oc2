@@ -777,6 +777,8 @@ function detailOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** How long a failed write waits for the child's exit to give the reason. */
+const WRITE_EXIT_MS = 1_000
 /** How long a child that was sent SIGTERM has to leave before it is killed outright. */
 const KILL_GRACE_MS = 2_000
 
@@ -1144,11 +1146,18 @@ export class Backend {
       try {
         stdin.write(`${line}\n`)
         const flushed = stdin.flush()
-        if (flushed instanceof Promise) void flushed.catch((error) => this.fail(process, asError(error)))
+        if (flushed instanceof Promise) void flushed.catch((error) => this.writeFailed(process, asError(error)))
       } catch (error) {
-        this.fail(process, asError(error))
+        this.writeFailed(process, asError(error))
       }
     })
+  }
+
+  /** A write that fails usually means the child has left, and its exit says why: a lock
+   * that is held, or a crash. The exit gets a short time to report first. The write's own
+   * error stands only when the child stays. */
+  private writeFailed(process: Child, error: Error): void {
+    void this.exitWithin(process, WRITE_EXIT_MS).then(() => this.fail(process, error))
   }
 
   /** Drop the child, clear every queue and fail every waiter. `process` names the
