@@ -5700,9 +5700,15 @@ impl Session {
                 }));
             }
         }
+        let withheld = self.withheld_rows();
         for item in live_rows(host) {
             if matches.len() >= limit {
                 break;
+            }
+            // The live search covers what the conversation shows now. A row that an active
+            // summary covers is only reachable through `behind_summary`, which labels it.
+            if !shown_now(state, item.id, &withheld) {
+                continue;
             }
             let text = render_content(&item.content);
             if text.to_lowercase().contains(&needle) {
@@ -8059,6 +8065,19 @@ fn span_release(view: &RenderView, covered: &[MsgId], shared: bool) -> u64 {
 /// it keeps answering `no longer available`.
 fn live_rows(host: &DurableHost) -> &[Message] {
     host.history.items()
+}
+
+/// Whether the conversation shows this row now: no active summary stands for it and no
+/// withholding removed it from the projection. A row a summary covers but that the
+/// projection still prints verbatim (`retain`) is shown, so it stays searchable.
+fn shown_now(state: &folder_core::kernel::State, id: MsgId, withheld: &BTreeSet<MsgId>) -> bool {
+    if withheld.contains(&id) {
+        return false;
+    }
+    match state.accounting.get(&id) {
+        Some(seen) if !seen.retain => !seen.cover.is_some_and(|cover| state.blocks.get(&cover).is_some_and(|block| block.is_active())),
+        _ => true,
+    }
 }
 
 /// A row id a request names, read as a string. Absent or null is no bound. A value
@@ -14898,6 +14917,28 @@ mod incremental_tests {
             .search(&serde_json::json!({"query": "lorem", "scope": "everything"}))
             .expect_err("an unknown scope is refused");
         assert!(refused.detail.contains("behind_summary"), "the refusal names the known value: {refused:?}");
+    }
+
+    #[test]
+    fn default_search_leaves_out_rows_an_active_summary_covers() {
+        let session = folded_range_session("search-default-covered");
+        let covered_handles: Vec<String> = b1_covered_ids(&session).iter().map(|id| handle_for_id(id)).collect();
+
+        let plain = session.search(&serde_json::json!({"query": "lorem", "max_results": 50})).expect("live search");
+        let hits: Vec<String> = plain["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .map(|entry| entry["handle"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert!(hits.iter().all(|handle| !covered_handles.contains(handle)), "a covered row is not a live hit: {hits:?}");
+
+        let behind = session
+            .search(&serde_json::json!({"query": "lorem", "scope": "behind_summary", "max_results": 50}))
+            .expect("behind-summary search answers");
+        let entry = behind["matches"].as_array().expect("matches").first().cloned().expect("the covered row is found behind its summary");
+        assert_eq!(entry["scope"], serde_json::Value::from("behind_summary"), "{entry}");
+        assert_eq!(entry["block"], serde_json::Value::from("b1"), "the hit names the block that owns it: {entry}");
     }
 
     #[test]
