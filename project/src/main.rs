@@ -3828,16 +3828,18 @@ impl Session {
             "proposal": proposal,
             "provenance": stamp,
         }));
-        // The oldest records go first, except one whose commit still owes its stamp: that
-        // record is kept however many proposals follow it.
-        while kept.len() > 64 {
-            match kept.iter().position(|entry| !self.owes_stamp(entry)) {
-                Some(oldest) => {
-                    kept.remove(oldest);
-                }
-                None => break,
-            }
-        }
+        // The limit of sixty-four counts only disposable records. A record whose commit
+        // still owes its stamp is kept beside them, and the record just written is always
+        // kept, so the proposal being offered is never the one evicted.
+        let newest = kept.len() - 1;
+        let disposable: Vec<usize> = (0..newest).filter(|&index| !self.owes_stamp(&kept[index])).collect();
+        let evicted: BTreeSet<usize> = disposable[..disposable.len().saturating_sub(64)].iter().copied().collect();
+        let kept: Vec<serde_json::Value> = kept
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !evicted.contains(index))
+            .map(|(_, entry)| entry)
+            .collect();
         self.write_receipts(&self.proposal_path(), kept).map_err(|error| {
             Failure::new("proposal_record", &format!("the proposal record could not be written: {}", error.detail))
         })
@@ -15078,6 +15080,45 @@ mod incremental_tests {
         ordinary_sync(&mut daemon, "ses_owed", &rows);
         let text = fs::read_to_string(daemon.sessions["ses_owed"].stamps_path()).expect("the stamps file");
         assert_eq!(text.lines().count(), 1, "a stamp is never written twice: {text}");
+    }
+
+    /// With sixty-four commits owing their stamps, the next proposal is still offered
+    /// and kept: it commits, and its stamp is written once the stamps can be written.
+    #[test]
+    fn a_proposal_is_kept_when_sixty_four_stamps_are_owed() {
+        let dir = scratch("owed-saturation");
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let session = "ses_saturated";
+        let stamps = dir.join("ses_saturated.stamps");
+        fs::create_dir_all(&stamps).expect("a directory where the stamps file goes");
+        let commit = |token: &str| {
+            serde_json::json!({
+                "version": 2, "verb": "commit", "session": session, "fold": token,
+                "summary": "A short summary standing for the rows.",
+            })
+        };
+        let mut last = String::new();
+        for round in 0..65usize {
+            // Each round adds nine rows, so the open tail past the protected recent rows
+            // is large enough for a fold to be due again.
+            let rows = material(12 + 9 * round);
+            let offered = ordinary_sync(&mut daemon, session, &rows);
+            let token = offered["fold"]["token"].as_str().unwrap_or_else(|| panic!("round {round}: a fold is offered: {offered}")).to_string();
+            let failed = ask(&mut daemon, commit(&token));
+            assert_eq!(failed["error"]["code"], serde_json::Value::from("post_commit"), "round {round}: {failed}");
+            last = token;
+        }
+        assert!(daemon.sessions[session].remembered_entry(&last).is_some(), "the newest proposal is recorded");
+
+        fs::remove_dir_all(&stamps).expect("the blocking directory is removed");
+        let rows = material(12 + 9 * 65);
+        let settled = ordinary_sync(&mut daemon, session, &rows);
+        assert_eq!(settled["ok"], serde_json::Value::from(true), "{settled}");
+        let session_state = &daemon.sessions[session];
+        let rev = session_state.reconciled(&last).expect("the newest commit is in the journal");
+        let text = fs::read_to_string(session_state.stamps_path()).expect("the stamps are written");
+        let newest: serde_json::Value = serde_json::from_str(text.lines().last().expect("a stamp")).expect("JSON");
+        assert_eq!(newest["commit_rev"], serde_json::Value::from(rev), "the newest commit has its stamp: {text}");
     }
 
     /// More than sixty-four later proposals do not evict the record of a commit whose
