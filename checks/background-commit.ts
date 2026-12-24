@@ -375,7 +375,7 @@ for (const [label, error, landed] of [
   const { deps } = harness("session-stopped", OFF, daemon(), statelessModel, host)
   const state = await wireHandoff(deps, host)
   state.routes.add("ses_session")
-  state.last.set("ses_session", { anchor: undefined, entries: [], messages: [], fits: () => true })
+  state.last.set("ses_session", { anchor: { rowIds: [], model: KEY, agent: "", systemDigest: "", toolsDigest: "" }, entries: [], messages: [], fits: () => true })
   const wanted = { live: true, fold: "f1" }
   const work = summaryWork(deps, "ses_session", "Condense.", MODEL, MODEL, wanted)
   await settle()
@@ -396,7 +396,7 @@ for (const [label, error, landed] of [
   const live = harness("session-control", OFF, daemon(), liveModel, liveHost)
   const liveState = await wireHandoff(live.deps, liveHost)
   liveState.routes.add("ses_live")
-  liveState.last.set("ses_live", { anchor: undefined, entries: [], messages: [], fits: () => true })
+  liveState.last.set("ses_live", { anchor: { rowIds: [], model: KEY, agent: "", systemDigest: "", toolsDigest: "" }, entries: [], messages: [], fits: () => true })
   const liveWork = summaryWork(live.deps, "ses_live", "Condense.", MODEL, MODEL, { live: true, fold: "f1" })
   await settle()
   liveModel.answer("")

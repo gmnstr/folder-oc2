@@ -307,7 +307,7 @@ for (const measured of [zero, one]) {
   )
 }
 
-// A block at 1 is 399 characters smaller than at 0 — the guidance and the newline
+// A block at 1 is 407 characters smaller than at 0 — the guidance and the newline
 // that separated it from the body. That is the whole point of the change, and it is
 // asserted on bytes rather than on a count.
 if (zeroBodies.length > 0 && oneBodies.length > 0) {
@@ -316,7 +316,7 @@ if (zeroBodies.length > 0 && oneBodies.length > 0) {
   const handle = /handle="([^"]*)"/.exec(shortestOne)?.[1] ?? ""
   check(
     "a shared block is exactly the per-block envelope minus the guidance",
-    shortestZero.length - shortestOne.length === 399,
+    shortestZero.length - shortestOne.length === 407,
     `${shortestZero.length} − ${shortestOne.length} = ${shortestZero.length - shortestOne.length} chars for ${checkpointHandle(Number(handle.replace("blk:", "")) || 0)}`,
   )
 }

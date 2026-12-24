@@ -635,11 +635,11 @@ const WHOLE = [
   // `accounted()`: an oracle that asks the function under test what to expect
   // agrees with it by construction, and that is exactly how this assertion went
   // stale when the line was added. The numbers are this fixture's own — one row
-  // replaced, 50 estimated tokens before, 323 after the placed array is measured
+  // replaced, 50 estimated tokens before, 325 after the placed array is measured
   // with the envelope and the account in it (`count(placed).est`). If the
   // estimator or the fixture changes, this line has to be re-derived by hand:
   // that is what makes it an oracle rather than a mirror.
-  const ACCOUNT = "This projection replaced 1 row: estimated 49 → 322 tokens."
+  const ACCOUNT = "This projection replaced 1 row: estimated 49 → 325 tokens."
   const verbs = backend.calls.map((call: any) => call?.request?.verb)
   check(
     "a committed fold costs one sync and one commit, not a second sync",

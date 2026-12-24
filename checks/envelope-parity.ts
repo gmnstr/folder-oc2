@@ -354,7 +354,7 @@ function placed(shared: boolean): Message[] {
   mutation("a byte changed in the guidance", (messages) => {
     const at = messages.findIndex((message) => String((message.content[0] as { text?: string }).text ?? "").startsWith(GUIDE_OPEN))
     const content = messages[at].content as Array<{ type: string; text: string }>
-    content[0] = { ...content[0], text: content[0].text.replace("verbatim", "verbatim,") }
+    content[0] = { ...content[0], text: content[0].text.replace("in full", "in full,") }
     return messages
   })
   mutation("the guidance emitted twice", (messages) => {
