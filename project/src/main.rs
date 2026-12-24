@@ -3697,10 +3697,11 @@ impl Session {
     }
 
     fn stamps(&self) -> Vec<serde_json::Value> {
-        let Ok(text) = fs::read_to_string(self.stamps_path()) else {
+        let Ok(bytes) = fs::read(self.stamps_path()) else {
             return Vec::new();
         };
-        text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+        // One damaged line must not hide the stamps around it.
+        String::from_utf8_lossy(&bytes).lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
     }
 
     /// The stamp of a block, if a commit made it under this build.
@@ -3737,13 +3738,18 @@ impl Session {
         let mut existing = Vec::new();
         file.read_to_end(&mut existing)
             .map_err(|error| Failure::new("stamps", &format!("cannot read {}: {error}", path.display())))?;
-        // A write that stopped partway leaves a last line with no newline. The reader skips
-        // it, and appending after it would fuse the new stamp onto that line, so the
-        // fragment is cut off first. The stamp it began is still owed, and is written again.
+        // A write that stopped partway leaves a last line with no newline, and appending after it
+        // would fuse the new stamp onto it. A line that lacks only its newline is a whole stamp the
+        // reader already counts, so it is closed. Anything else is cut off: the stamp it began is
+        // still owed, and is written again.
         if !existing.is_empty() && !existing.ends_with(b"\n") {
             let keep = existing.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
-            file.set_len(keep as u64)
-                .map_err(|error| Failure::new("stamps", &format!("cannot repair {}: {error}", path.display())))?;
+            if serde_json::from_slice::<serde_json::Value>(&existing[keep..]).is_ok() {
+                text.insert(0, '\n');
+            } else {
+                file.set_len(keep as u64)
+                    .map_err(|error| Failure::new("stamps", &format!("cannot repair {}: {error}", path.display())))?;
+            }
         }
         file.seek(std::io::SeekFrom::End(0))
             .map_err(|error| Failure::new("stamps", &format!("cannot seek {}: {error}", path.display())))?;
@@ -15186,6 +15192,37 @@ mod incremental_tests {
         assert_eq!(written.len(), lines.len(), "one stamp per block, none fused: {text}");
         assert_eq!(text.lines().take(earlier.len()).collect::<Vec<_>>(), earlier, "the earlier stamps survive");
         assert_eq!(written.iter().filter(|stamp| stamp["block"] == last_block).count(), 1, "the cut stamp is written once");
+    }
+
+    /// A stamp that lacks only its newline is whole. The next commit's stamp goes after it, and
+    /// it is not cut off with nothing left to write it again.
+    #[test]
+    fn a_whole_stamp_without_its_newline_survives_the_next_stamp() {
+        let dir = scratch("stamp-unterminated");
+        let session = "ses_unterminated";
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let stamps = dir.join("ses_unterminated.stamps");
+        let mut before = String::new();
+        for rows in [material(12), material(12 + 9)] {
+            let offered = ordinary_sync(&mut daemon, session, &rows);
+            let token = offered["fold"]["token"].as_str().expect("a fold is offered").to_string();
+            let committed = ask(
+                &mut daemon,
+                serde_json::json!({
+                    "version": 2, "verb": "commit", "session": session, "fold": token,
+                    "summary": "A short summary standing for the rows.",
+                }),
+            );
+            assert_eq!(committed["applied"], serde_json::Value::from(true), "{committed}");
+            if before.is_empty() {
+                before = fs::read_to_string(&stamps).expect("the stamps file").trim_end().to_string();
+                fs::write(&stamps, &before).expect("the newline is lost");
+            }
+        }
+        let text = fs::read_to_string(&stamps).expect("the stamps file");
+        assert!(text.starts_with(&format!("{before}\n")), "the first stamp survives: {text}");
+        assert!(text.lines().count() > before.lines().count(), "the second stamp is written: {text}");
+        assert!(text.lines().all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()), "{text}");
     }
 
     /// A lineage record cut short by a crash does not make the store unreadable: the next
