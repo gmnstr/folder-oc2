@@ -10,5 +10,4 @@ directory, which is how `verify.sh` starts them.
 - It is a recording, so it tests the graders and this one run. It does not test
   what the current summary prompt or model writes. For that, record a new run and
   pass its directory.
-- Source: `<private-notes>`
-  in the vault. The files are unchanged apart from compression.
+- Private directory names in the files were replaced with placeholders before publication.
