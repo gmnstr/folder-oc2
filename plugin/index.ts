@@ -3331,7 +3331,12 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
    * Without this the host's pre-hook value (1,024 once history outgrows the window)
    * is what the provider gets, and every reply is cut at the floor. `need` is how
    * much input must still go before the answer can leave the floor. */
-  const setOutputLimit = (admittedInput: number): { ok: true } | { ok: false; need: number; ceiling: number; room: number } => {
+  /** The pure half of the output limit: the room the answer gets once `admittedInput` is admitted,
+   * or why it has none. It writes nothing, so a size check may run on an array that is not the one
+   * this request sends (the handoff keeps such a check for planning a later summary call). */
+  const roomFor = (
+    admittedInput: number,
+  ): { ok: true; maxTokens: number } | { ok: false; need: number; ceiling: number; room: number } => {
     const room = outputLimit({
       contextLimit: limit,
       // A model object the host did not describe must not hand the answer the whole
@@ -3358,6 +3363,12 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         room: room.room,
       }
     }
+    return { ok: true, maxTokens: room.maxTokens }
+  }
+  /** The one step that writes the answer's limit to this request. */
+  const setOutputLimit = (admittedInput: number): { ok: true } | { ok: false; need: number; ceiling: number; room: number } => {
+    const room = roomFor(admittedInput)
+    if (!room.ok) return room
     // No F11 guard on this arm. The old one compared `room.room` — a field the
     // accepted arm does not carry — so it read `undefined` and never fired, and the
     // only repair that keeps its stated intent (`maxTokens < reserve`) refuses every
@@ -4147,7 +4158,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         fits: (array) => {
           const view = decideSize(budget, count(array), settings.size_gate)
           if (!view.ok) return false
-          if (!setOutputLimit(view.est + overheadTokens).ok) return false
+          if (!roomFor(view.est + overheadTokens).ok) return false
           return attribution(hostStructure, validateStructure(array)).origin !== "projection"
         },
       })

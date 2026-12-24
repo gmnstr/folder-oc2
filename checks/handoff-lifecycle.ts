@@ -6,6 +6,10 @@
 // Each section is one way the plugin's handoff state could disagree with the machine that
 // owns the hold, or one way a summary call could run under a limit the daemon did not ask for.
 
+import { mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
 export {}
 
 Bun.plugin({
@@ -199,6 +203,71 @@ function holdSession(state: any, session: string, newEntries: unknown[]) {
   }
   await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
   check("a stale held target is not sent in the summary call", planned === 0, `planned target length ${planned}`)
+}
+
+// ---------------------------------------------------------------------------
+// The size gate kept for background planning does not write to a foreground request.
+// ---------------------------------------------------------------------------
+
+const { handleContext, EventLog } = (await import("../plugin/index.ts")) as any
+const { readSettings } = await import("../plugin/settings.ts")
+const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
+const settings = await readSettings(SHIPPED)
+const root = mkdtempSync(join(tmpdir(), "acp-lifecycle-"))
+
+/** A daemon that answers every sync as within the window, with no fold offered. */
+function quietDaemon() {
+  return {
+    call: async (request: any): Promise<any> => ({
+      version: 2,
+      ok: true,
+      verb: request.verb,
+      target_tokens: Number(request.target_tokens),
+      terminal: { kind: "within" },
+      state: "within",
+      tokens: 300,
+      moves: [],
+    }),
+  }
+}
+
+// 10. A held size gate writes nothing to the foreground request it was retained from.
+{
+  const dir = mkdtempSync(join(root, "fg-"))
+  const events = EventLog.open(dir)
+  const stub = {
+    hooks: new Map<string, (event: any) => any>(),
+    ctx: {
+      session: {
+        hook: async (name: string, fn: (event: any) => any) => {
+          stub.hooks.set(name, fn)
+        },
+        context: async () => [],
+        generate: () => Promise.resolve({ text: "", tokens: { cache: { read: 0 } } }),
+      },
+      generate: { text: async () => ({ text: "" }) },
+    },
+  }
+  const deps: any = {
+    backend: quietDaemon(),
+    ctx: stub.ctx,
+    options: {},
+    windows: new Map([[KEY, 200_000]]),
+    settings,
+    requests: new Map(),
+    calibration: new Map(),
+    enabled: true,
+    events,
+  }
+  await wireHandoff(deps, stub.ctx)
+  const rows = [user("u1", "first row"), user("u2", "second row"), user("u3", "third row")]
+  const event: any = { sessionID: "fg", model: MODEL, messages: rows, options: { maxTokens: 1_024 }, system: null, tools: null }
+  await handleContext(deps, event)
+  const retained = deps.handoffState.last.get("fg")
+  check("the foreground turn retains a size gate for planning", retained !== undefined)
+  event.options.maxTokens = 4_321
+  retained?.fits(rows)
+  check("the size gate leaves the foreground output limit as it was", event.options.maxTokens === 4_321, `maxTokens ${event.options.maxTokens}`)
 }
 
 console.log(failures === 0 ? "all handoff-lifecycle checks passed" : `${failures} handoff-lifecycle check(s) failed`)
