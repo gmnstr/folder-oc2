@@ -44,6 +44,7 @@ const PLUGIN_DIR = join(CHECKOUT, "plugin")
 // recognises a fold request by them, not by any harness-side marker.
 const FOLD_MARK = "Summarise the conversation section below"
 const MERGE_MARK = "Merge the summaries below into one summary"
+const PROMPT_OPENING = "This is an internal request from the context manager"
 const ENVELOPE_HEAD = "Condensed record of earlier conversation"
 
 type Opts = {
@@ -53,6 +54,10 @@ type Opts = {
   turns: number
   foldDelayMs: number
   turnChars: number
+  contextLimit: number
+  profile: string
+  policy: string | null
+  handoff: "on" | "off"
   keep: boolean
 }
 
@@ -81,9 +86,13 @@ function parseArgs(argv: string[]): Opts {
     opencode: resolve(get("opencode", join(homedir(), ".local/lib/oc2/opencode-2.5.1"))!),
     daemon: resolve(get("daemon", join(CHECKOUT, "project/target/debug/folder-oc2d"))!),
     model,
-    turns: num("turns", 20),
+    turns: num("turns", 40),
     foldDelayMs: num("fold-delay-ms", 8000),
-    turnChars: num("turn-chars", 1500),
+    turnChars: num("turn-chars", 12000),
+    contextLimit: num("context-limit", 140000),
+    profile: get("profile", "bili")!,
+    policy: get("policy", null),
+    handoff: get("handoff", "off") === "on" ? "on" : "off",
     keep: argv.includes("--keep"),
   }
 }
@@ -131,7 +140,8 @@ type Record = {
   t1: number
   bytes: number
   sha: string
-  tools: string[]
+  /** Sorted tool names joined by commas: the tool list, not the schema text. */
+  tools: string
 }
 
 function listLogs(dir: string): string[] {
@@ -150,6 +160,17 @@ function rows(raw: string): string {
   } catch {
     return raw
   }
+}
+
+/** One page of a fold_expand answer: its body, the digest its footer names, and the call that fetches the next page. */
+function expandPart(content: string): { body: string; digest: string | null; next: Record<string, unknown> | null } {
+  const footerAt = content.lastIndexOf("\n\n[Expansion part")
+  if (footerAt < 0) return { body: content, digest: null, next: null }
+  const body = content.slice(content.indexOf("\n\n") + 2, footerAt)
+  const footer = content.slice(footerAt + 2)
+  const digest = /sha256 of UTF-16LE ([0-9a-f]{64})/.exec(footer)?.[1] ?? null
+  const call = /Continue with fold_expand\((\{[^\n]*\})\)/.exec(footer)?.[1]
+  return { body, digest, next: call === undefined ? null : JSON.parse(call) }
 }
 
 /** A turn's text opens with its marker and a space; a bare substring would also match `turn1` inside `turn10`. */
@@ -181,16 +202,8 @@ async function main() {
   for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true })
   mkdirSync(join(dirs.config, "opencode"), { recursive: true })
 
-  // The shipped policy, with the fold trigger lowered so a short session crosses it.
-  const policy = JSON.parse(readFileSync(join(CHECKOUT, "project/settings-v3.json"), "utf8"))
-  policy.max_context_pressure = 0.15
-  policy.protected_recent_tokens = 600
-  policy.protected_min_rows = 2
-  policy.models = {
-    "stub/m": { kind: "unbounded", framing_bytes: 0, derivation: "e2e stub: no count endpoint" },
-  }
-  const settingsFile = join(root, "settings.json")
-  writeFileSync(settingsFile, JSON.stringify(policy, null, 2))
+  // The default is the plugin's own profile (`bili`). A file given with --policy replaces it.
+  const policyOption = opts.policy === null ? {} : { settingsFile: resolve(opts.policy) }
 
   const stubRecords: Record[] = []
   const primaryWindow: Array<{ marker: string; t0: number; n: number }> = []
@@ -214,8 +227,8 @@ async function main() {
       }
       const messages: any[] = body.messages ?? []
       const last = messages.at(-1)
-      const tools: string[] = (body.tools ?? []).map((tool: any) => tool?.function?.name ?? tool?.name ?? "")
-      const isFold = raw.includes(FOLD_MARK) || raw.includes(MERGE_MARK)
+      const tools = (body.tools ?? []).map((tool: any) => tool?.function?.name ?? tool?.name ?? "").sort().join(",")
+      const isFold = raw.includes(FOLD_MARK) || raw.includes(MERGE_MARK) || raw.includes(PROMPT_OPENING)
       const kind: Record["kind"] = isFold ? "fold" : last?.role === "tool" ? "tool" : "primary"
       if (isFold) {
         foldWindows.push({ t0, t1: null, n })
@@ -264,7 +277,11 @@ async function main() {
           chunk({ index: 0, delta: { role: "assistant", content: reply.text }, finish_reason: null }) +
           chunk({ index: 0, delta: {}, finish_reason: "stop" })
       }
-      sse += `data: ${JSON.stringify({ ...base, choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })}\n\n`
+      // Usage with cached tokens, so the count reader sees the provider's field. The
+      // cached share is a fixed fraction of the prompt, after the first request.
+      const promptTokens = Math.ceil(raw.length / 4)
+      const cached = n > 1 ? Math.floor(promptTokens * 0.5) : 0
+      sse += `data: ${JSON.stringify({ ...base, choices: [], usage: { prompt_tokens: promptTokens, completion_tokens: 8, total_tokens: promptTokens + 8, prompt_tokens_details: { cached_tokens: cached } } })}\n\n`
       sse += "data: [DONE]\n\n"
       record.t1 = now()
       return new Response(sse, { headers: { "content-type": "text/event-stream" } })
@@ -279,9 +296,11 @@ async function main() {
         options: {
           backend: opts.daemon,
           stateDir: dirs.stateDir,
-          settingsFile,
-          contextLimit: 24000,
+          ...policyOption,
+          ...(opts.policy === null ? { profile: opts.profile } : {}),
+          contextLimit: opts.contextLimit,
           nativeCompaction: "off",
+          handoff: opts.handoff,
         },
       },
     ],
@@ -386,6 +405,23 @@ async function main() {
     turnTexts.set(marker, text)
     await api("POST", `/api/session/${sessionID}/prompt`, { text, prompt: { text } })
   }
+  /** Runs one tool through the stub and returns the tool output the next request carried. */
+  const callTool = async (name: string, args: Record<string, unknown>) => {
+    const before = stubRecords.length
+    await postTurn(`call-${name}`, `CALL_TOOL ${name} ${JSON.stringify(args)}`)
+    await waitFor(() => stubRecords.slice(before).some((r) => r.kind === "tool"), `the ${name} result`)
+    const record = stubRecords.slice(before).find((r) => r.kind === "tool")!
+    // The request carries the whole history, so only its last message is this call's output.
+    const last = (JSON.parse(readRequest(record.n)).messages ?? []).at(-1)
+    return last?.role === "tool" ? textOf(last) : ""
+  }
+  const readEvents = (): any[] => {
+    try {
+      return readFileSync(join(dirs.stateDir, "plugin-events.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
+    } catch {
+      return []
+    }
+  }
   const awaitPrimary = async (marker: string, text: string) => {
     await waitFor(() => primaryOf(text) !== undefined, `the primary request for ${marker}`)
     const record = primaryOf(text)!
@@ -487,7 +523,7 @@ async function main() {
               },
             }
           : notAvailable(
-              "the turn sent while the summary was in flight was sent only after the summary finished: detached folding is not on this base",
+              "the turn sent while the summary was in flight was sent only after the summary finished",
               { wait_ms_after_summary_end: sentDuring[0]!.t0 - fold!.t1! },
             )
     }
@@ -525,42 +561,53 @@ async function main() {
       }
     }
 
-    // (6) Schema check first: the search scope exists only where the base has it.
-    const schemaRequest = stubRecords.find((r) => r.kind === "primary" && r.tools.includes("fold_search"))
-    const searchSchema = schemaRequest ? readRequest(schemaRequest.n).includes("behind_summary") : false
-
-    // (5) fold_expand returns the original bytes of a covered row.
-    let expandVerdict: { verdict: string; evidence: Record<string, unknown> } = { verdict: "fail", evidence: {} }
-    if (folded && handle && coveredMarkers.length > 0) {
+    // (5) fold_expand returns the original bytes of a covered row, page by page. Each page's
+    // body must match the digest its footer names, and the rows must be found in order.
+    if (!folded || !handle || coveredMarkers.length === 0) {
+      verdicts["5_fold_expand_original_bytes"] = { verdict: "fail", evidence: { reason: "no covered row to expand" } }
+    } else {
       const marker = coveredMarkers[0]!
       const text = turnTexts.get(marker)!
-      const before = stubRecords.length
-      await sendText(`call-fold_expand-${runTag}`, `CALL_TOOL fold_expand {"handle":"${handle}","depth":"full"}`)
-      await waitFor(() => stubRecords.slice(before).some((r) => r.kind === "tool"), "the fold_expand result")
-      const toolRecord = stubRecords.slice(before).find((r) => r.kind === "tool")!
-      const toolBody = JSON.parse(readRequest(toolRecord.n))
-      const result = (toolBody.messages ?? [])
-        .filter((m: any) => m.role === "tool")
-        .map((m: any) => textOf(m))
-        .join("\n")
-      const at = result.indexOf(text)
-      const returned = at >= 0 ? result.slice(at, at + text.length) : ""
-      expandVerdict = {
-        verdict: at >= 0 && sha(returned) === sha(text) ? "pass" : "fail",
+      const bodies: string[] = []
+      const digests: Array<string | null> = []
+      let args: Record<string, unknown> | null = { handle, depth: "full" }
+      for (let page = 0; args !== null && page < 12; page++) {
+        const part = expandPart(await callTool("fold_expand", args))
+        bodies.push(part.body)
+        digests.push(part.digest)
+        args = part.next
+      }
+      const joined = bodies.join("")
+      // The footer digest covers the whole page: the UTF-16LE text of all its parts, in order.
+      const pageDigest = createHash("sha256").update(Buffer.from(joined, "utf16le")).digest("hex")
+      const digestOk = digests.every((digest) => digest === pageDigest)
+      const at = joined.indexOf(text)
+      verdicts["5_fold_expand_original_bytes"] = {
+        verdict: at >= 0 && digestOk ? "pass" : "fail",
         evidence: {
-          row_marker_present: result.includes(marker),
+          parts: bodies.length,
+          page_digest_matched: digestOk,
+          row_found: at >= 0,
           row_sent_sha: sha(text),
-          row_returned_sha: sha(returned),
+          row_returned_sha: at >= 0 ? sha(joined.slice(at, at + text.length)) : null,
           row_bytes: text.length,
-          result_bytes: result.length,
         },
       }
     }
-    verdicts["5_fold_expand_original_bytes"] = expandVerdict
 
-    // (6) fold_search with scope behind_summary.
-    if (!searchSchema) verdicts["6_search_behind_summary"] = notAvailable("fold_search has no behind_summary scope on this base")
-    else verdicts["6_search_behind_summary"] = { verdict: "fail", evidence: { note: "scope present but not exercised by this version" } }
+    // (6) fold_search, now acp_search, with scope behind_summary finds a row that only the summary stands for.
+    const searchListed = stubRecords.some((r) => r.kind === "primary" && r.tools.split(",").includes("acp_search"))
+    if (!folded || !searchListed || coveredMarkers.length === 0) {
+      verdicts["6_search_behind_summary"] = notAvailable("acp_search is not in the tool list, or nothing is covered")
+    } else {
+      const marker = coveredMarkers[0]!
+      const scoped = await callTool("acp_search", { query: marker, scope: "behind_summary" })
+      const plain = await callTool("acp_search", { query: marker })
+      verdicts["6_search_behind_summary"] = {
+        verdict: scoped.includes(marker) ? "pass" : "fail",
+        evidence: { found_with_scope: scoped.includes(marker), found_without_scope: plain.includes(marker), scoped_bytes: scoped.length },
+      }
+    }
 
     // (7) Restart: the same session continues with the same fold.
     if (folded && committed) {
@@ -580,6 +627,68 @@ async function main() {
       }
     } else {
       verdicts["7_restart_same_fold"] = { verdict: "fail", evidence: { reason: "no fold to carry over" } }
+    }
+
+    // (9) The fold notice appears once per committed fold.
+    const events = readEvents()
+    const notices = events.filter((e) => e.kind === "notice")
+    const foldNotices = notices.filter((e) => e.detail?.kind === "fold")
+    const handleSets = foldNotices.map((e) => JSON.stringify(e.detail?.handles ?? []))
+    const repeated = handleSets.length - new Set(handleSets).size
+    verdicts["9_fold_notice_once"] = {
+      verdict: foldNotices.length > 0 && repeated === 0 ? "pass" : "fail",
+      evidence: {
+        fold_notices: foldNotices.length,
+        repeated_notices: repeated,
+        fold_start_notices: notices.filter((e) => e.detail?.kind === "fold_start").length,
+      },
+    }
+
+    // (10) Every request carries the same tool list, summary calls included.
+    const lists = new Map<string, number>()
+    for (const r of stubRecords) lists.set(r.tools, (lists.get(r.tools) ?? 0) + 1)
+    verdicts["10_same_tool_list"] = {
+      verdict: lists.size === 1 ? "pass" : "fail",
+      evidence: {
+        requests: stubRecords.length,
+        distinct_tool_lists: lists.size,
+        requests_by_kind: Object.fromEntries(
+          ["primary", "fold", "tool"].map((kind) => [kind, stubRecords.filter((r) => r.kind === kind).length]),
+        ),
+        fold_requests_without_tools: stubRecords.filter((r) => r.kind === "fold" && r.tools === "").length,
+        tool_names: [...new Set([...lists.keys()].flatMap((k) => (k === "" ? [] : k.split(","))))],
+      },
+    }
+
+    // (11) The handoff: old view while holding, the session-route summary with the new view and the
+    // prompt last, then the switch, with one handoff line.
+    if (opts.handoff !== "on") verdicts["11_handoff"] = notAvailable("run without --handoff on")
+    else if (!folded || !committed) verdicts["11_handoff"] = { verdict: "fail", evidence: { reason: "no commit to hand off" } }
+    else {
+      const after = stubRecords.filter((r) => r.n > committed.n)
+      const lastIsPrompt = (raw: string) => {
+        const messages = JSON.parse(raw).messages ?? []
+        return textOf(messages.at(-1)).includes(PROMPT_OPENING)
+      }
+      const oldView = after.filter((r) => r.kind === "primary" && !rows(readRequest(r.n)).includes(ENVELOPE_HEAD) && coveredMarkers.some((m) => has(rows(readRequest(r.n)), m)))
+      const prime = after.find((r) => r.kind === "fold" && rows(readRequest(r.n)).includes(ENVELOPE_HEAD) && lastIsPrompt(readRequest(r.n)))
+      const switched = prime === undefined ? undefined : after.find((r) => r.n > prime.n && r.kind === "primary" && rows(readRequest(r.n)).includes(ENVELOPE_HEAD) && !coveredMarkers.some((m) => has(rows(readRequest(r.n)), m)))
+      const handoffs = events.filter((e) => e.kind === "handoff")
+      const fallbacks = (await Bun.file(logPath).text()).split("\n").filter((l) => l.includes("the session route failed")).length
+      verdicts["11_handoff"] = {
+        verdict: handoffs.length === 1 && handoffs[0].detail?.primed === true && oldView.length > 0 && prime !== undefined && switched !== undefined && fallbacks === 0 ? "pass" : "fail",
+        evidence: {
+          handoff_lines: handoffs.length,
+          handoff_reasons: handoffs.map((e) => e.detail?.reason),
+          primed: handoffs.map((e) => e.detail?.primed),
+          held_requests: handoffs.map((e) => e.detail?.held),
+          old_view_requests_while_holding: oldView.length,
+          prime_request_n: prime?.n ?? null,
+          prime_carries_new_view_prompt_last: prime !== undefined,
+          switch_request_n: switched?.n ?? null,
+          session_route_fallbacks: fallbacks,
+        },
+      }
     }
   } catch (error) {
     verdicts["run_error"] = { verdict: "fail", evidence: { message: error instanceof Error ? error.message : String(error) } }
