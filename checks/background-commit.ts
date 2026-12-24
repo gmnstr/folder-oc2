@@ -106,7 +106,14 @@ interface Fault {
 /** A stub daemon. It offers `offer` while it stands, commits what it is asked, and answers
  * the reconciliation a lost commit needs. `events` records every commit and every sync, with
  * the fold token a sync carried, so an order can be asserted. */
-function daemon(options: { fault?: Fault; projections?: ReadonlyArray<ReadonlyArray<unknown>> } = {}) {
+function daemon(options: {
+  fault?: Fault
+  projections?: ReadonlyArray<ReadonlyArray<unknown>>
+  /** When set, a commit waits for it before it is answered, so a sync can queue behind it. */
+  gate?: Promise<void>
+  /** When set, a sync that carries no fold token fails with no reply once a commit was sent. */
+  failTokenlessSync?: boolean
+} = {}) {
   const state = {
     events: [] as string[],
     commits: 0,
@@ -128,6 +135,7 @@ function daemon(options: { fault?: Fault; projections?: ReadonlyArray<ReadonlyAr
         const projection = options.projections?.[state.commits - 1] ?? [A]
         state.offer = state.nextOffer
         state.nextOffer = undefined
+        if (options.gate !== undefined) await options.gate
         const fault = options.fault
         if (fault !== undefined && fault.on === state.commits) {
           if (fault.landed) {
@@ -141,6 +149,7 @@ function daemon(options: { fault?: Fault; projections?: ReadonlyArray<ReadonlyAr
         return { version: 2, ok: true, verb: "commit", applied: true, projection }
       }
       state.events.push(`sync:${request.fold_token ?? "-"}`)
+      if (options.failTokenlessSync === true && request.fold_token === undefined && state.commits > 0) throw new Error("the socket closed before the reply")
       const base = { version: 2, ok: true, verb: "sync", target_tokens: Number(request.target_tokens), terminal: { kind: "within" } }
       if (request.fold_token !== undefined) {
         return { ...base, state: "within", tokens: 300, moves: [], reconciliation: { applied: state.landed.has(String(request.fold_token)) } }
@@ -161,6 +170,21 @@ function daemon(options: { fault?: Fault; projections?: ReadonlyArray<ReadonlyAr
     },
   }
   return state
+}
+
+/** A backend that runs one call at a time, in the order the calls were made, as the real one does. */
+function serialised(inner: any) {
+  let queue: Promise<unknown> = Promise.resolve()
+  return {
+    get events() {
+      return inner.events
+    },
+    call(request: unknown, timeoutMs: number): Promise<any> {
+      const run = queue.then(() => inner.call(request, timeoutMs))
+      queue = run.catch(() => undefined)
+      return run
+    },
+  }
 }
 
 function harness(name: string, settings: unknown, backend: any, model: any, ctx?: any) {
@@ -395,6 +419,59 @@ for (const [label, error, landed] of [
   await handleContext(deps, event([...FITS(), user("u4", "a later row"), user("u5", "one more row")], sid))
   const notices = readFileSync(deps.events.status().path, "utf8").split("\n").filter(Boolean).map((line: string) => JSON.parse(line)).filter((line: any) => line.kind === "notice" && line.detail.kind === "fold")
   check("the request that shows both names both, once", notices.length === 1 && notices[0].detail.handles.length === 2 && deps.detached?.owed.has(sid) === false, JSON.stringify(notices.map((n: any) => n.detail)))
+}
+
+// ---------------------------------------------------------------------------
+// 5. A sync queued before a commit lost its reply is not used. The sync that carries the token
+//    is the one whose reply is used, and no fold starts before it.
+// ---------------------------------------------------------------------------
+for (const [label, failTokenlessSync] of [
+  ["reply", false],
+  ["transport error", true],
+] as const) {
+  const model = scriptedModel()
+  const generate = model.generate
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const inner = daemon({ fault: { on: 1, error: new Error("the socket closed before the reply"), landed: false }, gate, failTokenlessSync })
+  model.generate = () => {
+    inner.events.push("model")
+    return generate()
+  }
+  const backend = serialised(inner)
+  const { deps } = harness(`queued-sync-${label.replace(" ", "-")}`, ON, backend, model)
+  const sid = `ses_queued_${label.replace(" ", "_")}`
+  // The turn starts the background fold, and the model answers: the commit is sent and waits at the gate.
+  await handleContext(deps, event(FITS(), sid))
+  await settle()
+  model.answer(SUMMARY)
+  await settle()
+  // A foreground turn that needs no fold sends its first sync with no token. It queues behind the commit.
+  // Its rows differ from the first turn's, so it does not replay the first turn's decision.
+  const foreground = handleContext(deps, event([...FITS(), user("u4", "a later row")], sid)).catch((error: unknown) => error)
+  await settle()
+  release()
+  const result = await foreground
+  await deps.detached?.running.get(sid)?.done
+  await settle()
+  const afterCommit = inner.events.slice(inner.events.indexOf("commit") + 1)
+  check(
+    `a sync queued before a commit lost its reply (${label}) is discarded and sent again with the token`,
+    afterCommit.slice(0, 2).join(" ") === "sync:- sync:f1",
+    `events ${inner.events.join(" ")}`,
+  )
+  check(
+    `the foreground turn (${label}) is answered by the sync that carried the token, and the record is reconciled`,
+    !(result instanceof Error) && deps.unresolved.get(sid) === undefined,
+    `result ${result instanceof Error ? result.message : "ok"}, record ${JSON.stringify(deps.unresolved.get(sid) ?? null)}`,
+  )
+  check(
+    `no fold starts before the token-carrying sync (${label})`,
+    !afterCommit.includes("model"),
+    `events ${inner.events.join(" ")}`,
+  )
 }
 
 check("no unhandled rejection in any scenario", unhandled === 0, `${unhandled}`)

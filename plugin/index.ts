@@ -206,6 +206,54 @@ function lostCommits(deps: ContextDeps): Map<string, Unresolved> {
   return deps.unresolved ?? UNRESOLVED
 }
 
+/** How many times one turn sends a sync while the commit it reconciles keeps changing. */
+const SYNC_ATTEMPTS = 3
+
+/** The one way the hook sends a sync. The request carries the session's unresolved commit as it
+ * stands when the request is sent. A reply is used only if no other commit of the session is
+ * unresolved that the request did not carry: a background commit can lose its reply while this
+ * sync is queued or in flight, and the reply then says nothing about that commit. Such a reply,
+ * and a transport error with a new token standing, is discarded and the sync goes again with the
+ * new token. After `SYNC_ATTEMPTS` sends the turn is refused as an unresolved commit. Returns the
+ * reply and the token it carried. */
+async function sendSync(
+  deps: ContextDeps,
+  sessionID: string,
+  request: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<{ reply: SyncReply; carried: Unresolved | undefined }> {
+  for (let attempt = 1; ; attempt++) {
+    const carried = lostCommits(deps).get(sessionID)
+    if (carried === undefined) delete request.fold_token
+    else request.fold_token = carried.fold_token
+    let reply: SyncReply | undefined
+    let failure: unknown
+    let failed = false
+    try {
+      reply = (await deps.backend.call(request, timeoutMs)) as SyncReply
+    } catch (error) {
+      failed = true
+      failure = error
+    }
+    const now = lostCommits(deps).get(sessionID)
+    if (now === undefined || now.fold_token === carried?.fold_token) {
+      if (failed) throw failure
+      return { reply: reply as SyncReply, carried }
+    }
+    if (attempt >= SYNC_ATTEMPTS) {
+      const refusal = new Refusal(
+        "commit_unresolved",
+        `fold ${now.fold_token} may or may not have landed, and ${SYNC_ATTEMPTS} syncs in a row were overtaken by ` +
+          `a commit that lost its reply; nothing is admitted on them, and the record stays outstanding`,
+        { fold_token: now.fold_token, span: now.span ?? null, code: "no_reply" },
+      )
+      log(refusal.message)
+      throw refusal
+    }
+    log(`fold ${now.fold_token}: its commit lost its reply while a sync was in flight; that sync is sent again with the token`)
+  }
+}
+
 interface Options {
   /** Path to the `folder-oc2d` binary. */
   backend?: string
@@ -3363,7 +3411,7 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
 }
 
 async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Promise<void> {
-  const { backend, options, windows, settings } = deps
+  const { options, windows, settings } = deps
   if (deps.enabled === false) return
   const sessionID = String(event?.sessionID ?? "")
   if (!sessionID) return
@@ -4097,7 +4145,6 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     // rows the daemon still holds; sending everything is the safe half of C10, and
     // the daemon still verifies and journals it exactly as it does an incremental one.
     const heldPair = deps.held?.get(sessionID)
-    if (pending !== undefined) request.fold_token = pending.fold_token
     if (serveFresh && served !== undefined) {
       request.measured = { chars: served.chars, tokens: served.tokens, messages: served.messages }
     }
@@ -4106,10 +4153,13 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     if (overhead.chars > 0) request.overhead = { chars: overhead.chars, system: overhead.system, tools: overhead.tools }
 
     let reply: SyncReply
+    // The unresolved commit the reply's sync carried, which decides the reconciliation below.
+    let carried: Unresolved | undefined
+    const syncTimeout = deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms
     try {
       try {
         try {
-          reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+          ;({ reply, carried } = await sendSync(deps, sessionID, request, syncTimeout))
         } catch (error) {
           // I1: the daemon no longer keeps the rows `base` named (a restart, an
           // eviction): the same request goes again with every row, as a full sync.
@@ -4118,7 +4168,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           delete request.base
           request.rows = rows
           if (rowsText !== undefined) Object.defineProperty(request, PREBUILT_ROWS, { value: rowsText, enumerable: false, configurable: true })
-          reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+          ;({ reply, carried } = await sendSync(deps, sessionID, request, syncTimeout))
         }
       } catch (error) {
         if (!isDaemonError(error) || error.code !== "resync") throw error
@@ -4137,7 +4187,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           `the daemon's held prefix does not match the one sent; sending every row again` +
             (pair !== undefined ? ` (it holds ${pair.count}, digest ${pair.digest.slice(0, 12)})` : ""),
         )
-        reply = (await backend.call(request, deps.daemonTimeoutMs ?? settings.daemon_request_timeout_ms)) as SyncReply
+        ;({ reply, carried } = await sendSync(deps, sessionID, request, syncTimeout))
       }
       rememberBase(deps.backend, sessionID, (reply as { rows_base?: unknown }).rows_base, rowTexts)
       // The daemon states what it now holds; the next sync echoes exactly this.
@@ -4152,6 +4202,9 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       if (Array.isArray(reply.projection)) noteCarried(deps, sessionID, reply.projection)
       moves++
     } catch (error) {
+      // A refusal from `sendSync` is the answer for this turn; the fallback below is for a daemon
+      // that could not be asked at all.
+      if (error instanceof Refusal) throw error
       // C5 (c): with a commit outstanding the daemon's state is unknown, so no
       // verdict about this array can be admission. Even a request that would pass
       // the gate on its own is not admitted here — something is decided about state
@@ -4229,6 +4282,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       log(refusal.message)
       throw refusal
     }
+
+    // The reconciliation below is for the commit this reply's sync carried, not for the one the
+    // loop read before it was sent.
+    pending = carried
 
     offer = Array.isArray(reply.moves) ? (reply.moves as ReadonlyArray<Record<string, unknown>>) : []
     const reasons = digestReasons(offer)
