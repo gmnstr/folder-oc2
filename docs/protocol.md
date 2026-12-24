@@ -389,7 +389,7 @@ each match, and its reply carries `scope` and `more`.
 | `commit_rev`, `history_rev`, `epoch` | The last commit's revision, the history's revision, and the epoch. |
 | `stamps` | One record per block a commit created: `block`, `commit_rev`, `policy_digest`, `template_digest` and `template_version`. |
 | `compaction` | The last journal checkpoint, or `null`. |
-| `pending_fold` | The pending token, or `null`. |
+| `pending_fold` | The standing proposal's token while its lease runs, or `null`. |
 | `gate` | The verdict the next `sync` acts on: `open`, `code`, `line` and `trigger`. |
 | `open` | The number of sessions this daemon holds. |
 | `state_dir`, `lock` | The absolute state directory, and `lock: {path, held}`. |

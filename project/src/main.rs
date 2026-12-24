@@ -5833,7 +5833,7 @@ impl Session {
             // The same advisory verdict `sync` reports, against the same number: the
             // target the caller stated. It refuses nothing; see `state_of`.
             "state": self.state_of(tokens),
-            "pending_fold": self.pending.as_ref().map(|p| &p.token),
+            "pending_fold": self.pending.as_ref().filter(|p| lease_running(p)).map(|p| &p.token),
             // The last checkpoint, or the reason there was none: a checkpoint is an
             // optimisation of the file, so its failure is reported rather than
             // raised, and `status` is where a human can see which happened.
@@ -20039,6 +20039,11 @@ mod economic_tests {
             !status["gate"].to_string().contains("already waits"),
             "a lapsed proposal is not waiting for its answer: {}",
             status["gate"]
+        );
+        assert!(
+            status["pending_fold"].is_null(),
+            "a lapsed proposal's token is not published: {}",
+            status["pending_fold"]
         );
     }
 
