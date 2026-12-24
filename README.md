@@ -796,3 +796,13 @@ has too few rows behind it for a leaf of its own.
   0.1 share → 104,858 target, 109,858 ceiling) dispatches nothing above the ceiling with a
   summariser that writes 97% of its ask and overshoots it every third call; that is a
   harness measurement of this build, not a live-run result.
+
+## License
+
+Apache License 2.0 — see `LICENSE` and `NOTICE`.
+Copyright 2026 Daniel Lindqvist.
+
+## Contributing
+
+Issues are open to the public. Pull requests are accepted only from the
+maintainer account (and future maintainers).
