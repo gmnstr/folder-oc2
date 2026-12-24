@@ -5734,7 +5734,8 @@ impl Session {
     fn economic_mass(&self, view: &RenderView) -> Option<u64> {
         let host = self.host.as_ref()?;
         let withheld = self.obligations.rows(&host.history);
-        economic_eligible_mass(host, view, &self.economic_limits(), &self.suppressed, &self.leaf_refusals, &withheld)
+        let policy = self.policy();
+        economic_eligible_mass(host, view, &self.economic_limits(), &self.suppressed, &self.leaf_refusals, &self.ids, &withheld, &policy, self.release_floor(&policy, false))
     }
 
     /// The facts `fold_gate::verdict` is decided by, read from this session at status time.
@@ -6397,7 +6398,7 @@ impl Session {
                 let candidate = match economic {
                     Some(econ) => economic_plan(
                         host, &view, &econ, &self.suppressed, &self.leaf_refusals, &self.ids, &withheld,
-                        &narrowed, merging,
+                        &narrowed, merging, floor,
                     ),
                     None => plan_for(
                         host, &view, limit, keep, &self.suppressed, &self.leaf_refusals, &self.ids, &withheld,
@@ -10811,35 +10812,89 @@ fn economic_plan(
     withheld: &BTreeSet<MsgId>,
     policy: &Policy,
     merging: bool,
+    floor: u64,
 ) -> Option<Plan> {
-    let planned = plan_economic(
-        &host.kernel,
-        &host.history,
-        view,
-        &EconomicPolicy { fold_range_tokens: econ.range, fold_keep_tail_tokens: econ.tail },
-        &budget::CharsPerToken,
-    )
-    .ok()?;
-    let marks = history_marks(&host.history);
-    match planned {
-        EconomicPlan::Due(selection) => {
-            let span = selection.span?;
-            // The run is cut to the prompt budget the pressure path uses. A prefix of the
-            // oldest run keeps its start, so the span is still the one the planner chose.
-            let covered = fit_span(host, span.covered, policy.prompt_chars, policy.min_covered, policy.row_chars, u64::MAX)?;
-            let set: BTreeSet<MsgId> = covered.iter().copied().collect();
-            let plain = covered.iter().all(|id| {
-                named(names, host, *id)
-                    && !withheld.contains(id)
-                    && !matches!(host.kernel.state().accounting.get(id), Some(seen) if seen.cover.is_some())
-            });
-            (plain && whole_groups(&host.history, &covered) && span_foldable_rows(host, &covered) && !refused.exhausted(marks, &set))
-                .then_some(Plan::Fold { span: Span { covered } })
-        }
-        EconomicPlan::NotDue(_) if merging => {
+    match economic_leaf(host, view, econ, refused, names, withheld, policy, floor)? {
+        EconomicLeaf::Due(plan) => Some(plan),
+        EconomicLeaf::NotDue(_) if merging => {
             economic_rollup(host, view, econ, suppressed, refused, withheld).map(|rollup| Plan::Rollup { rollup })
         }
-        EconomicPlan::NotDue(_) => None,
+        EconomicLeaf::NotDue(_) => None,
+    }
+}
+
+/// What the economic trigger finds among the rows no summary covers yet.
+enum EconomicLeaf {
+    /// The fold to offer.
+    Due(Plan),
+    /// The largest eligible mass, short of the range.
+    NotDue(u64),
+}
+
+/// The oldest run the economic trigger may fold: due by mass, and one this daemon can offer.
+///
+/// The kernel's planner knows mass and groups. What only the daemon knows goes in as walls:
+/// a row withheld from the request, a row it cannot read or whose tool is still running, and
+/// a row nothing names (see `unnamed_barrier`). A run that still cannot be offered, because
+/// an exchange in it does not fit the prompt, it releases less than the floor, or its summary
+/// was refused too often, becomes a wall as well, and the planner is asked again. Otherwise the
+/// oldest run would be planned and dropped on every sync, and nothing behind it would ever fold.
+fn economic_leaf(
+    host: &DurableHost,
+    view: &RenderView,
+    econ: &EconomicLimits,
+    refused: &LeafRefusals,
+    names: &[String],
+    withheld: &BTreeSet<MsgId>,
+    policy: &Policy,
+    floor: u64,
+) -> Option<EconomicLeaf> {
+    let marks = history_marks(&host.history);
+    let limits = EconomicPolicy { fold_range_tokens: econ.range, fold_keep_tail_tokens: econ.tail };
+    let mut walls: HashSet<MsgId> = view
+        .slots
+        .iter()
+        .filter_map(|slot| match slot {
+            RenderSlot::Message { msg } => Some(msg.id),
+            _ => None,
+        })
+        .filter(|id| withheld.contains(id) || unnamed_barrier(host, names, *id) || row_wall(host, *id))
+        .collect();
+    loop {
+        let planned = plan_economic(&host.kernel, &host.history, view, &limits, &walls, &budget::CharsPerToken).ok()?;
+        let run = match planned {
+            EconomicPlan::Due(selection) => selection.span?.covered,
+            EconomicPlan::NotDue(NotDue::BelowThreshold { found, .. }) => return Some(EconomicLeaf::NotDue(found)),
+            EconomicPlan::NotDue(NotDue::NothingEligible) => return Some(EconomicLeaf::NotDue(0)),
+        };
+        // The run is cut to the prompt budget the pressure path uses. A prefix of the
+        // oldest run keeps its start, so the span is still the one the planner chose.
+        let fitted = fit_span(host, run.clone(), policy.prompt_chars, policy.min_covered, policy.row_chars, u64::MAX);
+        if let Some(covered) = fitted {
+            let set: BTreeSet<MsgId> = covered.iter().copied().collect();
+            let plan = Plan::Fold { span: Span { covered } };
+            if !refused.exhausted(marks, &set) && plan.replaces(view, host, policy.shared) >= floor {
+                return Some(EconomicLeaf::Due(plan));
+            }
+        }
+        // Every pass takes at least one row out of the plan, so this ends.
+        walls.extend(run);
+    }
+}
+
+/// Whether a row without a host id must stay out of every fold.
+///
+/// A lowered tool result has no id of its own. The shim removes it together with the row
+/// that states its call, so it may be folded when a row of its group has a name; a planned
+/// run always holds the whole group. A row nothing names cannot be taken out of the request,
+/// and a summary over it would say its text twice. See `paired` for the pressure path's rule.
+fn unnamed_barrier(host: &DurableHost, names: &[String], id: MsgId) -> bool {
+    if named(names, host, id) {
+        return false;
+    }
+    match host.history.get(id).and_then(|message| message.group) {
+        Some(group) => !host.history.members(group).iter().any(|member| named(names, host, member.id)),
+        None => true,
     }
 }
 
@@ -10878,14 +10933,15 @@ fn economic_eligible_mass(
     econ: &EconomicLimits,
     suppressed: &Suppression,
     refused: &LeafRefusals,
+    names: &[String],
     withheld: &BTreeSet<MsgId>,
+    policy: &Policy,
+    floor: u64,
 ) -> Option<u64> {
-    let policy = EconomicPolicy { fold_range_tokens: econ.range, fold_keep_tail_tokens: econ.tail };
-    match plan_economic(&host.kernel, &host.history, view, &policy, &budget::CharsPerToken).ok()? {
-        EconomicPlan::Due(_) => Some(econ.range),
-        EconomicPlan::NotDue(_) if economic_rollup(host, view, econ, suppressed, refused, withheld).is_some() => Some(econ.range),
-        EconomicPlan::NotDue(NotDue::BelowThreshold { found, .. }) => Some(found),
-        EconomicPlan::NotDue(NotDue::NothingEligible) => Some(0),
+    match economic_leaf(host, view, econ, refused, names, withheld, policy, floor)? {
+        EconomicLeaf::Due(_) => Some(econ.range),
+        EconomicLeaf::NotDue(_) if economic_rollup(host, view, econ, suppressed, refused, withheld).is_some() => Some(econ.range),
+        EconomicLeaf::NotDue(found) => Some(found),
     }
 }
 

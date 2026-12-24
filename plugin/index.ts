@@ -2153,7 +2153,9 @@ export interface DetachedState {
   /** Per session: the token whose attempt failed. It is not started again while the
    * daemon keeps offering it. */
   readonly failed: Map<string, string>
-  readonly owed: Map<string, OwedNotice>
+  /** Completion notices no request has carried yet, oldest first. A held view can wait through
+   * more than one background commit, and each of them owes its own block. */
+  readonly owed: Map<string, OwedNotice[]>
   /** Per session: the checkpoint handles in the last projection the daemon sent, by sync or by
    * commit. A commit reply lists the whole projection, so a block is new to the conversation
    * only when it is not in this set before the commit. Bounded: see `noteCarried`. */
@@ -2237,7 +2239,7 @@ function startDetachedFold(
         const handle = checkpointHandle(createdEntry.block)
         if (!handles.includes(handle)) handles.push(handle)
       }
-      state.owed.set(sessionID, { handles, rows: coveredRowsOf(created) })
+      state.owed.set(sessionID, [...(state.owed.get(sessionID) ?? []), { handles, rows: coveredRowsOf(created) }])
       // Framed exactly as the next turn frames it: a summary is never sent bare, and the primed
       // bytes must be the bytes the conversation continues with.
       beginHandoff(deps, sessionID, enveloped(carried, undefined, deps.settings.shared_guidance === 1))
@@ -2288,20 +2290,28 @@ async function waitForDetached(entry: DetachedFold): Promise<void> {
   }
 }
 
-/** The owed completion notice, when this projection carries the block it reports.
- * Taken once: a second dispatch of the same projection writes nothing. */
+/** The owed completion notices whose blocks this projection carries, as one notice.
+ * Taken once: a second dispatch of the same projection writes nothing.
+ *
+ * Commits reach the conversation in order, so a carried notice settles the older ones too: a
+ * later summary may have merged their blocks, and those would otherwise be owed for ever. */
 function takeOwedNotice(deps: ContextDeps, sessionID: string, projection: ReadonlyArray<ProjectionEntry>): OwedNotice | undefined {
   const owed = deps.detached?.owed.get(sessionID)
-  if (owed === undefined) return undefined
+  if (owed === undefined || owed.length === 0) return undefined
   // Every block the commit created must be in the projection being dispatched: one older
   // block in it says nothing about the new one. An owed record with no handles waits for any
   // projection, as it always has.
-  const carries = owed.handles.every((handle) =>
-    projection.some((entry) => wrapsInEnvelope(entry) && checkpointHandle(entry.block) === handle),
-  )
-  if (!carries) return undefined
-  deps.detached?.owed.delete(sessionID)
-  return owed
+  const carried = new Set(projection.filter(wrapsInEnvelope).map((entry) => checkpointHandle((entry as { block: number }).block)))
+  const last = owed.findLastIndex((notice) => notice.handles.every((handle) => carried.has(handle)))
+  if (last < 0) return undefined
+  const taken = owed.slice(0, last + 1)
+  const rest = owed.slice(last + 1)
+  if (rest.length > 0) deps.detached?.owed.set(sessionID, rest)
+  else deps.detached?.owed.delete(sessionID)
+  return {
+    handles: [...new Set(taken.flatMap((notice) => notice.handles))].filter((handle) => carried.has(handle)),
+    rows: taken.reduce((sum, notice) => sum + notice.rows, 0),
+  }
 }
 
 /** The staged handoff for one plugin instance (`handoff: "on"`). The machine in

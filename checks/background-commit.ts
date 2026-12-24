@@ -339,7 +339,7 @@ for (const [label, error, landed] of [
   model.answer(SUMMARY_B)
   await deps.detached?.running.get(sid)?.done
   await settle()
-  const owed = deps.detached?.owed.get(sid)
+  const owed = deps.detached?.owed.get(sid)?.at(-1)
   check("the owed notice for the second commit names one block, not the repeated one", owed !== undefined && owed.handles.length === 1, `owed ${JSON.stringify(owed ?? null)} events ${backend.events.join(" ")}`)
   // A projection that does not yet show B must not consume that notice.
   backend.syncProjection = [A]
@@ -368,8 +368,33 @@ for (const [label, error, landed] of [
   model.answer(SUMMARY_B)
   await deps.detached?.running.get(sid)?.done
   await settle()
-  const owed = deps.detached?.owed.get(sid)
+  const owed = deps.detached?.owed.get(sid)?.at(-1)
   check("after a restart the notice still names only the new block", owed !== undefined && owed.handles.length === 1, JSON.stringify(owed ?? null))
+}
+
+{
+  // A held view can outlast a second background commit. Both blocks are owed; the request that
+  // first shows them names both, and nothing stays behind.
+  const model = scriptedModel()
+  const backend = daemon({ projections: [[A], [A, B]] })
+  const { deps } = harness("owed-two", ON, backend, model)
+  const sid = "ses_owed_two"
+  backend.nextOffer = { token: "f2", sources: ["u3"] }
+  await handleContext(deps, event(FITS(), sid))
+  await settle()
+  model.answer(SUMMARY)
+  await deps.detached?.running.get(sid)?.done
+  // The first block is committed and not shown yet: the next request still sends the old view.
+  backend.syncProjection = [{ kind: "message", id: "u1" }, { kind: "message", id: "u2" }]
+  await handleContext(deps, event([...FITS(), user("u4", "a later row")], sid))
+  await settle()
+  model.answer(SUMMARY_B)
+  await deps.detached?.running.get(sid)?.done
+  check("two commits no request has shown are both owed", deps.detached?.owed.get(sid)?.length === 2, JSON.stringify(deps.detached?.owed.get(sid) ?? null))
+  backend.syncProjection = [A, B]
+  await handleContext(deps, event([...FITS(), user("u4", "a later row"), user("u5", "one more row")], sid))
+  const notices = readFileSync(deps.events.status().path, "utf8").split("\n").filter(Boolean).map((line: string) => JSON.parse(line)).filter((line: any) => line.kind === "notice" && line.detail.kind === "fold")
+  check("the request that shows both names both, once", notices.length === 1 && notices[0].detail.handles.length === 2 && deps.detached?.owed.has(sid) === false, JSON.stringify(notices.map((n: any) => n.detail)))
 }
 
 check("no unhandled rejection in any scenario", unhandled === 0, `${unhandled}`)

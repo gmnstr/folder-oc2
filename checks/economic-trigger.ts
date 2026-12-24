@@ -125,6 +125,21 @@ try {
     check("under 20K eligible, nothing is offered", !reply.fold, `tokens=${reply.tokens}`)
   })
 
+  // OpenCode gives a tool result no id of its own, and leaves some rows nameless. A paired
+  // result folds with the row that made the call. A nameless row with no call stays, and the
+  // rows behind it still fold.
+  await scenario("nameless", {}, async (backend) => {
+    const nameless = toolRows(150).map((row, i) => (i % PAIR === CALL_AT + 1 ? { ...row, id: "" } : row))
+    const fold = (await sync(backend, "ses_nameless", nameless as any)).fold
+    check("a history with nameless tool results is folded by mass", fold?.trigger === "economic", `trigger=${fold?.trigger}`)
+    check("the fold covers the rows that made the calls", sourcesOf(fold).includes(rowId(CALL_AT)), sourcesOf(fold).slice(0, 14).join(" "))
+    const done = await commitOf(backend, "ses_nameless", fold, "A summary of the first rows.")
+    check("and it commits", done.applied === true, JSON.stringify(done).slice(0, 160))
+    const walled = rows(150).map((row, i) => (i === 3 ? { ...row, id: "", raw: { type: "user", text: row.text } } : row))
+    const behind = (await sync(backend, "ses_walled", walled as any)).fold
+    check("a nameless row early on does not stop the rows behind it", behind?.trigger === "economic" && sourcesOf(behind)[0] === rowId(4), `trigger=${behind?.trigger} first=${sourcesOf(behind)[0]}`)
+  })
+
   // Past the range: offered far below the band; the newest 8K tokens stay out.
   await scenario("past", {}, async (backend) => {
     const reply = await sync(backend, "ses_past", rows(150))

@@ -44,6 +44,8 @@ The conversation switches without the warm-up when the old view no longer fits, 
 
 While a hold stands, the requests are larger than they would be without the handoff.
 
+In a paid comparison before v0.1.0, on MiniMax-M3.1-Flash and deepseek-flash, the handoff did not lower the cost. The summary request carried the whole new view uncached, and that cost more than the switch saved. The default is therefore `"off"`.
+
 ## Validation
 
 The file is version 3, flat, and states every field. A file is refused when:
@@ -111,7 +113,7 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `expand_max_tokens` | 8000 | 8000 | The budget one retrieval expansion may spend. |
 | `auto_compression` | 0 | 0 | `1` gives the host the facts it needs to decide whether a ledger can stand in for a span. `0` leaves the proposal unchanged. |
 | `detached_folds` | 1 | 0 | `1`: a fold the plugin is offered is started in the background, and the turn does not wait for it. The result lands on a later turn. `0`: the fold is awaited on the turn. The plugin reads this field. |
-| `fold_range_tokens` | 20000 | 0 | The mass of eligible history that makes a fold due with no pressure. `0` turns the trigger off, and then only the pressure band starts a fold. |
+| `fold_range_tokens` | 20000 | 0 | The mass of eligible history that makes a fold due with no pressure. A row nothing can name, such as a notice without an id, ends a stretch of eligible history, and the rows behind it still count. `0` turns the trigger off, and then only the pressure band starts a fold. |
 | `fold_keep_tail_tokens` | 8000 | 0 | The newest mass that a range fold never touches. A pressure fold keeps `protected_recent_tokens` instead. |
 | `fold_target_tokens` | 2000 | 0 | The writing target in the summary prompt, in tokens. It applies to range folds, and the answer is accepted up to twice this, but never above what the fold replaces. Required when `fold_range_tokens` is above 0. A pressure fold uses the share rule. |
 | `fold_output_floor_tokens` | 12000 | 12000 | The smallest output allowance a summary call may carry. The daemon uses it for `output_allowance_tokens`. On the session route, which `handoff: "on"` uses, the plugin sets the allowance as the request's output limit, never above the model's catalogue limit. The stateless route accepts only a prompt and a model, so no limit can be passed there, and a summary on that route runs under the host's own limit. The `usage` event's `output_limit` field names the limit the request carried, or null. |
