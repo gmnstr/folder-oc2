@@ -61,6 +61,10 @@ const LOGS = new Map<string, SignalLog>()
 /** Signals already written to the event log, per session, so a retried call cannot double-log. */
 const RECORDED = new Map<string, Set<string>>()
 
+/** The newest signals kept for one session. A retry repeats a recent call, so an older signal is not
+ * needed to recognise one; the event log on disk has them all. */
+const SIGNALS_KEPT = 256
+
 /** The sessions a per-session cache of the plugin keeps. */
 export const SESSION_CAP = 256
 
@@ -118,11 +122,7 @@ function invocationOf(session: string): number {
 }
 
 function logFor(session: string): SignalLog {
-  const existing = LOGS.get(session)
-  if (existing !== undefined) return existing
-  const log = openLog({ kind: "unobservable", blocker: ACTION_BLOCKER })
-  writeSession(LOGS, session, log)
-  return log
+  return LOGS.get(session) ?? openLog({ kind: "unobservable", blocker: ACTION_BLOCKER })
 }
 
 function detailOf(error: unknown): string {
@@ -161,8 +161,14 @@ function recordDelivery(
   const seen = RECORDED.get(session) ?? new Set<string>()
   if (seen.has(delivery.signal)) return
   seen.add(delivery.signal)
+  for (const oldest of seen) {
+    if (seen.size <= SIGNALS_KEPT) break
+    seen.delete(oldest)
+  }
   writeSession(RECORDED, session, seen)
   const log = logFor(session)
+  // Rewritten as the newest, so a session that is still being answered keeps its log.
+  writeSession(LOGS, session, log)
   noteOpportunity(log, {
     id: delivery.opportunity,
     session,
@@ -171,6 +177,8 @@ function recordDelivery(
     reason: LIFETIME_REASON,
   })
   noteDelivery(log, delivery)
+  if (log.opportunities.length > SIGNALS_KEPT) log.opportunities.splice(0, log.opportunities.length - SIGNALS_KEPT)
+  if (log.deliveries.length > SIGNALS_KEPT) log.deliveries.splice(0, log.deliveries.length - SIGNALS_KEPT)
   base.events?.append("checkpoint", session, {
     channel: delivery.channel,
     tool: delivery.tool,

@@ -220,6 +220,7 @@ check("with detached_folds 0 the same turn waits for the model: the first case i
   const { deps } = harness("two-turns", ON, backend, model)
   await handleContext(deps, event(FITS(), "ses_twice"))
   await handleContext(deps, event(FITS(), "ses_twice"))
+  await settle()
   check("two turns during one pending call make one model call", model.calls === 1, `calls ${model.calls}`)
   check("the re-offered token is not abandoned while it runs", backend.abandons.length === 0, JSON.stringify(backend.abandons))
   model.answer("Two early rows condensed.")
@@ -320,6 +321,7 @@ async function failureCase(label: string, run: (model: any) => void | Promise<vo
   const backend = daemon()
   const { deps } = harness("dispose", ON, backend, model)
   await handleContext(deps, event(FITS(), "ses_dispose"))
+  await settle()
   deps.detached.stopped = true
   await handleContext(deps, event(FITS(), "ses_other"))
   await settle()

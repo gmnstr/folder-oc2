@@ -270,14 +270,23 @@ const askedLate = { calls: [] as any[], async text(args: any) { this.calls.push(
 const stuck = depsFor("catalogue", askedLate, true, 40)
 let releaseList: (value: unknown) => void = () => {}
 ;(stuck.deps.ctx as any).model = { list: () => new Promise((resolve) => (releaseList = resolve)) }
+;(stuck.deps as any).outputs = new Map([[KEY, 32_000]])
 const stuckFrom = Date.now()
 await turn(stuck.deps, "ses_catalogue")
-check("catalogue: the fold's timeout covers the lookup", Date.now() - stuckFrom < 2_000, `${Date.now() - stuckFrom} ms`)
+check("catalogue: the fold's timeout covers the lookup", Date.now() - stuckFrom < 1_500, `${Date.now() - stuckFrom} ms`)
 check("catalogue: the proposal goes back", stuck.backend.seen.abandons.length === 1, JSON.stringify(stuck.backend.seen.abandons))
 releaseList([])
 await Bun.sleep(30)
 check("catalogue: a lookup that ends late asks nothing", askedLate.calls.length === 0, `calls=${askedLate.calls.length}`)
 check("catalogue: nothing is recorded as a request", usage(stuck.path).length === 0, `records=${usage(stuck.path).length}`)
+
+// The turn itself asks the same catalogue for the output limit: a silent one costs a bounded wait.
+const silent = depsFor("silent-catalogue", askedLate, false, 400)
+;(silent.deps.ctx as any).model = { list: () => new Promise(() => {}) }
+;(silent.deps as any).outputs = new Map()
+const silentFrom = Date.now()
+await turn(silent.deps, "ses_silent")
+check("catalogue: a turn does not wait on it for long", Date.now() - silentFrom < 4_000, `${Date.now() - silentFrom} ms`)
 
 const quiet = depsFor("no-fold", { calls: [] as any[], text: async () => ({ text: "unused" }) }, false, 400)
 await turn(quiet.deps, "ses_no_fold")

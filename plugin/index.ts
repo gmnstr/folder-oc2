@@ -199,8 +199,9 @@ export interface Unresolved {
   readonly count?: number
 }
 
-/** By session: one plugin process talks to one daemon about many sessions. */
-/** The obligation, not a cache: a record is written only when a commit's reply is lost, and it is
+/** By session: one plugin process talks to one daemon about many sessions.
+ *
+ * An obligation, not a cache: a record is written only when a commit's reply is lost, and it is
  * removed only when that session's next sync reconciles it. It is never evicted, so the number of
  * records is the number of sessions with a commit still unreconciled. */
 const UNRESOLVED = new Map<string, Unresolved>()
@@ -531,6 +532,16 @@ export function overheadOf(event: any): Overhead {
   return { chars: system + tools, system, tools }
 }
 
+/** How long a request waits for the host's model catalogue. It is a local list, and every caller has
+ * an answer for a host that cannot give one. */
+const CATALOGUE_TIMEOUT_MS = 2_000
+
+/** The host's model catalogue. Throws when the host fails or does not answer in time. */
+async function modelCatalogue(ctx: any): Promise<any[]> {
+  const list: any = await withTimeout(Promise.resolve(ctx.model?.list?.()), CATALOGUE_TIMEOUT_MS, "the model catalogue did not answer")
+  return Array.isArray(list) ? list : Array.isArray(list?.data) ? list.data : Array.isArray(list?.models) ? list.models : []
+}
+
 /** The variant ids a model offers, as the host lists them, or `null` when the host
  * cannot say.
  *
@@ -551,9 +562,7 @@ async function variantsOf(
   if (known !== undefined) return known
   let ids: ReadonlyArray<string> | null = null
   try {
-    const list = await ctx.model?.list?.()
-    const models = Array.isArray(list) ? list : Array.isArray(list?.data) ? list.data : Array.isArray(list?.models) ? list.models : []
-    for (const entry of models) {
+    for (const entry of await modelCatalogue(ctx)) {
       if (String(entry?.providerID ?? "") !== providerID || String(entry?.id ?? "") !== id) continue
       const variants = entry?.variants
       if (!Array.isArray(variants)) break
@@ -561,8 +570,9 @@ async function variantsOf(
       break
     }
   } catch (error) {
+    // Not remembered: the next fold asks again.
     log(`variant list unavailable: ${detailOf(error)}`)
-    ids = null
+    return null
   }
   cache?.set(cacheKey, ids)
   return ids
@@ -585,9 +595,7 @@ export async function catalogOutputOf(deps: Pick<ContextDeps, "ctx" | "outputs">
   const known = deps.outputs?.get(key)
   if (known !== undefined) return known
   try {
-    const list: any = await deps.ctx.model?.list?.()
-    const models = Array.isArray(list) ? list : Array.isArray(list?.data) ? list.data : Array.isArray(list?.models) ? list.models : []
-    const entry = models.find((item: any) => String(item?.providerID ?? "") === providerID && String(item?.id ?? "") === id)
+    const entry = (await modelCatalogue(deps.ctx)).find((item: any) => String(item?.providerID ?? "") === providerID && String(item?.id ?? "") === id)
     const output = Number(entry?.limit?.output ?? 0) || 0
     if (output > 0) deps.outputs?.set(key, output)
     return output
