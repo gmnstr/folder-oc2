@@ -3,6 +3,8 @@ name = "folder-oc2d"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+description = "folder-oc2d: the folder context kernel behind an OpenCode 2 plugin."
+repository = "https://github.com/gmnstr/folder-oc2"
 publish = false
 
 [[bin]]
