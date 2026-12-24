@@ -29,7 +29,7 @@ Bun.plugin({
   },
 })
 
-const { handleContext, wireHandoff, summaryWork, EventLog } = (await import("../plugin/index.ts")) as any
+const { handleContext, QueueFull, wireHandoff, summaryWork, EventLog } = (await import("../plugin/index.ts")) as any
 const { readSettings } = await import("../plugin/settings.ts")
 
 const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
@@ -257,6 +257,22 @@ for (const [label, error, landed] of [
   check(
     `a late answer whose commit fails (${label}) records an unknown outcome for the next sync`,
     backend.events.includes("commit") && deps.unresolved.get(sid)?.fold_token === "f1",
+    `events ${backend.events.join(" ")}, record ${JSON.stringify(deps.unresolved.get(sid) ?? null)}`,
+  )
+}
+
+{
+  // The plugin's own queue refused the commit: the daemon never saw it, so nothing is unknown.
+  const model = scriptedModel()
+  const backend = daemon({ fault: { on: 1, error: new QueueFull("the queue is full"), landed: false } })
+  const { deps } = harness("late-queue-full", SHORT, backend, model)
+  const sid = "ses_late_queue_full"
+  await handleContext(deps, event(FITS(), sid)).catch((error: unknown) => error)
+  model.answer(SUMMARY)
+  await settle()
+  check(
+    "a commit refused before it is sent leaves no unresolved record",
+    backend.events.includes("commit") && deps.unresolved.get(sid) === undefined,
     `events ${backend.events.join(" ")}, record ${JSON.stringify(deps.unresolved.get(sid) ?? null)}`,
   )
 }

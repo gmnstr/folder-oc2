@@ -243,7 +243,7 @@ const fold = first?.synced?.fold
 const units = Array.isArray(fold?.units) ? fold.units : []
 check("the fold carries more than one checkpoint", units.length >= 2, `units=${units.length}`)
 check("and no rollup is offered while rows remain to fold", !isRollup(fold), `rollup=${isRollup(fold)}`)
-check("and exactly one summariser token, so one request", typeof fold?.token === "string" && fold.token.length === 32, `token=${String(fold?.token).length} chars`)
+check("and exactly one summariser token, so one request", typeof fold?.token === "string" && /^[0-9a-f]{32}-\d+$/.test(fold.token), `token=${String(fold?.token).length} chars`)
 
 const asked = units.map((unit: any) => Number(unit?.summary_target_tokens ?? 0))
 const bounds = units.map((unit: any) => Number(unit?.bound_tokens ?? 0))

@@ -75,7 +75,7 @@ fold: a summary to write for a run of rows.
 | `fold` | The fold offered, or `null`. See below. |
 | `rewrite` | Present when a row changed under the same id. Its fields are `changed`, `dropped`, `blocks_dropped`, `blocks_kept`, `epoch` and `reproject`, which is `{"messages", "commit_rev", "mode"}`. |
 | `rows_base` | `{"token", "count"}`, when `want_base` was sent. |
-| `reconciliation` | `{"fold_token", "applied", "commit_rev"}`, when `fold_token` was sent. `stamp_missing` is added, with the reason, when the fold landed but its template and policy stamp could not be written. The daemon keeps trying: the stamp is owed until it is written, on the next sync or when the store is next opened, and no token is needed for that. |
+| `reconciliation` | `{"fold_token", "applied", "commit_rev"}`, when `fold_token` was sent. `applied` is `true`, `false`, or `null` when nothing is known: the daemon keeps the last 64 applied tokens and the last 64 proposals, and this one is older. `stamp_missing` is added, with the reason, when the fold landed but its template and policy stamp could not be written. The daemon keeps trying: the stamp is owed until it is written, on the next sync or when the store is next opened, and no token is needed for that. |
 | `views` | How many render views the session has asked the kernel for. |
 
 A projection entry is one of two kinds.
@@ -104,9 +104,10 @@ A fold is offered only when the gate is open. The gate is reported by `status`.
 
 ### Standing proposals
 
-A fold stands until it ends. While it stands, every later `sync` offers the same fold again: the
-same token, the same `sources` and the same prompt. Rows that arrive while it stands do not
-replace it.
+A fold stands until it ends. While it stands it can be committed, and rows that arrive do not
+replace it. A later `sync` that offers a fold offers this one: the same token, the same `sources`
+and the same prompt. Two kinds of `sync` leave it standing and offer nothing: one whose request is
+no longer over the band that made a `pressure` fold due, and one that carries a `fold_token`.
 
 A fold ends in one of these ways.
 
@@ -482,6 +483,7 @@ With a journal that the daemon cannot bind to its lineage, `adopt` refuses with 
 | `over_bound` | `commit` | The summary is longer than `bound_tokens`. |
 | `stale_fold` | `commit` | The token is not the pending fold. |
 | `proposal_ended` | `commit` | A structural step ended this fold. |
+| `commit_unresolved` | `commit` | Whether the fold is in the journal is not known. Send a `sync` with its token. |
 | `post_commit` | `commit` | The fold was written, and a later step failed. Ask again with the same token. |
 | `fold_moved` | `commit` | The pending fold no longer matches the history. |
 | `recovery`, `io`, `lineage` and others | any | An internal step failed. The `detail` names it. |

@@ -142,8 +142,8 @@ function room(limit: number) {
   check("and reserves nothing", planned === 0 && deps.summaryRoute.armed.size === 0)
 }
 {
-  // The fold stops waiting for a call that never ends: nothing of it is kept but the start of its
-  // prompt, and a host that builds the request only then is stopped.
+  // The fold stops waiting for a call that never ends: nothing of it is kept, and a host that
+  // builds the request only then is stopped, however many calls ended in between.
   const { deps, stub } = await world()
   let sendLate: () => void = () => {}
   stub.ctx.session.generate = (input: any) => new Promise((resolve, reject) => {
@@ -162,9 +162,7 @@ function room(limit: number) {
   wanted.live = false
   wanted.release()
   check("a call the fold stopped waiting for holds no projection and no route state", deps.summaryRoute.armed.size === 0)
-  sendLate()
-  const outcome = await running
-  check("its request does not leave afterwards with the whole conversation", stub.sent.length === 0 && stub.stateless.length === 0, outcome)
+  const sendFirst = sendLate
   for (let i = 0; i < 1_000; i++) {
     const each: any = { live: true }
     void summaryWork(deps, `s-${i}`, PROMPT, LOW, HIGH, each, 12_000).catch(() => undefined)
@@ -172,7 +170,10 @@ function room(limit: number) {
     each.live = false
     each.release?.()
   }
-  check("1,000 calls that never end leave a bounded record", deps.summaryRoute.armed.size === 0 && deps.summaryRoute.abandoned.size === 256, `${deps.summaryRoute.armed.size} ${deps.summaryRoute.abandoned.size}`)
+  check("1,000 calls that never end leave nothing behind", deps.summaryRoute.armed.size === 0, deps.summaryRoute.armed.size)
+  sendFirst()
+  const outcome = await running
+  check("its request does not leave afterwards with the whole conversation", stub.sent.length === 0 && stub.stateless.length === 0, outcome)
   stub.ctx.session.generate = async (input: any) => stub.send(input.prompt)
   await work(deps)
   check("the same prompt asked again by a new fold is sent", stub.sent.length === 1)

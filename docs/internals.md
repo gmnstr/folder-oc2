@@ -107,7 +107,9 @@ mapping.
 A rewrite of history is several steps: a marker, the history, the reconciliation, the re-projection and
 the floor. Before the first step the daemon writes `<session>.inflight` with `{"stage":"rewrite"}`, and it
 removes the marker only when the whole transition is recorded. A `sync` that finds the marker finishes the
-transition. A reopen whose lineage disagrees with the journal rebuilds from the journal's binding.
+transition. Only with the marker there does a reopen whose lineage disagrees with the journal rebuild the
+history from the journal's binding, and only when that binding holds enough to do so. Without the marker,
+or with a binding that does not, the same disagreement is refused.
 
 A marker whose transition was already recorded is removed on recovery. The first reply says so with
 `transition: {marker: "cleared", …}`.
@@ -221,8 +223,9 @@ The checks are in `checks/`. Each file opens with a header that says what it che
 - At most 32 sessions stay resident. Past that, the least recently used session without a pending fold
   is dropped and reopens on its next `sync`. If every resident session has a pending fold, a new
   session is refused with `session_capacity`.
-- A changed sync appends one lineage record, so its cost follows the change. The whole file is rewritten
-  only at conversion and at compaction.
+- A changed sync appends one lineage record, so what it writes follows the change. The file is read again
+  only when its length is not the one the daemon left, and rewritten whole only at conversion and at
+  compaction.
 - The pressure target is best effort. The daemon aims at `target_tokens`, and a history whose
   protected tail is larger than the target cannot reach it.
 - A tool call and its result are folded together or not at all, so a call whose result is still in the

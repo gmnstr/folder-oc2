@@ -499,6 +499,14 @@ impl Daemon {
             Some(other) => Err(Failure::new("unknown_verb", other)),
             None => Err(Failure::new("no_verb", "request has no verb")),
         };
+        // A journal whose end is unknown answers nothing more. The session is dropped here, and
+        // the next request opens it from disk, where recovery decides what the journal holds.
+        if let Some(name) = req.get("session").and_then(|name| name.as_str()) {
+            let unknown = |session: &Session| session.host.as_ref().is_some_and(|host| host.journal.poisoned().is_some());
+            if self.sessions.get(name).is_some_and(unknown) {
+                self.sessions.remove(name);
+            }
+        }
         match result {
             Ok(value) => (Self::answer(value, verb.as_deref()), false),
             Err(failure) => (Self::refuse(&failure, verb.as_deref()), false),
@@ -866,6 +874,10 @@ impl Daemon {
                     "applied": true,
                     "commit_rev": rev,
                 }),
+                None if session.forgotten(&token)? => serde_json::json!({
+                    "fold_token": token,
+                    "applied": serde_json::Value::Null,
+                }),
                 None => serde_json::json!({
                     "fold_token": token,
                     "applied": false,
@@ -935,6 +947,12 @@ impl Daemon {
             }
             return Ok(reply);
         }
+        if session.forgotten(proposal)? {
+            return Err(Failure::new(
+                "commit_unresolved",
+                "this fold is older than the records kept, so nothing is known about whether it was applied",
+            ));
+        }
         let mut reply = session.commit(summary, proposal)?;
         // Protocol v2 states the durability answer in one word: `applied` is true
         // exactly when the fold is in the journal, which is what `commit_rev`
@@ -952,6 +970,7 @@ impl Daemon {
             // as `post_commit`: the fold landed, and a repeated commit or a sync with
             // this token answers from the kernel's own record (`reconciled`).
             session.record_applied(proposal, rev).map_err(|e| after_commit(Some(rev), e))?;
+            session.settle_owed(proposal);
         }
         Ok(reply)
     }
@@ -1752,6 +1771,8 @@ struct Session {
     lineage_defer: std::cell::Cell<bool>,
     /// F1: the lineage has appended bytes that are not yet flushed.
     lineage_dirty: std::cell::Cell<bool>,
+    /// The history in memory may hold a change the lineage log does not: a write of it failed.
+    lineage_behind: std::cell::Cell<bool>,
     /// The section a row was delivered with, once one was.
     ///
     /// A section is not a function of the history — it is a function of what the
@@ -2377,6 +2398,7 @@ impl Session {
             known_prefix: 0,
             lineage_defer: std::cell::Cell::new(false),
             lineage_dirty: std::cell::Cell::new(false),
+            lineage_behind: std::cell::Cell::new(false),
             #[cfg(test)]
             durable_lineage: std::cell::RefCell::new(None),
         }
@@ -3532,6 +3554,8 @@ impl Session {
         })?;
         let state = log.state.clone();
         self.lineage.replace(Some(log));
+        // Whoever wrote these records may have left before they were flushed.
+        self.lineage_dirty.set(true);
         Ok(state)
     }
 
@@ -3544,8 +3568,37 @@ impl Session {
     /// line naming the new rows, a re-authoring appends only the rows it withdraws or
     /// replaces, and an unchanged state appends nothing. A version 1 snapshot is
     /// converted once, on the first write that has to change it.
+    ///
+    /// A write that fails leaves the log behind the history in memory. That is remembered,
+    /// and `flush_lineage` writes what is missing before anything reaches the journal. What
+    /// the failed write left in the file is unknown, so the file is read again first.
     fn write_lineage(&self) -> Result<(), Failure> {
+        self.lineage_behind.set(true);
+        match self.write_lineage_now() {
+            Ok(()) => {
+                self.lineage_behind.set(false);
+                Ok(())
+            }
+            Err(failure) => {
+                self.lineage.replace(None);
+                Err(failure)
+            }
+        }
+    }
+
+    fn write_lineage_now(&self) -> Result<(), Failure> {
         let path = self.lineage_path();
+        // The log is read again only when it is not as long as this session left it: a crash
+        // left a fragment, or something else wrote to it.
+        let length = fs::metadata(&path).map(|meta| meta.len());
+        let moved = self
+            .lineage
+            .borrow()
+            .as_ref()
+            .is_some_and(|log| log.log && log.bytes > 0 && !matches!(&length, Ok(length) if *length == log.bytes));
+        if moved {
+            self.lineage.replace(None);
+        }
         if self.lineage.borrow().is_none() {
             let log = match fs::metadata(&path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -3554,7 +3607,11 @@ impl Session {
                 Ok(meta) if meta.len() == 0 => {
                     LineageLog { state: Lineage::empty(), records: 0, bytes: 0, log: true }
                 }
-                _ => lineage_read_file(&path)?,
+                _ => {
+                    // Records read back are flushed before the journal relies on them.
+                    self.lineage_dirty.set(true);
+                    lineage_read_file(&path)?
+                }
             };
             self.lineage.replace(Some(log));
         }
@@ -3595,6 +3652,7 @@ impl Session {
         };
         let bytes = log.bytes + record.len() as u64 + 1;
         let records = log.records + 1;
+        let valid = log.bytes;
         drop(known);
         let failure = |detail: String| Failure::new("lineage", &detail);
         let mut file = fs::OpenOptions::new().append(true).open(&path).map_err(|error| {
@@ -3603,9 +3661,7 @@ impl Session {
         // The committed part of the file is decided by the reader that recovery uses, so a
         // fragment a crash left is cut off here by the same rule: the record appended now
         // does not fuse onto it and make the whole log unreadable at the next open.
-        let on_disk = fs::read(&path).map_err(|error| failure(format!("lineage {} cannot be read to append: {error}", path.display())))?;
-        let valid = committed_prefix(&on_disk).len() as u64;
-        if on_disk.len() as u64 > valid {
+        if length.is_ok_and(|length| length > valid) {
             file.set_len(valid).map_err(|error| {
                 failure(format!("lineage {} cannot be cut back to {valid} bytes: {error}", path.display()))
             })?;
@@ -3637,8 +3693,12 @@ impl Session {
     /// Rewrite the log as a header, the current state and one base record — the only
     /// whole-file write the ordinary path does not make. Called at a journal
     /// checkpoint, never per step, and immediately on a reset.
-    /// F1: make every deferred lineage append durable before a journal write.
+    /// F1: make the lineage hold the history in memory, and make it durable, before a
+    /// journal write. A journal that binds rows the lineage does not name cannot be recovered.
     fn flush_lineage(&self) -> Result<(), Failure> {
+        if self.lineage_behind.get() {
+            self.write_lineage()?;
+        }
         if !self.lineage_dirty.get() {
             return Ok(());
         }
@@ -3793,7 +3853,7 @@ impl Session {
     /// is written after the journal, never before it.
     fn applied(&self) -> Result<Vec<(String, u64)>, Failure> {
         Ok(self
-            .receipts(&self.applied_path())?
+            .receipts(&self.applied_path(), Session::whole_receipt)?
             .iter()
             .filter_map(|entry| {
                 let token = entry.get(0)?.as_str()?.to_string();
@@ -3809,10 +3869,11 @@ impl Session {
     /// answers instead. Reset deletes both files, so this check is a second guard
     /// against a file that survived.
     ///
-    /// A file that is there and cannot be read or parsed is an error, never an empty list.
+    /// The one written before receipts named a store is a bare list. A file that is there
+    /// and cannot be read, or that holds anything damaged, is an error, never a shorter list.
     /// Its entries are unknown: an answer built on them would be a guess, and a rewrite
     /// would drop them.
-    fn receipts(&self, path: &Path) -> Result<Vec<serde_json::Value>, Failure> {
+    fn receipts(&self, path: &Path, whole: fn(&serde_json::Value) -> bool) -> Result<Vec<serde_json::Value>, Failure> {
         let unreadable = |problem: String| {
             Failure::new(
                 "recovery",
@@ -3829,13 +3890,53 @@ impl Session {
         };
         let value = serde_json::from_slice::<serde_json::Value>(&bytes)
             .map_err(|error| unreadable(format!("is not JSON: {error}")))?;
-        if value.get("store").and_then(|named| named.as_str()) != Some(store_tag(store).as_str()) {
+        if value.is_array() {
             return Ok(Vec::new());
         }
-        match value.get("entries") {
-            Some(serde_json::Value::Array(entries)) => Ok(entries.clone()),
-            _ => Err(unreadable("holds no list of entries".to_string())),
+        // Only a store named as a store is named is another store. Anything else is damage.
+        let named = value.get("store").and_then(|named| named.as_str()).unwrap_or_default();
+        if named.len() != 32 || !named.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(unreadable("does not name its store".to_string()));
         }
+        if named != store_tag(store) {
+            return Ok(Vec::new());
+        }
+        let Some(entries) = value.get("entries").and_then(|entries| entries.as_array()) else {
+            return Err(unreadable("holds no list of entries".to_string()));
+        };
+        match entries.iter().position(|entry| !whole(entry)) {
+            None => Ok(entries.clone()),
+            Some(at) => Err(unreadable(format!("holds a damaged entry at {at}"))),
+        }
+    }
+
+    /// An applied receipt: the token, and the revision it landed at.
+    fn whole_receipt(entry: &serde_json::Value) -> bool {
+        entry.get(0).is_some_and(|token| token.is_string()) && entry.get(1).is_some_and(|rev| rev.is_u64())
+    }
+
+    /// A proposal record. An earlier build named only the token and the span, so the other
+    /// fields may be missing, but one that is there has its shape.
+    fn whole_proposal(entry: &serde_json::Value) -> bool {
+        let ids = |value: &serde_json::Value| value.as_array().is_some_and(|ids| ids.iter().all(|id| id.is_u64()));
+        let absent_or = |key: &str, whole: &dyn Fn(&serde_json::Value) -> bool| {
+            entry.get(key).is_none_or(|value| value.is_null() || whole(value))
+        };
+        entry.get("token").is_some_and(|token| token.is_string())
+            && entry.get("span").is_some_and(|span| ids(span) && span.as_array().is_some_and(|span| !span.is_empty()))
+            && absent_or("children", &ids)
+            && absent_or("units", &|units| {
+                units.as_array().is_some_and(|units| {
+                    units.iter().all(|unit| ids(unit) && unit.as_array().is_some_and(|pair| pair.len() == 2))
+                })
+            })
+            && absent_or("proposal", &|proposal| proposal.is_u64())
+            && absent_or("provenance", &|stamp| {
+                stamp.get("first_block").is_some_and(|block| block.is_u64())
+                    && ["template_version", "template_digest", "policy_digest"]
+                        .iter()
+                        .all(|key| stamp.get(key).is_some_and(|value| value.is_string()))
+            })
     }
 
     /// Writes a receipt file naming the store it belongs to. The entries are the ones
@@ -3920,7 +4021,7 @@ impl Session {
 
     /// Every proposal this session still remembers, oldest first.
     fn remembered_proposals(&self) -> Result<Vec<serde_json::Value>, Failure> {
-        self.receipts(&self.proposal_path())
+        self.receipts(&self.proposal_path(), Session::whole_proposal)
     }
 
     /// The span a remembered proposal stated, the children it named (empty for a
@@ -3984,6 +4085,15 @@ impl Session {
         receipt.map(|_| None)
     }
 
+    /// Whether nothing can be said about a token that `reconciled` did not find. Both records
+    /// keep a limited number of entries, and a token outlives its entry. The token names its
+    /// proposal: when the journal applied one with that id, this fold may be the one.
+    fn forgotten(&self, token: &str) -> Result<bool, Failure> {
+        let Some(proposal) = token.rsplit_once('-').and_then(|(_, id)| id.parse().ok()) else { return Ok(false) };
+        let applied = self.host.as_ref().is_some_and(|host| host.kernel.state().applied.contains_key(&ProposalId(proposal)));
+        Ok(applied && self.remembered_entry(token)?.is_none())
+    }
+
     /// The revision at which the journal holds the fold of this proposal record, if it does.
     fn journaled(&self, entry: &serde_json::Value) -> Option<u64> {
         let (span, children, proposal) = Session::remembered_proposal(entry)?;
@@ -4037,12 +4147,18 @@ impl Session {
         })
     }
 
-    /// Marks the stamp of a landed commit as owed: the record of its token is kept, and
-    /// the next sync (or the next attach) writes the stamp from that record.
+    /// Marks what a landed commit writes after the journal as owed: its stamp and its applied
+    /// receipt. The record of its token is kept, and the next sync (or the next attach) writes
+    /// both from that record.
     fn owe_stamp(&mut self, token: &str) {
         if !self.stamp_owed.iter().any(|owed| owed == token) {
             self.stamp_owed.push(token.to_string());
         }
+    }
+
+    /// The stamp and the applied receipt are both written: the obligation is discharged.
+    fn settle_owed(&mut self, token: &str) {
+        self.stamp_owed.retain(|owed| owed != token);
     }
 
     /// Whether a proposal record belongs to a commit whose stamp is still owed.
@@ -4102,6 +4218,10 @@ impl Session {
         };
         let Some(host) = self.host.as_ref() else { return Ok(()) };
         let Some(applied) = host.kernel.state().applied.get(&ProposalId(proposal)) else { return Ok(()) };
+        // The receipt first: it outlives this record, and a client that lost the reply asks for it.
+        if self.journaled(&entry).is_some() {
+            self.record_applied(token, applied.commit_rev.0)?;
+        }
         let state = host.kernel.state();
         let written: Vec<(&String, u8)> = applied
             .proposal
@@ -6782,7 +6902,8 @@ impl Session {
         fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut nonce))
             .map_err(|e| Failure::new("entropy", &format!("cannot mint fold token: {e}")))?;
-        let token: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        // It names its proposal, which is how a token can be judged after its record is gone.
+        let token = format!("{}-{}", nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(), self.next_proposal);
         // Recorded before the proposal leaves the daemon: a commit whose reply is
         // lost must be answerable from committed state alone, and the `.applied`
         // record is written only after the journal. The record carries the id the
@@ -7372,7 +7493,14 @@ impl Session {
         }
         let prepared = prepare(host, def)?;
         let blocks_before: BTreeSet<BlockId> = host.kernel.state().blocks.keys().copied().collect();
-        let (accept, commit_rev) = apply(host, prepared)?;
+        let (accept, commit_rev) = apply(host, prepared).map_err(|failure| {
+            // The journal could not put itself back, so the commit may be in it.
+            if host.journal.poisoned().is_some() {
+                Failure::new("commit_unresolved", &format!("whether the fold was recorded is unknown: {}", failure.detail))
+            } else {
+                failure
+            }
+        })?;
         let created: Vec<BlockId> = if commit_rev.is_some() {
             host.kernel.state().blocks.keys().filter(|id| !blocks_before.contains(id)).copied().collect()
         } else {
@@ -7408,8 +7536,6 @@ impl Session {
                 self.owe_stamp(&pending.token);
                 return Err(after_commit(Some(rev), failure));
             }
-            // Read back and written: the obligation is discharged.
-            self.stamp_owed.retain(|owed| owed != &pending.token);
         }
         let mut reply = self.report().map_err(|e| after_commit(rev_number, e))?;
         if let Some(object) = reply.as_object_mut() {
@@ -15257,13 +15383,30 @@ mod incremental_tests {
 
         let record = dir.join(format!("{name}.proposal"));
         let whole = fs::read(&record).expect("the proposal record");
-        let damaged = b"{ not json".to_vec();
-        fs::write(&record, &damaged).expect("the record is damaged");
         let _ = fs::remove_file(dir.join(format!("{name}.applied")));
-
+        let parsed: serde_json::Value = serde_json::from_slice(&whole).expect("the record is JSON");
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut changed = parsed.clone();
+            change(&mut changed);
+            changed.to_string().into_bytes()
+        };
+        let damages = [
+            b"{ not json".to_vec(),
+            with(&|record| record["store"] = serde_json::Value::Null),
+            with(&|record| record["store"] = "elsewhere".into()),
+            with(&|record| record["entries"] = "none".into()),
+            with(&|record| record["entries"][0]["token"] = serde_json::Value::Null),
+            with(&|record| record["entries"][0]["span"][1] = "two".into()),
+            with(&|record| record["entries"][0]["proposal"] = "one".into()),
+            with(&|record| record["entries"][0]["units"] = serde_json::json!([[1]])),
+            with(&|record| record["entries"][0]["provenance"]["first_block"] = serde_json::Value::Null),
+        ];
+        for damaged in damages {
+        let shown = String::from_utf8_lossy(&damaged).into_owned();
+        fs::write(&record, &damaged).expect("the record is damaged");
         let refused = ordinary_sync(&mut daemon, name, &material(12 + 9));
         assert_eq!(refused["ok"], serde_json::Value::from(false), "no proposal is offered unrecorded: {refused}");
-        assert_eq!(fs::read(&record).expect("the record"), damaged, "the record is not written over");
+        assert_eq!(fs::read(&record).expect("the record"), damaged, "the record is not written over: {shown}");
         for reopen in [false, true] {
             if reopen {
                 daemon = Daemon::new(dir.clone(), plain_policy());
@@ -15272,10 +15415,11 @@ mod incremental_tests {
                 "version": 2, "verb": "sync", "session": name, "target_tokens": 400,
                 "rows": wire(&material(12 + 9)), "fold_token": token,
             }));
-            assert_eq!(asked["ok"], serde_json::Value::from(false), "nothing is known, so nothing is said: {asked}");
+            assert_eq!(asked["ok"], serde_json::Value::from(false), "nothing is known, so nothing is said: {asked} {shown}");
             assert_eq!(asked["error"]["code"], serde_json::Value::from("recovery"), "{asked}");
             let repeated = ask(&mut daemon, commit(&token));
             assert_ne!(repeated["error"]["code"], serde_json::Value::from("no_fold"), "{repeated}");
+        }
         }
 
         fs::write(&record, &whole).expect("the record is back");
@@ -15564,7 +15708,7 @@ mod incremental_tests {
             let session = daemon.sessions.get("ses_evicted").expect("session");
             for i in 0..70u64 {
                 session
-                    .remember_proposal(&format!("later_{i}"), &[MsgId(1)], &[], &[], &serde_json::json!({}), 10_000 + i)
+                    .remember_proposal(&format!("later_{i}"), &[MsgId(1)], &[], &[], &serde_json::Value::Null, 10_000 + i)
                     .expect("a later proposal is remembered");
             }
             assert!(session.remembered_entry(&token).expect("the record").is_some(), "the owed record is still held");
@@ -20551,7 +20695,7 @@ mod f1_powercut_tests {
             assert!(session.stamp_owed.contains(&token), "the stamp is owed after the floor failed");
             for i in 0..70u64 {
                 session
-                    .remember_proposal(&format!("later_{i}"), &[MsgId(1)], &[], &[], &serde_json::json!({}), 20_000 + i)
+                    .remember_proposal(&format!("later_{i}"), &[MsgId(1)], &[], &[], &serde_json::Value::Null, 20_000 + i)
                     .expect("a later proposal is remembered");
             }
         }
@@ -20566,6 +20710,122 @@ mod f1_powercut_tests {
         let stamp: serde_json::Value = serde_json::from_str(text.lines().next().expect("a line")).expect("JSON");
         assert_eq!(stamp["commit_rev"], serde_json::Value::from(rev), "{stamp}");
         assert!(!session.stamp_owed.contains(&token), "the obligation is discharged once read back");
+        // The record is disposable now, and the receipt answers when it is gone.
+        for i in 0..70u64 {
+            session
+                .remember_proposal(&format!("last_{i}"), &[MsgId(1)], &[], &[], &serde_json::Value::Null, 30_000 + i)
+                .expect("a later proposal is remembered");
+        }
+        assert!(session.remembered_entry(&token).expect("the record").is_none(), "the record is evicted");
+        assert_eq!(session.reconciled(&token).expect("the records"), Some(rev), "the receipt answers");
+        // With the receipt gone too, the token is unknown. It is not called unapplied.
+        fs::remove_file(session.applied_path()).expect("the receipt");
+        let asked = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": "ses_floor_owed", "target_tokens": 400, "rows": wire(&rows), "fold_token": token,
+        }));
+        assert_eq!(asked["reconciliation"]["applied"], serde_json::Value::Null, "{asked}");
+        assert!(asked["reconciliation"].is_object(), "{asked}");
+        let repeated = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "commit", "session": "ses_floor_owed", "fold": token, "summary": "Again.",
+        }));
+        assert_eq!(repeated["error"]["code"], serde_json::Value::from("commit_unresolved"), "{repeated}");
+        let never = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": "ses_floor_owed", "target_tokens": 400, "rows": wire(&rows), "fold_token": "ab-999999",
+        }));
+        assert_eq!(never["reconciliation"]["applied"], serde_json::Value::from(false), "{never}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// New rows reach the history in memory and the lineage write of them fails. The fold that
+    /// commits afterwards binds those rows, so the lineage has to name them first: the store
+    /// opens again after a crash.
+    #[test]
+    fn a_failed_lineage_append_is_made_good_before_a_commit() {
+        let _guard = serial();
+        let dir = scratch("behind");
+        let name = "ses_behind";
+        let sync = |rows: usize| serde_json::json!({
+            "version": 2, "verb": "sync", "session": name, "target_tokens": 400, "rows": wire(&material(rows)),
+        });
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let offered = ask(&mut daemon, sync(12));
+        let token = offered["fold"]["token"].as_str().expect("a fold is offered").to_string();
+        let commit = serde_json::json!({
+            "version": 2, "verb": "commit", "session": name, "fold": token, "summary": "A short summary of the rows.",
+        });
+        let (lineage, aside) = (dir.join(format!("{name}.lineage")), dir.join("aside"));
+        fs::rename(&lineage, &aside).expect("the lineage is out of reach");
+        fs::create_dir(&lineage).expect("a directory in its place");
+        assert_eq!(ask(&mut daemon, sync(15))["ok"], serde_json::Value::from(false), "the append is not recorded");
+        let refused = ask(&mut daemon, commit.clone());
+        assert_eq!(refused["ok"], serde_json::Value::from(false), "nothing is committed over it: {refused}");
+        fs::remove_dir(&lineage).expect("the directory");
+        fs::rename(&aside, &lineage).expect("the lineage is back");
+        // The commit reaches the journal and stops there, before anything writes the lineage again.
+        FAULT_FLOOR.store(true, Ordering::SeqCst);
+        let stopped = ask(&mut daemon, commit);
+        FAULT_FLOOR.store(false, Ordering::SeqCst);
+        assert_eq!(stopped["error"]["code"], serde_json::Value::from("floor"), "{stopped}");
+        drop(daemon);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let reopened = ask(&mut daemon, sync(15));
+        assert_eq!(reopened["ok"], serde_json::Value::from(true), "the store opens again: {reopened}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Records read back from the file may never have been flushed by the process that wrote them.
+    #[test]
+    fn a_reopened_lineage_is_flushed_before_the_journal_relies_on_it() {
+        let _guard = serial();
+        let dir = scratch("reopened-flush");
+        let name = "ses_reopened";
+        let sync = |rows: usize| serde_json::json!({
+            "version": 2, "verb": "sync", "session": name, "target_tokens": 1_000_000, "rows": wire(&material(rows)),
+        });
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        ask(&mut daemon, sync(8));
+        ask(&mut daemon, sync(10));
+        assert!(daemon.sessions[name].lineage_dirty.get(), "an append is flushed later");
+        drop(daemon);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let reopened = ask(&mut daemon, sync(10));
+        assert_eq!(reopened["ok"], serde_json::Value::from(true), "{reopened}");
+        let session = &daemon.sessions[name];
+        assert!(session.lineage_dirty.get(), "the next process owes the flush");
+        session.flush_lineage().expect("the flush");
+        assert!(!session.lineage_dirty.get());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The journal cannot flush a commit and cannot take it back either. Whether the fold landed
+    /// is unknown, so it is not called refused, and the next request asks the file.
+    #[test]
+    fn a_journal_that_cannot_take_a_commit_back_leaves_the_fold_unresolved() {
+        use folder_core::store::FaultPoint;
+        let _guard = serial();
+        let dir = scratch("poisoned");
+        let name = "ses_poisoned";
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let rows = wire(&material(12));
+        let offered = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": name, "target_tokens": 400, "rows": rows,
+        }));
+        let token = offered["fold"]["token"].as_str().expect("a fold is offered").to_string();
+        {
+            let host = daemon.sessions.get_mut(name).and_then(|session| session.host.as_mut()).expect("the host");
+            host.journal.inject(FaultPoint::CommitSync);
+            host.journal.inject(FaultPoint::RollbackSync);
+        }
+        let failed = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "commit", "session": name, "fold": token, "summary": "A short summary of the rows.",
+        }));
+        assert_eq!(failed["error"]["code"], serde_json::Value::from("commit_unresolved"), "{failed}");
+        assert!(!daemon.sessions.contains_key(name), "nothing more is answered from that journal");
+        let asked = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": name, "target_tokens": 400, "rows": rows, "fold_token": token,
+        }));
+        assert_eq!(asked["ok"], serde_json::Value::from(true), "{asked}");
+        assert!(asked["reconciliation"]["applied"].is_boolean(), "the file decides: {asked}");
         let _ = fs::remove_dir_all(&dir);
     }
 

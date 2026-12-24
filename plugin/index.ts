@@ -49,7 +49,7 @@ import type { Message, ProjectionEntry } from "./projection"
 import { profileFile, readSettings } from "./settings"
 import { createHandoff } from "./handoff"
 import type { Anchor, Handoff, Ticket } from "./handoff"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { chatNotifier, FoldTurn, foldNoticeText, watchNotices } from "./notice"
 import type { ChatNotifier } from "./notice"
 import { DEFAULT_MAX_RESULTS, registerRetrieval } from "./retrieval"
@@ -2458,9 +2458,10 @@ interface SummaryCall {
 }
 
 /** One summary call on the session route while it runs. The generate hook finds it by session
- * and prompt, writes its messages and its output limit, and marks it shaped. */
+ * and mark, writes its messages and its output limit, and marks it shaped. */
 interface ArmedSummary {
-  readonly prompt: string
+  /** Names the one request that may leave now. Undefined between requests. */
+  mark: string | undefined
   /** The projection a handoff's summary call carries before the prompt. Undefined: the request
    * carries the prompt alone, which already quotes every row the fold covers. */
   readonly target: ReadonlyArray<ProjectionEntry> | undefined
@@ -2478,15 +2479,9 @@ interface ArmedSummary {
  * runs the generate hook, which is the one place an output limit can be set. */
 export interface SummaryRoute {
   readonly armed: Map<string, ArmedSummary>
-  /** The start of the last prompt a session's fold stopped waiting for. A host that builds that
-   * request only now must not send it: unshaped, it would carry the whole conversation. */
-  readonly abandoned: Map<string, string>
   /** Bounded: see `noteSummaryRoom`. */
   readonly rooms: Map<string, SummaryRoom>
 }
-
-/** How much of an abandoned prompt is kept to recognise it by. */
-const ABANDONED_PREFIX = 400
 
 /** Sessions the summary route remembers a window for. */
 const SUMMARY_ROOMS_MAX = 256
@@ -2557,13 +2552,26 @@ function answerTextOf(answer: unknown): string {
   return typeof (answer as any)?.text === "string" ? (answer as any).text.trim() : ""
 }
 
-/** Whether a hook message is the user message that carries this summary prompt. The text is
- * compared as text: a JSON rendering escapes line breaks and quotes, and never matches. */
-function carriesPrompt(message: Message | undefined, prompt: string): boolean {
-  if (message?.role !== "user") return false
+/** Every prompt this plugin gives to `session.generate` ends with a mark. The hook takes the mark
+ * off again, so no provider sees it. A request that still carries the mark of a call nobody waits
+ * for is recognised however late the host builds it, and nothing has to be remembered about it. */
+const MARK = /\n\[folder-oc2 summary request ([0-9a-f-]{36})\]$/
+
+/** The mark of a summary prompt and the message without it. Undefined: not this plugin's request. */
+function unmarked(message: Message | undefined): { mark: string; prompt: Message } | undefined {
+  if (message?.role !== "user") return undefined
   const content: unknown = message.content
-  if (typeof content === "string") return content.includes(prompt)
-  return Array.isArray(content) && content.some((part: any) => typeof part?.text === "string" && part.text.includes(prompt))
+  if (typeof content === "string") {
+    const mark = MARK.exec(content)?.[1]
+    return mark === undefined ? undefined : { mark, prompt: { ...message, content: content.replace(MARK, "") } as unknown as Message }
+  }
+  if (!Array.isArray(content)) return undefined
+  for (const [at, part] of content.entries()) {
+    const mark = typeof part?.text === "string" ? MARK.exec(part.text)?.[1] : undefined
+    if (mark === undefined) continue
+    return { mark, prompt: { ...message, content: content.with(at, { ...part, text: part.text.replace(MARK, "") }) } as Message }
+  }
+  return undefined
 }
 
 /** The output limit a summary request carries: the daemon's allowance, never above the model's
@@ -2662,9 +2670,11 @@ async function askSession(
     // The session serves its own model unless the resolve hook changes it, and then the hook says so.
     return await attemptSummary(wanted, sessionModel, (attempt) => {
       armed.attempt = attempt
-      return (deps.ctx as any).session.generate({ sessionID, prompt: text })
+      armed.mark = randomUUID()
+      return (deps.ctx as any).session.generate({ sessionID, prompt: `${text}\n[folder-oc2 summary request ${armed.mark}]` })
     })
   } catch (error) {
+    armed.mark = undefined
     if (!mayAskSummary(deps, sessionID, wanted)) throw error
     onFallback()
     log("the session route failed; the summary call goes to the stateless route")
@@ -2708,7 +2718,7 @@ export async function summaryWork(
   const onFallback = () => {
     fellBack = true
   }
-  const armed: ArmedSummary = { prompt, target: plan?.target, allowance, catalog, model: undefined, attempt: undefined, shaped: false }
+  const armed: ArmedSummary = { mark: undefined, target: plan?.target, allowance, catalog, model: undefined, attempt: undefined, shaped: false }
   const ask = (text: string) => {
     // A call that carries the conversation keeps the session's variant, as the conversation does.
     if (plan === undefined && summaryModel !== sessionModel) armed.model = summaryModel
@@ -2719,7 +2729,6 @@ export async function summaryWork(
     // A call that never ends would hold its prompt and projection for the life of the process, and
     // keep a hold waiting for a prime that nobody counts on any more.
     if (route.armed.get(sessionID) === armed) route.armed.delete(sessionID)
-    writeSession(route.abandoned, sessionID, prompt.slice(0, ABANDONED_PREFIX))
     if (plan?.ticket !== undefined) settlePrime(deps, sessionID, plan.ticket, false)
   }
   try {
@@ -2864,19 +2873,18 @@ function handoffDispatch(
 /** The hooks that shape a summary call on the session route. They touch a request only when it is
  * the call this plugin has armed for that session, and leave every other request alone. */
 export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<void> {
-  const route: SummaryRoute = { armed: new Map(), abandoned: new Map(), rooms: new Map() }
+  const route: SummaryRoute = { armed: new Map(), rooms: new Map() }
   try {
     await ctx.session.hook("generate", (event: any) => {
       const sessionID = String(event?.sessionID ?? "")
       if (!Array.isArray(event?.messages) || event.messages.length === 0) return
       const messages = event.messages as Message[]
-      const prompt = messages[messages.length - 1]
+      const found = unmarked(messages[messages.length - 1])
+      if (found === undefined) return
       const armed = route.armed.get(sessionID)
-      if (armed === undefined || !carriesPrompt(prompt, armed.prompt)) {
-        const abandoned = route.abandoned.get(sessionID)
-        if (abandoned !== undefined && carriesPrompt(prompt, abandoned)) throw new Error("the fold stopped waiting for this summary before it was sent")
-        return
-      }
+      // Sent as it is, the request would carry the whole conversation.
+      if (armed === undefined || armed.mark !== found.mark) throw new Error("the fold stopped waiting for this summary before it was sent")
+      const prompt = found.prompt
       const attempt = armed.attempt
       // Cleared at the end: a throw below means this request never left.
       if (attempt !== undefined) attempt.withheld = true
@@ -3200,6 +3208,8 @@ async function landCommit(
       }
       return { result: "refused", code: error.code, message: error.message }
     }
+    // Refused before it was sent: the daemon never saw this commit, and the fold still stands.
+    if (error instanceof QueueFull) return { result: "refused", code: error.code, message: error.message }
     // No reply within the timeout. The commit may or may not be in the journal;
     // only the next sync's reconciliation can say, and no admission may happen
     // before that answer.
@@ -3562,7 +3572,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     if (unresolved !== undefined) {
       const refusal = new Refusal(
         "commit_unresolved",
-        `fold ${unresolved.fold_token} was committed and its reply never arrived, and no context window is known for ` +
+        `whether fold ${unresolved.fold_token} landed is unknown, because its commit got no clear answer, and no context window is known for ` +
           `${key}, so it cannot be reconciled here; send the next turn on a model whose window is known, or set the ` +
           `plugin's contextLimit`,
         { fold_token: unresolved.fold_token, span: unresolved.span ?? null, outstanding: true, model: key },
@@ -4306,8 +4316,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       if (unresolved !== undefined) {
         const refusal = new Refusal(
           "daemon_unavailable_over_budget",
-          `fold ${unresolved.fold_token} was committed and its reply never arrived, and the reconciling sync failed ` +
-            `too; whether that fold landed is still unknown, so nothing is admitted here and ` +
+          `whether fold ${unresolved.fold_token} landed is unknown, because its commit got no clear answer, and the ` +
+            `reconciling sync failed too, so nothing is admitted here and ` +
             `the record stays outstanding for the next attempt`,
           {
             code: isDaemonError(error) ? error.code : "unavailable",
@@ -4409,8 +4419,11 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       if (reconciliation.applied === true) {
         commits++
         info(`fold ${confirmed.fold_token} landed before its reply was lost; the previous attempt's progress is confirmed`)
-      } else {
+      } else if (reconciliation.applied === false) {
         info(`fold ${confirmed.fold_token} did not land; the span is re-proposed`)
+      } else {
+        // The projection on this reply is what the daemon holds, whichever way that fold went.
+        info(`the daemon no longer knows whether fold ${confirmed.fold_token} landed; the turn goes on from what it holds now`)
       }
     }
 
