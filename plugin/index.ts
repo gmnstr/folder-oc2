@@ -2368,12 +2368,11 @@ export async function summaryWork(
   wanted: { live: boolean },
 ): Promise<unknown> {
   const state = handoffOf(deps)
-  if (state === undefined) return generateText(deps.ctx, prompt, summaryModel)
   // A configured summary model that is not the session's own is a choice the session route
   // would replace silently, so that call stays on the stateless route with the configured model.
   const sameModel = modelKey(summaryModel) === modelKey(sessionModel)
   const plan = sameModel && handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt) : undefined
-  if (plan === undefined) {
+  if (state === undefined || plan === undefined) {
     const ask = (text: string) => Promise.resolve(generateText(deps.ctx, text, summaryModel))
     let answer = await ask(prompt)
     if (answerTextOf(answer).length === 0) answer = await ask(prompt + NO_TOOLS_LINE)
