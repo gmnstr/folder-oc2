@@ -678,7 +678,7 @@ fn text_or_parts(raw: &Value) -> String {
 }
 
 fn render_part(part: &Value) -> Option<String> {
-    match part.get("type").and_then(Value::as_str)? {
+    match part.get("type").and_then(Value::as_str).unwrap_or("") {
         "text" => Some(field(part, "text")),
         // Counted, not dropped: the model reads its own reasoning back on the next
         // turn, so a projection that hides it bills the window wrongly.
@@ -695,9 +695,12 @@ fn render_part(part: &Value) -> Option<String> {
         }
         // The split shape: a call and its answer are separate parts in separate
         // rows. Both render, because both rows may be covered by one fold.
-        "tool-call" => Some(
-            format!("[tool-call {}] {}", field(part, "id"), field(part, "name")).trim_end().to_string(),
-        ),
+        // The call's arguments are what the call did, so they render with its name,
+        // in the same form as an embedded call (`[tool name status] input output`).
+        "tool-call" => {
+            let input = part.get("input").map(json_text).unwrap_or_default();
+            Some(format!("[tool-call {}] {} {input}", field(part, "id"), field(part, "name")).trim_end().to_string())
+        }
         "tool-result" => {
             let payload = part
                 .get("result")
@@ -707,7 +710,9 @@ fn render_part(part: &Value) -> Option<String> {
             let payload = payload.map(json_text).unwrap_or_default();
             Some(format!("[tool-result {}] {payload}", field(part, "id")).trim_end().to_string())
         }
-        _ => None,
+        // A part this model does not know is shown as stored, not dropped: its row is
+        // opaque, and the rendering is the only way a reader or a search sees it.
+        other => Some(format!("[{other}] {}", json_text(part)).trim_end().to_string()),
     }
 }
 
@@ -905,7 +910,8 @@ mod tests {
         assert!(!class.foldable());
         assert!(!class.carries_tool_output());
         assert!(class.bytes > 0);
-        assert_eq!(render(&raw), "see");
+        // The unknown part is shown as stored, so a reader and a search still see it.
+        assert_eq!(render(&raw), "see\n[image] {\"type\":\"image\",\"url\":\"x\"}");
     }
 
     #[test]
@@ -1108,6 +1114,31 @@ mod tests {
             !render(&raw).trim().is_empty(),
             "a span_foldable span may cover this row, so its rendering must carry what the row says"
         );
+    }
+
+    /// A split call's arguments are part of what the call did: they render with its
+    /// name and id, so a fold, a full expansion and a search behind a summary all see
+    /// them. The argument here appears nowhere else in the row.
+    #[test]
+    fn a_split_call_renders_its_arguments_with_its_name() {
+        let raw = json!({"role": "assistant", "content": [
+            {"type": "tool-call", "id": "call_9", "name": "read", "input": {"file": "zq41-argument.txt"}},
+        ]});
+        let rendered = render(&raw);
+        assert!(rendered.contains("[tool-call call_9] read"), "{rendered}");
+        assert!(rendered.contains("zq41-argument.txt"), "{rendered}");
+    }
+
+    /// A part of a type this model does not know is shown as stored, not dropped.
+    #[test]
+    fn an_unknown_part_renders_as_stored() {
+        let raw = json!({"role": "assistant", "content": [
+            {"type": "text", "text": "before"},
+            {"type": "image-ref", "uri": "zq42-unknown-part"},
+        ]});
+        let rendered = render(&raw);
+        assert!(rendered.contains("zq42-unknown-part"), "{rendered}");
+        assert!(rendered.starts_with("before"), "{rendered}");
     }
 
     /// The rule behind the test above, over the whole corpus: every row a fold can
