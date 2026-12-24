@@ -1,5 +1,5 @@
 /**
- * Smoke test for acp-oc2d. Drives the daemon exactly the way the plugin does:
+ * Smoke test for folder-oc2d. Drives the daemon exactly the way the plugin does:
  * one JSON request per stdin line, one JSON reply per stdout line.
  *
  * Wire v2 only: every request carries `version: 2` and a `verb`, and every reply

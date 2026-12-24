@@ -1,4 +1,4 @@
-// Tool-group checks for `acp-oc2d`.
+// Tool-group checks for `folder-oc2d`.
 //
 // Run: bun checks/groups.ts
 //

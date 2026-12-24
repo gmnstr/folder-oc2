@@ -1,11 +1,11 @@
-// Kernel pin check for `acp-oc2`.
+// Kernel pin check for `folder-oc2`.
 //
 // Run: bun checks/pin.ts
 //
-// `project/Cargo.toml` resolves the kernel by `path = "../../acp-rust"`, so a
+// `project/Cargo.toml` resolves the kernel by `path = "../../folder"`, so a
 // `cargo build` compiles whatever checkout happens to sit beside this repository.
 // The suites below only mean what they say at one kernel revision, so the revision
-// that was verified is recorded in `project/acp-rust.rev` and compared with the
+// that was verified is recorded in `project/folder.rev` and compared with the
 // sibling checkout here.
 //
 // This check mirrors `project/build.rs` condition for condition. The build refuses
@@ -19,7 +19,7 @@ import { readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 
 const root = join(import.meta.dir, "..")
-const kernel = join(root, "..", "acp-rust")
+const kernel = join(root, "..", "folder")
 const allowDirty = process.env.ACP_OC2_ALLOW_DIRTY === "1"
 
 function fail(reason: string): never {
@@ -39,11 +39,11 @@ function git(args: string[]): { code: number; out: string; err: string } {
 // 1. The pinned revision is readable and names a commit.
 let expected: string
 try {
-  expected = readFileSync(join(root, "project", "acp-rust.rev"), "utf8").trim()
+  expected = readFileSync(join(root, "project", "folder.rev"), "utf8").trim()
 } catch (error) {
-  fail(`cannot read project/acp-rust.rev: ${(error as Error).message}`)
+  fail(`cannot read project/folder.rev: ${(error as Error).message}`)
 }
-if (!expected) fail("project/acp-rust.rev is empty")
+if (!expected) fail("project/folder.rev is empty")
 
 // 2. The sibling checkout exists at all: without it the path dependency resolves
 // to nothing and the suite has no kernel to describe.
@@ -51,7 +51,7 @@ let isDir = false
 try {
   isDir = statSync(kernel).isDirectory()
 } catch {}
-if (!isDir) fail(`no acp-rust checkout at ${kernel}`)
+if (!isDir) fail(`no folder checkout at ${kernel}`)
 
 // 3. It is a git checkout that can be read.
 const head = git(["rev-parse", "HEAD"])
@@ -68,7 +68,7 @@ if (status.code !== 0) fail(`git status failed in ${kernel}: ${status.err || `gi
 if (status.out) {
   const paths = status.out.split("\n").map((line) => line.trim()).filter(Boolean)
   if (!allowDirty) {
-    fail(`acp-rust has tracked modifications at ${expected}: ${paths.join(", ")} (set ACP_OC2_ALLOW_DIRTY=1 to build anyway)`)
+    fail(`folder has tracked modifications at ${expected}: ${paths.join(", ")} (set ACP_OC2_ALLOW_DIRTY=1 to build anyway)`)
   }
   console.log(`pin: dirty ${paths.length} tracked path(s) allowed by ACP_OC2_ALLOW_DIRTY=1`)
 }

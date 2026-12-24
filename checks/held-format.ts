@@ -1,6 +1,6 @@
 // N11: the held-row log names its own format, and a daemon acts on the name.
 //
-//   bun checks/held-format.ts          (needs project/target/debug/acp-oc2d)
+//   bun checks/held-format.ts          (needs project/target/debug/folder-oc2d)
 //
 // `checks/held-sync.ts` covers the shim's half of C10a and `checks/incremental.ts`
 // the daemon's; both drive rows through the daemon's own writer, so neither can see

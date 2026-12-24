@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use acp_txn::MsgId;
+use folder_core::MsgId;
 
 /// One `read` observation recovered from a stored row.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,6 +1,6 @@
 // F1 / O5: a full row list is never a suffix, and a second sync is still accepted.
 //
-//   bun checks/held-sync.ts            (needs project/target/debug/acp-oc2d)
+//   bun checks/held-sync.ts            (needs project/target/debug/folder-oc2d)
 //
 // The daemon may be told how many leading rows it already holds (`held: {count,
 // digest}`, PROTOCOL-V2 C10a) and then answers with the rows it *does* hold plus

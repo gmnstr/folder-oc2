@@ -3,7 +3,7 @@
  *
  * Kept apart from `index.ts` so the materialisation can be exercised without an
  * OpenCode runtime: this file imports nothing but its generated text module, and
- * `checks/plugin.ts` drives it directly. The shim that talks to `acp-oc2d` decides
+ * `checks/plugin.ts` drives it directly. The shim that talks to `folder-oc2d` decides
  * nothing and this function decides no policy — it applies an answer it was given.
  */
 

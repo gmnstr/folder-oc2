@@ -15,7 +15,7 @@ import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { SHIPPED_SETTINGS } from "./daemon-args.ts";
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`;
+const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`;
 const dir = mkdtempSync(join(tmpdir(), "acp-expand-"));
 
 let failures = 0;

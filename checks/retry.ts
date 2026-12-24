@@ -1,4 +1,4 @@
-// Interrupted-transition replay checks for `acp-oc2d`.
+// Interrupted-transition replay checks for `folder-oc2d`.
 //
 // Run: bun checks/retry.ts
 //

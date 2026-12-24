@@ -1,4 +1,4 @@
-// Hardening checks for `acp-oc2d` and the plugin's drop application.
+// Hardening checks for `folder-oc2d` and the plugin's drop application.
 //
 // Run: bun checks/hardening.ts
 //

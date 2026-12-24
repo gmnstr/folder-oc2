@@ -14,7 +14,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { daemonArgv } from "./daemon-args.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const SRC = `${import.meta.dir}/../project/src`
 const dir = mkdtempSync(join(tmpdir(), "acp-coverage-"))
 const session = "ses_coverage_checks"

@@ -217,7 +217,7 @@ function sourcesOf(fold: FoldProposal): ReadonlyArray<string> {
  *
  * `records` is the store as read; nothing here re-reads it. The replacement is rendered
  * with `maxChars = 4 * bound_tokens`, the kernel's own four-characters-per-token rule
- * (`acp-rust/src/budget.rs:34`), so a text that fits this budget also fits the daemon's
+ * (`folder/src/budget.rs:34`), so a text that fits this budget also fits the daemon's
  * `commit` bound check. The multiplication is in UTF-16 units, never fewer than the
  * kernel's Unicode-scalar count, so the risk is a shorter text, never a longer one.
  */

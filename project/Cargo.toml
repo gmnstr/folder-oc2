@@ -1,12 +1,12 @@
 [package]
-name = "acp-oc2d"
+name = "folder-oc2d"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
 
 [[bin]]
-name = "acp-oc2d"
+name = "folder-oc2d"
 path = "src/main.rs"
 
 [features]
@@ -19,7 +19,7 @@ one-unit = []
 [dependencies]
 # The kernel crate at the repository root. This adapter consumes it as a path
 # dependency and never modifies it.
-acp-txn = { package = "acp-transaction-prototype", path = "../../acp-rust" }
+folder-core = { path = "../../folder" }
 # `arbitrary_precision` keeps a number's literal text, so the settings loader can
 # read `0.45` as the exact fraction 9/20 instead of a binary float, and can refuse a
 # literal like `1e999` by the field that states it rather than failing the document.

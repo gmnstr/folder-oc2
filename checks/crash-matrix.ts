@@ -2,7 +2,7 @@
 /**
  * Crash matrix over the v2 protocol (WP13c).
  *
- * Every scenario drives the real daemon (`project/target/debug/acp-oc2d`) over
+ * Every scenario drives the real daemon (`project/target/debug/folder-oc2d`) over
  * stdio in its own fresh state directory, interrupts it at a chosen durable
  * write, restarts it, and asserts on the state that survives — never on the
  * prose of a reply. Scenario C5 is the byte-equality of `expand(depth:"full")`
@@ -36,7 +36,7 @@ import { createHash } from "node:crypto";
 import { daemonArgv } from "./daemon-args.ts"
 
 const ROOT = resolve(import.meta.dir, "..");
-const BIN = process.env.CM_BIN ?? `${ROOT}/project/target/debug/acp-oc2d`;
+const BIN = process.env.CM_BIN ?? `${ROOT}/project/target/debug/folder-oc2d`;
 const FIXTURES = join(import.meta.dir, "fixtures/oc2-v2/rows.json");
 const TRACE = process.env.CM_TRACE === "1";
 const ONLY = new Set(
@@ -1396,7 +1396,7 @@ function bindToBinary(): boolean {
     `the binary (${new Date(info.mtimeMs).toISOString()}, sha256=${digest}) predates ${newest.path} (${new Date(newest.mtimeMs).toISOString()}); rebuilding`,
   );
   const build = Bun.spawnSync({
-    cmd: ["cargo", "build", "--bin", "acp-oc2d"],
+    cmd: ["cargo", "build", "--bin", "folder-oc2d"],
     cwd: `${ROOT}/project`,
     env: process.env,
     stdout: "pipe",
@@ -1424,11 +1424,11 @@ function bindToBinary(): boolean {
 function releaseBinaryCheck(): void {
   const candidates = [
     process.env.CM_RELEASE_BIN,
-    `${ROOT}/project/target/release/acp-oc2d`,
-    `${ROOT}/../acp-rust/target/release/acp-oc2d`,
+    `${ROOT}/project/target/release/folder-oc2d`,
+    `${ROOT}/../folder/target/release/folder-oc2d`,
   ].filter((path): path is string => typeof path === "string" && existsSync(path));
   if (candidates.length === 0) {
-    skip("the release build does not read ACP_OC2_FAULT", "no release binary was built next to the debug one; run `cargo build --release --bin acp-oc2d` in project/ and re-run");
+    skip("the release build does not read ACP_OC2_FAULT", "no release binary was built next to the debug one; run `cargo build --release --bin folder-oc2d` in project/ and re-run");
     return;
   }
   for (const path of candidates) {
@@ -1442,7 +1442,7 @@ function releaseBinaryCheck(): void {
 async function main(): Promise<void> {
   const startedAt = Date.now();
   if (!existsSync(BIN)) {
-    console.log(`SKIP every scenario (no daemon at ${BIN}; build it with \`cargo build --bin acp-oc2d\` in project/)`);
+    console.log(`SKIP every scenario (no daemon at ${BIN}; build it with \`cargo build --bin folder-oc2d\` in project/)`);
     process.exit(0);
   }
   if (!bindToBinary()) {

@@ -31,7 +31,7 @@ import { checkpointEnvelope, checkpointHandle } from "../plugin/projection"
 import { daemonArgv } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-expand-"))
 const SESSION = "ses_expand_equality"
 const LIMIT = 1000

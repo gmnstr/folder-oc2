@@ -1,4 +1,4 @@
-// Projection digest checks for `acp-oc2d`.
+// Projection digest checks for `folder-oc2d`.
 //
 // Run: bun checks/projection-digest.ts
 //

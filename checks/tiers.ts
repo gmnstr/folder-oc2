@@ -1,4 +1,4 @@
-// Tier checks for `acp-oc2d`.
+// Tier checks for `folder-oc2d`.
 //
 // Run: bun checks/tiers.ts
 //

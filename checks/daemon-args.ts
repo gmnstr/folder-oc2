@@ -18,7 +18,7 @@
  * the argument vector, the policy file and every assertion stay as they are, so
  * a run under it means what the same run means in the tree. */
 export const DAEMON =
-  process.env.ACP_OC2D?.trim() || `${import.meta.dir}/../project/target/debug/acp-oc2d`
+  process.env.ACP_OC2D?.trim() || `${import.meta.dir}/../project/target/debug/folder-oc2d`
 
 /** The policy file the shipped plugin hands the daemon when the operator names none. */
 export const SHIPPED_SETTINGS = `${import.meta.dir}/../project/settings-v3.json`

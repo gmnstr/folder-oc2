@@ -1,7 +1,7 @@
 // N9 / G6: a handle that a merge absorbed says so, and a handle two rungs down
 // still answers.
 //
-//   bun checks/expand-merged-handle.ts     (needs project/target/debug/acp-oc2d)
+//   bun checks/expand-merged-handle.ts     (needs project/target/debug/folder-oc2d)
 //
 // `expand` follows a `blk:<n>` handle up the provenance chain to the block that
 // still covers it, because a retirement is a record change, not a disappearance.

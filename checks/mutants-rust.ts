@@ -31,11 +31,11 @@ import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 
 const REPO = new URL("../", import.meta.url).pathname
-const KERNEL = join(REPO, "..", "acp-rust")
+const KERNEL = join(REPO, "..", "folder")
 const STAGE = join(tmpdir(), "acp-mutants-rust")
-const STAGED_REPO = join(STAGE, "acp-oc2")
-const STAGED_KERNEL = join(STAGE, "acp-rust")
-const STAGED_BIN = join(STAGED_REPO, "project/target/debug/acp-oc2d")
+const STAGED_REPO = join(STAGE, "folder-oc2")
+const STAGED_KERNEL = join(STAGE, "folder")
+const STAGED_BIN = join(STAGED_REPO, "project/target/debug/folder-oc2d")
 const SELF_TEST = process.argv.includes("--self-test")
 const FRESH = process.argv.includes("--fresh")
 
@@ -224,12 +224,12 @@ function resetTree(): void {
       return true
     },
   })
-  // The kernel is a path dependency (`../../acp-rust`), so the stage needs a
+  // The kernel is a path dependency (`../../folder`), so the stage needs a
   // sibling of the same name. It is copied rather than linked: a link would let a
   // cargo write land in the real workspace.
   //
   // Its `.git` comes along (18 MiB here) because `project/build.rs` refuses to
-  // build a kernel it cannot verify: it reads `acp-rust.rev`, then asks git for
+  // build a kernel it cannot verify: it reads `folder.rev`, then asks git for
   // the sibling's HEAD and tracked modifications. A stage without git data fails
   // the build script, not the compiler, and every row would report `error`.
   rmSync(STAGED_KERNEL, { recursive: true, force: true })
@@ -292,9 +292,9 @@ function freshness(root = STAGED_REPO): Freshness {
   let mtimeMs = 0
   let binary = "absent"
   try {
-    const bytes = readFileSync(join(root, "project/target/debug/acp-oc2d"))
+    const bytes = readFileSync(join(root, "project/target/debug/folder-oc2d"))
     binary = Bun.hash(bytes).toString(16).padStart(16, "0")
-    mtimeMs = statSync(join(root, "project/target/debug/acp-oc2d")).mtimeMs
+    mtimeMs = statSync(join(root, "project/target/debug/folder-oc2d")).mtimeMs
   } catch {
     return { ok: false, detail: "there is no daemon binary to score against", binary, mtimeMs, newest: source.path }
   }
@@ -334,7 +334,7 @@ function revert(mutant: RustMutant, original: string): void {
 
 function executeCheck(check: Check): Run {
   if (check.kind === "cargo") {
-    return run(join(STAGED_REPO, "project"), ["cargo", "test", "--offline", "--bin", "acp-oc2d", check.filter])
+    return run(join(STAGED_REPO, "project"), ["cargo", "test", "--offline", "--bin", "folder-oc2d", check.filter])
   }
   return run(STAGED_REPO, ["bun", check.script])
 }
@@ -545,7 +545,7 @@ console.log(
     `newest-source=${final.newest} fresh=${final.ok}`,
 )
 console.log(`mutants-rust: ${killed}/${MUTANTS.length} killed, 0 skipped, ${errors} errors, ${survived} survivors, ${seconds}s`)
-console.log("scope: these rows measure the daemon's own decisions; kernel arithmetic lives in acp-rust and is untouched")
+console.log("scope: these rows measure the daemon's own decisions; kernel arithmetic lives in folder and is untouched")
 if (redLines.length > 0) console.log(`red lines: ${JSON.stringify(redLines)}`)
 if (survivors.length > 0) {
   console.log(`survivors: ${JSON.stringify(survivors)}`)

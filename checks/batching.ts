@@ -1,4 +1,4 @@
-// Batched folds for `acp-oc2d`.
+// Batched folds for `folder-oc2d`.
 //
 // Run: bun checks/batching.ts
 //

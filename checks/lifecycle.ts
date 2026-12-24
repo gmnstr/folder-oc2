@@ -24,7 +24,7 @@ Bun.plugin({
 
 const { ACPOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const BOUND_MS = 60_000
 const WATCHDOG_MS = 600_000

@@ -1,4 +1,4 @@
-// No-fit checks for `acp-oc2d`.
+// No-fit checks for `folder-oc2d`.
 //
 // Run: bun checks/limits.ts
 //
@@ -25,7 +25,7 @@ const over = (reply: any): boolean => reply?.state === "over"
 const irreducible = (reply: any): boolean => reply?.terminal?.kind === "irreducible"
 const ceilingOf = (reply: any): number => Math.floor((Number(reply?.target_tokens ?? 0) * 3) / 4)
 const standsFor = (fold: any): number => Number(/stands for (\d+) tokens/.exec(String(fold?.prompt ?? ""))?.[1] ?? 0)
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-limits-"))
 const LIMIT = 1000
 

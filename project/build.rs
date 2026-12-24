@@ -1,4 +1,4 @@
-// Fail the build when the kernel revision cannot be verified. `acp-rust` is a
+// Fail the build when the kernel revision cannot be verified. `folder` is a
 // path dependency, not a vendored copy: a checkout at any commit builds silently,
 // and every check keeps passing while testing a kernel nobody pinned. So a
 // missing revision file, a missing sibling checkout, a sibling that is not a git
@@ -12,27 +12,27 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SIBLING: &str = "../../acp-rust";
+const SIBLING: &str = "../../folder";
 
 fn main() {
-    let expected = match std::fs::read_to_string("acp-rust.rev") {
+    let expected = match std::fs::read_to_string("folder.rev") {
         Ok(text) => text.trim().to_string(),
         Err(error) => panic!(
-            "cannot read acp-rust.rev: {error}\n  \
+            "cannot read folder.rev: {error}\n  \
              the kernel revision is unknown, so the build cannot be verified"
         ),
     };
     if expected.is_empty() {
-        panic!("acp-rust.rev is empty: it must name the acp-rust commit the kernel is built from");
+        panic!("folder.rev is empty: it must name the folder commit the kernel is built from");
     }
-    println!("cargo:rerun-if-changed=acp-rust.rev");
+    println!("cargo:rerun-if-changed=folder.rev");
 
     let sibling = Path::new(SIBLING);
     if !sibling.is_dir() {
         panic!(
-            "no acp-rust checkout at {SIBLING}\n  \
+            "no folder checkout at {SIBLING}\n  \
              the kernel is a path dependency and the pinned revision cannot be verified:\n  \
-             git clone <acp-rust> {SIBLING} && git -C {SIBLING} checkout {expected}"
+             git clone <folder> {SIBLING} && git -C {SIBLING} checkout {expected}"
         );
     }
 
@@ -47,7 +47,7 @@ fn main() {
         ),
     };
 
-    // Watch the ref the sibling is checked out on, not only `acp-rust.rev`:
+    // Watch the ref the sibling is checked out on, not only `folder.rev`:
     // moving that checkout to another commit rewrites the ref file, and without
     // this cargo keeps the previous verdict until something else forces a rerun.
     println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
@@ -93,7 +93,7 @@ fn main() {
 
     if actual != expected {
         panic!(
-            "acp-rust is at {actual}, but acp-rust.rev pins {expected}:\n  \
+            "folder is at {actual}, but folder.rev pins {expected}:\n  \
              git -C {SIBLING} checkout {expected}"
         );
     }
@@ -122,11 +122,11 @@ fn main() {
             .join("\n  ");
         if std::env::var("ACP_OC2_ALLOW_DIRTY").as_deref() == Ok("1") {
             println!(
-                "cargo:warning=acp-rust has tracked modifications and ACP_OC2_ALLOW_DIRTY=1 is set:\n  {paths}"
+                "cargo:warning=folder has tracked modifications and ACP_OC2_ALLOW_DIRTY=1 is set:\n  {paths}"
             );
         } else {
             panic!(
-                "acp-rust has tracked modifications at {expected}:\n  {paths}\n  \
+                "folder has tracked modifications at {expected}:\n  {paths}\n  \
                  the kernel that builds is not the kernel the checks name:\n  \
                  git -C {SIBLING} stash    (or set ACP_OC2_ALLOW_DIRTY=1 for a deliberate local build)"
             );

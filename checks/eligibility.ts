@@ -181,7 +181,7 @@ const fixtureDisposition = ((): Fixture | null => {
   try {
     return JSON.parse(readFileSync(FIXTURE, "utf8")) as Fixture
   } catch {
-    console.log(`FAIL checks/fixtures/eligibility/baseline.json is missing or unreadable; run \`ACP_OC2_DAEMON=<base build>/project/target/debug/acp-oc2d ACP_OC2_BASE_COMMIT=${EXPECTED_BASE} bun checks/eligibility.ts --capture\``)
+    console.log(`FAIL checks/fixtures/eligibility/baseline.json is missing or unreadable; run \`ACP_OC2_DAEMON=<base build>/project/target/debug/folder-oc2d ACP_OC2_BASE_COMMIT=${EXPECTED_BASE} bun checks/eligibility.ts --capture\``)
     failures++
     return null
   }

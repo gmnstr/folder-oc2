@@ -1,4 +1,4 @@
-// Projection checks for `acp-oc2d`.
+// Projection checks for `folder-oc2d`.
 //
 // Run: bun checks/projection.ts
 //

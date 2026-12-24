@@ -1,4 +1,4 @@
-// Repeat-shrink around the splitter, for `acp-oc2d`.
+// Repeat-shrink around the splitter, for `folder-oc2d`.
 //
 // Run: bun checks/review_copy_split.ts
 //

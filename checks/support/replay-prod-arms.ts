@@ -231,7 +231,7 @@ export const MATRIX: ArmSpec[] = [
     expect: "pass",
     note: "the ledger arm: the same history as baseline-shipped plus the canonical ledger projection at the head of every dispatch (T5 augmentation through the plugin sync, T3 renderer). A1 proves the text reached the dispatched head byte for byte; its token figure is an upper bound on cost because a constant head text is cached on the wire, and the replay metric has no cache channel to price it",
   },
-  // ACP-OC2 A5. The four arms of a history are a 2x2: the projection (shipped vs
+  // folder-oc2 A5. The four arms of a history are a 2x2: the projection (shipped vs
   // ledger head) against the switch (`settings.auto_compression`), so each pair
   // differs by exactly one variable. Every arm names the same ledger store:
   // `--ledger` is inert while the switch is off (`autoFold` returns before it

@@ -1,4 +1,4 @@
-// Rollback-floor failure checks for `acp-oc2d`.
+// Rollback-floor failure checks for `folder-oc2d`.
 //
 // Run: bun checks/floor.ts
 //

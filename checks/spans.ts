@@ -1,4 +1,4 @@
-// Span-boundary checks for `acp-oc2d`.
+// Span-boundary checks for `folder-oc2d`.
 //
 // Run: bun checks/spans.ts
 //

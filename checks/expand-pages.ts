@@ -1,6 +1,6 @@
 // N6 / G5: a record wider than one page is reported as wider than one page.
 //
-//   bun checks/expand-pages.ts          (needs project/target/debug/acp-oc2d)
+//   bun checks/expand-pages.ts          (needs project/target/debug/folder-oc2d)
 //
 // The daemon cuts an expansion into pages by the caller's token budget and states
 // the cut once on the reply — `{"items": [...], "page": 2, "pages": 3}`. The shim

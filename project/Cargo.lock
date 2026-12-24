@@ -3,16 +3,16 @@
 version = 4
 
 [[package]]
-name = "acp-oc2d"
+name = "folder-core"
 version = "0.1.0"
-dependencies = [
- "acp-transaction-prototype",
- "serde_json",
-]
 
 [[package]]
-name = "acp-transaction-prototype"
+name = "folder-oc2d"
 version = "0.1.0"
+dependencies = [
+ "folder-core",
+ "serde_json",
+]
 
 [[package]]
 name = "itoa"

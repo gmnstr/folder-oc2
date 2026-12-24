@@ -1,4 +1,4 @@
-// Drift checks for `acp-oc2d`.
+// Drift checks for `folder-oc2d`.
 //
 // Run: bun checks/drift.ts
 //

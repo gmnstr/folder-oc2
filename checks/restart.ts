@@ -1,4 +1,4 @@
-// Restart checks for `acp-oc2d`.
+// Restart checks for `folder-oc2d`.
 //
 // Run: bun checks/restart.ts
 //

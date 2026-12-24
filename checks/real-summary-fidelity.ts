@@ -1,5 +1,5 @@
 /**
- * Fidelity grader for ACP-OC2 summaries.
+ * Fidelity grader for folder-oc2 summaries.
  *
  * Scores one summary body against the rows the prompt actually rendered: which
  * `FACT-<n>` ids survive, whether the 12-hex build tag written beside an id is

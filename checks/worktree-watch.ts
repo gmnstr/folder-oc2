@@ -10,8 +10,8 @@ function run(args: string[], cwd = root): string {
 }
 try {
   const repo = join(root, "kernel")
-  const sibling = join(root, "acp-rust")
-  const project = join(root, "acp-oc2", "project")
+  const sibling = join(root, "folder")
+  const project = join(root, "folder-oc2", "project")
   mkdirSync(repo, { recursive: true })
   mkdirSync(project, { recursive: true })
   run(["git", "init", "-q", repo])
@@ -23,7 +23,7 @@ try {
   run(["git", "-C", repo, "worktree", "add", "-qb", "watched-branch", sibling])
   const head = run(["git", "-C", sibling, "rev-parse", "HEAD"])
   const ref = run(["git", "-C", sibling, "rev-parse", "--path-format=absolute", "--git-path", "refs/heads/watched-branch"])
-  writeFileSync(join(project, "acp-rust.rev"), `${head}\n`)
+  writeFileSync(join(project, "folder.rev"), `${head}\n`)
   const executable = join(root, "build-script")
   run(["rustc", join(import.meta.dir, "../project/build.rs"), "--edition=2021", "-o", executable])
   const output = run([executable], project)

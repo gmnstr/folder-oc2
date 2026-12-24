@@ -1,5 +1,5 @@
 // Two sessions, one state directory, one daemon.
-// Run: bun checks/session-sharing.ts      (needs project/target/debug/acp-oc2d)
+// Run: bun checks/session-sharing.ts      (needs project/target/debug/folder-oc2d)
 //
 // The daemon takes an exclusive lock on `<state_dir>/.lock` for its whole life, so a
 // second daemon started on the same directory exits 3 with `state_dir_locked` before

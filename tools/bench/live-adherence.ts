@@ -236,8 +236,8 @@ async function call(body: string, condition: "control" | "treated", index: numbe
       headers: {
         authorization: `Bearer ${KEY}`,
         "content-type": "application/json",
-        "http-referer": "https://github.com/acp-oc2",
-        "x-title": "acp-oc2 live adherence",
+        "http-referer": "https://github.com/gmnstr/folder-oc2",
+        "x-title": "folder-oc2 live adherence",
       },
       body: JSON.stringify(requestFor(body)),
       signal: AbortSignal.timeout(TIMEOUT_MS),

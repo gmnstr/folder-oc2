@@ -1,4 +1,4 @@
-// Budget checks for `acp-oc2d`.
+// Budget checks for `folder-oc2d`.
 //
 // Run: bun checks/budget.ts
 //

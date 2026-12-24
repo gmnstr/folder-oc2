@@ -1,4 +1,4 @@
-// Structural checks for `acp-oc2d`.
+// Structural checks for `folder-oc2d`.
 //
 // Run: bun checks/structure.ts
 //

@@ -1,4 +1,4 @@
-// Production-wired multi-turn replay for ACP-OC2 (acceptance check G9 / A9).
+// Production-wired multi-turn replay for folder-oc2 (acceptance check G9 / A9).
 //
 // Run:  bun checks/replay-prod.ts [--flag value ...]
 //
@@ -183,7 +183,7 @@ const AUDIT = arg("audit", "")
 const AUDIT_STATE = join(arg("base", "") || arg("out", "") || "/dev/shm", `replay-prod-audit-${process.pid}`)
 
 const PLUGIN = arg("plugin", join(ROOT, "plugin", "index.ts"))
-const BIN = arg("bin", join(ROOT, "project", "target", "debug", "acp-oc2d"))
+const BIN = arg("bin", join(ROOT, "project", "target", "debug", "folder-oc2d"))
 const SHIPPED_BASE = join(ROOT, "project", "settings-v3.json")
 /** `explicit`: the operator names the shipped file (`options.settingsFile`).
  *  `default`: the operator names nothing — the plugin's own default wiring. */
@@ -1003,9 +1003,9 @@ function samePath(candidate: string, want: string): boolean {
  *
  *  The plugin spawns `[bin, stateDir, "--settings", settingsFile]`, so the state
  *  directory is an argv word and the binary's own basename is whatever the caller
- *  built it as. A pattern that names the shipped basename — `pgrep -f "acp-oc2d
- *  <stateDir>"` — matches only a binary called exactly `acp-oc2d`: a measurement
- *  arm that copies the same build under `acp-oc2d-oneunit`, `acp-oc2d.fixed` or a
+ *  built it as. A pattern that names the shipped basename — `pgrep -f "folder-oc2d
+ *  <stateDir>"` — matches only a binary called exactly `folder-oc2d`: a measurement
+ *  arm that copies the same build under `folder-oc2d-oneunit`, `folder-oc2d.fixed` or a
  *  hash-suffixed name starts a daemon that the probe then cannot see, and the arm
  *  is graded "daemon argv (no daemon)" while its daemon is running. What the probe
  *  grades is "the daemon for this state directory", so the state directory is the
@@ -1031,7 +1031,7 @@ function daemonPids(stateDir: string = STATE): number[] {
     }
     if (argv.length < 2) continue
     const base = argv[0].slice(argv[0].lastIndexOf("/") + 1)
-    if (!base.startsWith("acp-oc2d")) continue
+    if (!base.startsWith("folder-oc2d")) continue
     if (!argv.slice(1).some((word) => samePath(word, want))) continue
     pids.push(pid)
   }

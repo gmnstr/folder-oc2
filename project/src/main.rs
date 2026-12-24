@@ -2,7 +2,7 @@
 // which expands past the default macro recursion limit.
 #![recursion_limit = "256"]
 
-//! `acp-oc2d` — the ACP host for OpenCode v2 sessions.
+//! `folder-oc2d` — the ACP host for OpenCode v2 sessions.
 //!
 //! One long-lived process, one JSON request per stdin line, one JSON reply per
 //! stdout line. Every ACP decision (which span to fold, what the summary prompt
@@ -53,16 +53,16 @@ extern "C" {
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
 
-use acp_txn::identity::RecoveryPoint;
-use acp_txn::history::{Authored, History, Message};
-use acp_txn::kernel::{
+use folder_core::identity::RecoveryPoint;
+use folder_core::history::{Authored, History, Message};
+use folder_core::kernel::{
     AcceptOutcome, Binding, BlockRef, Disposition, FoldRange, FrontierPart, Kernel, MsgRef,
     Op, Prepared, ProposalDef, RangePoint, Reconciliation, Rendered, RenderSlot,
     RenderView,
 };
-use acp_txn::selection::Rollup;
-use acp_txn::store::{DurableHost, FloorFile};
-use acp_txn::{
+use folder_core::selection::Rollup;
+use folder_core::store::{DurableHost, FloorFile};
+use folder_core::{
     budget, policy, settings, tiers, BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId,
     Seq, StoreId, ViewId,
 };
@@ -216,25 +216,25 @@ fn arguments() -> (PathBuf, PathBuf, bool) {
         }
         if argument == "--settings" {
             let Some(path) = argv.next() else {
-                eprintln!("[acp-oc2d] refusing to start: --settings needs a file path");
+                eprintln!("[folder-oc2d] refusing to start: --settings needs a file path");
                 std::process::exit(2);
             };
             match settings_path(&path) {
                 Ok(path) => settings_file = Some(path),
                 Err(detail) => {
-                    eprintln!("[acp-oc2d] refusing to start: {detail}");
+                    eprintln!("[folder-oc2d] refusing to start: {detail}");
                     std::process::exit(2);
                 }
             }
             continue;
         }
         if argument.starts_with("--") {
-            eprintln!("[acp-oc2d] refusing to start: unknown option {argument}");
+            eprintln!("[folder-oc2d] refusing to start: unknown option {argument}");
             std::process::exit(2);
         }
         if state_dir.is_some() {
             eprintln!(
-                "[acp-oc2d] refusing to start: unexpected argument {argument}; the state directory is already set"
+                "[folder-oc2d] refusing to start: unexpected argument {argument}; the state directory is already set"
             );
             std::process::exit(2);
         }
@@ -245,9 +245,9 @@ fn arguments() -> (PathBuf, PathBuf, bool) {
         // for without a file, and a daemon asked to run without a policy. Both are
         // refused here, before anything is created, and both name the flag.
         if print_settings {
-            eprintln!("[acp-oc2d] refusing to start: --print-settings needs --settings <path>");
+            eprintln!("[folder-oc2d] refusing to start: --print-settings needs --settings <path>");
         } else {
-            eprintln!("[acp-oc2d] refusing to start: --settings needs a file path");
+            eprintln!("[folder-oc2d] refusing to start: --settings needs a file path");
         }
         std::process::exit(2);
     };
@@ -303,7 +303,7 @@ fn main() {
     let policy_file = match config::load(&settings_file) {
         Ok(config) => config,
         Err(detail) => {
-            eprintln!("[acp-oc2d] refusing to start: {detail}");
+            eprintln!("[folder-oc2d] refusing to start: {detail}");
             std::process::exit(2);
         }
     };
@@ -319,7 +319,7 @@ fn main() {
     let _lock = match state_dir_lock(&state_dir) {
         Ok(file) => file,
         Err(detail) => {
-            eprintln!("[acp-oc2d] refusing to start: {detail}");
+            eprintln!("[folder-oc2d] refusing to start: {detail}");
             std::process::exit(3);
         }
     };
@@ -413,7 +413,7 @@ impl Daemon {
                 events.seq += 1;
             }
         }
-        eprintln!("[acp-oc2d] {op}");
+        eprintln!("[folder-oc2d] {op}");
     }
 
     /// One request, one reply, and whether the connection should close after it.
@@ -547,7 +547,7 @@ impl Daemon {
                 "reason": format!("the journal exists but {} holds no store id, so its states cannot be read", meta.display()),
             }));
         };
-        let scan = acp_txn::store::Journal::read_latest(&journal, store)
+        let scan = folder_core::store::Journal::read_latest(&journal, store)
             .map_err(|e| Failure::new("adopt", &format!("journal unreadable: {e:?}")))?;
         let Some(state) = scan.state else {
             return Ok(serde_json::json!({
@@ -3145,7 +3145,7 @@ impl Session {
     /// the `.inflight` marker, and only when the transition it announced is already
     /// recorded — see the arm below.
     fn try_recover(&mut self, store: StoreId, history: &History) -> Result<DurableHost, Failure> {
-        let scan = acp_txn::store::Journal::read_latest(&self.journal_path(), store)
+        let scan = folder_core::store::Journal::read_latest(&self.journal_path(), store)
             .map_err(|e| Failure::new("recovery", &format!("journal unreadable: {e:?}")))?;
         // A torn tail is recovered past, not repaired: the append path drops the
         // bytes when it next writes. Say so once, on stderr, so a reader of the
@@ -3158,7 +3158,7 @@ impl Session {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "journal".to_string());
             eprintln!(
-                "[acp-oc2d] dropping {} uninterpreted bytes at {} in {}",
+                "[folder-oc2d] dropping {} uninterpreted bytes at {} in {}",
                 tail.len, tail.at, name
             );
         }
@@ -3754,7 +3754,7 @@ impl Session {
         let journal = self.dir.join(format!("{}.journal", self.name));
         let meta = self.dir.join(format!("{}.store", self.name));
         if let Some(store) = read_store(&meta) {
-            if let Ok(scan) = acp_txn::store::Journal::read_latest(&journal, store) {
+            if let Ok(scan) = folder_core::store::Journal::read_latest(&journal, store) {
                 if let Some(state) = scan.state {
                     return Ok(state
                         .binding
@@ -5022,7 +5022,7 @@ impl Session {
     }
 
     /// The history split into the rows the projection kept and the rows it left
-    /// out, in host order. Both lists are over `acp-rust` history rows only: a
+    /// out, in host order. Both lists are over `folder` history rows only: a
     /// row the host never named is carried verbatim by the shim and is neither,
     /// so it appears in no list.
     fn keep_drop(
@@ -6240,7 +6240,7 @@ impl Session {
     ///
     /// `tiers::SUMMARY` rather than a local bottom rung, because that is the rung
     /// the kernel names for this shape: "A fold with no children is a plain summary
-    /// of messages and sits at [SUMMARY]" (`acp-rust/src/tiers.rs`). Tier 0 is
+    /// of messages and sits at [SUMMARY]" (`folder/src/tiers.rs`). Tier 0 is
     /// unnamed, and a later `for_children` over it would compute a rung below the
     /// summary rung.
     ///
@@ -7812,8 +7812,8 @@ fn starts_unit(host: &DurableHost, msg: MsgId) -> bool {
 ///
 /// ```text
 /// cargo build --features one-unit                        # the measurement build
-/// strings target/debug/acp-oc2d | grep ACP_OC2_ONE_UNIT  # empty for a default build
-/// env ACP_OC2_ONE_UNIT=1 target/debug/acp-oc2d …          # the arm itself
+/// strings target/debug/folder-oc2d | grep ACP_OC2_ONE_UNIT  # empty for a default build
+/// env ACP_OC2_ONE_UNIT=1 target/debug/folder-oc2d …          # the arm itself
 /// ```
 #[cfg(feature = "one-unit")]
 fn one_unit_only() -> bool {
@@ -9006,7 +9006,7 @@ fn lineage_read(text: &str, path: &Path) -> Result<LineageLog, Failure> {
         let number = index + 2;
         if !line.ends_with('\n') {
             eprintln!(
-                "[acp-oc2d] dropping {} uninterpreted bytes at {} in {}",
+                "[folder-oc2d] dropping {} uninterpreted bytes at {} in {}",
                 line.len(),
                 consumed,
                 path.display()
@@ -9646,15 +9646,15 @@ impl Failure {
 ///
 /// One rule covers every position a child can be in. A child of an active block
 /// is retired by construction — the kernel forbids an active child under an
-/// active parent (`../acp-rust/src/kernel.rs:2652-2655`) — and ordinary
+/// active parent (`../folder/src/kernel.rs:2652-2655`) — and ordinary
 /// retirement is *not* invalidity: "a consumed, decomposed or unfolded
 /// dependency stays legal at every position; only a tombstone may not be named"
-/// (`../acp-rust/src/kernel.rs:2605-2606`). So a consumed, decomposed or
+/// (`../folder/src/kernel.rs:2605-2606`). So a consumed, decomposed or
 /// unfolded child is rendered as the block it still is; a tombstone is not
-/// rendered (`kernel.rs:2662`, `../acp-rust/src/retrieval.rs:131-138`); and a
+/// rendered (`kernel.rs:2662`, `../folder/src/retrieval.rs:131-138`); and a
 /// child the projection does not hold is reported, never invented.
 fn child_entry(
-    blocks: &BTreeMap<BlockId, acp_txn::kernel::Block>,
+    blocks: &BTreeMap<BlockId, folder_core::kernel::Block>,
     child: BlockId,
     number: u64,
 ) -> Result<serde_json::Value, String> {
@@ -9711,7 +9711,7 @@ mod lease_tests {
             proposal: 1,
             token: token.into(),
             issued,
-            plan: Plan::Rollup { rollup: acp_txn::selection::Rollup {
+            plan: Plan::Rollup { rollup: folder_core::selection::Rollup {
                 children: vec![],
                 covered: vec![],
                 versions: vec![],
@@ -10603,7 +10603,7 @@ fn payload_exchange(
                 }
             }
             Some(group) => {
-                let members: Vec<&acp_txn::history::Message> = history.members(group);
+                let members: Vec<&folder_core::history::Message> = history.members(group);
                 let ids: Vec<MsgId> = members.iter().map(|message| message.id).collect();
                 // A grouped exchange qualifies through its result, not through
                 // whichever member happens to be large. Every member has to be a
@@ -10839,7 +10839,7 @@ fn summary_section(host: &DurableHost, block: BlockId) -> String {
 /// price a row at nothing, which is the one direction that must never happen
 /// here, because a bound that shrinks for no visible reason is what stops a
 /// block from ever being split again.
-fn provenance_tokens(host: &DurableHost, block: &acp_txn::kernel::Block) -> u64 {
+fn provenance_tokens(host: &DurableHost, block: &folder_core::kernel::Block) -> u64 {
     let state = host.kernel.state();
     let mut seen_blocks: HashSet<BlockId> = HashSet::new();
     let mut seen_rows: HashSet<MsgId> = HashSet::new();
@@ -11150,7 +11150,7 @@ mod provenance_tests {
             self.commit(view, vec![Op::Decompose { block: reference, parts }], dispositions)
         }
 
-        fn block(&self, id: BlockId) -> &acp_txn::kernel::Block {
+        fn block(&self, id: BlockId) -> &folder_core::kernel::Block {
             self.host.kernel.state().blocks.get(&id).expect("the block exists")
         }
 
@@ -11167,7 +11167,7 @@ mod provenance_tests {
 
         /// Rewrite the history without one row, the way a host that stops
         /// sending a message does, and reconcile the kernel against it.
-        fn withdraw(&mut self, skip: usize) -> acp_txn::kernel::Reconciliation {
+        fn withdraw(&mut self, skip: usize) -> folder_core::kernel::Reconciliation {
             let authored: Vec<Authored> = self
                 .host
                 .history
@@ -11315,7 +11315,7 @@ mod provenance_tests {
         // its wording keeps the test from passing on an unrelated refusal that
         // happens to mention a cover or a provenance.
         match refusal {
-            acp_txn::kernel::Fault::Defect(acp_txn::kernel::Defect::FrontierOverlap {
+            folder_core::kernel::Fault::Defect(folder_core::kernel::Defect::FrontierOverlap {
                 msg,
                 first,
                 second,
@@ -11336,7 +11336,7 @@ mod provenance_tests {
 
     /// The walk the count used before it was taken over the kernel's set: block
     /// identities are deduped, but each block's own rows are added as they come.
-    fn per_block_sources(host: &DurableHost, block: &acp_txn::kernel::Block) -> u64 {
+    fn per_block_sources(host: &DurableHost, block: &folder_core::kernel::Block) -> u64 {
         let state = host.kernel.state();
         let mut seen: HashSet<BlockId> = HashSet::new();
         let mut stack = vec![block.id];
@@ -14060,12 +14060,12 @@ mod decompose_tests {
     fn merging() -> crate::config::Config {
         let mut file = config::parse(include_str!("../settings-v3.json")).expect("the shipped policy");
         file.frontier_cap = 1;
-        file.settings.tier_nudge_tokens = acp_txn::settings::TierThresholds { t1: 1, t2: 1, t3: 1 };
+        file.settings.tier_nudge_tokens = folder_core::settings::TierThresholds { t1: 1, t2: 1, t3: 1 };
         file.settings.nudge_growth_tokens = 1;
         file.settings.min_growth_floor = 0;
-        file.settings.min_growth_ratio = acp_txn::settings::Ratio::new(1, 10_000);
+        file.settings.min_growth_ratio = folder_core::settings::Ratio::new(1, 10_000);
         file.settings.min_pressure_benefit_tokens = 0;
-        file.settings.min_pressure_benefit_ratio = acp_txn::settings::Ratio::ZERO;
+        file.settings.min_pressure_benefit_ratio = folder_core::settings::Ratio::ZERO;
         file
     }
 
@@ -14183,7 +14183,7 @@ mod decompose_tests {
 #[cfg(test)]
 mod expand_lineage_tests {
     use super::*;
-    use acp_txn::kernel::{Block, BlockStatus, Retirement};
+    use folder_core::kernel::{Block, BlockStatus, Retirement};
 
     fn held(status: BlockStatus) -> BTreeMap<BlockId, Block> {
         let mut blocks = BTreeMap::new();
@@ -14191,7 +14191,7 @@ mod expand_lineage_tests {
             BlockId(7),
             Block {
                 id: BlockId(7),
-                epoch: acp_txn::Epoch(2),
+                epoch: folder_core::Epoch(2),
                 tier: 2,
                 summary: "CHILD seven".to_string(),
                 sources: Vec::new(),

@@ -28,8 +28,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use acp_txn::selection::SelectionPolicy;
-use acp_txn::settings::{Ratio, Settings, TierThresholds};
+use folder_core::selection::SelectionPolicy;
+use folder_core::settings::{Ratio, Settings, TierThresholds};
 use serde_json::Value;
 
 /// The only version this build reads.

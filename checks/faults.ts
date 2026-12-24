@@ -1,4 +1,4 @@
-// Fault checks for `acp-oc2d`: what survives a failure that leaves a commit
+// Fault checks for `folder-oc2d`: what survives a failure that leaves a commit
 // applied and the floor behind it.
 //
 // Run: bun checks/faults.ts

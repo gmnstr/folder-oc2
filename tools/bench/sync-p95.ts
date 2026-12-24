@@ -1,6 +1,6 @@
 // C10b/E5 harness — per-sync cost at a realistic history size.
 //
-//   bun tools/bench/sync-p95.ts --bin project/target/debug/acp-oc2d \
+//   bun tools/bench/sync-p95.ts --bin project/target/debug/folder-oc2d \
 //     --mib 5 --sessions 1 --calls 30 --limit 200000
 //
 // One daemon, `--sessions` resident sessions, each call re-sending the FULL history
@@ -20,7 +20,7 @@ const arg = (name: string, fallback?: string): string => {
   throw new Error(`missing --${name}`);
 };
 
-const BIN = arg("bin", "project/target/debug/acp-oc2d");
+const BIN = arg("bin", "project/target/debug/folder-oc2d");
 const MIB = Number(arg("mib", "5"));
 const SESSIONS = Number(arg("sessions", "1"));
 const CALLS = Number(arg("calls", "30"));

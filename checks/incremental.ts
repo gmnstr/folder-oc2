@@ -25,7 +25,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { SHIPPED_SETTINGS } from "./daemon-args.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const SRC = `${import.meta.dir}/../project/src`
 
 let failures = 0

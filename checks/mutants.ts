@@ -314,7 +314,7 @@ const SELF_TEST_MUTANT: Mutant = {
 
 const EXCLUDED = ["project/target", ".git", "node_modules"]
 /** The one thing under `project/target` a check really reads: the daemon binary. */
-const KEPT = ["project/target/debug/acp-oc2d"]
+const KEPT = ["project/target/debug/folder-oc2d"]
 
 /**
  * The tally every check prints last: `FAIL (2)` (checks/accounting.ts:725) and the

@@ -1,4 +1,4 @@
-// Lossless-transport checks for `acp-oc2d`.
+// Lossless-transport checks for `folder-oc2d`.
 //
 // Run: bun checks/lossless.ts
 //

@@ -1,5 +1,5 @@
 /**
- * Shared loaders and parsers for the two ACP-OC2 summary graders.
+ * Shared loaders and parsers for the two folder-oc2 summary graders.
  *
  * The graders exist because the committed artifacts cannot be graded by
  * themselves: a summary's body never reaches a log line (`plugin/index.ts:1556`

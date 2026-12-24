@@ -1,7 +1,7 @@
 // G9b: a batched proposal commits several checkpoints as one revision, measured
 // through the real plugin → daemon path and not only against the daemon wire.
 //
-//   bun checks/replay-batch.ts                 (needs project/target/debug/acp-oc2d; ~3 x 20 s)
+//   bun checks/replay-batch.ts                 (needs project/target/debug/folder-oc2d; ~3 x 20 s)
 //   bun checks/replay-batch.ts --base /tmp/work/oc2-batch
 //   bun checks/replay-batch.ts --incremental-settings <file>   (informational, see below)
 //
@@ -66,7 +66,7 @@
 //
 // The frozen arm is the *frozen pair* when `--frozen-triple <dir>` is given: the
 // pre-change daemon binary, the plugin tree and the settings file that ship today,
-// extracted side by side (`<dir>/acp-oc2d`, `<dir>/plugin/index.ts`,
+// extracted side by side (`<dir>/folder-oc2d`, `<dir>/plugin/index.ts`,
 // `<dir>/project/settings-v3.json`). Without the flag the frozen arm is the same
 // build with batching off — a valid comparison, but not the shipped pair, and the
 // table says which one ran.
@@ -86,7 +86,7 @@ mkdirSync(BASE, { recursive: true })
 
 /** The frozen pair: pre-change daemon, the plugin tree that ships, the settings
  * file that ships — extracted side by side under one directory. */
-const FROZEN_BIN = TRIPLE ? join(TRIPLE, "acp-oc2d") : join(ROOT, "project", "target", "debug", "acp-oc2d")
+const FROZEN_BIN = TRIPLE ? join(TRIPLE, "folder-oc2d") : join(ROOT, "project", "target", "debug", "folder-oc2d")
 const FROZEN_PLUGIN = TRIPLE ? join(TRIPLE, "plugin", "index.ts") : join(ROOT, "plugin", "index.ts")
 const FROZEN_SETTINGS = TRIPLE ? join(TRIPLE, "project", "settings-v3.json") : SHIPPED
 

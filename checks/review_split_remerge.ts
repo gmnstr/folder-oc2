@@ -1,4 +1,4 @@
-// Split / remerge checks for `acp-oc2d`.
+// Split / remerge checks for `folder-oc2d`.
 //
 // Run: bun checks/review_split_remerge.ts
 //

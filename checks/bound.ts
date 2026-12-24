@@ -1,4 +1,4 @@
-// Bound checks for `acp-oc2d`.
+// Bound checks for `folder-oc2d`.
 //
 // Run: bun checks/bound.ts
 //
@@ -18,7 +18,7 @@ import { policyFile } from "./policy.ts"
 // the prompt and in `bound_tokens`. The prompt is the daemon's own sentence, so it
 // is read back rather than inferred: "this fold stands for N tokens of history".
 const standsFor = (fold: any): number => Number(/stands for (\d+) tokens/.exec(String(fold?.prompt ?? ""))?.[1] ?? 0)
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-bound-"))
 const session = "ses_bound_checks"
 const LIMIT = 1000

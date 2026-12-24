@@ -7,7 +7,7 @@
 // although the projection was intact and every child was still there.
 //
 // Why that can only be a defect: the kernel decides which retirements are
-// legitimate (`check_retirement_status`, ../acp-rust/src/kernel.rs:2597-2664).
+// legitimate (`check_retirement_status`, ../folder/src/kernel.rs:2597-2664).
 // An *active* block may not name an active child (kernel.rs:2652-2655), so every
 // child of an active parent is retired by construction; and "Ordinary retirement
 // is *not* invalidity. A consumed, decomposed or unfolded dependency stays legal

@@ -45,7 +45,7 @@ const watchdog = setTimeout(() => {
 watchdog.unref?.()
 
 const dir = mkdtempSync(join(tmpdir(), "acp-abandoned-"))
-const backend = new Backend(`${import.meta.dir}/../project/target/debug/acp-oc2d`, dir, settingsPath)
+const backend = new Backend(`${import.meta.dir}/../project/target/debug/folder-oc2d`, dir, settingsPath)
 const rows = Array.from({ length: 12 }, (_, i) => ({
   id: `msg_${i}`, type: "user", text: `turn ${i}: ${"context ".repeat(120)}`,
 }))

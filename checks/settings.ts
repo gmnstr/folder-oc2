@@ -1,4 +1,4 @@
-// Settings checks for `acp-oc2d` and the shim.
+// Settings checks for `folder-oc2d` and the shim.
 //
 // Run: bun checks/settings.ts
 //
@@ -31,7 +31,7 @@ import { parseSettings, readSettings } from "../plugin/settings"
 
 const { Backend, handleContext, resolveSettingsFile } = await import("../plugin/index.ts")
 
-const BIN = `${import.meta.dir}/../project/target/debug/acp-oc2d`
+const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const dir = mkdtempSync(join(tmpdir(), "acp-settings-"))
 

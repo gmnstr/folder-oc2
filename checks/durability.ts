@@ -1,4 +1,4 @@
-// Durability checks for `acp-oc2d`.
+// Durability checks for `folder-oc2d`.
 //
 // Run: bun checks/durability.ts
 //

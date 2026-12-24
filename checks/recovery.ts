@@ -1,4 +1,4 @@
-// Recovery checks for `acp-oc2d`.
+// Recovery checks for `folder-oc2d`.
 //
 // Run: bun checks/recovery.ts
 //

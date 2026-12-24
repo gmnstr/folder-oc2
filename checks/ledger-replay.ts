@@ -1,5 +1,5 @@
 /**
- * ACP-OC2 A5, the single entry: four arms on each of two histories, and the
+ * folder-oc2 A5, the single entry: four arms on each of two histories, and the
  * deterministic fidelity grader for the text the ledger arms carry.
  *
  * The four arms are a 2x2 — the projection (shipped policy vs the canonical ledger

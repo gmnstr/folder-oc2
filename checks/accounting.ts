@@ -21,7 +21,7 @@ const path = await import("node:path")
 const ROOT = path.resolve(import.meta.dir, "..")
 const { readSettings } = await import("../plugin/settings.ts")
 const settings = await readSettings(`${import.meta.dir}/../project/settings-v3.json`)
-const BIN = `${ROOT}/project/target/debug/acp-oc2d`
+const BIN = `${ROOT}/project/target/debug/folder-oc2d`
 const LIMIT = 20
 
 let failures = 0

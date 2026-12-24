@@ -3,7 +3,7 @@
  *
  * This file moves three things and decides two:
  *
- *   1. the session's persisted rows go to the Rust backend (`acp-oc2d`) and the
+ *   1. the session's persisted rows go to the Rust backend (`folder-oc2d`) and the
  *      projection it answers with is materialised onto the outgoing request,
  *   2. when the backend proposes a fold, the model call is made here and the text
  *      handed back,
@@ -81,7 +81,7 @@ export type { ModelPolicy, ModelKind, Settings } from "./settings"
 export { EventLog } from "./events"
 export type { EventKind, EventStatus } from "./events"
 
-const DEFAULT_BACKEND = "acp-oc2d"
+const DEFAULT_BACKEND = "folder-oc2d"
 const DEFAULT_STATE_DIR = ".acp-oc2"
 
 /** N13/D12: one absolute state directory, resolved once at setup.
@@ -168,7 +168,7 @@ function lostCommits(deps: ContextDeps): Map<string, Unresolved> {
 }
 
 interface Options {
-  /** Path to the `acp-oc2d` binary. */
+  /** Path to the `folder-oc2d` binary. */
   backend?: string
   /** Directory for journals, lock files and store ids. */
   stateDir?: string

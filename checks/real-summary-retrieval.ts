@@ -1,5 +1,5 @@
 /**
- * Retrieval grader for ACP-OC2 summaries.
+ * Retrieval grader for folder-oc2 summaries.
  *
  * Two questions, both answered from the capture alone:
  *

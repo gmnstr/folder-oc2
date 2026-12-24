@@ -3,7 +3,7 @@
 //
 // Bare run executes this group and exits non-zero unless every arm in it meets
 // its expectation. verify.sh discovers this file through `checks/*.ts`, bounds
-// it with CHECK_BUDGET_S (900 s) and probes for leftover `acp-oc2d` processes
+// it with CHECK_BUDGET_S (900 s) and probes for leftover `folder-oc2d` processes
 // afterwards, so it must never need arguments to be a gate.
 //
 // Group B carries the remaining arms: the 60k omit arm, prose/rollup arms, both

@@ -1,4 +1,4 @@
-// Restart-durability checks for `acp-oc2d`.
+// Restart-durability checks for `folder-oc2d`.
 //
 // Run: bun checks/lineage.ts
 //
