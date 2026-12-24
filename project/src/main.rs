@@ -2260,7 +2260,7 @@ impl Session {
     /// span's disposition is recorded as a silence — visible, and unable to spend the
     /// retry or shrink the next ask.
     fn expire_pending(&mut self) {
-        if self.pending.as_ref().is_some_and(|pending| pending.issued.elapsed() >= FOLD_LEASE) {
+        if self.pending.as_ref().is_some_and(|pending| !lease_running(pending)) {
             self.refuse_pending(0, RefusalKind::Timeout);
             self.pending = None;
         }
@@ -5717,17 +5717,12 @@ impl Session {
         Ok(serde_json::json!({"matches": matches}))
     }
 
-    /// The mass the economic trigger counts right now: the largest eligible run, or the
-    /// range itself once a run reaches it. The planner is a pure read of the view.
+    /// The mass the economic trigger counts right now, decided by the same function
+    /// the planner uses, so status and a sync cannot disagree about the gate.
     fn economic_mass(&self, view: &RenderView) -> Option<u64> {
         let host = self.host.as_ref()?;
-        let limits = self.economic_limits();
-        let policy = EconomicPolicy { fold_range_tokens: limits.range, fold_keep_tail_tokens: limits.tail };
-        match plan_economic(&host.kernel, &host.history, view, &policy, &budget::CharsPerToken).ok()? {
-            EconomicPlan::Due(_) => Some(limits.range),
-            EconomicPlan::NotDue(NotDue::BelowThreshold { found, .. }) => Some(found),
-            EconomicPlan::NotDue(NotDue::NothingEligible) => Some(0),
-        }
+        let withheld = self.obligations.rows(&host.history);
+        economic_eligible_mass(host, view, &self.economic_limits(), &self.suppressed, &self.leaf_refusals, &withheld)
     }
 
     /// The facts `fold_gate::verdict` is decided by, read from this session at status time.
@@ -5759,7 +5754,9 @@ impl Session {
             economic_eligible_tokens: if range > 0 { self.economic_mass(view) } else { None },
             ..Default::default()
         };
-        if let Some(standing) = self.pending.as_ref() {
+        // A lapsed lease is not a standing proposal: the next sync releases it, so status
+        // must not report it as waiting for an answer.
+        if let Some(standing) = self.pending.as_ref().filter(|pending| lease_running(pending)) {
             facts.plan_found = Some(true);
             facts.plan_is_rollup = true;
             facts.standing_lease_secs =
@@ -10765,20 +10762,62 @@ fn economic_plan(
                 .then_some(Plan::Fold { span: Span { covered } })
         }
         EconomicPlan::NotDue(_) if merging => {
-            let view_tokens = budget::view_tokens(view, &budget::CharsPerToken);
-            let RollupDue::Due(rollup) =
-                rollup_when_due(&host.kernel, &host.history, &RollupPolicy { max_children: 2 }, &econ.gate, view_tokens, &budget::CharsPerToken)
-            else {
-                return None;
-            };
-            let set: BTreeSet<MsgId> = rollup.covered.iter().copied().collect();
-            let fresh = !suppressed.holds(&host.history, &set)
-                && !refused.exhausted(marks, &set)
-                && !set.iter().any(|id| withheld.contains(id));
-            fresh.then_some(Plan::Rollup { rollup })
+            economic_rollup(host, view, econ, suppressed, refused, withheld).map(|rollup| Plan::Rollup { rollup })
         }
         EconomicPlan::NotDue(_) => None,
     }
+}
+
+/// The rollup the economic trigger offers when no leaf is due: the tier gate's first
+/// candidate, unless a refusal, a suppression or a withheld row rules it out. The planner
+/// and the status mass both call this, so a rollup counts toward the gate exactly when a
+/// sync would offer it.
+fn economic_rollup(
+    host: &DurableHost,
+    view: &RenderView,
+    econ: &EconomicLimits,
+    suppressed: &Suppression,
+    refused: &LeafRefusals,
+    withheld: &BTreeSet<MsgId>,
+) -> Option<Rollup> {
+    let view_tokens = budget::view_tokens(view, &budget::CharsPerToken);
+    let RollupDue::Due(rollup) =
+        rollup_when_due(&host.kernel, &host.history, &RollupPolicy { max_children: 2 }, &econ.gate, view_tokens, &budget::CharsPerToken)
+    else {
+        return None;
+    };
+    let marks = history_marks(&host.history);
+    let set: BTreeSet<MsgId> = rollup.covered.iter().copied().collect();
+    let fresh = !suppressed.holds(&host.history, &set)
+        && !refused.exhausted(marks, &set)
+        && !set.iter().any(|id| withheld.contains(id));
+    fresh.then_some(rollup)
+}
+
+/// The mass the economic trigger counts for a view: the range once a due leaf run or an
+/// offerable rollup reaches it, otherwise the eligible mass the planner found short of it.
+/// Status reads this; the planner acts on the same leaf and rollup decisions.
+fn economic_eligible_mass(
+    host: &DurableHost,
+    view: &RenderView,
+    econ: &EconomicLimits,
+    suppressed: &Suppression,
+    refused: &LeafRefusals,
+    withheld: &BTreeSet<MsgId>,
+) -> Option<u64> {
+    let policy = EconomicPolicy { fold_range_tokens: econ.range, fold_keep_tail_tokens: econ.tail };
+    match plan_economic(&host.kernel, &host.history, view, &policy, &budget::CharsPerToken).ok()? {
+        EconomicPlan::Due(_) => Some(econ.range),
+        EconomicPlan::NotDue(_) if economic_rollup(host, view, econ, suppressed, refused, withheld).is_some() => Some(econ.range),
+        EconomicPlan::NotDue(NotDue::BelowThreshold { found, .. }) => Some(found),
+        EconomicPlan::NotDue(NotDue::NothingEligible) => Some(0),
+    }
+}
+
+/// Whether a pending proposal's lease still runs. Sync releases a lapsed lease and status
+/// reads the lease with this same test, so both judge an expired proposal the same way.
+fn lease_running(pending: &Pending) -> bool {
+    pending.issued.elapsed() < FOLD_LEASE
 }
 
 /// The next thing the policy wants done, in the order it prefers.
@@ -19660,6 +19699,70 @@ mod economic_tests {
         let mut session = Session::new(dir, "ses_economic_zero", 102_774, economic(0));
         let reply = session.sync(&material(150), None, None).expect("sync");
         assert!(reply["fold"].is_null(), "with the trigger off, a quiet projection is not folded: {reply}");
+    }
+
+    /// The economic mass status reads must count a rollup the sync would offer: with no
+    /// leaf due, an offerable rollup puts the mass at the range, as the planner sees it.
+    #[test]
+    fn the_economic_mass_counts_a_rollup_the_sync_would_offer() {
+        let dir = scratch("rollup-mass");
+        let mut json: serde_json::Value = serde_json::from_str(include_str!("../settings-v3.json")).expect("the shipped policy");
+        // Thresholds low enough that two summaries of a few hundred tokens stand as a block
+        // mass a tier merge will take, with the mass share off.
+        json["tier_nudge_tokens"] = serde_json::json!({"t1": 1000, "t2": 1000, "t3": 1000});
+        json["tier_mass_share"] = serde_json::json!(0.0);
+        let mut policy = crate::config::parse(&json.to_string()).expect("a complete policy");
+        policy.settings.max_context_pressure = settings::Ratio::new(1, 10);
+        policy.limits.fold_range_tokens = 20_000;
+        policy.limits.fold_keep_tail_tokens = 8_000;
+        policy.limits.fold_target_tokens = 2_000;
+        let range = policy.limits.fold_range_tokens;
+        let mut session = Session::new(dir, "ses_economic_rollup_mass", 102_774, policy);
+        let summary = "a summary of the rows, kept whole. ".repeat(120);
+        let mut rows = material(150);
+        let mut rollups = 0;
+        for _ in 0..20 {
+            // The session has no host before its first sync, so the first pass has no mass.
+            let mass = if session.host.is_some() {
+                let view = session.view().expect("view");
+                session.economic_mass(&view)
+            } else {
+                None
+            };
+            let reply = session.sync(&rows, None, None).expect("sync");
+            let fold = reply["fold"].clone();
+            if fold.is_object() {
+                if sources(&fold).iter().any(|handle| handle.starts_with('b')) {
+                    rollups += 1;
+                    assert_eq!(mass, Some(range), "a rollup the sync offers counts as the range");
+                }
+                let token = fold["token"].as_str().expect("a token").to_string();
+                session.commit(&summary, &token).expect("commit");
+            }
+            let n = rows.len();
+            rows.push(Row {
+                id: format!("msg_{n:03}"),
+                raw: serde_json::json!({"type": "user", "text": format!("row {n} {}", "lorem ipsum dolor sit amet ".repeat(60))}),
+            });
+        }
+        assert!(rollups > 0, "the scenario must reach a rollup, or it proves nothing");
+    }
+
+    /// A proposal whose lease has run out is not reported as standing: sync releases it,
+    /// and status must not say it still waits for an answer.
+    #[test]
+    fn a_lapsed_lease_is_not_reported_as_a_standing_proposal() {
+        let dir = scratch("lapsed-lease");
+        let mut session = Session::new(dir, "ses_economic_lapsed", 102_774, economic(20_000));
+        let rows = material(150);
+        session.sync(&rows, None, None).expect("sync");
+        session.pending.as_mut().expect("a standing proposal").issued = Instant::now() - FOLD_LEASE;
+        let status = session.status().expect("status");
+        assert!(
+            !status["gate"].to_string().contains("already waits"),
+            "a lapsed proposal is not waiting for its answer: {}",
+            status["gate"]
+        );
     }
 
     /// A committed economic fold is not followed by an offer over the same rows.
