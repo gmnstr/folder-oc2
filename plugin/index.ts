@@ -257,6 +257,8 @@ export interface SyncReply {
      * exactly it is what made the live pilot write answers that were thrown away
      * (REVIEW-2026-11-13 F2). A daemon that predates the field omits it. */
     readonly summary_target_tokens?: number
+    /** The output limit the daemon allows this summary call. */
+    readonly output_allowance_tokens?: number
     /** One entry per section this proposal asks its answer for, in prompt order
      * (`project/src/main.rs:4693-4700`). A batched fold states one entry per
      * section, each carrying the bound and ask of the rows it stands for; a
@@ -2694,7 +2696,7 @@ async function foldOnce(
       deps,
       sessionID,
       fold.token,
-      summaryWork(deps, sessionID, prompt, summaryModel, model, wanted),
+      summaryWork(deps, sessionID, prompt, summaryModel, model, wanted, fold.output_allowance_tokens),
     )
     let generated: any
     try {

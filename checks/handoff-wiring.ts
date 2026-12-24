@@ -93,7 +93,7 @@ function daemon() {
           state: "over",
           tokens: 26_224,
           moves: [{ kind: "fold", span: ["u1", "u2"] }],
-          fold: { token: state.token, sources: ["u1", "u2"], span: ["u1", "u2"], prompt: state.prompt },
+          fold: { token: state.token, sources: ["u1", "u2"], span: ["u1", "u2"], prompt: state.prompt, output_allowance_tokens: 12_000 },
           ...(named === undefined ? {} : { projection: named }),
         }
       }
@@ -109,7 +109,7 @@ function daemon() {
 /** A host: the hook registry, the session route and the stateless route, both stubbed. */
 function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean; answers?: string[] } = {}) {
   const hooks = new Map<string, (event: any) => any>()
-  const sessionCalls: Array<{ prompt: string; keys: string[]; after: any[] }> = []
+  const sessionCalls: Array<{ prompt: string; keys: string[]; after: any[]; maxTokens?: number }> = []
   const statelessCalls: Array<{ prompt: string; model: any }> = []
   const h = {
     hooks,
@@ -135,7 +135,7 @@ function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean
             options: {},
           }
           if (!h.skipHook) hooks.get("generate")?.(event)
-          sessionCalls.push({ prompt: input.prompt, keys: Object.keys(input).sort(), after: event.messages })
+          sessionCalls.push({ prompt: input.prompt, keys: Object.keys(input).sort(), after: event.messages, maxTokens: event.options.maxTokens })
           if (h.throws) throw new Error("the session route is gone")
           if (h.rejects) return Promise.reject(new Error("the session route rejected"))
           const text = h.answers.length > 0 ? (h.answers.shift() as string) : SUMMARY
@@ -250,6 +250,7 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
   const wrapped = (array: unknown) => containsText(array, 'conversation-checkpoint source=')
   check("the summary in the prime stands in its envelope", wrapped(prime?.after), JSON.stringify(prime?.after).slice(0, 200))
   check("the prime also carries the row that arrived during the hold", containsText(prime?.after.slice(0, -1), "a later row"))
+  check("the daemon's output allowance reaches the summary request", prime?.maxTokens === 12_000, `maxTokens ${prime?.maxTokens}`)
   check("the prime call has only sessionID and prompt", JSON.stringify(prime?.keys) === JSON.stringify(["prompt", "sessionID"]))
   check("the prime ended the hold with one primed line", handoffLines(w).length === 1 && handoffLines(w)[0]?.reason === "primed" && handoffLines(w)[0]?.cached_tokens === 4321, JSON.stringify(handoffLines(w)))
   const t3 = await turn(w, hostRows(["a later row", "one more"]))
