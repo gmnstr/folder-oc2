@@ -41,6 +41,8 @@ function stubHost(options: { noOptions?: boolean } = {}) {
   const hooks = new Map<string, (event: any) => any>()
   const sessionEvents: any[] = []
   const statelessArgs: any[] = []
+  // Runs before the generate hook sees the request, so a check can read what the plugin holds then.
+  const seen: { beforeHook?: (sessionID: string) => void } = {}
   const ctx = {
     session: {
       hook: async (name: string, fn: (event: any) => any) => {
@@ -54,6 +56,7 @@ function stubHost(options: { noOptions?: boolean } = {}) {
           messages: [user("u1", "alpha"), user("prompt", input.prompt)],
           ...(options.noOptions === true ? {} : { options: { maxTokens: 1_024 } }),
         }
+        seen.beforeHook?.(input.sessionID)
         hooks.get("generate")?.(event)
         sessionEvents.push(event)
         return Promise.resolve({ text: "Summary of the first row.", tokens: { cache: { read: 0 } } })
@@ -66,7 +69,7 @@ function stubHost(options: { noOptions?: boolean } = {}) {
       },
     },
   }
-  return { ctx, hooks, sessionEvents, statelessArgs }
+  return { ctx, hooks, sessionEvents, statelessArgs, seen }
 }
 
 /** A plugin instance with handoff on, and the session marked as routed through `http.request`
@@ -132,6 +135,70 @@ async function world(options: { routed: boolean; noOptions?: boolean }) {
   const w = await world({ routed: true, noOptions: true })
   await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
   check("a request without options records no applied limit", w.state.limits?.get(SID) === null, `recorded ${w.state.limits?.get(SID)}`)
+}
+
+// ---------------------------------------------------------------------------
+// Per-session handoff state has one lifecycle: the machine's record of a session.
+// ---------------------------------------------------------------------------
+
+const ANCHOR = { rowIds: [], model: KEY, agent: "", systemDigest: "", toolsDigest: "" }
+const SESSION_CAP = 32
+
+/** Hold a session the way the plugin does after a commit: the machine's ticket and the plugin's copy. */
+function holdSession(state: any, session: string, newEntries: unknown[]) {
+  const begun = state.machine.begin(session, { anchor: ANCHOR, newEntries, facts: { ...ANCHOR, forked: false, oldFits: true } })
+  if (!begun.ok) throw new Error(`begin refused: ${begun.code}`)
+  state.held.set(session, { old: [], ticket: begun.ticket })
+  state.last.set(session, { anchor: ANCHOR, entries: [], messages: [], fits: () => true })
+  return begun.ticket
+}
+
+// 7. The machine forgets its oldest session past the cap: the plugin's copies go with it.
+{
+  const w = await world({ routed: false })
+  const state = w.state
+  holdSession(state, "evict-0", [{ kind: "message", id: "n0" }])
+  state.routes.add("evict-0")
+  for (let i = 1; i <= SESSION_CAP; i++) state.machine.begin(`evict-${i}`, { anchor: ANCHOR, newEntries: [{ kind: "message", id: `n${i}` }], facts: { ...ANCHOR, forked: false, oldFits: true } })
+  check("the machine forgets the oldest session past the cap", state.machine.stats("evict-0").state === "idle")
+  check("an evicted session leaves no held copy", !state.held.has("evict-0"), `held ${state.held.has("evict-0")}`)
+  check("an evicted session leaves no last-dispatch copy", !state.last.has("evict-0"), `last ${state.last.has("evict-0")}`)
+  check("an evicted session leaves no route mark", !state.routes.has("evict-0"), `routes ${state.routes.has("evict-0")}`)
+}
+
+// 8. Forgetting a session drops the plugin's copies for it too.
+{
+  const w = await world({ routed: false })
+  const state = w.state
+  holdSession(state, "forgotten", [{ kind: "message", id: "f0" }])
+  state.primedEnded.add("forgotten")
+  state.machine.forget("forgotten")
+  check("forget drops the held copy", !state.held.has("forgotten"))
+  check("forget drops the last-dispatch copy", !state.last.has("forgotten"))
+  check("forget drops the primed-ended mark", !state.primedEnded.has("forgotten"))
+}
+
+// 9. A held copy whose ticket the machine no longer holds is refused: the summary call
+//    plans the host's own dispatch, never the stale target.
+{
+  const w = await world({ routed: true })
+  const state = w.state
+  const stale = { kind: "message", id: "row-a" }
+  holdSession(state, SID, [stale])
+  state.last.set(SID, {
+    anchor: ANCHOR,
+    entries: [],
+    messages: [user("u1", "alpha"), user("row-a", "the row the stale target names")],
+    fits: () => true,
+  })
+  // A second commit retargets the hold: the copy the plugin kept now names a ticket the machine has voided.
+  state.machine.begin(SID, { anchor: ANCHOR, newEntries: [{ kind: "message", id: "row-b" }], facts: { ...ANCHOR, forked: false, oldFits: true } })
+  let planned: number | undefined
+  w.stub.seen.beforeHook = (sid: string) => {
+    planned = state.armed.get(sid)?.target?.length
+  }
+  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
+  check("a stale held target is not sent in the summary call", planned === 0, `planned target length ${planned}`)
 }
 
 console.log(failures === 0 ? "all handoff-lifecycle checks passed" : `${failures} handoff-lifecycle check(s) failed`)

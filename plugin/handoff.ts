@@ -109,7 +109,13 @@ export interface Handoff {
     ticket: Ticket,
     result: { readonly ok: boolean; readonly cachedTokens: number },
   ): TicketStep
+  /** Drops the session's record. `onForget` is told, so the copies a caller keeps go too. */
   forget(session: string): void
+  /** Records a session as seen, with no decision, so the cap governs its copies too. */
+  observe(session: string): void
+  /** The ticket the hold's latest begin issued, or null when no hold stands. A copy held under
+   * any other ticket is stale. */
+  current(session: string): Ticket | null
   stats(session: string): HandoffStats
 }
 
@@ -125,6 +131,8 @@ interface Hold {
   running: Ticket | null
   /** Set when the hold ends; the next `project` answers with it and drops the hold. */
   end: EndReason | null
+  /** The ticket of the latest begin. Kept once issued, so `current` can name it. */
+  latest: Ticket | null
 }
 
 interface Session {
@@ -182,8 +190,9 @@ export function primeBodyMatches(primeBody: Uint8Array, foregroundBody: Uint8Arr
   return commonPrefixBytes(primeBody, foregroundBody) >= minShare * primeBody.length
 }
 
-/** A new machine with no sessions. */
-export function createHandoff(): Handoff {
+/** A new machine with no sessions. `onForget` is told each session the machine drops, whether
+ * the cap evicts it or `forget` names it, so per-session state kept outside shares its lifetime. */
+export function createHandoff(options: { onForget?: (session: string) => void } = {}): Handoff {
   // Insertion order is recency: a touched session is moved to the end.
   const sessions = new Map<string, Session>()
 
@@ -205,6 +214,7 @@ export function createHandoff(): Handoff {
       const [oldest] = sessions.keys()
       if (oldest === undefined) break
       sessions.delete(oldest)
+      options.onForget?.(oldest)
     }
     return fresh
   }
@@ -229,7 +239,7 @@ export function createHandoff(): Handoff {
       let hold: Hold
       if (held === null) {
         record.stats = blankStats()
-        hold = { anchor: input.anchor, target: input.newEntries, phase: "holding", issued: null, running: null, end: null }
+        hold = { anchor: input.anchor, target: input.newEntries, phase: "holding", issued: null, running: null, end: null, latest: null }
         record.hold = hold
       } else {
         // A second fold during the hold: the target moves, the running prime is void, and
@@ -242,11 +252,13 @@ export function createHandoff(): Handoff {
 
       const ticket: Ticket = Object.freeze({ session, target: hold.target })
       hold.issued = ticket
+      hold.latest = ticket
       return { ok: true, ticket }
     },
 
     project(session, facts) {
-      const record = touch(session)
+      // Opening the record here, not only in `begin`, puts every session a request reaches under the cap.
+      const record = open(session)
       const held = record?.hold
       if (record === undefined || held === undefined || held === null) return { use: "new", reason: "idle" }
 
@@ -308,6 +320,17 @@ export function createHandoff(): Handoff {
 
     forget(session) {
       sessions.delete(session)
+      options.onForget?.(session)
+    },
+
+    observe(session) {
+      open(session)
+    },
+
+    current(session) {
+      const held = touch(session)?.hold ?? null
+      if (held === null || held.phase === "ended") return null
+      return held.latest
     },
 
     stats(session) {

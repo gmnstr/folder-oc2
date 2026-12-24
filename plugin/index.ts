@@ -2330,8 +2330,10 @@ function sessionPlan(
   const state = handoffOf(deps)
   const last = state?.last.get(sessionID)
   if (state === undefined || last === undefined) return undefined
+  // A held copy counts only while the machine's latest ticket for the session is its ticket.
   const held = state.held.get(sessionID)
-  const target = held !== undefined ? held.ticket.target : last.entries
+  const current = held !== undefined && state.machine.current(sessionID) === held.ticket ? held : undefined
+  const target = current !== undefined ? current.ticket.target : last.entries
   const entries = target.length === 0 ? [] : extendProjection(target, last.messages)
   if (entries === undefined) return undefined
   const shaped = applyProjection(last.messages as Message[], entries)
@@ -2339,7 +2341,7 @@ function sessionPlan(
   const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: prompt }] }
   if (!last.fits([...shaped, promptRow])) return undefined
   // A prime starts only when a hold stands and the machine accepts its ticket.
-  const ticket = held !== undefined && state.machine.primeStarted(sessionID, held.ticket).ok ? held.ticket : undefined
+  const ticket = current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok ? current.ticket : undefined
   return { target, ticket }
 }
 
@@ -2549,8 +2551,19 @@ function handoffDispatch(
  * stream behind it, and `session.generate` reports the cached tokens itself. The generate hook writes the projection of the summary call
  * on the session route into that call's request, and changes nothing else. */
 export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffState> {
+  // One lifecycle for every per-session copy: the machine's record of a session is the owner.
+  // When the machine forgets a session, each copy the plugin keeps for it goes too.
   const state: HandoffState = {
-    machine: createHandoff(),
+    machine: createHandoff({
+      onForget: (session) => {
+        state.routes.delete(session)
+        state.last.delete(session)
+        state.held.delete(session)
+        state.primedEnded.delete(session)
+        state.armed.delete(session)
+        state.limits.delete(session)
+      },
+    }),
     routes: new Set(),
     last: new Map(),
     held: new Map(),
@@ -2561,7 +2574,9 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
   deps.handoffState = state
   await ctx.session.hook("http.request", (event: any) => {
     const sessionID = String(event?.sessionID ?? "")
-    if (sessionID !== "") state.routes.add(sessionID)
+    if (sessionID === "") return
+    state.routes.add(sessionID)
+    state.machine.observe(sessionID)
   })
   await ctx.session.hook("generate", (event: any) => {
     const sessionID = String(event?.sessionID ?? "")
