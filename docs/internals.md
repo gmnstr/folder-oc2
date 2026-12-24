@@ -14,6 +14,7 @@ project/profiles/   the shipped policy profiles (bili.json)
 project/settings-v3.json  the pressure profile
 plugin/             the OpenCode plugin (TypeScript; no npm dependencies)
 plugin/projection.ts  builds the projection the daemon describes, apart from the host runtime
+plugin/tool-call-watch.ts  sees whether a summary answer came with a tool call
 checks/             one TypeScript check per behaviour; each file's header says what it checks
 checks/fixtures/    fixtures the checks read (captures, envelopes, stores and requests)
 docs/               this file, and the other reference pages
@@ -227,6 +228,7 @@ The checks are in `checks/`. Each file opens with a header that says what it che
   only when its length is not the one the daemon left, and rewritten whole only at conversion and at
   compaction.
 - The pressure target is best effort. The daemon aims at `target_tokens`, and a history whose
-  protected tail is larger than the target cannot reach it.
+  protected tail is larger than the target cannot reach it. A last user message larger than
+  the target is such a tail: it is never digested or withheld.
 - A tool call and its result are folded together or not at all, so a call whose result is still in the
   protected tail also holds back the rows between them.

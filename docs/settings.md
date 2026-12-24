@@ -24,7 +24,7 @@ with the value in the table for the profile named.
 | `profile` | The name of a shipped profile, `bili` or `pressure`. Absent means `bili`. An unknown name is refused, and the error lists the known names. |
 | `settingsFile` | The path to a policy file of your own. It is resolved to a real path, and it must be a regular file. |
 | `stateDir` | The state directory. It is resolved once, at setup, to an absolute path. The default is `.folder-oc2` under the project directory. |
-| `handoff` | `"on"` or `"off"`. The default is `"off"`. See below. |
+| `handoff` | Experimental. `"on"` or `"off"`. The default is `"off"`. See below. |
 
 `profile` and `settingsFile` cannot be given together. The plugin refuses both with
 `name a settings profile or a settings file, not both`.
@@ -34,19 +34,21 @@ setup and leaves context management off for that session. It does not fall back 
 
 ### Summary requests
 
-A summary request goes through the session. It carries the session's system prompt and tools, then only the fold prompt, which quotes the rows it covers. The prompt forbids tool calls in words. An answer without text is asked for once more. The request states an output limit (`fold_output_floor_tokens`). The summary is written at the session's own variant: `session.generate` takes no model, and the host's model hook does not say which request it is asked about. A session at a high reasoning variant therefore gets slower summaries. `detached_folds: 1` keeps a turn that fits from waiting for them.
+A summary request goes through the session. It carries the session's system prompt and tools, then only the fold prompt, which quotes the rows it covers. The prompt forbids tool calls in words. An answer without text is asked for once more, and so is one that came with a tool call: the text beside a call is not the summary. OpenCode returns the text alone, so the plugin looks for the call in the provider's response as it passes, and changes nothing in it. The request states an output limit (`fold_output_floor_tokens`). The summary is written at the session's own variant: `session.generate` takes no model, and the host's model hook does not say which request it is asked about. A session at a high reasoning variant therefore gets slower summaries. `detached_folds: 1` keeps a turn that fits from waiting for them.
 
-The plugin falls back to OpenCode's stateless call when the host has no `session.generate` or no generate hook, when the request fails, or when the window has no room for the prompt and the full answer. That call takes only a prompt and a model: it carries no tools, and it runs under the host's own output limit. When the session runs at the `high` variant and the model has a `low` one, this call is written at `low`.
+The plugin falls back to OpenCode's stateless call when the host has no `session.generate` or no generate hook, when it does not show the plugin the response (a provider it does not call over HTTP; the model's later summaries then use the stateless call at once), when the request fails, or when the window has no room for the prompt and the full answer. That call takes only a prompt and a model: it carries no tools, and it runs under the host's own output limit. When the session runs at the `high` variant and the model has a `low` one, this call is written at `low`.
 
 The `usage` event records each summary request: an answer without text and its second request, or a failed request and its fallback, are two events. A request the fold stopped waiting for is recorded as `timeout`, without the tokens it may still use. `variant` is the variant the request was served at. `output_limit` is the limit the request carried, `usage` and `costUsd` are what OpenCode reported. These last three are null for the stateless call. OpenCode adds the cost of summaries that go through the session to the session's total.
 
 ### handoff
 
+The handoff is experimental, and off unless you turn it on.
+
 A fold changes the start of the next request, so the provider's prompt cache usually misses once. With `handoff: "on"`, the plugin makes an attempt to reuse the cache. It is not a guarantee.
 
 After a background fold commits, the conversation keeps its old view for now. New messages are added to that view as they arrive. The next fold's summary request then carries the new view in front of its prompt. When that request has finished, the conversation switches to the new view.
 
-Two things are separate here. Delivery is the plugin sending the new view in the summary request. Cache reuse is the provider reading that view from its cache. The plugin counts a summary as primed when its request carried the new view, its answer had text, and no fallback answered. That is delivery, not reuse. The plugin reads no provider response, so it cannot confirm reuse itself. The `handoff` event reports the cached tokens OpenCode reports for the summary request. That number is measured, and it can be 0.
+Two things are separate here. Delivery is the plugin sending the new view in the summary request. Cache reuse is the provider reading that view from its cache. The plugin counts a summary as primed when its request carried the new view, its answer had text, and no fallback answered. That is delivery, not reuse. The plugin cannot confirm reuse itself. The `handoff` event reports the cached tokens OpenCode reports for the summary request. That number is measured, and it can be 0.
 
 The conversation switches without the warm-up when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails, takes longer than `summariser_timeout_ms`, does not fit the window or falls back to the stateless call, or after 24 requests. The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once.
 
@@ -99,12 +101,12 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `summary_max_tokens` | 4000 | 4000 | The most a summary may be asked to write, in tokens. |
 | `summary_input_share` | 0.75 | 0.75 | The share of the input budget the summary material may take. |
 | `summariser_input_tokens` | 200000 | 200000 | The input budget of the summary model. |
-| `digest_max_tokens` | 2000 | 2000 | The bound on a row's digest. |
-| `digest_text_chars` | 4000 | 4000 | How much of a text part a digest may carry. |
-| `digest_reasoning_chars` | 2000 | 2000 | How much of a reasoning part a digest may carry. |
-| `digest_tool_input_chars` | 2000 | 2000 | How much of a tool input a digest may carry. |
-| `digest_tool_head_chars` | 1200 | 1200 | The start of a tool result a digest may carry. |
-| `digest_tool_tail_chars` | 600 | 600 | The end of a tool result a digest may carry. |
+| `digest_max_tokens` | 2000 | 2000 | The bound on a row's digest, at four characters a token. See below. |
+| `digest_text_chars` | 4000 | 4000 | Not used. The file must state it. |
+| `digest_reasoning_chars` | 2000 | 2000 | Not used. The file must state it. |
+| `digest_tool_input_chars` | 2000 | 2000 | Not used. The file must state it. |
+| `digest_tool_head_chars` | 1200 | 1200 | Not used. The file must state it. |
+| `digest_tool_tail_chars` | 600 | 600 | Not used. The file must state it. |
 | `max_folds_per_turn` | 8 | 8 | The most folds one turn may land. |
 | `turn_work_budget_ms` | 90000 | 90000 | How long one turn may spend choosing folds. |
 | `summariser_timeout_ms` | 120000 | 120000 | The plugin's bound on a summary model call. |

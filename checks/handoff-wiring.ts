@@ -10,6 +10,7 @@
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { throughResponseHook } from "./support/provider-response.ts"
 
 Bun.plugin({
   name: "stub-opencode-plugin",
@@ -21,7 +22,7 @@ Bun.plugin({
   },
 })
 
-const { handleContext, wireHandoff, summaryWork, EventLog } = (await import("../plugin/index.ts")) as any
+const { handleContext, wireHandoff, summaryWork, extendProjection, EventLog } = (await import("../plugin/index.ts")) as any
 const { readSettings } = await import("../plugin/settings.ts")
 
 const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
@@ -70,6 +71,14 @@ function daemon() {
     committed: 0,
     offer: true,
     token: "f1",
+    second: projB as unknown[],
+    /** The rows of the last sync, by id. */
+    rows: [] as unknown[],
+    /** The ones the current projection names one by one, as the daemon names every row it keeps. */
+    kept: () => {
+      const named = new Set((current() as any[]).flatMap((entry) => entry.covers ?? [entry.id]))
+      return state.rows.filter((id) => typeof id === "string" && !named.has(id)).map((id) => ({ kind: "message", id }))
+    },
     // Real prompts span lines and carry quotes, which a JSON rendering would escape.
     prompt: "Condense the two rows.\nKeep \"exact\" values.",
     call: async (request: any): Promise<any> => {
@@ -77,16 +86,12 @@ function daemon() {
       if (request.verb === "commit") {
         state.committed++
         state.offer = false
-        return { version: 2, ok: true, verb: "commit", applied: true, projection: current() }
+        return { version: 2, ok: true, verb: "commit", applied: true, projection: [...current(), ...state.kept()] }
       }
       const base = { version: 2, ok: true, verb: "sync", target_tokens: Number(request.target_tokens), terminal: { kind: "within" } }
       const projection = state.committed > 0 ? current() : undefined
-      // Rows the projection does not cover are named after it, as the daemon names every row it keeps.
-      const covered = new Set((projection ?? []).flatMap((entry: any) => entry.covers ?? []))
-      const kept = (Array.isArray(request.rows) ? request.rows : [])
-        .map((row: any) => row?.id)
-        .filter((id: any) => typeof id === "string" && !covered.has(id))
-      const named = projection === undefined ? undefined : [...projection, ...kept.map((id: string) => ({ kind: "message", id }))]
+      state.rows = (Array.isArray(request.rows) ? request.rows : []).map((row: any) => row?.id)
+      const named = projection === undefined ? undefined : [...projection, ...state.kept()]
       if (state.offer) {
         return {
           ...base,
@@ -101,7 +106,7 @@ function daemon() {
     },
   }
   function current() {
-    return state.committed >= 2 ? projB : projA
+    return state.committed >= 2 ? state.second : projA
   }
   return state
 }
@@ -129,7 +134,7 @@ function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean
           hooks.set(name, fn)
         },
         context: async () => [],
-        generate(input: { sessionID: string; prompt: string }) {
+        async generate(input: { sessionID: string; prompt: string }) {
           if (h.meanwhile !== undefined) h.current = h.meanwhile(h.current)
           const event: any = {
             sessionID: input.sessionID,
@@ -142,7 +147,8 @@ function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean
           if (h.throws) throw new Error("the session route is gone")
           if (h.rejects) return Promise.reject(new Error("the session route rejected"))
           const text = h.answers.length > 0 ? (h.answers.shift() as string) : SUMMARY
-          return Promise.resolve({ text, tokens: { cache: { read: 4321, write: 0 } } })
+          await throughResponseHook(hooks.get("http.response"), input.sessionID, text)
+          return { text, tokens: { cache: { read: 4321, write: 0 } } }
         },
       },
       generate: {
@@ -367,6 +373,40 @@ for (const [name, meanwhile, carried] of [
       : prime === undefined && !primed && w.stub.statelessCalls.length === stateless + 1,
     JSON.stringify({ sent: w.stub.sessionCalls.length - sent, stateless: w.stub.statelessCalls.length - stateless, primed }),
   )
+}
+
+// A second commit gives a standing hold a new target, over rows that came after the ones the hold began
+// on. A row put between those is in neither: the hold began before it and the target does not name it.
+// Nor does the hold know a row that the target's summary covers and that was edited since.
+check("a projection over rows it does not name is refused", extendProjection(projA, hostRows()) !== undefined
+  && extendProjection([...projA, { kind: "message", id: "u3" }], hostRows().toSpliced(2, 0, user("x9", "INSERTED"))) === undefined)
+for (const change of ["appended", "inserted", "edited"]) {
+  const inserted = change === "inserted"
+  const w = await committedWorld(`retarget-${change}`)
+  if (change === "edited") w.backend.second = [{ ...projB[0], covers: ["u1", "u2", "u3", "x0_CCC"] }]
+  // The second fold's summary takes the stateless call, so the hold is not primed and stands.
+  w.deps.summaryRoute.unwatched.add(KEY)
+  w.backend.offer = true
+  w.backend.token = "f2"
+  const before = await turn(w, hostRows(["CCC", "DDD"]))
+  await finishFold(w)
+  w.deps.summaryRoute.unwatched.clear()
+  check("the hold stands through the second commit", !summaryIn(before) && handoffLines(w).length === 0 && w.backend.committed === 2, JSON.stringify(handoffLines(w)))
+  const rows = hostRows(["CCC", "DDD"])
+  if (inserted) rows.splice(rows.length - 1, 0, user("x9", "INSERTED"))
+  else if (change === "edited") rows[3] = user("x0_CCC", "INSERTED")
+  else rows.push(user("x9", "INSERTED"))
+  w.backend.offer = true
+  w.backend.token = "f3"
+  const sent = w.stub.sessionCalls.length
+  const shown = await turn(w, rows)
+  await finishFold(w)
+  check("the conversation itself shows the row", containsText(shown, "INSERTED"))
+  const request = w.stub.sessionCalls[sent]
+  const left = request !== undefined && request.after.length > 1 && !containsText(request.after, "INSERTED")
+  check(`${change}: the row as it is now is never missing from a summary request`, !left, JSON.stringify(request?.after.map((m: any) => m.id)))
+  const primed = handoffLines(w).some((line) => line.primed)
+  check(`${change}: the hold ${change === "appended" ? "is primed with it" : "ends without a prime"}`, primed === (change === "appended"), JSON.stringify(handoffLines(w)))
 }
 
 // ---------------------------------------------------------------------------

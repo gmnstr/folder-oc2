@@ -166,7 +166,7 @@ function ticketOf(result: ReturnType<typeof begin>): Ticket {
 {
   const h = createHandoff()
   const t = ticketOf(begin(h, "s9"))
-  const copy: Ticket = { session: t.session, target: t.target }
+  const copy: Ticket = { session: t.session, target: t.target, rows: t.rows }
   check("a copy of the issued ticket is refused", h.primeStarted("s9", copy).ok === false)
   check("the real ticket still starts after the refused copy", h.primeStarted("s9", t).ok === true)
 }

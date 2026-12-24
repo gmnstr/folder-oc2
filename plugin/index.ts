@@ -49,6 +49,8 @@ import type { Message, ProjectionEntry } from "./projection"
 import { profileFile, readSettings } from "./settings"
 import { createHandoff, extendsRows } from "./handoff"
 import type { Anchor, Handoff, Ticket } from "./handoff"
+import { watchToolCalls } from "./tool-call-watch"
+import type { ToolCallWatch } from "./tool-call-watch"
 import { createHash, randomUUID } from "node:crypto"
 import { chatNotifier, FoldTurn, foldNoticeText, watchNotices } from "./notice"
 import type { ChatNotifier } from "./notice"
@@ -2517,6 +2519,10 @@ interface ArmedSummary {
   /** The request this call is making now. */
   attempt: SummaryAttempt | undefined
   shaped: boolean
+  /** Looks for a tool call in the answer to that request. */
+  watch: ToolCallWatch | undefined
+  /** The fold stopped waiting for this call. */
+  released: boolean
 }
 
 /** The session route for summary calls. OpenCode's stateless `generate.text` takes a prompt and a
@@ -2526,6 +2532,9 @@ export interface SummaryRoute {
   readonly armed: Map<string, ArmedSummary>
   /** Bounded: see `noteSummaryRoom`. */
   readonly rooms: Map<string, SummaryRoom>
+  /** Models whose responses the host does not show, by `modelKey`. Whether one of their answers came
+   * with a tool call cannot be known, so their summaries go to the stateless call, which has no tools. */
+  readonly unwatched: Set<string>
 }
 
 /** Sessions the summary route remembers a window for. */
@@ -2660,6 +2669,7 @@ function sessionPlan(
     if (current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok) settlePrime(deps, sessionID, current.ticket, false)
     return undefined
   }
+  if (current !== undefined && !extendsRows(current.ticket.rows, last.anchor.rowIds)) return cannotCarry()
   const entries = target.length === 0 ? [] : extendProjection(target, last.messages)
   if (entries === undefined) return cannotCarry()
   const shaped = applyProjection(last.messages as Message[], entries)
@@ -2705,9 +2715,12 @@ async function attemptSummary(wanted: SummaryCall, model: unknown, send: (attemp
 }
 
 /** One summary request through the session, and the stateless call when it fails while the fold
- * still waits. */
+ * still waits. An answer that came with a tool call has no text here: the model went on to work
+ * instead of answering, so what it wrote is not the summary, and it is asked again as for any
+ * empty answer. */
 async function askSession(
   deps: ContextDeps,
+  route: SummaryRoute,
   sessionID: string,
   text: string,
   summaryModel: unknown,
@@ -2719,11 +2732,26 @@ async function askSession(
   try {
     // The session serves its own model at its own variant. The host's model hook could change that,
     // but it does not say which request it is asked about, so another request could be changed.
-    return await attemptSummary(wanted, sessionModel, (attempt) => {
-      armed.attempt = attempt
-      armed.mark = randomUUID()
-      return (deps.ctx as any).session.generate({ sessionID, prompt: `${text}\n[folder-oc2 summary request ${armed.mark}]` })
+    const answer = await attemptSummary(wanted, sessionModel, async (attempt) => {
+      attempt.withheld = true
+      const watch = await watchToolCalls(deps.ctx, sessionID)
+      armed.watch = watch
+      try {
+        if (!mayAskSummary(deps, sessionID, wanted)) throw new Error("the fold stopped waiting before its summary was asked for")
+        attempt.withheld = false
+        armed.attempt = attempt
+        armed.mark = randomUUID()
+        const given: any = await (deps.ctx as any).session.generate({ sessionID, prompt: `${text}\n[folder-oc2 summary request ${armed.mark}]` })
+        return watch.called ? { ...given, text: "" } : given
+      } finally {
+        await watch.stop()
+      }
     })
+    if (armed.watch?.seen !== true) {
+      if (armed.released !== true) route.unwatched.add(modelKey(sessionModel))
+      throw new Error("the host did not show the response, so a tool call in it would go unseen")
+    }
+    return answer
   } catch (error) {
     armed.mark = undefined
     if (!mayAskSummary(deps, sessionID, wanted)) throw error
@@ -2752,7 +2780,7 @@ export async function summaryWork(
   // Every wait comes before the plan and the first call, on both routes: a plan can reserve a prime,
   // and a call started after the fold stopped waiting is a paid request nobody is owed.
   const summaryModel = typeof summary === "function" ? await summary() : summary
-  const own = sessionRoute(deps) && modelKey(summaryModel) === modelKey(sessionModel)
+  const own = sessionRoute(deps) && modelKey(summaryModel) === modelKey(sessionModel) && deps.summaryRoute?.unwatched.has(modelKey(sessionModel)) !== true
   const catalog = own ? await catalogOutputOf(deps, sessionModel) : 0
   if (!mayAskSummary(deps, sessionID, wanted)) throw new Error("the fold stopped waiting before its summary was asked for")
   const route = deps.summaryRoute
@@ -2769,13 +2797,15 @@ export async function summaryWork(
   const onFallback = () => {
     fellBack = true
   }
-  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], allowance, catalog, attempt: undefined, shaped: false }
-  const ask = (text: string) => askSession(deps, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
+  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
+  const ask = (text: string) => askSession(deps, route, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
   route.armed.set(sessionID, armed)
   wanted.release = () => {
     // A call that never ends would hold its prompt and projection for the life of the process, and
     // keep a hold waiting for a prime that nobody counts on any more.
     if (route.armed.get(sessionID) === armed) route.armed.delete(sessionID)
+    armed.released = true
+    void armed.watch?.stop().catch(() => undefined)
     if (plan?.ticket !== undefined) settlePrime(deps, sessionID, plan.ticket, false)
   }
   try {
@@ -2819,7 +2849,8 @@ function settlePrime(deps: ContextDeps, sessionID: string, ticket: Ticket, ok: b
     // The machine still holds the ended hold until the next call drops it; a commit before then drops it too.
     state.primedEnded.add(sessionID)
     const last = state.last.get(sessionID)
-    if (last !== undefined) last.entries = [...ticket.target]
+    // Rows that no longer continue the ones the target was set over cannot be shown through it.
+    if (last !== undefined && extendsRows(ticket.rows, last.anchor.rowIds)) last.entries = [...ticket.target]
   }
   reportHandoff(deps, sessionID, ok ? "primed" : "prime-failed", { held: before.held, primed: ok, cachedTokens })
 }
@@ -2849,7 +2880,8 @@ function beginHandoff(deps: ContextDeps, sessionID: string, carried: ReadonlyArr
 /** An older projection with the rows the host appended since, or undefined when it cannot
  * be extended honestly. The entries name the rows that existed when they were made, so a
  * row that arrived later is in none of them: sent as it is, the old view would drop the
- * newest user message. Every row after the last one the entries name is added verbatim. */
+ * newest user message. Every row after the last one the entries name is added verbatim. A row
+ * before it that no entry names came in between, and would be left out without a word. */
 export function extendProjection(
   entries: ReadonlyArray<ProjectionEntry>,
   messages: ReadonlyArray<Message>,
@@ -2862,6 +2894,7 @@ export function extendProjection(
   let last = messages.length - 1
   while (last >= 0 && !(messages[last]?.id !== undefined && named.has(messages[last]!.id!))) last--
   if (last < 0) return undefined
+  if (messages.slice(0, last).some(({ id }) => id !== undefined && id !== "" && !named.has(id))) return undefined
   const appended: ProjectionEntry[] = []
   for (const message of messages.slice(last + 1)) {
     if (message.id === undefined) return undefined
@@ -2920,7 +2953,7 @@ function handoffDispatch(
 /** The hooks that shape a summary call on the session route. They touch a request only when it is
  * the call this plugin has armed for that session, and leave every other request alone. */
 export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<void> {
-  const route: SummaryRoute = { armed: new Map(), rooms: new Map() }
+  const route: SummaryRoute = { armed: new Map(), rooms: new Map(), unwatched: new Set() }
   try {
     await ctx.session.hook("generate", (event: any) => {
       const sessionID = String(event?.sessionID ?? "")
@@ -2977,8 +3010,7 @@ function summaryView(target: ReadonlyArray<ProjectionEntry>, planned: readonly s
 }
 
 /** The handoff's hooks, registered only with `handoff: "on"`. The route is marked by the
- * first `http.request`. No response is read: a hook that waits for a body holds up the
- * stream behind it, and `session.generate` reports the cached tokens itself. */
+ * first `http.request`. `session.generate` reports the cached tokens itself. */
 export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffState> {
   // One lifecycle for every per-session copy: the machine's record of a session is the owner.
   // When the machine forgets a session, each copy the plugin keeps for it goes too.

@@ -3386,12 +3386,18 @@ impl Session {
             }
             Err(mismatch) if self.inflight_path().exists() => {
                 // Ids the rewrite dropped or minted are spent, and the surviving rows do not
-                // show them. The lineage counts those spent before it, and the marker those
-                // spent by it. The revision bounds them from below where neither does.
+                // show them. The binding names the next one. A journal from before it did leaves
+                // the lineage, which counts those spent before the rewrite, the marker, which
+                // counts those spent by it, and the revision, which bounds them from below.
                 let binding = &kernel.state().binding;
-                let highest = binding.items.iter().map(|message| message.id.0).max().unwrap_or(0);
-                let revised = binding.history_rev.0.saturating_sub(binding.epoch.0.saturating_sub(1));
-                let next_id = self.next_id.max(highest + 1).max(revised + 1).max(self.inflight_next_id()?);
+                let next_id = match binding.next_id {
+                    Some(next) => next.0,
+                    None => {
+                        let highest = binding.items.iter().map(|message| message.id.0).max().unwrap_or(0);
+                        let revised = binding.history_rev.0.saturating_sub(binding.epoch.0.saturating_sub(1));
+                        self.next_id.max(highest + 1).max(revised + 1).max(self.inflight_next_id()?)
+                    }
+                };
                 let rebuilt = history_from_binding(binding, next_id)?;
                 self.next_id = next_id;
                 kernel.check_binding(&rebuilt).map_err(|error| {
@@ -7899,10 +7905,11 @@ impl Session {
     /// to make a conversation irreducible. A digest costs no model call and loses
     /// nothing: the kernel keeps the row, and `expand(row:<seq>)` still returns it.
     /// The oldest such row comes first, so the head of the conversation is what
-    /// gets released.
+    /// gets released. The last user message is never taken, and neither is recent text: a request
+    /// that does not fit because of them is over its window, and the caller is told so.
     fn digest_oversized(&mut self, skip: &BTreeSet<MsgId>) -> Result<Option<serde_json::Value>, Failure> {
         let cap = self.summary_row_chars();
-        let index = {
+        let candidates = {
             let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
             let covered: HashSet<MsgId> = host
                 .kernel
@@ -7913,15 +7920,20 @@ impl Session {
                 .map(|(msg, _)| *msg)
                 .collect();
             let withheld = self.obligations.rows(&host.history);
-            let mut chosen = None;
+            let mut candidates = Vec::new();
             for (at, message) in host.history.items().iter().enumerate() {
                 if covered.contains(&message.id) || withheld.contains(&message.id) || skip.contains(&message.id) {
+                    continue;
+                }
+                // The projection names a summary's place by a row it covers, and this one covers one.
+                if self.ids.get(at).is_none_or(|name| name.is_empty()) {
                     continue;
                 }
                 let Some(raw) = parse_raw(stored_text(&message.content)) else { continue };
                 // A row the row model will not let go is left alone: a digest of an
                 // opaque row would stand for text this model cannot read.
-                if !rows::classify(&raw).foldable() {
+                let row = rows::classify(&raw);
+                if !row.foldable() {
                     continue;
                 }
                 if render_content(&message.content).chars().count() as u64 <= cap {
@@ -7949,15 +7961,44 @@ impl Session {
                 if splits {
                     continue;
                 }
-                chosen = Some(at);
-                break;
+                candidates.push((at, row.is_tool_output()));
             }
-            chosen
+            candidates
         };
-        match index {
-            Some(at) => self.digest_row(at).map(Some),
+        // A digest reaches the model as history, with its middle left out. What was asked last, and
+        // the recent turns around it, are not history yet. Their tool output is material, whatever
+        // its place. Asked only when it decides something, because it costs a view.
+        let recent = match candidates.first() {
+            Some((_, false)) => self.recent_from()?,
+            _ => 0,
+        };
+        match candidates.into_iter().find(|(at, output)| *output || *at < recent) {
+            Some((at, _)) => self.digest_row(at).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// The history index the recent rows start at: the tail a fold keeps, or the oldest user message
+    /// no assistant row has followed when that comes first.
+    fn recent_from(&mut self) -> Result<usize, Failure> {
+        let policy = self.policy();
+        let view = self.view()?;
+        let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
+        let items = host.history.items();
+        let kept = fit_keep(&view, policy.ceiling, policy.keep_recent, policy.shared).max(2);
+        let tail = view.slots[view.slots.len().saturating_sub(kept)..].iter().find_map(|slot| match slot {
+            RenderSlot::Message { msg } => host.history.position(msg.id),
+            RenderSlot::Summary { .. } => None,
+        });
+        let mut asked = None;
+        for (at, message) in items.iter().enumerate().rev() {
+            match parse_raw(stored_text(&message.content)).map(|raw| rows::classify(&raw).kind) {
+                Some(rows::Kind::User) => asked = Some(at),
+                Some(rows::Kind::Assistant) if asked.is_some() => break,
+                _ => {}
+            }
+        }
+        Ok(tail.unwrap_or(items.len()).min(asked.unwrap_or(items.len())))
     }
 
     /// The row size past which a run is digested rather than offered to a model.
@@ -14507,6 +14548,8 @@ mod digest_leaf_tests {
                 raw: serde_json::json!({"type": "user", "text": "x".repeat(200_000)}),
             },
         );
+        // Answered: a request nothing has followed yet is never digested.
+        rows.insert(1, tool_row(100, 10));
         let mut session = plain_session(scratch("cap"), "ses_cap", 40_000);
         let reply = session.sync(&rows, None, None).expect("sync");
         let structural = reply["structural"].to_string();
@@ -14536,6 +14579,63 @@ mod digest_leaf_tests {
             })
             .sum();
         assert!(rendered < 40_000, "the projection is a digest, not the row: {rendered} characters");
+    }
+
+    /// A digest is history with its middle left out, so what is asked now never becomes one. The
+    /// request stays over its window instead, and the reply says so. Tool output has no such place.
+    #[test]
+    fn the_current_request_is_never_digested() {
+        let user = |id: &str, chars: usize| Row {
+            id: id.into(),
+            raw: serde_json::json!({"type": "user", "text": format!("START {} END", "x".repeat(chars))}),
+        };
+        let digested = |rows: &[Row], name: &str| {
+            let mut session = plain_session(scratch(name), "ses_asked", 40_000);
+            let reply = session.sync(rows, None, None).expect("sync");
+            (summary_texts(&session).len(), reply)
+        };
+        let ordinary = || material(3);
+        for (case, tail) in [
+            ("last", vec![user("msg_ask", 200_000)]),
+            ("last-of-two", vec![user("msg_ask", 200_000), user("msg_more", 10)]),
+            ("work-under-way", vec![user("msg_ask", 200_000), tool_row(50, 10), tool_row(51, 10), tool_row(52, 10)]),
+        ] {
+            let mut rows = ordinary();
+            rows.push(tool_row(40, 10));
+            rows.extend(tail);
+            let (count, reply) = digested(&rows, &format!("asked-{case}"));
+            assert_eq!(count, 0, "{case}: {}", reply["structural"]);
+            assert_eq!(reply["state"], "over", "{case}");
+            let kept = reply["keep"].to_string();
+            assert!(kept.contains("msg_ask"), "{case}: {kept}");
+        }
+        // The control: the same row once it has been answered and the conversation went on.
+        let mut rows = vec![user("msg_ask", 200_000), tool_row(40, 10)];
+        rows.extend(ordinary());
+        assert_eq!(digested(&rows, "asked-before").0, 1, "an answered request is history");
+        let mut rows = ordinary();
+        rows.push(tool_row(40, 200_000));
+        assert_eq!(digested(&rows, "asked-output").0, 1, "the newest tool output is material");
+    }
+
+    /// A summary stands at a row it covers, and this one covers a single row. Without a host name for
+    /// it no projection could name the place, and the block would refuse every later sync.
+    #[test]
+    fn a_row_without_a_host_name_is_never_digested() {
+        let dir = scratch("digest-unnamed");
+        let mut rows = vec![Row {
+            id: String::new(),
+            raw: serde_json::json!({"type": "synthetic", "text": "x".repeat(200_000)}),
+        }];
+        rows.extend(material(11));
+        for turn in ["first", "next", "reopened"] {
+            let mut session = plain_session(dir.clone(), "ses_unnamed", 40_000);
+            for _ in 0..if turn == "next" { 2 } else { 1 } {
+                let reply = session.sync(&rows, None, None).unwrap_or_else(|error| panic!("{turn}: {error:?}"));
+                assert_eq!(reply["state"], "over", "{turn}");
+                assert!(summary_texts(&session).is_empty(), "{turn}: no block stands for the row");
+            }
+        }
     }
 
     #[test]
@@ -21091,6 +21191,7 @@ mod f1_powercut_tests {
         let dir = scratch("same-history-damaged");
         let mut daemon = Daemon::new(dir.clone(), plain_policy());
         assert_eq!(ask(&mut daemon, quiet_sync(name, &material(3)))["ok"], true);
+        assert_eq!(ask(&mut daemon, quiet_sync(name, &changed_rows(5, &[0])))["ok"], true);
         assert_eq!(ask(&mut daemon, quiet_sync(name, &changed_rows(5, &[0, 2])))["ok"], true);
         let session = &daemon.sessions[name];
         session.flush_lineage().expect("the flush");
@@ -21109,6 +21210,17 @@ mod f1_powercut_tests {
         let refused = ask(&mut daemon, quiet_sync(name, &changed_rows(5, &[0, 2])));
         assert_eq!(refused["ok"], false, "{refused}");
         assert!(refused.to_string().contains("RevisionDiverged"), "{refused}");
+        // Nor another next id than the one the journal's binding recorded.
+        state.rev -= 1;
+        let recorded = state.next_id;
+        for (next_id, ok) in [(recorded + 1, false), (recorded, true)] {
+            state.next_id = next_id;
+            fs::write(&path, format!("{LINEAGE_HEADER}\n{}\n", lineage_base_record(&state))).expect("the damage");
+            let mut daemon = Daemon::new(dir.clone(), plain_policy());
+            let reply = ask(&mut daemon, quiet_sync(name, &changed_rows(5, &[0, 2])));
+            assert_eq!(reply["ok"], ok, "{reply}");
+            assert_eq!(reply.to_string().contains("IdentityDiverged"), !ok, "{reply}");
+        }
         let _ = fs::remove_dir_all(&dir);
         let damaged = Lineage { next_id: 3, epoch: 1, rev: 1, items, merge_memory: None, obligations: None, growth: None };
         assert!(damaged.replay().is_err(), "a revision that cannot be is damage");

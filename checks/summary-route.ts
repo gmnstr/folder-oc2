@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // The session route for summary calls: what one request carries, what it leaves alone, and when
 // the call goes to the stateless route or is not made at all. Bare run; exits non-zero on a fault.
-export {}
+import { throughResponseHook } from "./support/provider-response.ts"
 
 Bun.plugin({
   name: "stub-opencode-plugin",
@@ -14,6 +14,7 @@ Bun.plugin({
 })
 
 const { wireSummaryRoute, wireHandoff, summaryWork } = (await import("../plugin/index.ts")) as any
+const { watchToolCalls } = await import("../plugin/tool-call-watch.ts")
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
@@ -29,11 +30,13 @@ const TOOLS = { read: { description: "Read a file", input: { type: "object" } },
 const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
 
 /** A host that resolves the model and builds the request in the order OpenCode does. */
-function host(options: { answers?: string[]; list?: () => Promise<unknown>; noGenerateHook?: boolean } = {}) {
+function host(options: { answers?: string[]; list?: () => Promise<unknown>; noGenerateHook?: boolean; toolCalls?: boolean[]; unseen?: boolean } = {}) {
   const hooks = new Map<string, (event: any) => any>()
   const sent: any[] = []
   const stateless: any[] = []
   const answers = [...(options.answers ?? [])]
+  const toolCalls = [...(options.toolCalls ?? [])]
+  let watching = 0
   const send = (prompt: string) => {
     const resolved: any = { sessionID: SID, agent: "build", kind: "generate", model: HIGH }
     hooks.get("experimental.model.resolve")?.(resolved)
@@ -48,12 +51,20 @@ function host(options: { answers?: string[]; list?: () => Promise<unknown>; noGe
       hook: async (name: string, fn: (event: any) => any) => {
         if (name === "generate" && options.noGenerateHook) throw new Error("unknown hook")
         hooks.set(name, fn)
+        if (name !== "http.response") return undefined
+        watching++
+        return { dispose: async () => (watching--, hooks.get(name) === fn && hooks.delete(name)) }
       },
-      generate: async (input: { prompt: string }) => send(input.prompt),
+      generate: async (input: { prompt: string }) => respond(send(input.prompt)),
     },
     generate: { text: async (arg: any) => (stateless.push(arg), { text: "A stateless summary." }) },
   }
-  return { ctx, hooks, sent, stateless, send }
+  /** The provider's response to a request, which the host shows to the hook before it answers. */
+  async function respond(answer: any) {
+    if (options.unseen !== true) await throughResponseHook(hooks.get("http.response"), SID, answer.text, { toolCall: toolCalls.shift() })
+    return answer
+  }
+  return { ctx, hooks, sent, stateless, send, respond, watching: () => watching }
 }
 
 async function world(options: Parameters<typeof host>[0] = {}) {
@@ -149,7 +160,7 @@ function room(limit: number) {
   stub.ctx.session.generate = (input: any) => new Promise((resolve, reject) => {
     sendLate = () => {
       try {
-        resolve(stub.send(input.prompt))
+        resolve(stub.respond(stub.send(input.prompt)))
       } catch (error) {
         reject(error)
       }
@@ -170,13 +181,103 @@ function room(limit: number) {
     each.live = false
     each.release?.()
   }
-  check("1,000 calls that never end leave nothing behind", deps.summaryRoute.armed.size === 0, deps.summaryRoute.armed.size)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  check("1,000 calls that never end leave nothing behind", deps.summaryRoute.armed.size === 0 && stub.watching() === 0, `${deps.summaryRoute.armed.size} armed, ${stub.watching()} watching`)
   sendFirst()
   const outcome = await running
   check("its request does not leave afterwards with the whole conversation", stub.sent.length === 0 && stub.stateless.length === 0, outcome)
-  stub.ctx.session.generate = async (input: any) => stub.send(input.prompt)
+  stub.ctx.session.generate = async (input: any) => stub.respond(stub.send(input.prompt))
   await work(deps)
   check("the same prompt asked again by a new fold is sent", stub.sent.length === 1)
+}
+// A tool call that comes with text. `session.generate` returns the text alone, so the call shows only
+// in the provider's response.
+{
+  const { deps, stub } = await world({ answers: ["I will read the file first.", "A summary."], toolCalls: [true, false] })
+  const { told, wanted } = waiting()
+  const answer: any = await work(deps, wanted)
+  check("text beside a tool call is not taken for the summary", answer?.text === "A summary.", JSON.stringify(answer))
+  check("it is asked for once more, like an empty answer", stub.sent.length === 2 && stub.stateless.length === 0 && JSON.stringify(told.map((t) => t.text)) === JSON.stringify(["", "A summary."]), JSON.stringify(told))
+  check("the hook stands only while a summary is asked for", stub.watching() === 0 && !stub.hooks.has("http.response"))
+}
+{
+  const { deps, stub } = await world({ answers: ["One moment.", "Reading."], toolCalls: [true, true] })
+  const answer: any = await work(deps)
+  check("two such answers are an empty answer, not a third request", answer?.text === "" && stub.sent.length === 2 && stub.stateless.length === 0, JSON.stringify(answer))
+}
+{
+  // With a hold standing, such an answer is not a prime.
+  for (const toolCall of [true, false]) {
+    const { deps, stub } = await world({ toolCalls: [toolCall, toolCall] })
+    const lines: any[] = []
+    deps.events = { append: (kind: string, _: string, detail: any) => kind === "handoff" && lines.push(detail) }
+    await wireHandoff(deps, stub.ctx)
+    const state = deps.handoffState
+    state.routes.add(SID)
+    const rowIds = (rows: any[]) => rows.map((row) => `${row.id}#${new Bun.CryptoHasher("sha256").update(JSON.stringify(row)).digest("hex").slice(0, 16)}`)
+    const messages = [user("u1", "alpha"), user("u2", "beta")]
+    const anchor = { rowIds: rowIds(messages), model: "", agent: "", systemDigest: "", toolsDigest: "" }
+    const target = messages.map(({ id }) => ({ kind: "message", id }))
+    state.last.set(SID, { anchor, entries: target, messages, fits: () => true })
+    const begun = state.machine.begin(SID, { anchor, newEntries: target, facts: { ...anchor, forked: false, oldFits: true } })
+    state.held.set(SID, { old: target, ticket: begun.ticket })
+    await work(deps)
+    check(`an answer ${toolCall ? "with a tool call primes nothing" : "without one primes"}`, lines.length === 1 && lines[0].primed === !toolCall, JSON.stringify(lines))
+  }
+}
+{
+  // The fold stopped waiting, and the answer comes later. It is still no summary.
+  const { deps, stub } = await world({ answers: ["Let me look."], toolCalls: [true] })
+  let go: () => void = () => {}
+  const take = stub.ctx.session.generate
+  const waitFor = new Promise<void>((resolve) => (go = resolve))
+  stub.ctx.session.generate = async (input: any) => {
+    const answer = await take(input)
+    await waitFor
+    return answer
+  }
+  const wanted: any = { live: true }
+  const running = work(deps, wanted)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  wanted.live = false
+  wanted.release()
+  go()
+  const answer: any = await running
+  check("a late answer with a tool call has no text to land", answer?.text === "" && stub.sent.length === 1 && stub.stateless.length === 0, JSON.stringify(answer))
+}
+{
+  // A host that does not show the response of this model: whether a tool was called cannot be known.
+  const { deps, stub } = await world({ unseen: true })
+  const { told, wanted } = waiting()
+  const answer: any = await work(deps, wanted)
+  check("an answer whose response the host does not show is not used", answer?.text === "A stateless summary." && stub.sent.length === 1 && stub.stateless.length === 1, JSON.stringify(answer))
+  check("both requests are on record", told.length === 2 && !told[0].failed, JSON.stringify(told))
+  await work(deps)
+  check("the next summary of that model goes to the call without tools at once", stub.sent.length === 1 && stub.stateless.length === 2)
+}
+{
+  // Every format a provider spells a tool call in, and the same words as text of the summary.
+  const body = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`
+  for (const [name, text, called] of [
+    ["chat completions", body({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: "read" } }] } }] }), true],
+    ["messages", body({ type: "content_block_start", content_block: { type: "tool_use", id: "t", name: "read" } }), true],
+    ["responses", body({ type: "response.output_item.added", item: { type: "function_call", name: "read" } }), true],
+    ["gemini", body({ candidates: [{ content: { parts: [{ functionCall: { name: "read", args: {} } }] } }] }), true],
+    ["converse", body({ contentBlockStart: { start: { toolUse: { name: "read", toolUseId: "t" } } } }), true],
+    ["no call", body({ choices: [{ delta: { content: "A summary.", tool_calls: null } }], tools: [{ type: "function", name: "read" }] }), false],
+    ["an empty list", body({ choices: [{ message: { content: "A summary.", tool_calls: [] } }] }), false],
+    ["the same words as text", body({ choices: [{ delta: { content: JSON.stringify({ tool_calls: [{ type: "tool_use", functionCall: {} }] }) } }] }), false],
+  ] as const) {
+    const { ctx, hooks } = host()
+    const watch = await watchToolCalls(ctx, SID)
+    const passed = await throughResponseHook(hooks.get("http.response"), SID, "", { body: "x".repeat(300) + text })
+    check(`${name}: ${called ? "the tool call is seen" : "no tool call is seen"}, and the response passes unchanged`, watch.seen && watch.called === called && passed.read === passed.sent, JSON.stringify({ seen: watch.seen, called: watch.called }))
+  }
+  const { ctx, hooks } = host()
+  const watch = await watchToolCalls(ctx, SID)
+  await throughResponseHook(hooks.get("http.response"), SID, "x", { toolCall: true, kind: "primary" })
+  await throughResponseHook(hooks.get("http.response"), "another", "x", { toolCall: true })
+  check("the conversation's own responses and other sessions do not count", !watch.seen && !watch.called)
 }
 {
   // A request the host took and lost is on record beside its fallback.

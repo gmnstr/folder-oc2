@@ -64,25 +64,53 @@ fold: a summary to write for a run of rows.
 | field | meaning |
 |---|---|
 | `state` | `within` when the projection fits `target_tokens`, otherwise `over`. |
-| `terminal` | `{"kind"}`, the state of this turn. The test runs showed `within`. |
+| `terminal` | `{"kind"}`, the state of this turn. `within`: the projection fits. `irreducible`: it does not, and there is nothing left to do. `not_converged`: it does not, and a plan was declined; `certificate.reason` says why. The last two carry a `certificate` with counts. The field is absent when this turn moved something or offers a fold and is still over, and on a `sync` with a `fold_token`. |
 | `tokens`, `est_tokens` | The projection's size estimate. Both carry the same number. |
 | `target_tokens` | The target the daemon used. |
 | `projection` | The entries to send, in order. See below. |
 | `projection_digest` | A SHA-256 over the projection entries, as 64 lowercase hex characters. Two projections with the same entries give the same digest. |
 | `held` | `{"count", "digest"}`, the rows the daemon now holds. |
-| `keep`, `drop` | The message ids kept as they are, and the ids replaced by a summary. |
-| `moves` | The actions planned this turn. Each is `{"kind":"fold","span":[first, last]}`. |
+| `keep`, `drop` | Every named row is in one of them. `keep`: the rows with a `message` or `section` entry. `drop`: the rows a summary covers, and the rows that are withheld, which only a marker names. |
+| `moves` | What this turn did to bring the projection under the target, and the fold it offers. Absent when there is nothing to list. See below. |
+| `structural` | The last structural move of this turn, in the form it has in `moves`, with `planned` (the moves listed), `attempts` (the moves tried) and, when the turn stopped at its bound, `exhausted`. |
 | `fold` | The fold offered, or `null`. See below. |
 | `rewrite` | Present when a row changed under the same id. Its fields are `changed`, `dropped`, `blocks_dropped`, `blocks_kept`, `epoch` and `reproject`, which is `{"messages", "commit_rev", "mode"}`. |
 | `rows_base` | `{"token", "count"}`, when `want_base` was sent. |
 | `reconciliation` | `{"fold_token", "applied", "commit_rev"}`, when `fold_token` was sent. `applied` is `true`, `false`, or `null` when nothing is known: the daemon keeps the last 64 applied tokens and the last 64 proposals, and this one is older. `stamp_missing` is added, with the reason, when the fold landed but its template and policy stamp could not be written. The daemon keeps trying: the stamp is owed until it is written, on the next sync or when the store is next opened, and no token is needed for that. |
 | `views` | How many render views the session has asked the kernel for. |
 
-A projection entry is one of two kinds.
+A projection entry is one of five kinds. Send them in the order of the list.
 
-- `{"kind":"message","id":…}` is the row with that id.
-- `{"kind":"summary","block":…,"at":…,"covers":[…],"text":…}` is a summary. It stands where its
-  rows stood. `at` is the first row it covers, and the plugin places the summary there.
+- `{"kind":"message","id":…}` is the row with that id, unchanged.
+- `{"kind":"summary","block":…,"at":…,"covers":[…],"text":…}` is a summary. It replaces the rows in
+  `covers` and stands at `at`, the first of them.
+- `{"kind":"section","at":…,"covers":[…],"text":…,"pointers":[…]}` replaces the one row in `covers`, a
+  file read of which the conversation already shows some lines. `text` holds the other lines and
+  names the rows that show the rest. Each pointer is `{"handle","from","to"}`: a row, and the lines it
+  shows. Those rows are elsewhere in the projection.
+- `{"kind":"marker","at":…,"covers":[…],"text":…}` says that the rows in `covers` are withheld: they
+  are stored, and neither they nor a summary of them is sent. It covers rows, and replaces none.
+  It stands in front of `at`: the next row after them that is shown, or the nearest before them
+  when there is none.
+- `{"kind":"augmentation","slot":…,"text":…}` repeats an entry of the request's `augmentation`. These
+  come first, in slot order. They name no row.
+
+`covers` may leave out a row the host gave no id (in a marker it is then an empty string). A row
+without an id is in no entry and in neither `keep` nor `drop`; the host sends it as it is.
+
+A move is one of these.
+
+- `{"kind":"fold","span":[first, last]}`: the offered fold. Nothing has changed yet.
+- `{"kind":"digest","row":…,"seq":…,"chars":…,"accept":…}`: one row longer than `summary_row_chars` was
+  replaced by an excerpt of itself, without a model. It is in the projection as a `summary`. The
+  last user message, those before it that no answer followed, and other text in the protected tail
+  are never taken.
+- `{"kind":"omit","id":…,"rows":…,"tokens":…}`: that many rows of one tool exchange, from `id` on, are
+  withheld from now on. A `marker` stands for them.
+- `{"kind":"decompose","block":…,"parts":…,"accept":…}`: a merged summary over its bound was
+  replaced by the summaries it was made from.
+
+All but the first have happened when the reply arrives.
 
 The `fold` object:
 

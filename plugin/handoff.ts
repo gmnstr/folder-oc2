@@ -66,6 +66,9 @@ export interface Decision {
 export interface Ticket {
   readonly session: string
   readonly target: readonly ProjectionEntry[]
+  /** The rows the session last sent when this target was set. The hold keeps the rows it began on,
+   * and those say nothing about a row that came after them and before this target. */
+  readonly rows: readonly string[]
 }
 
 export type BeginRefusal = "pending-end" | EndReason
@@ -250,7 +253,7 @@ export function createHandoff(options: { onForget?: (session: string) => void } 
         hold = held
       }
 
-      const ticket: Ticket = Object.freeze({ session, target: hold.target })
+      const ticket: Ticket = Object.freeze({ session, target: hold.target, rows: [...input.facts.rowIds] })
       hold.issued = ticket
       hold.latest = ticket
       return { ok: true, ticket }

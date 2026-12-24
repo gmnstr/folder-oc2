@@ -207,6 +207,14 @@ impl<'a> Classified<'a> {
         self.opaque.is_none() && self.settled && !self.is_legacy_half()
     }
 
+    /// The row carries tool output and no user's words: an assistant row with a tool part, a shell
+    /// row or a split result.
+    pub fn is_tool_output(&self) -> bool {
+        self.kind == Kind::Shell
+            || self.kind == Kind::LegacyResult
+            || self.segments.iter().any(|segment| matches!(segment, Segment::Tool(_)))
+    }
+
     /// One half of a split tool exchange. An embedded `tool` part is not one: it
     /// carries the call and the result in the same row and is self-paired.
     pub fn is_legacy_half(&self) -> bool {

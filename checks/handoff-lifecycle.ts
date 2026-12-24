@@ -9,6 +9,7 @@
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { throughResponseHook } from "./support/provider-response.ts"
 
 export {}
 
@@ -53,7 +54,7 @@ function stubHost(options: { noOptions?: boolean } = {}) {
         hooks.set(name, fn)
       },
       context: async () => [],
-      generate(input: { sessionID: string; prompt: string }) {
+      async generate(input: { sessionID: string; prompt: string }) {
         const event: any = {
           sessionID: input.sessionID,
           model: MODEL,
@@ -63,7 +64,8 @@ function stubHost(options: { noOptions?: boolean } = {}) {
         seen.beforeHook?.(input.sessionID)
         hooks.get("generate")?.(event)
         sessionEvents.push(event)
-        return Promise.resolve({ text: "Summary of the first row.", tokens: { cache: { read: 0 } } })
+        await throughResponseHook(hooks.get("http.response"), input.sessionID, "Summary of the first row.")
+        return { text: "Summary of the first row.", tokens: { cache: { read: 0 } } }
       },
     },
     generate: {

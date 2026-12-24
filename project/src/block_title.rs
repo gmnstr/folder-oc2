@@ -100,7 +100,7 @@ fn clean_constraint_line(line: &str) -> String {
 /// Whether a trimmed raw line is a constraint item, a `- none` marker, the
 /// closing marker, or a bare heading. These lines never title a block.
 fn is_constraint_or_marker(line: &str) -> bool {
-    if is_end_marker(line) || is_bare_heading(line) {
+    if opens_constraints(line) || is_end_marker(line) || is_bare_heading(line) {
         return true;
     }
     match strip_bullet(line) {
@@ -301,9 +301,12 @@ mod tests {
 
     #[test]
     fn block_title_reads_a_constraints_block_in_markdown_or_after_a_preamble() {
-        for header in ["Constraints:", "## Constraints:", "**Constraints:**", "Here is the summary.\nConstraints:"] {
+        for header in ["Constraints:", "## Constraints:", "**Constraints:**", "`Constraints:`", "__Constraints:__", "*Constraints:*", "## `Constraints:`", "Here is the summary.\nConstraints:"] {
             let summary = format!("{header}\n- **rule:** keep x\n- id: src/history.rs\n**End constraints.**\n\nGoal: finish history recovery.");
             assert_eq!(block_title(&summary), "finish history recovery.", "{header}");
+            // Without a goal the first usable line is the title, and the heading is not one.
+            let plain = format!("{}\n- **rule:** keep x\nEnd constraints.\n\nThe reader is done", header.lines().last().unwrap_or(header));
+            assert_eq!(block_title(&plain), "The reader is done", "{header}");
         }
         assert_eq!(block_title("## Constraints:\n- rule: keep x\nEnd constraints.\n\nThe reader is done"), "The reader is done");
     }

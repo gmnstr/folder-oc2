@@ -18,6 +18,7 @@
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { throughResponseHook } from "./support/provider-response.ts"
 
 Bun.plugin({
   name: "stub-opencode-plugin",
@@ -93,6 +94,23 @@ function scriptedModel() {
     },
   }
   return model
+}
+
+/** A host whose session route answers from `model` and shows its responses to the hook. */
+function sessionHost(model: ReturnType<typeof scriptedModel>, text: () => Promise<unknown>) {
+  const hooks = new Map<string, (event: any) => any>()
+  return {
+    session: {
+      hook: async (name: string, fn: (event: any) => any) => void hooks.set(name, fn),
+      context: async () => [],
+      generate: async ({ sessionID }: { sessionID: string }) => {
+        const answer: any = await model.generate()
+        await throughResponseHook(hooks.get("http.response"), sessionID, answer.text)
+        return answer
+      },
+    },
+    generate: { text },
+  }
 }
 
 interface Fault {
@@ -368,10 +386,7 @@ for (const [label, error, landed] of [
   // The same on the session route, with a summary call that stopped waiting.
   const sessionModel = scriptedModel()
   const statelessModel = scriptedModel()
-  const host = {
-    session: { hook: async () => undefined, context: async () => [], generate: () => sessionModel.generate() },
-    generate: { text: () => statelessModel.generate() },
-  }
+  const host = sessionHost(sessionModel, () => statelessModel.generate())
   const { deps } = harness("session-stopped", OFF, daemon(), statelessModel, host)
   const state = await wireHandoff(deps, host)
   state.routes.add("ses_session")
@@ -389,10 +404,7 @@ for (const [label, error, landed] of [
   void work
   // Positive control on the session route: a fold that still waits is asked again once.
   const liveModel = scriptedModel()
-  const liveHost = {
-    session: { hook: async () => undefined, context: async () => [], generate: () => liveModel.generate() },
-    generate: { text: () => scriptedModel().generate() },
-  }
+  const liveHost = sessionHost(liveModel, () => scriptedModel().generate())
   const live = harness("session-control", OFF, daemon(), liveModel, liveHost)
   const liveState = await wireHandoff(live.deps, liveHost)
   liveState.routes.add("ses_live")
