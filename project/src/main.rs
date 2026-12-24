@@ -3716,9 +3716,17 @@ impl Session {
         token: &str,
         span: &[MsgId],
         children: &[BlockId],
+        units: &[(MsgId, MsgId)],
         proposal: u64,
     ) -> Result<(), Failure> {
         let span: Vec<serde_json::Value> = span.iter().map(|id| serde_json::Value::from(id.0)).collect();
+        // The ordered unit boundaries, first and last row of each. A batch commits one
+        // operation per unit, so the reconciliation of a lost reply has to match the
+        // whole sequence; a record without them reads as a single span.
+        let units: Vec<serde_json::Value> = units
+            .iter()
+            .map(|(first, last)| serde_json::Value::Array(vec![first.0.into(), last.0.into()]))
+            .collect();
         // A rollup folds blocks, not a row range: the ids it names are the children
         // the journal entry will carry, and the span is the rows those children
         // stand for. Both are recorded so the replay can match the op that the
@@ -3731,7 +3739,7 @@ impl Session {
         // for the same reason: a token older than the last sixty-four proposals
         // cannot still be in flight.
         let mut kept = self.remembered_proposals();
-        kept.push(serde_json::json!({ "token": token, "span": span, "children": children, "proposal": proposal }));
+        kept.push(serde_json::json!({ "token": token, "span": span, "children": children, "units": units, "proposal": proposal }));
         if kept.len() > 64 {
             let excess = kept.len() - 64;
             kept.drain(..excess);
@@ -3811,15 +3819,46 @@ impl Session {
         // one is not a near miss — a merge's commit would answer `no_fold` on the
         // replay, and the shim's only reading of `no_fold` is that its fold never
         // landed.
-        let folds_this_span = applied.proposal.ops.iter().any(|op| match op {
-            Op::FoldRange { range, .. } => match (&range.start, &range.end) {
-                (RangePoint::Msg(first), RangePoint::Msg(last)) => first.id == *start && last.id == *end,
+        // A record that names its units is answered by the whole sequence of them: a
+        // batch commits one `FoldRange` per unit, so no single operation spans the rows.
+        // A record without units, or a rollup, keeps the single-operation match.
+        let units = self.remembered_units(token);
+        let folds_this_span = if units.is_empty() {
+            applied.proposal.ops.iter().any(|op| match op {
+                Op::FoldRange { range, .. } => match (&range.start, &range.end) {
+                    (RangePoint::Msg(first), RangePoint::Msg(last)) => first.id == *start && last.id == *end,
+                    _ => false,
+                },
+                Op::Fold { children: folded, .. } => !children.is_empty() && folded == &children,
                 _ => false,
-            },
-            Op::Fold { children: folded, .. } => !children.is_empty() && folded == &children,
-            _ => false,
-        });
+            })
+        } else {
+            commits_units(&applied.proposal.ops, &units)
+        };
         folds_this_span.then_some(applied.commit_rev.0)
+    }
+
+    /// The first and last row of each unit the remembered proposal named, in the order
+    /// its prompt presented them. Empty for a record written before units were kept,
+    /// and for a rollup, which names blocks rather than rows.
+    fn remembered_units(&self, token: &str) -> Vec<(MsgId, MsgId)> {
+        let entries = self.remembered_proposals();
+        let Some(entry) = entries.iter().find(|entry| entry.get("token").and_then(|v| v.as_str()) == Some(token)) else {
+            return Vec::new();
+        };
+        entry
+            .get("units")
+            .and_then(|value| value.as_array())
+            .map(|units| {
+                units
+                    .iter()
+                    .filter_map(|pair| {
+                        let pair = pair.as_array()?;
+                        Some((MsgId(pair.first()?.as_u64()?), MsgId(pair.get(1)?.as_u64()?)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The prefix this session holds, as C10a names it: how many rows the journal
@@ -6437,10 +6476,14 @@ impl Session {
         // replay, which is the one answer a shim cannot act on.
         match &plan {
             Plan::Fold { span } => {
-                self.remember_proposal(&token, &span.covered, &[], proposal)?;
+                let bounds: Vec<(MsgId, MsgId)> = units
+                    .iter()
+                    .filter_map(|unit| Some((*unit.covered.first()?, *unit.covered.last()?)))
+                    .collect();
+                self.remember_proposal(&token, &span.covered, &[], &bounds, proposal)?;
             }
             Plan::Rollup { rollup } => {
-                self.remember_proposal(&token, &rollup.covered, &rollup.children, proposal)?;
+                self.remember_proposal(&token, &rollup.covered, &rollup.children, &[], proposal)?;
             }
         }
         // The prompt was assembled and measured in the pass that chose this plan, so
@@ -11314,6 +11357,20 @@ fn reestablished(
     }
 }
 
+/// Whether a committed proposal is exactly the operations its units name, in order:
+/// one `FoldRange` per unit, each over that unit's first and last row. A batch commits
+/// its units as separate operations, so the span they cover is in no single one.
+fn commits_units(ops: &[Op], units: &[(MsgId, MsgId)]) -> bool {
+    ops.len() == units.len()
+        && ops.iter().zip(units).all(|(op, (first, last))| match op {
+            Op::FoldRange { range, .. } => match (&range.start, &range.end) {
+                (RangePoint::Msg(start), RangePoint::Msg(end)) => start.id == *first && end.id == *last,
+                _ => false,
+            },
+            _ => false,
+        })
+}
+
 /// Split a batched answer into one summary per unit, in prompt order.
 ///
 /// The prompt states the answer's shape and names every section, so the answer has
@@ -14211,6 +14268,51 @@ mod incremental_tests {
             serde_json::Value::from(false),
             "the outstanding token never landed, so a restart must not make it look committed: {stale_answer}"
         );
+    }
+
+    /// A proposal record written before units were kept names only the span. Such a
+    /// record still answers for its token by the single-operation match it always
+    /// used, including when the applied record was never written.
+    #[test]
+    fn a_record_without_units_still_reconciles_its_single_span() {
+        let mut daemon = Daemon::new(scratch("legacy-record"), plain_policy());
+        let sync = |rows: &[Row]| {
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_legacy", "target_tokens": 400, "rows": wire(rows),
+            })
+        };
+        let first = ask(&mut daemon, sync(&material(12)));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let committed = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "commit", "session": "ses_legacy", "fold": token,
+                "summary": "A short summary standing for the twelve rows.",
+            }),
+        );
+        assert_eq!(committed["ok"], serde_json::Value::from(true), "{committed}");
+
+        // Rewrite the record as an earlier build wrote it, and drop the applied record
+        // so the journal alone can answer.
+        let session = daemon.sessions.get("ses_legacy").expect("session");
+        let text = fs::read_to_string(session.proposal_path()).expect("the proposal record");
+        let mut entries: Vec<serde_json::Value> = serde_json::from_str(&text).expect("a JSON array");
+        for entry in entries.iter_mut() {
+            if let Some(object) = entry.as_object_mut() {
+                object.remove("units");
+            }
+        }
+        fs::write(session.proposal_path(), serde_json::Value::Array(entries).to_string()).expect("rewrite");
+        let _ = fs::remove_file(session.applied_path());
+
+        let settled = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_legacy", "target_tokens": 400,
+                "rows": wire(&material(12)), "fold_token": token,
+            }),
+        );
+        assert_eq!(settled["reconciliation"]["applied"], serde_json::Value::from(true), "{settled}");
     }
 
     /// A reply that repeats the tool ban as a rule has that rule removed from its
@@ -18403,6 +18505,35 @@ mod empty_answer_tests {
         assert!(
             reply["fold"].is_null(),
             "after the second refusal the rows are stood down, not offered again: {reply}"
+        );
+    }
+
+    /// A batch commits one `FoldRange` per unit, and the journal holds those
+    /// operations, not the span they cover. A commit that landed but whose
+    /// reconciliation was never recorded must still answer for its token: the answer
+    /// has to match the whole sequence of units, because no single operation spans
+    /// the rows.
+    #[test]
+    fn a_committed_batch_reconciles_from_the_journal_when_no_record_was_written() {
+        let mut session = cutting_session(scratch("batch-reconcile"), 2_000, 300);
+        let rows = messages(12);
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let fold = reply.get("fold").cloned().expect("a fold is proposed");
+        let units = fold["units"].as_array().expect("a batched fold lists its units").len();
+        assert!(units >= 2, "the span cuts into several units, got {units}");
+        let token = fold["token"].as_str().expect("a token").to_string();
+
+        let text: String = (1..=units)
+            .map(|index| format!("=== section {index} of {units} ===\nthe rows of section {index}\n"))
+            .collect();
+        let committed = session.commit(&text, &token).expect("the batch commits");
+        let rev = committed["commit_rev"].as_u64().expect("the commit names its revision");
+
+        // Nothing wrote the applied record, which is the window a crash leaves open.
+        assert_eq!(
+            session.reconciled(&token),
+            Some(rev),
+            "a committed batch answers for its own token from the journal"
         );
     }
 }
