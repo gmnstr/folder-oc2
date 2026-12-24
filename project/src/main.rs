@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::os::unix::io::AsRawFd;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -3585,11 +3585,20 @@ impl Session {
         };
         let bytes = log.bytes + record.len() as u64 + 1;
         let records = log.records + 1;
+        let valid = log.bytes;
         drop(known);
         let failure = |detail: String| Failure::new("lineage", &detail);
         let mut file = fs::OpenOptions::new().append(true).open(&path).map_err(|error| {
             failure(format!("lineage {} cannot be opened to append: {error}", path.display()))
         })?;
+        // A reader drops a last line with no newline, and its length is the valid end of the
+        // log. A fragment left by a crash is cut off here, so the record appended now does not
+        // fuse onto it and make the whole log unreadable at the next open.
+        if file.metadata().map_err(|error| failure(format!("lineage {} cannot be measured: {error}", path.display())))?.len() > valid {
+            file.set_len(valid).map_err(|error| {
+                failure(format!("lineage {} cannot be cut back to {valid} bytes: {error}", path.display()))
+            })?;
+        }
         let mut line = String::with_capacity(record.len() + 1);
         line.push_str(&record);
         line.push('\n');
@@ -3721,11 +3730,40 @@ impl Session {
         let path = self.stamps_path();
         let mut file = fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
             .open(&path)
             .map_err(|error| Failure::new("stamps", &format!("cannot open {}: {error}", path.display())))?;
+        let mut existing = Vec::new();
+        file.read_to_end(&mut existing)
+            .map_err(|error| Failure::new("stamps", &format!("cannot read {}: {error}", path.display())))?;
+        // A write that stopped partway leaves a last line with no newline. The reader skips
+        // it, and appending after it would fuse the new stamp onto that line, so the
+        // fragment is cut off first. The stamp it began is still owed, and is written again.
+        if !existing.is_empty() && !existing.ends_with(b"\n") {
+            let keep = existing.iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+            file.set_len(keep as u64)
+                .map_err(|error| Failure::new("stamps", &format!("cannot repair {}: {error}", path.display())))?;
+        }
+        file.seek(std::io::SeekFrom::End(0))
+            .map_err(|error| Failure::new("stamps", &format!("cannot seek {}: {error}", path.display())))?;
         file.write_all(text.as_bytes())
-            .map_err(|error| Failure::new("stamps", &format!("cannot write {}: {error}", path.display())))
+            .map_err(|error| Failure::new("stamps", &format!("cannot write {}: {error}", path.display())))?;
+        // The write is not done until each stamp reads back from the file. A stamp that does
+        // not is an error, so the caller keeps its obligation.
+        let read_back = self.stamps();
+        for block in blocks {
+            let found = read_back.iter().any(|stamp| {
+                stamp["block"].as_u64() == Some(block.0) && stamp["commit_rev"].as_u64() == Some(commit_rev)
+            });
+            if !found {
+                return Err(Failure::new(
+                    "stamps",
+                    &format!("the stamp of block {} does not read back from {}", block.0, path.display()),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The fold tokens this session has applied, oldest first, with the
@@ -15080,6 +15118,80 @@ mod incremental_tests {
         ordinary_sync(&mut daemon, "ses_owed", &rows);
         let text = fs::read_to_string(daemon.sessions["ses_owed"].stamps_path()).expect("the stamps file");
         assert_eq!(text.lines().count(), 1, "a stamp is never written twice: {text}");
+    }
+
+    /// A stamp cut short by a crash is not fused onto the next line: the broken fragment
+    /// is cut off, the stamp is written once when the store is opened again, and the
+    /// stamps before it are unchanged.
+    #[test]
+    fn a_stamp_cut_short_by_a_crash_is_written_once_on_the_next_open() {
+        let dir = scratch("stamp-truncated");
+        let session = "ses_truncated";
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        for rows in [material(12), material(12 + 9)] {
+            let offered = ordinary_sync(&mut daemon, session, &rows);
+            let token = offered["fold"]["token"].as_str().expect("a fold is offered").to_string();
+            let committed = ask(
+                &mut daemon,
+                serde_json::json!({
+                    "version": 2, "verb": "commit", "session": session, "fold": token,
+                    "summary": "A short summary standing for the rows.",
+                }),
+            );
+            assert_eq!(committed["applied"], serde_json::Value::from(true), "{committed}");
+        }
+        drop(daemon);
+
+        let stamps = dir.join("ses_truncated.stamps");
+        let original = fs::read_to_string(&stamps).expect("the stamps file");
+        let lines: Vec<&str> = original.lines().collect();
+        assert!(lines.len() >= 2, "two commits, so at least two stamps: {original}");
+        let (earlier, last) = lines.split_at(lines.len() - 1);
+        let last_block = serde_json::from_str::<serde_json::Value>(last[0]).expect("JSON")["block"].clone();
+        let damaged = format!("{}\n{}", earlier.join("\n"), &last[0][..last[0].len() / 2]);
+        fs::write(&stamps, &damaged).expect("the stamp is cut short");
+
+        let mut reopened = Daemon::new(dir.clone(), plain_policy());
+        let reply = ordinary_sync(&mut reopened, session, &material(12 + 9));
+        assert_eq!(reply["ok"], serde_json::Value::from(true), "{reply}");
+        let text = fs::read_to_string(&stamps).expect("the stamps file");
+        let written: Vec<serde_json::Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("every line is a whole stamp"))
+            .collect();
+        assert_eq!(written.len(), lines.len(), "one stamp per block, none fused: {text}");
+        assert_eq!(text.lines().take(earlier.len()).collect::<Vec<_>>(), earlier, "the earlier stamps survive");
+        assert_eq!(written.iter().filter(|stamp| stamp["block"] == last_block).count(), 1, "the cut stamp is written once");
+    }
+
+    /// A lineage record cut short by a crash does not make the store unreadable: the next
+    /// change cuts the fragment off before it appends, so the following open reads a whole log.
+    #[test]
+    fn a_lineage_fragment_left_by_a_crash_does_not_block_the_next_open() {
+        let dir = scratch("lineage-fragment");
+        let session = "ses_fragment";
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let first = ordinary_sync(&mut daemon, session, &material(12));
+        assert_eq!(first["ok"], serde_json::Value::from(true), "{first}");
+        drop(daemon);
+
+        let lineage = dir.join("ses_fragment.lineage");
+        {
+            use std::io::Write as _;
+            let mut file = fs::OpenOptions::new().append(true).open(&lineage).expect("the lineage file");
+            file.write_all(b"{\"rev\":").expect("a fragment is left behind");
+        }
+
+        let mut reopened = Daemon::new(dir.clone(), plain_policy());
+        let changed = ordinary_sync(&mut reopened, session, &material(13));
+        assert_eq!(changed["ok"], serde_json::Value::from(true), "{changed}");
+        drop(reopened);
+
+        let mut again = Daemon::new(dir.clone(), plain_policy());
+        let reopened_again = ordinary_sync(&mut again, session, &material(13));
+        assert_eq!(reopened_again["ok"], serde_json::Value::from(true), "{reopened_again}");
+        let text = fs::read_to_string(&lineage).expect("the lineage file");
+        assert!(text.lines().all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok() || line.starts_with("folder")), "no fragment is left inside the log: {text}");
     }
 
     /// With sixty-four commits owing their stamps, the next proposal is still offered
