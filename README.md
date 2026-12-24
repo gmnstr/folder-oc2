@@ -1,19 +1,22 @@
-# acp-oc2 — ACP kernel behind an OC2 plugin
+# folder-oc2 — the folder kernel behind an OC2 plugin
+
+Formerly `acp-oc2`, the first client of folder (formerly `acp-rust`); the design was
+battle-tested in the [billion-context fork](https://github.com/gmnstr/billion-context).
 
 Persistent Rust daemon that owns agent-context state, plus a thin TypeScript shim that
 lets OpenCode v2 call it. Splitting this way keeps the decision-making in one place: the
 shim never decides what to fold, what to keep or what a summary means — it only forwards
 the request, applies the answer and steps out of the way when the daemon is unavailable.
 
-The context kernel is [`acp-rust`](../acp-rust) (`acp_txn`), consumed as a path dependency.
+The context kernel is [`folder`](../folder) (`folder_core`), consumed as a path dependency.
 It is not vendored, patched or reimplemented here.
 
 ## Layout
 
 ```
-project/        acp-oc2d — the daemon (Rust, one dependency: serde_json)
+project/        folder-oc2d — the daemon (Rust, one dependency: serde_json)
 project/build.rs  refuses to build against another kernel revision
-project/acp-rust.rev  the kernel revision the checks were verified against
+project/folder.rev  the kernel revision the checks were verified against
 plugin/         index.ts — the OC2 plugin shim (no dependencies)
 plugin/projection.ts  the projection materialisation, kept apart from the runtime so
                 `checks/plugin.ts` can drive it without an OpenCode host
@@ -27,12 +30,12 @@ checks/fixtures/v1/  a journal, floor, lineage and store written by the previous
 ## Build and check
 
 ```sh
-../acp-rust/verify.sh --oc2
+../folder/verify.sh --oc2
 ```
 
 One entry point, fail-fast: it prints both HEADs, refuses a stale pin, stages both
 checkouts, then runs the kernel's Lean build, its axiom sweep, `cargo test` in
-`../acp-rust`, the daemon build here and every check in `checks/` — discovered from
+`../folder`, the daemon build here and every check in `checks/` — discovered from
 the directory, not from a list in the script, so a new check runs without the script
 being edited (`pin` first, then byte order) — and the first non-zero exit stops the
 run and names the step. A run on a dirty kernel tree says `iteration` and names the
@@ -42,22 +45,22 @@ not on the host (`VERIFY_REMOTE`, `VERIFY_CT` and `VERIFY_SSH_KEY` override the
 defaults documented in the script). A single check is still one command,
 `bun checks/pin.ts`, which exits non-zero on failure for exactly that reason.
 
-Every check speaks NDJSON to `project/target/debug/acp-oc2d` exactly as the plugin does,
+Every check speaks NDJSON to `project/target/debug/folder-oc2d` exactly as the plugin does,
 except `plugin`, which needs no backend at all, and `transport`, `preserve` and `hook`,
 which drive the shim against a stub backend and its projection directly; `pin` only runs
 `git rev-parse`.
 
 The kernel is a path dependency, so a build compiles whatever checkout sits beside this
-repository and the checks only mean what they say at one revision. `project/acp-rust.rev`
+repository and the checks only mean what they say at one revision. `project/folder.rev`
 records that revision, `project/build.rs` refuses to build when the sibling checkout is at
 another commit **or carries tracked modifications**, and `checks/pin.ts` reports the same
 conditions from the check side:
 
 ```sh
-git -C ../acp-rust checkout $(cat project/acp-rust.rev)
+git -C ../folder checkout $(cat project/folder.rev)
 ```
 
-Nothing warns-and-continues: a missing sibling (`no acp-rust checkout at ../../acp-rust`),
+Nothing warns-and-continues: a missing sibling (`no folder checkout at ../../folder`),
 a checkout that cannot be read, a revision mismatch or a dirty tree all stop the build, and
 `checks/pin.ts` fails on the same four conditions. A consumer without the sibling checkout
 beside it cannot build at all — that is the point, because a build without the source it
@@ -70,14 +73,14 @@ When the sibling checkout has moved past the pin — another agent is working in
 instance — build and verify against the pinned revision without disturbing that work:
 
 ```sh
-git -C ../acp-rust worktree add --detach /tmp/kernel-$(cat project/acp-rust.rev | cut -c1-7) $(cat project/acp-rust.rev)
-cp -a . /tmp/verify/acp-oc2 && rm -rf /tmp/verify/acp-oc2/project/target
-ln -sfn /tmp/kernel-$(cat project/acp-rust.rev | cut -c1-7) /tmp/verify/acp-rust
+git -C ../folder worktree add --detach /tmp/kernel-$(cat project/folder.rev | cut -c1-7) $(cat project/folder.rev)
+cp -a . /tmp/verify/folder-oc2 && rm -rf /tmp/verify/folder-oc2/project/target
+ln -sfn /tmp/kernel-$(cat project/folder.rev | cut -c1-7) /tmp/verify/folder
 ```
 
-The copy resolves `path = "../../acp-rust"` to that worktree, so `build.rs` and `pin.ts`
+The copy resolves `path = "../../folder"` to that worktree, so `build.rs` and `pin.ts`
 both see the pinned revision, and the checks run in the copy. Remove the worktree with
-`git -C ../acp-rust worktree remove /tmp/kernel-<rev>` afterwards.
+`git -C ../folder worktree remove /tmp/kernel-<rev>` afterwards.
 
 ## Wire protocol
 
@@ -331,7 +334,7 @@ already matched what it would write (`mode:"unchanged"`, `commit_rev:null`). A r
 the kernel refuses while rows are still unaccounted fails the call (`kind:"reproject"`)
 rather than serving a projection the kernel never accepted. Rows with no id are appended
 fresh — an id-less row cannot be carried. The kernel closes invalidation over the
-consumption edge (`acp-rust` `8c1187d`), so a rewrite that drops a block also drops the
+consumption edge (`folder` `8c1187d`), so a rewrite that drops a block also drops the
 retired children naming it; that is why no retained mode is needed.
 
 `commit` reports the kernel's verdict as `accept`: `committed` for a new block,
@@ -365,7 +368,7 @@ processes append to is not a log. At start the daemon takes an exclusive advisor
 any journal. A second daemon on the same directory prints one line —
 
 ```
-[acp-oc2d] refusing to start: state_dir_locked: /home/op/.acp-oc2
+[folder-oc2d] refusing to start: state_dir_locked: /home/op/.acp-oc2
 ```
 
 — and exits `3` without answering a single request, so a caller sees a refusal rather than
@@ -503,8 +506,8 @@ never got to report.
 {
   "compaction": { "auto": false },
   "plugins": [
-    { "package": "/path/to/acp-oc2/plugin",
-      "options": { "backend": "/path/to/acp-oc2/project/target/debug/acp-oc2d",
+    { "package": "/path/to/folder-oc2/plugin",
+      "options": { "backend": "/path/to/folder-oc2/project/target/debug/folder-oc2d",
                    "stateDir": "/path/to/state", "contextLimit": 1500 } }
   ]
 }
@@ -630,7 +633,7 @@ rest of the session.
 | `preserve` | an id-less checkpoint, notice or unknown tool result keeps its position in the projection; a projection that would orphan a tool result is refused whole rather than guessed at |
 | `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; an abandon the daemon refuses is logged rather than thrown; `unsafe` still materialises the projection; a request the shim measures over the window is refused with both sizes and the daemon's reason (and makes no further backend call), while a projection that brings it under the window is dispatched; a reply that names no window still faces the one the hook told the daemon, the measured prompt and tool schemas are added to the messages before the comparison, and with no window from either side the request goes out while its size is still reported |
 | `settings` | an empty `--settings` path stops the daemon with a message naming the empty `settingsFile` path, a missing value is still refused as `--settings needs a file path`, the shim passes an empty `settingsFile` through instead of dropping it, and with no option the spawned argv stays exactly the shipped one |
-| `pin` | the sibling `acp-rust` checkout is at `project/acp-rust.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `ACP_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
+| `pin` | the sibling `folder` checkout is at `project/folder.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `ACP_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
 | `ledger-adapter` | the ledger adapter behind a single interface: the renderer half imports no filesystem, no store reader and no plugin (asserted as source text), so a caller holding records renders with no store on disk; a store line that fails the writer's own shape is refused with a named diagnostic and a line number and becomes no item, a missing store is an empty store, and an interrupted final append is named `torn-tail` rather than corruption; every record type the adapter claims to know reads as a fixed epistemic status (a note stays hedged, a finding stays asserted even when it cites a digested artifact, a decision naming `supersedes` reads as a correction of that seq, an evidence pointer reads as verified only when it carries a digest, and a type the ledger does not have stays `unknown` with its literal tag); two runs over the same records are byte-equal, an unchanged store yields `delta head=N->N count=0`, and a changed fixture produces exactly the expected addition, supersession and invalidation lines one by one (a decision replacing one the checkpoint never showed is an addition, and so is a record rewritten under the same seq); provenance (`ref=<item>#<seq>`, `src=<actor>`, `at=<ts>`, `last=<item>#<seq>`) stays inline on one line per item in id order, and no bare checkpoint delimiter survives rendering — neutralisation inserts one zero-width space and leaves every other byte as the store wrote it |
 | `floor` | a floor that cannot be written fails the call with `kind:"floor"`, says the commit or rewrite was applied, and leaves a session the next `sync` can still repair |
 | `durability` | a write whose directory cannot be synced fails with `kind:"durability"` while a clean run still opens the directory; a marker left by a completed transition is cleared instead of replaying the rewrite, and a marker whose lineage never caught up is still replayed |
@@ -665,9 +668,9 @@ has too few rows behind it for a leaf of its own.
 - One writer per state directory. The kernel models fsync/rename ordering, not
   cross-process fencing.
 - The kernel is a moving dependency resolved by path. The checks are meaningful at the
-  revision in `project/acp-rust.rev`; bumping it is deliberate, not automatic.
+  revision in `project/folder.rev`; bumping it is deliberate, not automatic.
 - A rewrite that drops a parent block also drops the retired children naming it as
-  consumed (`acp-rust` `8c1187d`), so a nested-retirement rewrite reconciles like any
+  consumed (`folder` `8c1187d`), so a nested-retirement rewrite reconciles like any
   other: the survivors are re-projected, the projection renders, and folding resumes
   without a `reset`.
 - Recovery is exact or refused, never approximate: the history is rebuilt from the lineage
