@@ -3336,7 +3336,18 @@ impl Session {
         // resume above every receipt the journal already holds, or the next fold
         // after a restart would present a token the kernel has already seen.
         let applied = host.kernel.state().applied.keys().map(|id| id.0 + 1).max().unwrap_or(1);
-        self.next_proposal = self.next_proposal.max(applied);
+        // The journal holds only the proposals that committed. An offer that was
+        // outstanding or abandoned when the daemon stopped left no entry there, so the
+        // counter also resumes above every id the proposal record holds: that record is
+        // written before each offer is answered, and its newest entry carries the
+        // largest id issued, because ids only grow.
+        let offered = self
+            .remembered_proposals()
+            .iter()
+            .filter_map(|entry| entry.get("proposal")?.as_u64())
+            .max()
+            .map_or(1, |id| id + 1);
+        self.next_proposal = self.next_proposal.max(applied).max(offered);
         // The next id the kernel will mint is one past the highest it holds: ids are
         // minted consecutively and never reused. The lineage says the same thing, but
         // a transition that was interrupted after the journal recorded its rewrite
@@ -14152,6 +14163,54 @@ mod incremental_tests {
 
         let again = commit(&mut daemon);
         assert_eq!(again["reconciliation"]["applied"], serde_json::Value::from(true), "{again}");
+    }
+
+    /// A proposal that was offered and then outlived its daemon keeps its id. The
+    /// id is spent for the life of the store: a restart must not offer the same id
+    /// to a new proposal, or a lookup for the old token would find the new commit
+    /// in the journal and report the old token as applied.
+    #[test]
+    fn a_restart_does_not_reissue_the_id_of_an_outstanding_proposal() {
+        let dir = scratch("restart-outstanding");
+        let rows = material(12);
+        let request = |token: Option<&str>| {
+            let mut body = serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_restart", "target_tokens": 400, "rows": wire(&rows),
+            });
+            if let Some(token) = token {
+                body["fold_token"] = serde_json::Value::from(token);
+            }
+            body
+        };
+
+        // The first daemon offers a fold and stops before anything is committed.
+        let mut before = Daemon::new(dir.clone(), plain_policy());
+        let offered = ask(&mut before, request(None));
+        let stale = offered["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        drop(before);
+
+        // A restarted daemon offers the same rows again and that fold lands.
+        let mut after = Daemon::new(dir.clone(), plain_policy());
+        let fresh = ask(&mut after, request(None));
+        let token = fresh["fold"]["token"].as_str().expect("the rows are offered again").to_string();
+        assert_ne!(token, stale, "a token is single-use");
+        let committed = ask(
+            &mut after,
+            serde_json::json!({
+                "version": 2, "verb": "commit", "session": "ses_restart", "fold": token,
+                "summary": "A short summary standing for the twelve rows.",
+            }),
+        );
+        assert_eq!(committed["applied"], serde_json::Value::from(true), "{committed}");
+
+        let settled = ask(&mut after, request(Some(&token)));
+        assert_eq!(settled["reconciliation"]["applied"], serde_json::Value::from(true), "{settled}");
+        let stale_answer = ask(&mut after, request(Some(&stale)));
+        assert_eq!(
+            stale_answer["reconciliation"]["applied"],
+            serde_json::Value::from(false),
+            "the outstanding token never landed, so a restart must not make it look committed: {stale_answer}"
+        );
     }
 
     /// A reply that repeats the tool ban as a rule has that rule removed from its
