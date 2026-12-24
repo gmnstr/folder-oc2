@@ -122,24 +122,27 @@ async function world(options: { routed: boolean; noOptions?: boolean }) {
 {
   const w = await world({ routed: false })
   w.stub.ctx.session.generate = undefined as any
-  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
+  const limits: unknown[] = []
+  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true, settled: (attempt: any) => limits.push(attempt.limit) }, 12_000)
   const arg = w.stub.statelessArgs.at(-1)
   check("the stateless call receives only prompt and model", JSON.stringify(Object.keys(arg ?? {}).sort()) === '["model","prompt"]', JSON.stringify(Object.keys(arg ?? {})))
-  check("the stateless call records no applied limit", w.deps.summaryRoute?.limits.get(SID) === null, `recorded ${w.deps.summaryRoute?.limits.get(SID)}`)
+  check("the stateless call records no applied limit", limits.length === 1 && limits[0] === null, `recorded ${JSON.stringify(limits)}`)
 }
 
 // 5. The usage line can name the limit that was applied: the session route records it.
 {
   const w = await world({ routed: true })
-  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
-  check("the session route records the applied limit", w.deps.summaryRoute?.limits.get(SID) === 12_000, `recorded ${w.deps.summaryRoute?.limits.get(SID)}`)
+  const limits: unknown[] = []
+  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true, settled: (attempt: any) => limits.push(attempt.limit) }, 12_000)
+  check("the session route records the applied limit", limits.length === 1 && limits[0] === 12_000, `recorded ${JSON.stringify(limits)}`)
 }
 
 // 6. A session-route request that carries no options object gets no limit, and records null.
 {
   const w = await world({ routed: true, noOptions: true })
-  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
-  check("a request without options records no applied limit", w.deps.summaryRoute?.limits.get(SID) === null, `recorded ${w.deps.summaryRoute?.limits.get(SID)}`)
+  const limits: unknown[] = []
+  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true, settled: (attempt: any) => limits.push(attempt.limit) }, 12_000)
+  check("a request without options records no applied limit", limits.length === 1 && limits[0] === null, `recorded ${JSON.stringify(limits)}`)
 }
 
 // ---------------------------------------------------------------------------

@@ -2421,6 +2421,28 @@ interface SummaryRoom {
   readonly calibration: Calibration
 }
 
+/** One request to a summary model, from the moment it is made. */
+interface SummaryAttempt {
+  readonly started: number
+  /** The model reference that served it, variant included, as far as the plugin can tell. */
+  model: unknown
+  /** The output limit written into the request, or null when none was. */
+  limit: number | null
+  /** The plugin's own hook stopped the request before it left: nothing was asked and nothing is recorded. */
+  withheld: boolean
+}
+
+/** What the fold that waits for a summary shares with the work that asks for it. */
+interface SummaryCall {
+  /** False once the fold has stopped waiting. */
+  live: boolean
+  readonly fold?: string
+  /** The request in flight. A fold that stops waiting takes it, so its late end is not reported twice. */
+  open?: SummaryAttempt
+  /** Told once about every request that ended while the fold waited for it. */
+  readonly settled?: (attempt: SummaryAttempt, result: { answer: unknown } | { error: unknown }) => void
+}
+
 /** One summary call on the session route while it runs. The generate hook finds it by session
  * and prompt, writes its messages and its output limit, and marks it shaped. */
 interface ArmedSummary {
@@ -2432,6 +2454,8 @@ interface ArmedSummary {
   readonly catalog: number
   /** The model reference to serve this call with, while the host has not resolved it yet. */
   model: unknown
+  /** The request this call is making now. */
+  attempt: SummaryAttempt | undefined
   shaped: boolean
 }
 
@@ -2440,8 +2464,6 @@ interface ArmedSummary {
  * runs the generate hook, which is the one place an output limit can be set. */
 export interface SummaryRoute {
   readonly armed: Map<string, ArmedSummary>
-  /** The output limit the last summary call wrote into its request, or null when none was written. */
-  readonly limits: Map<string, number | null>
   /** Bounded: see `noteSummaryRoom`. */
   readonly rooms: Map<string, SummaryRoom>
 }
@@ -2457,7 +2479,6 @@ function noteSummaryRoom(deps: ContextDeps, sessionID: string, room: SummaryRoom
   for (const oldest of route.rooms.keys()) {
     if (route.rooms.size <= SUMMARY_ROOMS_MAX) break
     route.rooms.delete(oldest)
-    route.limits.delete(oldest)
   }
 }
 
@@ -2573,77 +2594,99 @@ function sessionPlan(
  * no-text retry and the fallback to the stateless route. A call made after the turn stopped
  * waiting, or beside a newer fold's call, is a paid request nobody is owed. A fold that has not
  * registered a generation yet owns nothing, so only the first two conditions apply to it. */
-function mayAskSummary(deps: ContextDeps, sessionID: string, wanted: { live: boolean; fold?: string }): boolean {
+function mayAskSummary(deps: ContextDeps, sessionID: string, wanted: SummaryCall): boolean {
   if (!wanted.live || deps.detached?.stopped === true) return false
   const owner = generations.get(sessionID)
   return owner === undefined || owner.fold === wanted.fold
 }
 
-/** One summary attempt. On the session route it is the host's `session.generate` with the
- * projection written in by the generate hook. A rejection or a synchronous throw falls back
- * to the stateless call once, and never after the fold stopped waiting or the plugin is
- * stopping: a cancelled or timed-out fold must not start a second request. */
-function askSession(
+/** Make one request and report how it ended, unless the fold stopped waiting for it first. */
+async function attemptSummary(wanted: SummaryCall, model: unknown, send: (attempt: SummaryAttempt) => unknown): Promise<unknown> {
+  const attempt: SummaryAttempt = { started: Date.now(), model, limit: null, withheld: false }
+  wanted.open = attempt
+  const report = (result: { answer: unknown } | { error: unknown }) => {
+    if (wanted.open !== attempt) return
+    wanted.open = undefined
+    if (!attempt.withheld) wanted.settled?.(attempt, result)
+  }
+  let answer: unknown
+  try {
+    answer = await send(attempt)
+  } catch (error) {
+    report({ error })
+    throw error
+  }
+  report({ answer })
+  return answer
+}
+
+/** One summary request through the session, and the stateless call when it fails while the fold
+ * still waits. */
+async function askSession(
   deps: ContextDeps,
   sessionID: string,
   text: string,
   summaryModel: unknown,
+  sessionModel: unknown,
+  armed: ArmedSummary,
   onFallback: () => void,
-  wanted: { live: boolean; fold?: string },
+  wanted: SummaryCall,
 ): Promise<unknown> {
-  let started: Promise<unknown>
   try {
-    started = Promise.resolve((deps.ctx as any).session.generate({ sessionID, prompt: text }))
+    // The session serves its own model unless the resolve hook changes it, and then the hook says so.
+    return await attemptSummary(wanted, sessionModel, (attempt) => {
+      armed.attempt = attempt
+      return (deps.ctx as any).session.generate({ sessionID, prompt: text })
+    })
   } catch (error) {
-    started = Promise.reject(error)
-  }
-  return started.catch((error: unknown) => {
     if (!mayAskSummary(deps, sessionID, wanted)) throw error
     onFallback()
     log("the session route failed; the summary call goes to the stateless route")
-    return generateText(deps.ctx, text, summaryModel)
-  })
+    return await attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel))
+  }
 }
 
 /** The summary work for one fold: the first attempt, and at most one retry with the
  * no-tools line when the answer had no text. The retry carries the same projection, because
  * it is the same call on the same route. A prime is settled when the work settles, and it
- * counts as primed only when the hook wrote the projection and no fallback answered. */
+ * counts as primed only when the hook wrote the projection and no fallback answered.
+ *
+ * `summary` is the model to write with, or the lookup that chooses it. The lookup runs here so
+ * that the fold's timeout and its generation slot cover it. */
 export async function summaryWork(
   deps: ContextDeps,
   sessionID: string,
   prompt: string,
-  summaryModel: unknown,
+  summary: unknown,
   sessionModel: unknown,
-  wanted: { live: boolean; fold?: string },
+  wanted: SummaryCall,
   allowance?: number,
 ): Promise<unknown> {
+  // Every wait comes before the plan and the first call, on both routes: a plan can reserve a prime,
+  // and a call started after the fold stopped waiting is a paid request nobody is owed.
+  const summaryModel = typeof summary === "function" ? await summary() : summary
+  const own = sessionRoute(deps) && modelKey(summaryModel) === modelKey(sessionModel)
+  const catalog = own ? await catalogOutputOf(deps, sessionModel) : 0
+  if (!mayAskSummary(deps, sessionID, wanted)) throw new Error("the fold stopped waiting before its summary was asked for")
   const route = deps.summaryRoute
-  route?.limits.set(sessionID, null)
   // The session route serves the session's own model. A summary model that is another one is a choice
   // that route would replace silently, so its call stays on the stateless one.
-  if (route === undefined || !sessionRoute(deps) || modelKey(summaryModel) !== modelKey(sessionModel)) {
-    const ask = (text: string) => Promise.resolve(generateText(deps.ctx, text, summaryModel))
+  if (route === undefined || !own) {
+    const ask = (text: string) => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel))
     let answer = await ask(prompt)
     if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
     return answer
   }
-  // Every wait comes before the plan and the first call: a plan can reserve a prime, and a call
-  // started after the fold stopped waiting is a paid request nobody is owed.
-  const catalog = await catalogOutputOf(deps, sessionModel)
-  if (!mayAskSummary(deps, sessionID, wanted)) throw new Error("the fold stopped waiting before its summary was asked for")
   const plan = handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt) : undefined
   let fellBack = false
   const onFallback = () => {
     fellBack = true
-    // The fallback call goes to the stateless route, which carries no limit.
-    route.limits.set(sessionID, null)
   }
-  const armed: ArmedSummary = { prompt, target: plan?.target, allowance, catalog, model: undefined, shaped: false }
+  const armed: ArmedSummary = { prompt, target: plan?.target, allowance, catalog, model: undefined, attempt: undefined, shaped: false }
   const ask = (text: string) => {
     // A call that carries the conversation keeps the session's variant, as the conversation does.
     if (plan === undefined && summaryModel !== sessionModel) armed.model = summaryModel
-    return askSession(deps, sessionID, text, summaryModel, onFallback, wanted)
+    return askSession(deps, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
   }
   route.armed.set(sessionID, armed)
   try {
@@ -2788,7 +2831,7 @@ function handoffDispatch(
 /** The hooks that shape a summary call on the session route. They touch a request only when it is
  * the call this plugin has armed for that session, and leave every other request alone. */
 export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<void> {
-  const route: SummaryRoute = { armed: new Map(), limits: new Map(), rooms: new Map() }
+  const route: SummaryRoute = { armed: new Map(), rooms: new Map() }
   try {
     await ctx.session.hook("generate", (event: any) => {
       const sessionID = String(event?.sessionID ?? "")
@@ -2797,6 +2840,9 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const messages = event.messages as Message[]
       const prompt = messages[messages.length - 1]
       if (!carriesPrompt(prompt, armed.prompt)) return
+      const attempt = armed.attempt
+      // Cleared at the end: a throw below means this request never left.
+      if (attempt !== undefined) attempt.withheld = true
       const shaped = armed.target === undefined ? [prompt] : [...summaryView(armed.target, messages.slice(0, -1)), prompt]
       const limit = outputAllowanceOf(armed.allowance, armed.catalog)
       // The size is judged here, on the messages that are sent and with this answer's own limit. The
@@ -2813,8 +2859,9 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const options = event.options as Record<string, unknown> | undefined
       if (limit !== undefined && options !== undefined && options !== null && typeof options === "object") {
         options.maxTokens = limit
-        route.limits.set(sessionID, limit)
+        if (attempt !== undefined) attempt.limit = limit
       }
+      if (attempt !== undefined) attempt.withheld = false
     })
   } catch (error) {
     log(`the host has no generate hook; summaries go to the stateless call: ${detailOf(error)}`)
@@ -2828,6 +2875,7 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const armed = route.armed.get(String(event?.sessionID ?? ""))
       if (armed?.model === undefined) return
       event.model = armed.model
+      if (armed.attempt !== undefined) armed.attempt.model = armed.model
       armed.model = undefined
     })
   } catch (error) {
@@ -2914,23 +2962,27 @@ async function foldOnce(
   //
   // The size is counted here, in the daemon's own basis, on every route. The answer is measured
   // and reported, never shortened: a summary the daemon accepts must be the summary the model
-  // wrote. One `usage` line is written per generation from the three places its outcome is known:
-  // the answer, the failure or silence, and the empty answer.
+  // wrote. One `usage` line is written per request, when it ends or when the fold stops waiting
+  // for it, so an empty first answer and a failed one before a fallback are both on record.
   const started = Date.now()
   const asked = typeof fold.summary_target_tokens === "number" ? fold.summary_target_tokens : undefined
   const allowed = typeof fold.bound_tokens === "number" ? fold.bound_tokens : undefined
   let text = ""
   let modelMs: number | undefined
-  // Hoisted out of the attempt: a silence or a provider failure is reported from the
-  // catch, and that record still has to name the model that was asked and the size
-  // of the prompt it was asked with.
-  let summaryModel: unknown = model
   const promptChars = Array.from(prompt).length
+  const record = (attempt: SummaryAttempt, outcome: "answered" | "empty" | "failed" | "timeout", failure: string | null, answer?: unknown) =>
+    recordSummaryCall(deps, sessionID, { fold: fold.token, attempt, promptChars, outcome, failure, answer })
+  const wanted: SummaryCall = {
+    live: true,
+    fold: fold.token,
+    settled: (attempt, result) => {
+      if ("error" in result) record(attempt, "failed", classifyFailure(result.error).class)
+      else record(attempt, answerTextOf(result.answer).length > 0 ? "answered" : "empty", null, result.answer)
+    },
+  }
   try {
-    summaryModel = await summariserModel(deps, model)
-    // The conversation's start line, written at the paid call rather than at the
-    // daemon's proposal to fold: what it says is that a summary model is being
-    // asked now, and a proposal that never reaches the model writes nothing.
+    // The conversation's start line, written when the plugin turns to the summary model rather
+    // than at the daemon's proposal to fold.
     notice.start()
     // A proposal that arrives while this session's previous call is still running is
     // abandoned rather than asked: the call cannot be cancelled, and two concurrent
@@ -2946,13 +2998,12 @@ async function foldOnce(
       notice.stopped({ reason: "no-answer" })
       return { result: "abandoned", detail: "a summary model call from this session is still running" }
     }
-    const wanted = { live: true, fold: fold.token }
     const generation = beginGeneration(
       deps,
       sessionID,
       fold.token,
       foldCoverage(fold),
-      summaryWork(deps, sessionID, prompt, summaryModel, model, wanted, fold.output_allowance_tokens),
+      summaryWork(deps, sessionID, prompt, () => summariserModel(deps, model), model, wanted, fold.output_allowance_tokens),
     )
     let generated: any
     try {
@@ -2996,20 +3047,6 @@ async function foldOnce(
       `fold ${fold.token}: the summary model answered in ${modelMs} ms with ${answered} chars ` +
         `(${answerTokens} tokens) from a ${promptChars}-char prompt${ask}${fit}`,
     )
-    // An empty answer is recorded at the branch below, where the abandonment it causes
-    // is decided; this is the answer the fold was paid for.
-    if (answered > 0) {
-      recordSummaryCall(deps, sessionID, {
-        fold: fold.token,
-        model: summaryModel,
-        promptChars,
-        answerChars: answered,
-        ms: modelMs,
-        outcome: "answered",
-        failure: null,
-        answer: generated,
-      })
-    }
   } catch (error) {
     const failure = classifyFailure(error)
     // `withTimeout` rejects with exactly this message (index.ts:512-528), which is
@@ -3019,22 +3056,18 @@ async function foldOnce(
     // of its lease and the answer can still land; a provider failure says nothing
     // about these rows, so the proposal is abandoned unclassified.
     const timedOut = error instanceof Error && error.message === `the model did not answer within ${timeoutMs}ms`
+    // The request the fold stopped waiting for. None is open when the host's catalogue is what did
+    // not answer: then nothing was asked, no answer can arrive late, and the proposal goes back.
+    const open = timedOut ? wanted.open : undefined
+    wanted.open = undefined
+    if (open !== undefined) record(open, "timeout", null)
     log(
       `the summary model failed (${failure.class}${failure.provider_overflow ? ", context overflow" : ""}); ` +
-        (timedOut
+        (open !== undefined
           ? `fold ${fold.token} stays open for the rest of its lease and the turn stops waiting`
           : `abandoning fold ${fold.token}`),
     )
-    if (!timedOut) await abandonFold(deps, sessionID, fold.token)
-    recordSummaryCall(deps, sessionID, {
-      fold: fold.token,
-      model: summaryModel,
-      promptChars,
-      answerChars: null,
-      ms: Date.now() - started,
-      outcome: timedOut ? "timeout" : "failed",
-      failure: timedOut ? null : failure.class,
-    })
+    if (open === undefined) await abandonFold(deps, sessionID, fold.token)
     notice.stopped(timedOut ? { reason: "no-answer" } : { reason: "failed", failure: failure.class })
     return { result: "abandoned", detail: failure.detail, failure }
   }
@@ -3044,15 +3077,6 @@ async function foldOnce(
     // positively identifies this proposal's summariser as producing nothing, so it is
     // the reason the daemon records.
     await abandonFold(deps, sessionID, fold.token, "empty")
-    recordSummaryCall(deps, sessionID, {
-      fold: fold.token,
-      model: summaryModel,
-      promptChars,
-      answerChars: 0,
-      ms: Date.now() - started,
-      outcome: "empty",
-      failure: null,
-    })
     notice.stopped({ reason: "no-text" })
     return { result: "abandoned", detail: "the summariser returned empty text" }
   }
@@ -3227,7 +3251,7 @@ async function abandonFold(
   }
 }
 
-/** One line per paid summariser call, written where its outcome is known.
+/** One line per summary request, written where its outcome is known.
  *
  * Sizes, durations and a class only: never the prompt, the answer, a row, a handle,
  * an error body or a path. `usage` and `costUsd` are what `session.generate` reported. They
@@ -3238,37 +3262,35 @@ function recordSummaryCall(
   sessionID: string,
   call: {
     fold: string
-    model: unknown
+    attempt: SummaryAttempt
     promptChars: number
-    answerChars: number | null
-    ms: number
     outcome: "answered" | "empty" | "failed" | "timeout"
     failure: string | null
     /** The host's answer, which states tokens and cost on the session route only. */
     answer?: unknown
   },
 ): void {
-  const ref = call.model as { providerID?: unknown; id?: unknown; variant?: unknown } | undefined
+  const ref = call.attempt.model as { providerID?: unknown; id?: unknown; variant?: unknown } | undefined
+  const answerChars = call.outcome === "answered" || call.outcome === "empty" ? Array.from(answerTextOf(call.answer)).length : null
   const provider = typeof ref?.providerID === "string" ? ref.providerID : ""
   const id = typeof ref?.id === "string" ? ref.id : ""
   deps.events?.append("usage", sessionID, {
     call: "summary",
     fold: call.fold,
-    // The model actually asked, after `summariserModel`'s variant downgrade.
+    // The model that served the request: the cheaper variant only when the request got it.
     model: provider !== "" && id !== "" ? `${provider}/${id}` : id !== "" ? id : provider,
     variant: typeof ref?.variant === "string" ? ref.variant : null,
     promptChars: call.promptChars,
-    answerChars: call.answerChars,
-    answerTokens: call.answerChars === null ? null : Math.ceil(call.answerChars / 4),
+    answerChars,
+    answerTokens: answerChars === null ? null : Math.ceil(answerChars / 4),
     // The output limit the request carried, when the session route wrote one; null on the stateless route.
-    output_limit: deps.summaryRoute?.limits.get(sessionID) ?? null,
-    ms: call.ms,
+    output_limit: call.attempt.limit,
+    ms: Date.now() - call.attempt.started,
     outcome: call.outcome,
     failure: call.failure,
     usage: usageOf(call.answer),
     costUsd: costOf(call.answer),
   })
-  deps.summaryRoute?.limits.delete(sessionID)
 }
 
 /** The token counts `session.generate` reports, or null when the answer states none. */

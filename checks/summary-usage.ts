@@ -1,5 +1,5 @@
 /**
- * Every paid summariser call leaves exactly one line in `plugin-events.jsonl`, and
+ * Every summary request leaves exactly one line in `plugin-events.jsonl`, and
  * that line says how big the call was and how it ended — never what it said.
  *
  * The line exists because production pays for these calls: before it, a fold's
@@ -259,11 +259,25 @@ check(
 const blank = depsFor("empty", { calls: [] as any[], text: async () => ({ text: "   " }) }, true, 400)
 await turn(blank.deps, "ses_empty")
 const blankUsage = usage(blank.path)
-check("empty: exactly one usage record", blankUsage.length === 1, `records=${blankUsage.length}`)
+check("empty: the first request and its retry are one record each", blankUsage.length === 2 && blankUsage.every((line) => line.detail.outcome === "empty"), `records=${blankUsage.length}`)
 const empty = blankUsage[0]?.detail ?? {}
 check("empty: outcome is empty", empty.outcome === "empty", `outcome=${String(empty.outcome)}`)
 check("empty: the answer was measured as zero", empty.answerChars === 0, `answerChars=${String(empty.answerChars)}`)
 check("empty: zero characters is zero tokens", empty.answerTokens === 0, `answerTokens=${String(empty.answerTokens)}`)
+
+// The host's catalogue never answers: no request was made, so none is recorded and none can answer late.
+const askedLate = { calls: [] as any[], async text(args: any) { this.calls.push(args); return { text: "unused" } } }
+const stuck = depsFor("catalogue", askedLate, true, 40)
+let releaseList: (value: unknown) => void = () => {}
+;(stuck.deps.ctx as any).model = { list: () => new Promise((resolve) => (releaseList = resolve)) }
+const stuckFrom = Date.now()
+await turn(stuck.deps, "ses_catalogue")
+check("catalogue: the fold's timeout covers the lookup", Date.now() - stuckFrom < 2_000, `${Date.now() - stuckFrom} ms`)
+check("catalogue: the proposal goes back", stuck.backend.seen.abandons.length === 1, JSON.stringify(stuck.backend.seen.abandons))
+releaseList([])
+await Bun.sleep(30)
+check("catalogue: a lookup that ends late asks nothing", askedLate.calls.length === 0, `calls=${askedLate.calls.length}`)
+check("catalogue: nothing is recorded as a request", usage(stuck.path).length === 0, `records=${usage(stuck.path).length}`)
 
 const quiet = depsFor("no-fold", { calls: [] as any[], text: async () => ({ text: "unused" }) }, false, 400)
 await turn(quiet.deps, "ses_no_fold")

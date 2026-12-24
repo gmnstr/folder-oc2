@@ -34,11 +34,11 @@ setup and leaves context management off for that session. It does not fall back 
 
 ### Summary requests
 
-A summary request goes through the session. It carries the session's system prompt and tools, then only the fold prompt, which quotes the rows it covers. The prompt forbids tool calls in words. An answer without text is asked for once more. The request states an output limit (`fold_output_floor_tokens`). When the session runs at the `high` variant and the model has a `low` one, the summary is written at `low`.
+A summary request goes through the session. It carries the session's system prompt and tools, then only the fold prompt, which quotes the rows it covers. The prompt forbids tool calls in words. An answer without text is asked for once more. The request states an output limit (`fold_output_floor_tokens`). When the session runs at the `high` variant and the model has a `low` one, the summary is written at `low`. Two cases keep the session's variant: a host without the `experimental.model.resolve` hook, and a summary request that carries the conversation's new view for `handoff: "on"`.
 
 The plugin falls back to OpenCode's stateless call when the host has no `session.generate` or no generate hook, when the request fails, or when the window has no room for the prompt and the full answer. That call takes only a prompt and a model: it carries no tools, and it runs under the host's own output limit.
 
-The `usage` event records each summary request. `output_limit` is the limit the request carried, `usage` and `costUsd` are what OpenCode reported. All three are null for the stateless call. OpenCode adds the cost of summaries that go through the session to the session's total.
+The `usage` event records each summary request: an answer without text and its second request, or a failed request and its fallback, are two events. A request the fold stopped waiting for is recorded as `timeout`, without the tokens it may still use. `variant` is the variant the request was served at. `output_limit` is the limit the request carried, `usage` and `costUsd` are what OpenCode reported. These last three are null for the stateless call. OpenCode adds the cost of summaries that go through the session to the session's total.
 
 ### handoff
 
