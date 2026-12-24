@@ -2280,6 +2280,8 @@ function startDetachedFold(
 ): boolean {
   const state = detachedOf(deps)
   if (state.stopped || state.running.has(sessionID)) return false
+  // No fold starts while a commit of this session is unresolved: its reconciliation comes first.
+  if (lostCommits(deps).has(sessionID)) return false
   if (state.failed.get(sessionID) === fold.token) return false
   const timeoutMs = deps.settings.summariser_timeout_ms
   const notice = new FoldTurn({
@@ -3883,7 +3885,6 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   // the reconciling sync, and until it is answered nothing is admitted and no new
   // move is prepared — the journal may already hold that fold.
   const lost = lostCommits(deps)
-  let pending = lost.get(sessionID)
 
   // P6: the host runs this hook again for a transport retry with a byte-identical
   // body (WP1a p6). Admission here is per-request, so the second invocation must
@@ -3895,7 +3896,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   // projection whose daemon state is now unknown, so replaying it would rest on the
   // one thing this attempt may not trust.
   const requestKey = preparedKey(sessionID, body)
-  const remembered = pending === undefined ? deps.requests?.get(requestKey) : undefined
+  const remembered = lost.get(sessionID) === undefined ? deps.requests?.get(requestKey) : undefined
   if (remembered !== undefined) {
     const replayCount = count(remembered)
     const replay = decideSize(budget, replayCount, settings.size_gate)
@@ -4078,6 +4079,9 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       await waitForDetached(running)
       return
     }
+    // A commit may have lost its reply since the sync that offered this fold was answered. No
+    // fold starts over an unresolved commit: the caller's next sync carries the token first.
+    if (lost.get(sessionID) !== undefined) return
     const coverage = foldCoverage(fold)
     const span = coverage.sources
     folds++
@@ -4148,10 +4152,6 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       throw refusal
     }
 
-    // C5 (c), read again on every pass: a background commit can lose its reply while this turn
-    // waits in `takeFold`, and the record it leaves must reach the sync below before anything
-    // is planned or admitted on the answer.
-    pending = lost.get(sessionID)
     const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
     // T8: a caller that already builds this context may name a file whose text
     // rides the head of the request as one augmentation entry. It is read here
@@ -4250,17 +4250,19 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       // C5 (c): with a commit outstanding the daemon's state is unknown, so no
       // verdict about this array can be admission. Even a request that would pass
       // the gate on its own is not admitted here — something is decided about state
-      // this attempt cannot see.
-      if (pending !== undefined) {
+      // this attempt cannot see. Read at this moment: a commit may have lost its reply
+      // while the sync was in flight, after the turn read the record.
+      const unresolved = lost.get(sessionID)
+      if (unresolved !== undefined) {
         const refusal = new Refusal(
           "daemon_unavailable_over_budget",
-          `fold ${pending.fold_token} was committed and its reply never arrived, and the reconciling sync failed ` +
+          `fold ${unresolved.fold_token} was committed and its reply never arrived, and the reconciling sync failed ` +
             `too; whether that fold landed is still unknown, so nothing is admitted here and ` +
             `the record stays outstanding for the next attempt`,
           {
             code: isDaemonError(error) ? error.code : "unavailable",
-            fold_token: pending.fold_token,
-            span: pending.span ?? null,
+            fold_token: unresolved.fold_token,
+            span: unresolved.span ?? null,
             outstanding: true,
           },
         )
@@ -4325,9 +4327,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       throw refusal
     }
 
-    // The reconciliation below is for the commit this reply's sync carried, not for the one the
-    // loop read before it was sent.
-    pending = carried
+    // The reconciliation below is for the commit this reply's sync carried, not for any read before it was sent.
+    const pending = carried
 
     offer = Array.isArray(reply.moves) ? (reply.moves as ReadonlyArray<Record<string, unknown>>) : []
     const reasons = digestReasons(offer)
@@ -4355,7 +4356,6 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       }
       const confirmed = pending
       lost.delete(sessionID)
-      pending = undefined
       if (reconciliation.applied === true) {
         commits++
         info(`fold ${confirmed.fold_token} landed before its reply was lost; the previous attempt's progress is confirmed`)

@@ -122,6 +122,8 @@ function daemon(options: {
     nextOffer: undefined as { token: string; sources: string[] } | undefined,
     current: undefined as unknown[] | undefined,
     syncProjection: undefined as unknown[] | undefined,
+    /** Runs when a sync arrives, after it is recorded; an error it returns fails that sync. */
+    onSync: undefined as undefined | ((request: any) => Error | undefined),
     call: async (request: any): Promise<any> => {
       if (request.verb === "abandon") {
         state.events.push("abandon")
@@ -150,6 +152,8 @@ function daemon(options: {
       }
       state.events.push(`sync:${request.fold_token ?? "-"}`)
       if (options.failTokenlessSync === true && request.fold_token === undefined && state.commits > 0) throw new Error("the socket closed before the reply")
+      const failure = state.onSync?.(request)
+      if (failure !== undefined) throw failure
       const base = { version: 2, ok: true, verb: "sync", target_tokens: Number(request.target_tokens), terminal: { kind: "within" } }
       if (request.fold_token !== undefined) {
         return { ...base, state: "within", tokens: 300, moves: [], reconciliation: { applied: state.landed.has(String(request.fold_token)) } }
@@ -471,6 +475,76 @@ for (const [label, failTokenlessSync] of [
     `no fold starts before the token-carrying sync (${label})`,
     !afterCommit.includes("model"),
     `events ${inner.events.join(" ")}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 5b. A retry that carries the token and also fails leaves the turn refused, even when the
+//     host's own array fits: the outcome of the commit is still unknown.
+// ---------------------------------------------------------------------------
+for (const [label, failure] of [
+  ["transport error", () => new Error("the socket closed before the reply")],
+  ["timeout", () => new Error("daemon request within 25ms")],
+] as const) {
+  const model = scriptedModel()
+  const generate = model.generate
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const inner = daemon({ fault: { on: 1, error: new Error("the socket closed before the reply"), landed: false }, gate })
+  // Once the commit has been sent, every sync fails, the token-carrying retry included.
+  inner.onSync = () => (inner.commits > 0 ? failure() : undefined)
+  model.generate = () => {
+    inner.events.push("model")
+    return generate()
+  }
+  const backend = serialised(inner)
+  const { deps } = harness(`refused-retry-${label.replace(" ", "-")}`, ON, backend, model)
+  const sid = `ses_refused_${label.replace(" ", "_")}`
+  await handleContext(deps, event(FITS(), sid))
+  await settle()
+  model.answer(SUMMARY)
+  await settle()
+  const foreground = handleContext(deps, event([...FITS(), user("u4", "a later row")], sid)).catch((error: unknown) => error)
+  await settle()
+  release()
+  const result = await foreground
+  await deps.detached?.running.get(sid)?.done
+  await settle()
+  check(
+    `a retry that carries the token and fails (${label}) refuses the turn even though the host array fits`,
+    result instanceof Error && (result as any).code === "daemon_unavailable_over_budget",
+    `result ${result instanceof Error ? `${(result as any).code}: ${result.message}` : "admitted"}`,
+  )
+  check(
+    `the unresolved record stays outstanding after the refused turn (${label})`,
+    deps.unresolved.get(sid)?.fold_token === "f1",
+    `record ${JSON.stringify(deps.unresolved.get(sid) ?? null)}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 5c. A sync is sent at most three times in a turn while the unresolved token keeps changing.
+// ---------------------------------------------------------------------------
+{
+  const model = scriptedModel()
+  const inner = daemon({})
+  let next = 0
+  // Each sync that is in flight finds a new commit has lost its reply.
+  inner.onSync = () => {
+    next++
+    deps.unresolved.set(sid, { fold_token: `g${next}`, span: ["u1"], count: 1 })
+    return undefined
+  }
+  const { deps } = harness("send-bound", ON, serialised(inner), model)
+  const sid = "ses_bound_sends"
+  const result = await handleContext(deps, event(FITS(), sid)).catch((error: unknown) => error)
+  const syncs = inner.events.filter((event) => event.startsWith("sync"))
+  check(
+    "a turn sends at most three syncs while the unresolved token keeps changing, then refuses",
+    syncs.length === 3 && result instanceof Error && (result as any).code === "commit_unresolved",
+    `syncs ${syncs.join(" ")}, result ${result instanceof Error ? (result as any).code : "admitted"}`,
   )
 }
 
