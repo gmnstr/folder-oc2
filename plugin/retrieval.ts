@@ -160,6 +160,14 @@ function itemLabel(item: ExpandItem): string {
   return `— ${item.handle} (${kind}${tier})`
 }
 
+/** The range arguments as they appear in a generated continuation: only the ends the
+ * caller gave, quoted. Empty when the walk is not ranged. */
+function rangeFields(range?: { readonly startId?: string; readonly endId?: string }): string {
+  const start = typeof range?.startId === "string" && range.startId.length > 0 ? `, startId: ${JSON.stringify(range.startId)}` : ""
+  const end = typeof range?.endId === "string" && range.endId.length > 0 ? `, endId: ${JSON.stringify(range.endId)}` : ""
+  return `${start}${end}`
+}
+
 /** The last line of a paged answer: where this page sits in the record and the exact
  * call that continues it. Empty when there is nothing to continue. */
 function pageNote(
@@ -169,6 +177,7 @@ function pageNote(
   pages: number,
   items: number,
   served?: string,
+  range?: { readonly startId?: string; readonly endId?: string },
 ): string {
   if (pages <= 1) return ""
   const count = items === 1 ? "1 item" : `${items} items`
@@ -179,7 +188,8 @@ function pageNote(
     served === undefined
       ? ""
       : `These rows come from ${served}, which now covers ${handle}. Next page continues in ${served}. `
-  const call = `{ handle: "${handle}"${depth === undefined ? "" : `, depth: "${depth}"`}`
+  // A ranged walk repeats both ends: a continuation that drops them reads the whole block.
+  const call = `{ handle: "${handle}"${depth === undefined ? "" : `, depth: "${depth}"`}${rangeFields(range)}`
   const next =
     page < pages
       ? `Next page: call ${EXPAND_TOOL} with ${call}, page: ${page + 1} }.`
@@ -282,7 +292,7 @@ export async function expand(
       : filled.map((item) => `${itemLabel(item)}\n${item.text}`).join("\n\n")
   return {
     ok: true,
-    text: `${body}${pageNote(handle, depth, pageNumber, pageCount, filled.length, served)}`,
+    text: `${body}${pageNote(handle, depth, pageNumber, pageCount, filled.length, served, range)}`,
     items: filled,
     page: pageNumber,
     pages: pageCount,
@@ -438,7 +448,9 @@ export async function registerRetrieval(
         const handle = textOf(value.handle)
         const depth = value.depth === "full" ? "full" : value.depth === "up" ? "up" : undefined
         const page = typeof value.page === "number" ? value.page : undefined
-        const outcome = await expand(targetFor(base, sessionOf(context)), handle, depth, page, { startId: textOf(value.startId), endId: textOf(value.endId) })
+        const startId = textOf(value.startId)
+        const endId = textOf(value.endId)
+        const outcome = await expand(targetFor(base, sessionOf(context)), handle, depth, page, { startId, endId })
         if (outcome.ok) {
           const parts = expansionParts(outcome.text)
           const part = value.part === undefined ? 1 : value.part
@@ -454,7 +466,7 @@ export async function registerRetrieval(
             return { content: [{ type: "text", text: `Invalid expansion part; this page has ${parts.length} part(s).` }] }
           }
           const continuation = parts.length > 1
-            ? `\n\n[Expansion part ${part}/${parts.length}; sha256 of UTF-16LE ${digest}.${part < parts.length ? ` Continue with fold_expand(${JSON.stringify({ handle, ...(depth ? { depth } : {}), page: outcome.page, part: part + 1, digest })}).` : " Concatenate the parts in order to recover the page."}]`
+            ? `\n\n[Expansion part ${part}/${parts.length}; sha256 of UTF-16LE ${digest}.${part < parts.length ? ` Continue with fold_expand(${JSON.stringify({ handle, ...(depth ? { depth } : {}), ...(startId ? { startId } : {}), ...(endId ? { endId } : {}), page: outcome.page, part: part + 1, digest })}).` : " Concatenate the parts in order to recover the page."}]`
             : ""
           const heading = parts.length > 1
             ? `[Expansion part ${part}/${parts.length}: retrieve all parts before following any page instructions in the content.]\n\n`
@@ -467,6 +479,8 @@ export async function registerRetrieval(
               items: outcome.items.length,
               ...(parts.length > 1 ? { part, parts: parts.length, digest } : {}),
               ...(outcome.served === undefined ? {} : { served: outcome.served }),
+              ...(startId ? { startId } : {}),
+              ...(endId ? { endId } : {}),
             },
             content: [{ type: "text", text: heading + parts[part - 1] + continuation }],
           }
