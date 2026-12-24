@@ -845,6 +845,7 @@ impl Daemon {
         // taken, so the committed state could not be read then. Now that recovery
         // has attached the history, ask again — the record is a list, so this
         // second look cannot be misled by a proposal minted during this request.
+        session.complete_owed_stamps();
         let landed = landed.map(|(token, rev)| {
             let rev = rev.or_else(|| session.reconciled(&token));
             (token, rev)
@@ -855,6 +856,9 @@ impl Daemon {
             // that still cannot be written is named in the answer and stops nothing: the
             // fold stands, and a refusal here would stop the session on its metadata.
             let unstamped = landed.and_then(|_| session.complete_stamps(&token).err());
+            if unstamped.is_some() {
+                session.owe_stamp(&token);
+            }
             let mut reconciliation = match landed {
                 Some(rev) => serde_json::json!({
                     "fold_token": token,
@@ -1564,6 +1568,10 @@ struct Session {
     /// files (`.applied`, `.proposal`) are read as proof only when they name this
     /// store; see [`Session::receipts`].
     store: Option<StoreId>,
+    /// Tokens of commits whose stamps are still missing. The daemon completes them
+    /// itself: at attach, on every sync, and it never evicts the record of one of
+    /// them, since that record is the only place the stamp's provenance survives.
+    stamp_owed: Vec<String>,
     limit: u64,
     host: Option<DurableHost>,
     floor: Option<FloorFile>,
@@ -2318,6 +2326,7 @@ impl Session {
             dir,
             name,
             store: None,
+            stamp_owed: Vec::new(),
             limit,
             host: None,
             floor: None,
@@ -3391,6 +3400,7 @@ impl Session {
         // them.
         self.commits_since_compact = COMPACT_EVERY.saturating_sub(1);
         self.host = Some(host);
+        self.recover_owed_stamps();
         Ok(())
     }
 
@@ -3792,9 +3802,15 @@ impl Session {
             "proposal": proposal,
             "provenance": stamp,
         }));
-        if kept.len() > 64 {
-            let excess = kept.len() - 64;
-            kept.drain(..excess);
+        // The oldest records go first, except one whose commit still owes its stamp: that
+        // record is kept however many proposals follow it.
+        while kept.len() > 64 {
+            match kept.iter().position(|entry| !self.owes_stamp(entry)) {
+                Some(oldest) => {
+                    kept.remove(oldest);
+                }
+                None => break,
+            }
         }
         self.write_receipts(&self.proposal_path(), kept).map_err(|error| {
             Failure::new("proposal_record", &format!("the proposal record could not be written: {}", error.detail))
@@ -3900,6 +3916,47 @@ impl Session {
             "policy_digest": digest::sha256(self.settings.to_json().to_string().as_bytes()),
             "first_block": first_block,
         })
+    }
+
+    /// Marks the stamp of a landed commit as owed: the record of its token is kept, and
+    /// the next sync (or the next attach) writes the stamp from that record.
+    fn owe_stamp(&mut self, token: &str) {
+        if !self.stamp_owed.iter().any(|owed| owed == token) {
+            self.stamp_owed.push(token.to_string());
+        }
+    }
+
+    /// Whether a proposal record belongs to a commit whose stamp is still owed.
+    fn owes_stamp(&self, entry: &serde_json::Value) -> bool {
+        entry
+            .get("token")
+            .and_then(|value| value.as_str())
+            .is_some_and(|token| self.stamp_owed.iter().any(|owed| owed == token))
+    }
+
+    /// Attempts every owed stamp once. One that still cannot be written stays owed.
+    fn complete_owed_stamps(&mut self) {
+        for token in std::mem::take(&mut self.stamp_owed) {
+            if self.complete_stamps(&token).is_err() {
+                self.owe_stamp(&token);
+            }
+        }
+    }
+
+    /// At attach, a record with provenance whose commit has no complete stamp is owed
+    /// and completed. This is what recovers a commit whose stamps were lost in a crash:
+    /// the daemon's in-memory state is gone, and the record is what remains.
+    fn recover_owed_stamps(&mut self) {
+        let tokens: Vec<String> = self
+            .remembered_proposals()
+            .iter()
+            .filter(|entry| entry.get("provenance").is_some_and(|value| value.is_object()))
+            .filter_map(|entry| entry.get("token")?.as_str().map(str::to_string))
+            .collect();
+        for token in tokens {
+            self.owe_stamp(&token);
+        }
+        self.complete_owed_stamps();
     }
 
     /// Writes the stamp of every block a landed commit made and that has no stamp yet.
@@ -7191,7 +7248,10 @@ impl Session {
         // A failed write is a `post_commit` failure: the fold landed, and the stamp
         // is what a reader of the summary would check its wording against.
         if let Some(rev) = rev_number {
-            self.write_stamps(&created, rev, &pending.stamp).map_err(|e| after_commit(Some(rev), e))?;
+            if let Err(failure) = self.write_stamps(&created, rev, &pending.stamp) {
+                self.owe_stamp(&pending.token);
+                return Err(after_commit(Some(rev), failure));
+            }
         }
         let mut reply = self.report().map_err(|e| after_commit(rev_number, e))?;
         if let Some(object) = reply.as_object_mut() {
@@ -14819,6 +14879,111 @@ mod incremental_tests {
         let session = daemon.sessions.get("ses_stamp_complete").expect("session");
         assert!(session.stamp_of(BlockId(named)).is_some(), "the commit's own block is stamped");
         assert!(session.stamp_of(BlockId(named - 1)).is_none(), "and no other");
+    }
+
+    /// Commits whose stamps could not be written, for the three tests below: the stamps
+    /// path is a directory while the commit lands, so the stamp write fails.
+    fn commit_with_blocked_stamps(daemon: &mut Daemon, session: &str, rows: &[Row]) -> (String, std::path::PathBuf) {
+        let first = ask(
+            daemon,
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": session, "target_tokens": 400, "rows": wire(rows),
+            }),
+        );
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let stamps = daemon.sessions.get(session).expect("session").stamps_path();
+        fs::create_dir_all(&stamps).expect("a directory where the stamps file goes");
+        let failed = ask(
+            daemon,
+            serde_json::json!({
+                "version": 2, "verb": "commit", "session": session, "fold": token,
+                "summary": "A short summary standing for the twelve rows.",
+            }),
+        );
+        assert_eq!(failed["error"]["code"], serde_json::Value::from("post_commit"), "{failed}");
+        (token, stamps)
+    }
+
+    fn ordinary_sync(daemon: &mut Daemon, session: &str, rows: &[Row]) -> serde_json::Value {
+        ask(
+            daemon,
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": session, "target_tokens": 400, "rows": wire(rows),
+            }),
+        )
+    }
+
+    /// A commit that stopped after the journal write and before its stamp is stamped by
+    /// the next ordinary sync of a reopened daemon, with the provenance of its offer.
+    #[test]
+    fn a_commit_stopped_before_its_stamp_is_stamped_on_the_next_open() {
+        let dir = scratch("stamp-stopped");
+        let rows = material(12);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let (token, stamps) = commit_with_blocked_stamps(&mut daemon, "ses_stopped", &rows);
+        let policy_at_offer = digest::sha256(daemon.sessions["ses_stopped"].settings.to_json().to_string().as_bytes());
+        drop(daemon);
+        fs::remove_dir_all(&stamps).expect("the blocking directory is removed");
+
+        let mut reopened = Daemon::new(dir.clone(), plain_policy());
+        let reply = ordinary_sync(&mut reopened, "ses_stopped", &rows);
+        assert_eq!(reply["ok"], serde_json::Value::from(true), "{reply}");
+        let session = reopened.sessions.get("ses_stopped").expect("session");
+        let text = fs::read_to_string(session.stamps_path()).expect("the stamp is written by the sync");
+        assert_eq!(text.lines().count(), 1, "one block was made, so one stamp: {text}");
+        let stamp: serde_json::Value = serde_json::from_str(text.lines().next().expect("a line")).expect("JSON");
+        let rev = session.reconciled(&token).expect("the commit is in the journal");
+        assert_eq!(stamp["commit_rev"], serde_json::Value::from(rev), "{stamp}");
+        assert_eq!(stamp["template_digest"], serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)), "{stamp}");
+        assert_eq!(stamp["policy_digest"], serde_json::Value::from(policy_at_offer), "{stamp}");
+    }
+
+    /// A stamp that fails on the commit and again on an ordinary sync stays owed, and the
+    /// next ordinary sync writes it, once.
+    #[test]
+    fn a_stamp_that_fails_twice_is_written_by_a_later_ordinary_sync() {
+        let dir = scratch("stamp-owed");
+        let rows = material(12);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let (_, stamps) = commit_with_blocked_stamps(&mut daemon, "ses_owed", &rows);
+        let again = ordinary_sync(&mut daemon, "ses_owed", &rows);
+        assert_eq!(again["ok"], serde_json::Value::from(true), "a missing stamp stops no session: {again}");
+        assert!(stamps.is_dir(), "the second write failed as well");
+
+        fs::remove_dir_all(&stamps).expect("the blocking directory is removed");
+        let settled = ordinary_sync(&mut daemon, "ses_owed", &rows);
+        assert_eq!(settled["ok"], serde_json::Value::from(true), "{settled}");
+        let session = daemon.sessions.get("ses_owed").expect("session");
+        let text = fs::read_to_string(session.stamps_path()).expect("the owed stamp is written");
+        assert_eq!(text.lines().count(), 1, "written once: {text}");
+        ordinary_sync(&mut daemon, "ses_owed", &rows);
+        let text = fs::read_to_string(daemon.sessions["ses_owed"].stamps_path()).expect("the stamps file");
+        assert_eq!(text.lines().count(), 1, "a stamp is never written twice: {text}");
+    }
+
+    /// More than sixty-four later proposals do not evict the record of a commit whose
+    /// stamp is still owed: the stamp is written from that record when the write works.
+    #[test]
+    fn an_owed_stamp_survives_more_than_sixty_four_later_proposals() {
+        let dir = scratch("stamp-evicted");
+        let rows = material(12);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let (token, stamps) = commit_with_blocked_stamps(&mut daemon, "ses_evicted", &rows);
+        {
+            let session = daemon.sessions.get("ses_evicted").expect("session");
+            for i in 0..70u64 {
+                session
+                    .remember_proposal(&format!("later_{i}"), &[MsgId(1)], &[], &[], &serde_json::json!({}), 10_000 + i)
+                    .expect("a later proposal is remembered");
+            }
+            assert!(session.remembered_entry(&token).is_some(), "the owed record is still held");
+        }
+        fs::remove_dir_all(&stamps).expect("the blocking directory is removed");
+        let reply = ordinary_sync(&mut daemon, "ses_evicted", &rows);
+        assert_eq!(reply["ok"], serde_json::Value::from(true), "{reply}");
+        let session = daemon.sessions.get("ses_evicted").expect("session");
+        let text = fs::read_to_string(session.stamps_path()).expect("the owed stamp is written");
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     /// A reply that repeats the tool ban as a rule has that rule removed from its
