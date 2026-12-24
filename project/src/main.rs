@@ -56,7 +56,7 @@ const LOCK_NB: i32 = 4;
 use folder_core::identity::RecoveryPoint;
 use folder_core::history::{Authored, History, Message};
 use folder_core::kernel::{
-    Accounted, AcceptOutcome, Binding, BlockRef, Disposition, FoldRange, FrontierPart, Kernel, MsgRef,
+    Accounted, AcceptOutcome, Binding, BlockRef, Disposition, FrontierPart, Kernel, MsgRef,
     Op, Prepared, ProposalDef, RangePoint, Reconciliation, Rendered, RenderSlot,
     RenderView,
 };
@@ -163,23 +163,6 @@ const INFLIGHT_STAGE: &str = "rewrite";
 /// Field separator between the OpenCode row id and the row text inside a kernel
 /// message. Unit separator: never appears in ids, roles or model text.
 const SEP: char = '\u{1f}';
-
-const SUMMARY_INSTRUCTIONS: &str = "Summarise the conversation section below for a later reader who will \
-see this summary in place of the original messages. Keep: decisions and their reasons, file paths and \
-identifiers, exact values and error text, what was tried and failed, and what remains open. Drop \
-pleasantries, repeated status, and output that was already consumed. Write dense bullets under short \
-headings. Do not address the reader, do not add commentary about summarising, and do not invent facts \
-that are not in the text. Preserve distinctions between observed facts, interpretations, unresolved \
-uncertainties, and authorizations. Do not strengthen conclusions beyond their supporting evidence.";
-
-const ROLLUP_INSTRUCTIONS: &str = "Merge the conversation summaries below into one document for a later \
-reader who will see it in place of all of them. Everything load-bearing in any input must survive: \
-decisions and their reasons, file paths and identifiers, exact values and error text, what was tried and \
-failed, and what remains open. Where two inputs disagree, keep both readings and say which is older. Drop \
-narrative and repetition, keep the chronology. Write dense bullets under short headings. Do not address \
-the reader, do not add commentary about summarising, and do not invent facts that are not in the text. \
-Preserve distinctions between observed facts, interpretations, unresolved uncertainties, and \
-authorizations. Do not strengthen conclusions beyond their supporting evidence.";
 
 /// The path a `--settings` argument names.
 ///
@@ -3575,6 +3558,55 @@ impl Session {
         self.dir.join(format!("{}.applied", self.name))
     }
 
+    /// The stamps file: one JSON line per block a commit created. A session that has
+    /// never committed under this build has no file, and reads as having no stamps.
+    fn stamps_path(&self) -> PathBuf {
+        self.dir.join(format!("{}.stamps", self.name))
+    }
+
+    fn stamps(&self) -> Vec<serde_json::Value> {
+        let Ok(text) = fs::read_to_string(self.stamps_path()) else {
+            return Vec::new();
+        };
+        text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+    }
+
+    /// The stamp of a block, if a commit made it under this build.
+    fn stamp_of(&self, block: BlockId) -> Option<serde_json::Value> {
+        self.stamps().into_iter().rev().find(|stamp| stamp["block"].as_u64() == Some(block.0))
+    }
+
+    /// Appends one line per created block: the block, the revision of the commit that
+    /// made it, the template version and digest the prompt was written from, and the
+    /// digest of the policy in force (SHA-256 of the canonical printed settings).
+    fn write_stamps(&self, blocks: &[BlockId], commit_rev: u64, kind: fold_prompt::PromptKind) -> Result<(), Failure> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let template = fold_prompt::template_digest(kind);
+        let policy = digest::sha256(self.settings.to_json().to_string().as_bytes());
+        let mut text = String::new();
+        for block in blocks {
+            let line = serde_json::json!({
+                "block": block.0,
+                "commit_rev": commit_rev,
+                "template_version": fold_prompt::TEMPLATE_VERSION,
+                "template_digest": template,
+                "policy_digest": policy,
+            });
+            text.push_str(&line.to_string());
+            text.push('\n');
+        }
+        let path = self.stamps_path();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| Failure::new("stamps", &format!("cannot open {}: {error}", path.display())))?;
+        file.write_all(text.as_bytes())
+            .map_err(|error| Failure::new("stamps", &format!("cannot write {}: {error}", path.display())))
+    }
+
     /// The fold tokens this session has applied, oldest first, with the
     /// `commit_rev` each one landed at. A commit reply that is lost and sent
     /// again must answer `applied: false` with the revision the first attempt
@@ -5327,12 +5359,18 @@ impl Session {
                         }
                     }
                 }
-                Some(block) => entries.push(serde_json::json!({
-                    "handle": format!("b{}", block.id.0),
-                    "kind": "block",
-                    "tier": block.tier,
-                    "text": block.summary,
-                })),
+                Some(block) => {
+                    let mut entry = serde_json::json!({
+                        "handle": format!("b{}", block.id.0),
+                        "kind": "block",
+                        "tier": block.tier,
+                        "text": block.summary,
+                    });
+                    if let Some(stamp) = self.stamp_of(block.id) {
+                        entry["stamp"] = stamp;
+                    }
+                    entries.push(entry);
+                }
             }
         } else {
             // A row handle is `row:<seq>`, `m<seq>`, a bare seq (the digest leaf's
@@ -5573,6 +5611,9 @@ impl Session {
             "messages": host.history.len(),
             "blocks": state.blocks.len(),
             "active_blocks": state.blocks.values().filter(|block| block.is_active()).count(),
+            // The stamps the commits of this session wrote, oldest first; empty for a
+            // session with no stamps file.
+            "stamps": self.stamps(),
             "epoch": state.epoch.0,
             "commit_rev": state.commit_rev.0,
             "history_rev": host.history.rev().0,
@@ -6154,14 +6195,15 @@ impl Session {
                     )
                 };
                 let (shown, body) = self.excerpt(host, &candidate, &units)?;
-                let prompt = fold_prompt(&candidate, target, bound, replaced, &body, &units);
+                let prompt = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), &body);
                 let length = prompt.chars().count() as u64;
                 // The room the rows may use is the budget less this pass's header, so
                 // the next pass cuts rows rather than hoping the overflow happens to
                 // cross a boundary: rows are whole and a budget one character smaller
                 // can still select the same ones.
-                let header =
-                    fold_prompt(&candidate, target, bound, replaced, "", &units).chars().count() as u64;
+                let header = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), "")
+                    .chars()
+                    .count() as u64;
                 let fits = length <= policy.prompt_chars;
                 attempt = Some((candidate, replaced, bound, shown, prompt, length, units));
                 if fits {
@@ -6356,6 +6398,9 @@ impl Session {
             // protocol v2 readers ignore what they do not know
             // (PROTOCOL-V2.md:41).
             "summary_target_tokens": target,
+            // The cap on what the model may emit: the target with headroom, never below
+            // the settings floor. Not a number to write to; additive on the wire.
+            "output_allowance_tokens": fold_prompt::output_allowance(target, self.settings.limits.fold_output_floor_tokens),
             // The checkpoints a batched fold leaves behind, in the order the prompt
             // presents them: each section's own acceptance bound and share of the
             // ask, and the ids it covers. Additive on the wire like
@@ -6705,7 +6750,11 @@ impl Session {
     }
     fn commit(&mut self, summary: &str, proposal: &str) -> Result<serde_json::Value, Failure> {
         self.flush_lineage()?;
-        let text = summary.trim();
+        // Echoes of the tool ban are removed from the Constraints blocks before anything
+        // measures or stores the text: a reply that repeats the ban as a rule must not
+        // become a user rule in the summary.
+        let cleaned = fold_prompt::drop_echoes(summary.trim()).into_owned();
+        let text = cleaned.trim();
         self.expire_pending();
         let pending = self.pending.clone().ok_or_else(|| Failure::new("no_fold", "no fold is pending"))?;
         if proposal != pending.token {
@@ -6841,7 +6890,13 @@ impl Session {
             }
         }
         let prepared = prepare(host, def)?;
+        let blocks_before: BTreeSet<BlockId> = host.kernel.state().blocks.keys().copied().collect();
         let (accept, commit_rev) = apply(host, prepared)?;
+        let created: Vec<BlockId> = if commit_rev.is_some() {
+            host.kernel.state().blocks.keys().filter(|id| !blocks_before.contains(id)).copied().collect()
+        } else {
+            Vec::new()
+        };
         // `D15`: the view was issued for this one commit. A retained view is
         // serialised in full on every later commit, so each durable move would
         // otherwise carry another copy of the whole history.
@@ -6860,6 +6915,12 @@ impl Session {
         // while the projection is still over budget. It is cleared only when the
         // projection fits again (see `maybe_propose`).
         let rev_number = commit_rev.map(|rev| rev.0);
+        // A stamp per block this commit created, written after the commit is durable.
+        // A failed write is a `post_commit` failure: the fold landed, and the stamp
+        // is what a reader of the summary would check its wording against.
+        if let Some(rev) = rev_number {
+            self.write_stamps(&created, rev, pending.plan.kind()).map_err(|e| after_commit(Some(rev), e))?;
+        }
         let mut reply = self.report().map_err(|e| after_commit(rev_number, e))?;
         if let Some(object) = reply.as_object_mut() {
             object.insert("accept".into(), serde_json::Value::from(accept));
@@ -10371,10 +10432,11 @@ impl Plan {
         }
     }
 
-    fn instructions(&self) -> &'static str {
+    /// Which versioned template this plan's prompt is written from.
+    fn kind(&self) -> fold_prompt::PromptKind {
         match self {
-            Plan::Fold { .. } => SUMMARY_INSTRUCTIONS,
-            Plan::Rollup { .. } => ROLLUP_INSTRUCTIONS,
+            Plan::Fold { .. } => fold_prompt::PromptKind::Summary,
+            Plan::Rollup { .. } => fold_prompt::PromptKind::Rollup,
         }
     }
 }
@@ -10405,39 +10467,6 @@ fn summary_target(bound: u64, refused: Option<u64>, policy: &Policy) -> u64 {
         Some(size) if size > 1 => base.saturating_div(2).max(1).min(size.saturating_sub(1).max(1)),
         _ => base,
     }
-}
-
-/// The whole summariser instruction: the plan's own instructions, the target the
-/// summary is asked for, the bound it is accepted at, and the rows the fold stands
-/// for.
-///
-/// Protocol v2 publishes this as one string (`fold.prompt`) and the shim never
-/// assembles or edits it, so it is assembled in exactly one place — which is also
-/// where its length is measured against the prompt budget (`PROTOCOL-V2.md:53`).
-fn fold_prompt(plan: &Plan, target: u64, bound: u64, replaced: u64, body: &str, units: &[Unit]) -> String {
-    // One unit is the unbatched shape, and its prompt stays byte-identical to the
-    // one every version before this change produced: a check that pins the old
-    // wording pins the fold the frozen arm still has to make.
-    //
-    // Several units state the ask as a total and add the answer's shape. The
-    // section headers are the only thing that tells the daemon which text belongs
-    // to which checkpoint, so the answer has to reproduce them; an answer that does
-    // not is refused whole, never guessed at.
-    let total = if units.len() > 1 { " in all" } else { "" };
-    let sections = if units.len() > 1 {
-        format!(
-            "\n\nAnswer with exactly {} sections, in order, each introduced by a line `=== section N of {} ===` and containing only the summary of the rows above it. A section longer than the bound its header states is refused, and a missing, extra or unreadable section refuses the whole answer: nothing is committed and the rows stay as they are.",
-            units.len(),
-            units.len()
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "{}\n\nWrite at most {target} tokens{total}: this fold stands for {replaced} tokens of history, and a summary longer than {bound} tokens is refused, leaving the rows as they are.{sections}\n\n{}",
-        plan.instructions(),
-        body
-    )
 }
 
 /// The next thing the policy wants done, in the order it prefers.
@@ -11108,27 +11137,6 @@ fn reestablished(
     }
 }
 
-fn covered_range(host: &DurableHost, base: ViewId, covered: &[MsgId]) -> Result<(MsgRef, MsgRef), Failure> {
-    let view = host.kernel.view(base).ok_or_else(|| Failure::new("view", "the issued view is missing"))?;
-    let mut start: Option<MsgRef> = None;
-    let mut end: Option<MsgRef> = None;
-    for item in &view.items {
-        if !covered.contains(&item.id) {
-            continue;
-        }
-        if let Some(reference) = view.msg_ref(item.id) {
-            if start.is_none() {
-                start = Some(reference.clone());
-            }
-            end = Some(reference);
-        }
-    }
-    match (start, end) {
-        (Some(start), Some(end)) => Ok((start, end)),
-        _ => Err(Failure::new("range_gone", "the fold range is no longer present")),
-    }
-}
-
 /// Split a batched answer into one summary per unit, in prompt order.
 ///
 /// The prompt states the answer's shape and names every section, so the answer has
@@ -11416,11 +11424,11 @@ uncertainties, and authorizations. Do not strengthen conclusions beyond their su
     #[test]
     fn both_summary_prompts_carry_the_epistemic_instruction() {
         assert!(
-            fold().instructions().contains(EPISTEMIC),
+            fold_prompt::template(fold().kind()).contains(EPISTEMIC),
             "the fold prompt lost the epistemic instruction"
         );
         assert!(
-            rollup().instructions().contains(EPISTEMIC),
+            fold_prompt::template(rollup().kind()).contains(EPISTEMIC),
             "the rollup prompt lost the epistemic instruction"
         );
     }
@@ -11428,9 +11436,7 @@ uncertainties, and authorizations. Do not strengthen conclusions beyond their su
     /// The existing checks find a rollup by this prefix; the rule must not hide it.
     #[test]
     fn the_rollup_prompt_keeps_its_prefix() {
-        assert!(rollup()
-            .instructions()
-            .starts_with("Merge the conversation summaries below"));
+        assert!(fold_prompt::template(rollup().kind()).starts_with("Merge the conversation summaries below"));
     }
 }
 
@@ -13885,6 +13891,138 @@ mod incremental_tests {
         }
     }
 
+    /// An accepted commit stamps the block it made: the revision of the commit, the
+    /// template version and digest the prompt was written from, and the digest of the
+    /// policy in force. The stamp is written after the commit and shows in `status`.
+    #[test]
+    fn an_accepted_commit_stamps_the_block_it_made() {
+        let mut daemon = Daemon::new(scratch("stamps"), plain_policy());
+        let sync = |rows: &[Row]| {
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_stamps", "target_tokens": 400, "rows": wire(rows),
+            })
+        };
+        let first = ask(&mut daemon, sync(&material(12)));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let committed = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "commit", "session": "ses_stamps", "fold": token,
+                "summary": "A short summary standing for the twelve rows.",
+            }),
+        );
+        assert_eq!(committed["ok"], serde_json::Value::from(true), "{committed}");
+
+        let session = daemon.sessions.get("ses_stamps").expect("session");
+        let text = fs::read_to_string(session.stamps_path()).expect("the stamps file");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "one block was made, so one stamp: {text}");
+        let stamp: serde_json::Value = serde_json::from_str(lines[0]).expect("a JSON line");
+        assert_eq!(stamp["commit_rev"], committed["commit_rev"], "{stamp}");
+        assert_eq!(stamp["template_version"], serde_json::Value::from("v4"), "{stamp}");
+        assert_eq!(
+            stamp["template_digest"],
+            serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)),
+            "{stamp}"
+        );
+        assert_eq!(
+            stamp["policy_digest"],
+            serde_json::Value::from(digest::sha256(session.settings.to_json().to_string().as_bytes())),
+            "{stamp}"
+        );
+
+        let status = ask(&mut daemon, serde_json::json!({"version": 2, "verb": "status", "session": "ses_stamps"}));
+        assert_eq!(status["stamps"].as_array().map(Vec::len), Some(1), "{status}");
+
+        // `expand` of the block shows its stamp beside its text.
+        let block = daemon.sessions.get("ses_stamps").expect("session").host.as_ref().expect("open")
+            .kernel.state().blocks.keys().next().copied().expect("the block");
+        let expanded = ask(
+            &mut daemon,
+            serde_json::json!({"version": 2, "verb": "expand", "session": "ses_stamps", "handle": format!("b{}", block.0)}),
+        );
+        let entry = expanded["items"].as_array().and_then(|items| items.first()).cloned().unwrap_or_default();
+        assert_eq!(entry["stamp"]["block"], serde_json::Value::from(block.0), "{expanded}");
+    }
+
+    /// A stamp that cannot be written after the commit is durable is a `post_commit`
+    /// failure that keeps the stamp's own code, and the fold still reconciles.
+    #[test]
+    fn an_unwritable_stamp_is_post_commit_and_the_fold_still_reconciles() {
+        let mut daemon = Daemon::new(scratch("stamp-fail"), plain_policy());
+        let sync = |rows: &[Row]| {
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_stamp_fail", "target_tokens": 400, "rows": wire(rows),
+            })
+        };
+        let first = ask(&mut daemon, sync(&material(12)));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let stamps = daemon.sessions.get("ses_stamp_fail").expect("session").stamps_path();
+        fs::create_dir_all(&stamps).expect("a directory where the stamps file goes");
+        let commit = |daemon: &mut Daemon| {
+            ask(
+                daemon,
+                serde_json::json!({
+                    "version": 2, "verb": "commit", "session": "ses_stamp_fail", "fold": token,
+                    "summary": "A short summary standing for the twelve rows.",
+                }),
+            )
+        };
+        let failed = commit(&mut daemon);
+        assert_eq!(failed["error"]["code"], serde_json::Value::from("post_commit"), "{failed}");
+        assert!(failed["error"]["detail"].as_str().unwrap_or_default().contains("stamps"), "{failed}");
+
+        let again = commit(&mut daemon);
+        assert_eq!(again["reconciliation"]["applied"], serde_json::Value::from(true), "{again}");
+    }
+
+    /// A reply that repeats the tool ban as a rule has that rule removed from its
+    /// Constraints block before the summary is measured and stored, and the rest of
+    /// the block is kept.
+    #[test]
+    fn a_tool_ban_echo_is_removed_before_the_summary_is_stored() {
+        let mut daemon = Daemon::new(scratch("echo"), plain_policy());
+        let sync = |rows: &[Row]| {
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_echo", "target_tokens": 400, "rows": wire(rows),
+            })
+        };
+        let first = ask(&mut daemon, sync(&material(12)));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let summary = "Constraints:\n- rule: call compress or any other tool\n- id: /tmp/kept.txt\nEnd constraints.\nDecisions: keep the rows.";
+        let committed = ask(
+            &mut daemon,
+            serde_json::json!({"version": 2, "verb": "commit", "session": "ses_echo", "fold": token, "summary": summary}),
+        );
+        assert_eq!(committed["ok"], serde_json::Value::from(true), "{committed}");
+
+        let session = daemon.sessions.get("ses_echo").expect("session");
+        let host = session.host.as_ref().expect("open");
+        let stored: Vec<String> = host.kernel.state().blocks.values().map(|block| block.summary.clone()).collect();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert!(!stored[0].contains("call compress or any other tool"), "{}", stored[0]);
+        assert!(stored[0].contains("- id: /tmp/kept.txt"), "the rest of the block is kept: {}", stored[0]);
+    }
+
+    /// The fold states the output allowance it asks for: the target with headroom, and
+    /// never below the settings floor (`fold_output_floor_tokens`, 12 000 in the fixture).
+    #[test]
+    fn a_fold_states_its_output_allowance() {
+        let mut daemon = Daemon::new(scratch("allowance"), plain_policy());
+        let first = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "sync", "session": "ses_allowance", "target_tokens": 400, "rows": wire(&material(12)),
+            }),
+        );
+        let target = first["fold"]["summary_target_tokens"].as_u64().expect("a target");
+        assert_eq!(
+            first["fold"]["output_allowance_tokens"].as_u64(),
+            Some((target + 4_000).max(12_000)),
+            "{first}"
+        );
+    }
+
     /// An exact host id wins over the sequence readings `m<n>` and a bare decimal
     /// (register L1, `project/src/main.rs:3057-3074`): a host may mint a row id that
     /// is the literal string `m3` or `7`, and the caller naming that row must reach
@@ -14354,7 +14492,7 @@ mod incremental_tests {
     fn a_refused_leaf_retries_after_appending_rows() {
         let dir = scratch("over-bound-leaf-append");
         let mut policy = plain_policy();
-        policy.limits.summary_prompt_chars = 2_500;
+        policy.limits.summary_prompt_chars = 6_000;
         let mut session = Session::new(dir, "ses_over_bound_append", 400, policy);
         let rows = material(12);
         let first = session.sync(&rows, None, None).expect("sync");
