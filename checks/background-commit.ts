@@ -15,7 +15,7 @@
  * Order is asserted, never elapsed time. The summary timeout is the one place time
  * matters, and it is short so the timeout fires inside the check.
  */
-import { mkdirSync, mkdtempSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -345,6 +345,14 @@ for (const [label, error, landed] of [
   backend.syncProjection = [A]
   await handleContext(deps, event([...FITS(), user("u4", "a later row"), user("u5", "one more row")], sid))
   check("a dispatched projection without the new block leaves the notice owed", deps.detached?.owed.has(sid) === true, `owed ${deps.detached?.owed.has(sid)}`)
+  // The rows under A left the request with the first fold. The second notice compares two
+  // requests, so it must not count them as if this fold had removed them.
+  backend.syncProjection = [A, B]
+  await handleContext(deps, event([...FITS(), user("u4", "a later row"), user("u5", "one more row"), user("u6", "and another")], sid))
+  const folds = readFileSync(deps.events.status().path, "utf8").split("\n").filter(Boolean).map((line: string) => JSON.parse(line)).filter((line: any) => line.kind === "notice" && line.detail.kind === "fold")
+  const [first, second] = folds.map((line: any) => line.detail)
+  check("two folds give two notices", folds.length === 2, `${folds.length}`)
+  check("the second notice starts from the last request's size", second !== undefined && second.before < 1_000 && first.before > 20_000, `${first?.before} then ${second?.before} → ${second?.after}`)
 }
 
 {

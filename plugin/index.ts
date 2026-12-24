@@ -2158,12 +2158,15 @@ export interface DetachedState {
    * commit. A commit reply lists the whole projection, so a block is new to the conversation
    * only when it is not in this set before the commit. Bounded: see `noteCarried`. */
   readonly known: Map<string, Set<string>>
+  /** Per session: the estimated size of the last array dispatched and how many host rows it was
+   * made from. A completion notice counts its "before" from it. Bounded like `known`. */
+  readonly sent: Map<string, { readonly est: number; readonly rows: number }>
   stopped: boolean
 }
 
 function detachedOf(deps: ContextDeps): DetachedState {
   if (deps.detached === undefined) {
-    deps.detached = { running: new Map(), failed: new Map(), owed: new Map(), known: new Map(), stopped: false }
+    deps.detached = { running: new Map(), failed: new Map(), owed: new Map(), known: new Map(), sent: new Map(), stopped: false }
   }
   return deps.detached
 }
@@ -3643,7 +3646,23 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   const serveFresh =
     served !== undefined && served.overhead === overhead.chars && served.idless === carried && served.ids === identity
   if (served !== undefined && !serveFresh) deps.measured?.delete(sessionID)
+  const lastSent = detachedOf(deps).sent.get(sessionID)
+  /** What this request would have held without the fold it reports: the last request's size plus
+   * the rows that arrived since. The host's own array is every row ever sent, folded or not, so
+   * its size is the answer only when nothing was sent before. */
+  const sizeBefore = (): number =>
+    lastSent === undefined || lastSent.rows > messages.length
+      ? count(messages).est
+      : lastSent.est + (lastSent.rows === messages.length ? 0 : count(messages.slice(lastSent.rows)).est)
+  const rememberSent = (sent: ReadonlyArray<Message>): void => {
+    const map = detachedOf(deps).sent
+    map.delete(sessionID)
+    const est = count(sent).est
+    if (Number.isFinite(est)) map.set(sessionID, { est, rows: messages.length })
+    if (map.size > KNOWN_SESSIONS) map.delete(map.keys().next().value as string)
+  }
   const record = (sent: ReadonlyArray<Message>): void => {
+    rememberSent(sent)
     if (deps.measured === undefined) return
     try {
       deps.measured.set(sessionID, { ...measureWithBody(sent, bodyOf(sent), partsOf.get(sent)), overhead: overhead.chars, idless: carried, ids: identity })
@@ -4487,7 +4506,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           // holds the old view, the request does not carry the block yet and nothing is owed.
           const rows = (foldedRows > 0 ? foldedRows : commits > 0 ? messages.length - final.length : 0) + (owed?.rows ?? 0) || messages.length - final.length
           const handles = [...new Set([...(owed?.handles ?? []), ...committedBlocks])]
-          const before = count(messages).est
+          const before = sizeBefore()
           const text = foldNoticeText({
             sessionID,
             rows,

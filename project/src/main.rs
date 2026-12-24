@@ -39,7 +39,9 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(any(test, debug_assertions))]
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 // The one libc call this crate makes: an advisory lock on the state directory.
