@@ -36,10 +36,11 @@ use serde_json::Value;
 pub const VERSION: u64 = 3;
 
 /// Every key a version 3 document carries, and the only keys it may carry.
-const ROOT_KEYS: [&str; 43] = [
+const ROOT_KEYS: [&str; 49] = [
     "admission_margin",
     "auto_compression",
     "daemon_request_timeout_ms",
+    "detached_folds",
     "digest_max_tokens",
     "digest_reasoning_chars",
     "digest_text_chars",
@@ -49,6 +50,10 @@ const ROOT_KEYS: [&str; 43] = [
     "estimator_prior_tokens_per_char",
     "estimator_safety_factor",
     "expand_max_tokens",
+    "fold_keep_tail_tokens",
+    "fold_output_floor_tokens",
+    "fold_range_tokens",
+    "fold_target_tokens",
     "frontier_cap",
     "leaf_bound_divisor",
     "max_consecutive_overflows",
@@ -76,6 +81,7 @@ const ROOT_KEYS: [&str; 43] = [
     "summary_max_tokens",
     "summary_prompt_chars",
     "summary_row_chars",
+    "tier_mass_share",
     "tier_nudge_tokens",
     "turn_work_budget_ms",
     "version",
@@ -164,6 +170,25 @@ pub struct Limits {
     pub shared_guidance: bool,
     pub size_gate: SizeGate,
     pub expand_max_tokens: u64,
+    /// 1 lets a turn whose context already fits proceed without waiting for a
+    /// summary: the fold runs detached and its result lands on a later turn. 0 keeps
+    /// the fold on the turn that asked for it.
+    pub detached_folds: bool,
+    /// Token mass of eligible history that makes a fold due without context pressure.
+    /// 0 switches this trigger off; pressure still folds on its own terms.
+    pub fold_range_tokens: u64,
+    /// The newest token mass a range-triggered fold never touches, so the rows the
+    /// model is working on are never folded out from under it.
+    pub fold_keep_tail_tokens: u64,
+    /// The writing target stated in the summary prompt, in tokens. 0 keeps the
+    /// existing share rule for the prompt's target.
+    pub fold_target_tokens: u64,
+    /// The smallest output allowance a summary call may carry. The summary's own
+    /// request budget is never below this, whatever the target asks.
+    pub fold_output_floor_tokens: u64,
+    /// The least share of the view a tier's summaries must hold before the economic
+    /// trigger merges them. Zero asks for no share at all.
+    pub tier_mass_share: Ratio,
     /// 0 keeps every fold proposal on the summariser path; 1 lets the planner
     /// prefer a fold whose replacement the host can resolve from the canonical
     /// ledger. A switch, not a measurement: it selects who writes the replacement
@@ -289,6 +314,12 @@ impl Config {
                 "size_gate": size_gate,
                 "expand_max_tokens": limits.expand_max_tokens,
                 "auto_compression": u64::from(limits.auto_compression),
+                "detached_folds": u64::from(limits.detached_folds),
+                "fold_range_tokens": limits.fold_range_tokens,
+                "fold_keep_tail_tokens": limits.fold_keep_tail_tokens,
+                "fold_target_tokens": limits.fold_target_tokens,
+                "fold_output_floor_tokens": limits.fold_output_floor_tokens,
+                "tier_mass_share": ratio_json(limits.tier_mass_share),
             },
             "models": Value::Object(models),
         })
@@ -329,6 +360,18 @@ fn read(value: &Value) -> Result<Config, String> {
         ));
     }
     only(root, &ROOT_KEYS, "settings")?;
+
+    // A range trigger sizes its summary by the writing target. With no target the
+    // summary has no stated length, so the pair is refused rather than guessed.
+    let fold_range_tokens = count(root, "fold_range_tokens", "settings", 0)?;
+    let fold_target_tokens = count(root, "fold_target_tokens", "settings", 0)?;
+    if fold_range_tokens > 0 && fold_target_tokens == 0 {
+        return Err(
+            "`settings.fold_range_tokens` is above 0 but `settings.fold_target_tokens` is 0: \
+             a fold due by range needs a writing target"
+                .to_string(),
+        );
+    }
 
     Ok(Config {
         settings: Settings {
@@ -410,6 +453,12 @@ fn read(value: &Value) -> Result<Config, String> {
             size_gate: size_gate(root)?,
             expand_max_tokens: count(root, "expand_max_tokens", "settings", 1)?,
             auto_compression: auto_compression(root)?,
+            detached_folds: detached_folds(root)?,
+            fold_range_tokens,
+            fold_keep_tail_tokens: count(root, "fold_keep_tail_tokens", "settings", 0)?,
+            fold_target_tokens,
+            fold_output_floor_tokens: count(root, "fold_output_floor_tokens", "settings", 1)?,
+            tier_mass_share: rate(root, "tier_mass_share", "settings", Bound::Unit)?,
         },
         models: models(root)?,
     })
@@ -478,6 +527,8 @@ enum Bound {
     AtLeastOne,
     /// Greater than one: a step that does not escalate cannot.
     AboveOne,
+    /// A share from zero to one, both ends allowed: zero asks for no share at all.
+    Unit,
 }
 
 /// A rate, read from its decimal literal into an exact ratio.
@@ -500,6 +551,9 @@ fn rate(object: &Object, name: &str, at: &str, bound: Bound) -> Result<Ratio, St
         Bound::AtLeastOne if number.numerator < number.denominator => Some("must be at least one"),
         Bound::AboveOne if number.numerator <= number.denominator => {
             Some("must be greater than one: a step that does not escalate cannot")
+        }
+        Bound::Unit if number.numerator < 0 || number.numerator > number.denominator => {
+            Some("is a share: at least zero and at most one")
         }
         _ => None,
     };
@@ -567,6 +621,17 @@ fn auto_compression(root: &Object) -> Result<bool, String> {
         Value::Number(number) if number.as_u64() == Some(0) => Ok(false),
         Value::Number(number) if number.as_u64() == Some(1) => Ok(true),
         _ => Err("`settings.auto_compression` must be 0 or 1".to_string()),
+    }
+}
+
+/// The detached-fold switch, read as the two values a switch has. Like the other
+/// switches, a third value is refused rather than coerced: `true` would otherwise
+/// quietly mean "on" to one reader and be an error to another.
+fn detached_folds(root: &Object) -> Result<bool, String> {
+    match field(root, "detached_folds", "settings")? {
+        Value::Number(number) if number.as_u64() == Some(0) => Ok(false),
+        Value::Number(number) if number.as_u64() == Some(1) => Ok(true),
+        _ => Err("`settings.detached_folds` must be 0 or 1".to_string()),
     }
 }
 
@@ -1160,5 +1225,89 @@ mod config_tests {
         value["version"] = serde_json::json!(4);
         let error = read_value(&value).expect_err("version 3 is not this build");
         assert_eq!(error, "version 4 is not supported; this build reads version 3");
+    }
+
+    /// The bili profile the daemon ships as its default, read as a daemon reads it.
+    const BILI: &str = include_str!("../profiles/bili.json");
+
+    #[test]
+    fn the_pressure_profile_keeps_today_behaviour_with_the_new_triggers_off() {
+        let config = parse(SHIPPED).expect("the pressure profile loads");
+        let limits = &config.limits;
+        assert!(!limits.detached_folds);
+        assert_eq!(limits.fold_range_tokens, 0);
+        assert_eq!(limits.fold_keep_tail_tokens, 0);
+        assert_eq!(limits.fold_target_tokens, 0);
+        assert_eq!(limits.fold_output_floor_tokens, 12_000);
+        assert_eq!(limits.tier_mass_share, Ratio::ZERO);
+    }
+
+    #[test]
+    fn the_bili_profile_carries_the_baseline_numbers() {
+        let config = parse(BILI).expect("the bili profile loads");
+        let limits = &config.limits;
+        assert!(limits.detached_folds);
+        assert_eq!(limits.fold_range_tokens, 20_000);
+        assert_eq!(limits.fold_keep_tail_tokens, 8_000);
+        assert_eq!(limits.fold_target_tokens, 2_000);
+        assert_eq!(limits.fold_output_floor_tokens, 12_000);
+        assert_eq!(limits.tier_mass_share, Ratio::new(1, 10));
+        assert!(
+            limits.summary_max_tokens >= 4_000,
+            "a 2,000-token summary plus its Constraints section must not be refused"
+        );
+    }
+
+    #[test]
+    fn the_detached_fold_switch_names_two_values() {
+        let mut value = shipped();
+        value["detached_folds"] = serde_json::json!(1);
+        assert!(read_value(&value).expect("the switch is on").limits.detached_folds);
+
+        for bad in [serde_json::json!(2), serde_json::json!(true), serde_json::json!("1")] {
+            value["detached_folds"] = bad;
+            let error = read_value(&value).expect_err("an invented switch value is refused");
+            assert_eq!(error, "`settings.detached_folds` must be 0 or 1");
+        }
+    }
+
+    #[test]
+    fn a_range_trigger_without_a_writing_target_is_refused() {
+        let mut value = shipped();
+        value["fold_range_tokens"] = serde_json::json!(20_000);
+        let error = read_value(&value).expect_err("a range with no target is refused");
+        assert!(error.contains("fold_target_tokens"), "the refusal names the pair: {error}");
+
+        value["fold_target_tokens"] = serde_json::json!(2_000);
+        read_value(&value).expect("a range with a target is accepted");
+    }
+
+    #[test]
+    fn the_fold_counts_are_bounded_as_stated() {
+        let mut value = shipped();
+        value["fold_output_floor_tokens"] = serde_json::json!(0);
+        let error = read_value(&value).expect_err("a zero output floor is refused");
+        assert_eq!(error, "`settings.fold_output_floor_tokens` must be at least 1");
+
+        value = shipped();
+        value["fold_keep_tail_tokens"] = serde_json::json!(-1);
+        let error = read_value(&value).expect_err("a negative tail is refused");
+        assert_eq!(error, "`settings.fold_keep_tail_tokens` must not be negative");
+    }
+
+    #[test]
+    fn the_tier_mass_share_runs_from_zero_to_one_inclusive() {
+        let mut value = shipped();
+        value["tier_mass_share"] = serde_json::json!(1);
+        let config = read_value(&value).expect("one is a share of the whole");
+        assert_eq!(config.limits.tier_mass_share, Ratio::ONE);
+
+        value["tier_mass_share"] = serde_json::json!(1.5);
+        let error = read_value(&value).expect_err("a share above one is refused");
+        assert_eq!(error, "`settings.tier_mass_share` is a share: at least zero and at most one");
+
+        value["tier_mass_share"] = serde_json::json!(-0.1);
+        let error = read_value(&value).expect_err("a negative share is refused");
+        assert_eq!(error, "`settings.tier_mass_share` is a share: at least zero and at most one");
     }
 }

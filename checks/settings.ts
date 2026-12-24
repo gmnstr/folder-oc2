@@ -158,12 +158,19 @@ const LIMIT_KEYS = [
   "size_gate",
   "expand_max_tokens",
   "auto_compression",
+  "detached_folds",
+  "fold_range_tokens",
+  "fold_keep_tail_tokens",
+  "fold_target_tokens",
+  "fold_output_floor_tokens",
+  "tier_mass_share",
 ] as const
 const LIMIT_SHARES = new Set([
   "summary_input_share",
   "estimator_prior_tokens_per_char",
   "estimator_safety_factor",
   "overflow_step",
+  "tier_mass_share",
 ])
 
 /** The policy the daemon must print for a version 3 document, in the daemon's shape. */
@@ -361,6 +368,13 @@ const CANONICAL = {
   size_gate: "estimate",
   expand_max_tokens: 8_000,
   auto_compression: 0,
+  // The pressure profile: today's values, every new fold trigger off.
+  detached_folds: 0,
+  fold_range_tokens: 0,
+  fold_keep_tail_tokens: 0,
+  fold_target_tokens: 0,
+  fold_output_floor_tokens: 12_000,
+  tier_mass_share: 0,
   models: {
     "openai/gpt-5.1": { kind: "unbounded", framing_bytes: 0, derivation: "provider docs: context 400000; no count endpoint" },
     "anthropic/claude-opus-4-6": { kind: "validated", framing_bytes: 16, derivation: "capture-only; admits the estimated tier" },
@@ -379,6 +393,11 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
   check("the size gate is read", settings.size_gate === "estimate")
   check("the shared-guidance switch is read", settings.shared_guidance === 0)
   check("the auto-compression switch is read and off", settings.auto_compression === 0)
+  check(
+    "the fold triggers are read and off in the pressure profile",
+    settings.detached_folds === 0 && settings.fold_range_tokens === 0 && settings.fold_keep_tail_tokens === 0 && settings.fold_target_tokens === 0,
+  )
+  check("the fold output floor and tier mass share are read", settings.fold_output_floor_tokens === 12_000 && settings.tier_mass_share === 0)
   check("the model policy keeps its kind and framing", settings.models["anthropic/claude-opus-4-6"].kind === "validated" && settings.models["anthropic/claude-opus-4-6"].framing_bytes === 16)
 }
 
@@ -410,6 +429,18 @@ const broken: ReadonlyArray<{ name: string; mutate: (file: Record<string, any>) 
   { name: "a missing shared-guidance switch", mutate: (f) => delete f.shared_guidance },
   { name: "an auto-compression value that is neither mode", mutate: (f) => (f.auto_compression = 2) },
   { name: "a missing auto-compression switch", mutate: (f) => delete f.auto_compression },
+  { name: "a detached-fold value that is neither mode", mutate: (f) => (f.detached_folds = 2) },
+  { name: "a missing detached-fold switch", mutate: (f) => delete f.detached_folds },
+  { name: "a missing fold range", mutate: (f) => delete f.fold_range_tokens },
+  { name: "a missing fold tail", mutate: (f) => delete f.fold_keep_tail_tokens },
+  { name: "a missing fold target", mutate: (f) => delete f.fold_target_tokens },
+  { name: "a missing fold output floor", mutate: (f) => delete f.fold_output_floor_tokens },
+  { name: "a zero fold output floor", mutate: (f) => (f.fold_output_floor_tokens = 0) },
+  { name: "a negative fold tail", mutate: (f) => (f.fold_keep_tail_tokens = -1) },
+  { name: "a fold range with no writing target", mutate: (f) => ((f.fold_range_tokens = 20_000), (f.fold_target_tokens = 0)) },
+  { name: "a missing tier mass share", mutate: (f) => delete f.tier_mass_share },
+  { name: "a tier mass share above the whole", mutate: (f) => (f.tier_mass_share = 1.5) },
+  { name: "a negative tier mass share", mutate: (f) => (f.tier_mass_share = -0.1) },
   { name: "a missing span target", mutate: (f) => delete f.span_target_tokens },
   { name: "a missing merge width", mutate: (f) => delete f.wide_merge_width },
   { name: "a one-row selection", mutate: (f) => (f.selection.keep_recent = 1) },

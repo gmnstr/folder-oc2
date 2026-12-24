@@ -17,8 +17,33 @@
  * file missing it is refused on both sides rather than accepted by one.
  */
 import { readFile } from "node:fs/promises"
+import { fileURLToPath } from "node:url"
 
 export const SETTINGS_VERSION = 3
+
+/** The named policy profiles this package ships, each name to its file relative to
+ * the package root. `pressure` is the policy the daemon shipped before the fold
+ * triggers existed; `bili` is the default and carries the fold baseline. */
+export const PROFILES: Readonly<Record<string, string>> = {
+  pressure: "project/settings-v3.json",
+  bili: "project/profiles/bili.json",
+}
+
+export const DEFAULT_PROFILE = "bili"
+
+const PACKAGE_ROOT = new URL("../", import.meta.url)
+
+/** The absolute path of a named profile's settings file. An unknown name is refused
+ * with the names that do exist, because a typo must not silently fall back to a
+ * different policy than the one the operator named. */
+export function profileFile(name: string = DEFAULT_PROFILE): string {
+  if (!Object.prototype.hasOwnProperty.call(PROFILES, name)) {
+    throw new Error(
+      `unknown settings profile \`${name}\`; known profiles: ${Object.keys(PROFILES).join(", ")}`,
+    )
+  }
+  return fileURLToPath(new URL(PROFILES[name], PACKAGE_ROOT))
+}
 
 export type ModelKind = "bounded" | "validated" | "unbounded"
 
@@ -90,6 +115,18 @@ export interface Settings {
    * A switch, not a measurement: it selects who writes the replacement text, never
    * how much of it is allowed. The shipped value is 0. */
   readonly auto_compression: number
+  /** 1 lets a turn that already fits proceed without waiting for a summary. */
+  readonly detached_folds: number
+  /** Token mass of eligible history that makes a fold due without pressure; 0 is off. */
+  readonly fold_range_tokens: number
+  /** Newest token mass the range trigger never folds. */
+  readonly fold_keep_tail_tokens: number
+  /** The writing target stated in the summary prompt; 0 keeps the share rule. */
+  readonly fold_target_tokens: number
+  /** Smallest output allowance a summary call may carry. */
+  readonly fold_output_floor_tokens: number
+  /** Least share of the view a tier's summaries must hold before the economic trigger merges them. */
+  readonly tier_mass_share: number
   readonly models: Readonly<Record<string, ModelPolicy>>
 }
 
@@ -97,6 +134,7 @@ const TOP_KEYS = [
   "admission_margin",
   "auto_compression",
   "daemon_request_timeout_ms",
+  "detached_folds",
   "digest_max_tokens",
   "digest_reasoning_chars",
   "digest_text_chars",
@@ -106,6 +144,10 @@ const TOP_KEYS = [
   "estimator_prior_tokens_per_char",
   "estimator_safety_factor",
   "expand_max_tokens",
+  "fold_keep_tail_tokens",
+  "fold_output_floor_tokens",
+  "fold_range_tokens",
+  "fold_target_tokens",
   "frontier_cap",
   "leaf_bound_divisor",
   "max_consecutive_overflows",
@@ -133,6 +175,7 @@ const TOP_KEYS = [
   "summary_max_tokens",
   "summary_prompt_chars",
   "summary_row_chars",
+  "tier_mass_share",
   "tier_nudge_tokens",
   "turn_work_budget_ms",
   "version",
@@ -189,6 +232,7 @@ const positive = (n: number): string | null => (n > 0 ? null : "must be greater 
 const share = (n: number): string | null => (n > 0 && n <= 1 ? null : "is a share of a whole: greater than zero and at most one")
 const shareOrZero = (n: number): string | null => (n >= 0 && n < 1 ? null : "is a share: at least zero and below one")
 const ratio = (n: number): string | null => (n > 0 && n < 1 ? null : "is a ratio between two parts: greater than zero and below one")
+const unit = (n: number): string | null => (n >= 0 && n <= 1 ? null : "is a share: at least zero and at most one")
 const atLeast = (minimum: number) => (n: number): string | null =>
   n >= minimum ? null : `must be at least ${minimum}`
 
@@ -269,6 +313,21 @@ export function parseSettings(value: unknown): Settings {
   if (autoCompression !== 0 && autoCompression !== 1) {
     fail("settings.auto_compression", 'must be 0 or 1: it selects who writes a fold replacement, not a quantity')
   }
+  // The same two-value shape: 1 lets a fitting turn proceed while its fold runs
+  // detached. Anything else is a mode nobody defined.
+  const detachedFolds = field(root, "detached_folds", "settings")
+  if (detachedFolds !== 0 && detachedFolds !== 1) {
+    fail("settings.detached_folds", "must be 0 or 1")
+  }
+  // A range trigger sizes its summary by the writing target. Refused as a pair, the
+  // same refusal the daemon gives, so neither loader guesses a length.
+  const foldRangeTokens = tokens("fold_range_tokens")
+  const foldTargetTokens = tokens("fold_target_tokens")
+  if (foldRangeTokens > 0 && foldTargetTokens === 0) {
+    throw new Error(
+      "`settings.fold_range_tokens` is above 0 but `settings.fold_target_tokens` is 0: a fold due by range needs a writing target",
+    )
+  }
 
   return {
     version: 3,
@@ -321,6 +380,12 @@ export function parseSettings(value: unknown): Settings {
     size_gate: sizeGate,
     expand_max_tokens: tokens("expand_max_tokens", 1),
     auto_compression: autoCompression,
+    detached_folds: detachedFolds,
+    fold_range_tokens: foldRangeTokens,
+    fold_keep_tail_tokens: tokens("fold_keep_tail_tokens"),
+    fold_target_tokens: foldTargetTokens,
+    fold_output_floor_tokens: tokens("fold_output_floor_tokens", 1),
+    tier_mass_share: rate("tier_mass_share", unit),
     models: models(field(root, "models", "settings"), "settings.models"),
   }
 }
