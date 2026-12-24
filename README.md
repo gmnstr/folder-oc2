@@ -1,10 +1,10 @@
 # folder-oc2
 
-folder is a transactional context kernel. folder-oc2 is its working OpenCode 2 client. The design was battle-tested in the billion-context fork.
+[folder](https://github.com/gmnstr/folder) is a transactional context kernel. folder-oc2 is its working OpenCode 2 client. The design was battle-tested in the billion-context fork.
 
 folder-oc2 keeps long OpenCode 2 sessions inside the model's window. It has two parts: a Rust daemon, `folder-oc2d`, that owns each session's context state, and a thin TypeScript plugin that OpenCode loads. The daemon decides what to fold, what to keep and what a summary means. The plugin forwards each request, applies the answer, and steps aside when the daemon is not available.
 
-Formerly `acp-oc2`, the first client of folder (formerly `acp-rust`); the design was battle-tested in the [billion-context fork](https://github.com/gmnstr/billion-context).
+Formerly `acp-oc2`, the first client of folder (formerly `acp-rust`).
 
 ## Status
 
@@ -21,7 +21,6 @@ Formerly `acp-oc2`, the first client of folder (formerly `acp-rust`); the design
 - The original rows stay in the store. `fold_expand` reads them back, and `acp_search` finds where earlier material was condensed.
 - If the daemon cannot be reached, the plugin leaves the request as OpenCode built it, unless that request is over budget. Then it is refused, not sent.
 
-<!-- verify -->
 Summaries are written in the background ("detached") in the `bili` profile: a turn that fits is not held up; a turn that does not fit waits. Search has a scope behind summaries, and expand accepts a row range.
 
 The wire protocol is in [docs/protocol.md](docs/protocol.md).
@@ -43,10 +42,10 @@ git clone https://github.com/gmnstr/folder.git
 git clone https://github.com/gmnstr/folder-oc2.git
 cd folder-oc2
 git -C ../folder checkout "$(cat project/folder.rev)"
-(cd project && cargo build)
+(cd project && cargo build --release)
 ```
 
-`cargo build` writes the daemon to `project/target/debug/folder-oc2d`. The build refuses to run if `../folder` is missing, is at another commit, or has tracked changes, so the daemon always matches the pinned kernel.
+The build writes the daemon to `project/target/release/folder-oc2d`. The build refuses to run if `../folder` is missing, is at another commit, or has tracked changes, so the daemon always matches the pinned kernel.
 
 ## Wiring it into OpenCode 2
 
@@ -58,9 +57,8 @@ Add the plugin to the OpenCode 2 configuration, with the absolute paths from you
     {
       "package": "/path/to/folder-oc2/plugin",
       "options": {
-        "backend": "/path/to/folder-oc2/project/target/debug/folder-oc2d",
+        "backend": "/path/to/folder-oc2/project/target/release/folder-oc2d",
         "stateDir": "/path/to/state",
-        "contextLimit": 1500,
         "nativeCompaction": "off"
       }
     }
@@ -79,7 +77,6 @@ The plugin's `id` in the code is `acp-oc2`, the name it was built under.
 | `profile` | `bili` | the policy profile, `bili` or `pressure` |
 | `settingsFile` | the shipped policy | a policy file of your own, in place of the profile |
 
-<!-- verify -->
 `profile` selects one of two shipped policy profiles, `bili` (the default) and `pressure`. `settingsFile` names a file of your own instead; it is read and checked the same way. Both are described in [docs/settings.md](docs/settings.md).
 
 Do not add the plugin to a shared configuration while other sessions are running. It takes over the context of every session it loads into.
@@ -104,7 +101,6 @@ bun checks/typecheck.ts
 
 The full run, with the kernel's Lean build and its axiom sweep, is `../folder/verify.sh --oc2` in the kernel repository. Rust runs in a build container on a remote host.
 
-<!-- verify -->
 For that container run, `VERIFY_REMOTE`, `VERIFY_CT` and `VERIFY_SSH_KEY` are required and have no defaults.
 
 ## Known limits
