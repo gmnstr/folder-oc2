@@ -1,5 +1,5 @@
 /**
- * ACP for OpenCode v2 — transport, the convergence loop and the admission gate.
+ * folder for OpenCode v2 — transport, the convergence loop and the admission gate.
  *
  * This file moves three things and decides two:
  *
@@ -10,7 +10,7 @@
  *   3. after every move the array that is about to be dispatched is validated and
  *      measured — that is the only place the real request can be judged.
  *
- * Every ACP decision — when a fold is due, which span it covers, what the summary
+ * Every context decision — when a fold is due, which span it covers, what the summary
  * prompt says, what is durable, how a revert is absorbed — lives in
  * `project/src/main.rs`. The two decisions that stay here are the ones the daemon
  * cannot make: whether the array the host built is structurally one a provider
@@ -116,6 +116,11 @@ function hostDirectory(ctx: any): string {
   return process.cwd()
 }
 
+/** A file that happens to carry the former name holds no state. */
+function isDirectory(path: string): boolean {
+  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false
+}
+
 /** The default directory as it stands on disk: the current name, or the former one
  * while a project's state still lives there and nowhere else. */
 function defaultStateDir(ctx: any): string {
@@ -124,7 +129,7 @@ function defaultStateDir(ctx: any): string {
   if (pinned !== undefined) return pinned
   const current = join(base, DEFAULT_STATE_DIR)
   const former = join(base, FORMER_STATE_DIR)
-  return !existsSync(current) && existsSync(former) ? former : current
+  return !existsSync(current) && isDirectory(former) ? former : current
 }
 
 /** Move a project's state from the former default name to the current one, once.
@@ -139,7 +144,7 @@ function adoptStateDir(named: string | undefined, bin: string, ctx: any): void {
   const base = hostDirectory(ctx)
   const current = join(base, DEFAULT_STATE_DIR)
   const former = join(base, FORMER_STATE_DIR)
-  if (registry.formerStateDirs?.has(base) || !existsSync(former)) return
+  if (registry.formerStateDirs?.has(base) || !isDirectory(former)) return
   if (existsSync(current)) {
     log(`the state in ${former} is not used: ${current} exists and is the current name`)
     return
@@ -712,7 +717,7 @@ export interface ContextDeps {
 
 function log(message: string) {
   try {
-    console.error(`[acp-oc2] ${message}`)
+    console.error(`[folder-oc2] ${message}`)
   } catch {
     // stderr may be closed; nothing to do
   }
@@ -720,7 +725,7 @@ function log(message: string) {
 
 function info(message: string) {
   try {
-    console.info(`[acp-oc2] ${message}`)
+    console.info(`[folder-oc2] ${message}`)
   } catch {
     // stdout may be closed; nothing to do
   }
@@ -5105,8 +5110,8 @@ export function statusOf(deps: ContextDeps): Record<string, unknown> {
   }
 }
 
-export const ACPOpenCode = Plugin.define({
-  id: "acp-oc2",
+export const FolderOpenCode = Plugin.define({
+  id: "folder-oc2",
   // The TUI-side evaluation exists for its chat surface, not for the turn: it is
   // the only place OpenCode 2.2.5 exposes `ui.toast.show` (see `plugin/notice.ts`).
   tui: true,
@@ -5236,4 +5241,4 @@ export const ACPOpenCode = Plugin.define({
   },
 })
 
-export default ACPOpenCode
+export default FolderOpenCode

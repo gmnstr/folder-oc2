@@ -1,6 +1,6 @@
 // The ledger tool (T9): the checkpoint expectation rides on a response.
 //
-// One model-callable tool, `acp_ledger`, answers with the ledger's head and items
+// One model-callable tool, `fold_ledger`, answers with the ledger's head and items
 // as the projection text already carries them (`renderCanonical`), and when the
 // daemon's last sync reply said this projection's lifetime sits below its
 // break-even point, the same response ends with one rendered expectation line from
@@ -36,7 +36,7 @@ import {
 import type { Delivery, SignalLog, Tally, Trigger } from "../tools/checkpoint-signal"
 import type { EventLog } from "./events"
 
-export const LEDGER_TOOL = "acp_ledger"
+export const LEDGER_TOOL = "fold_ledger"
 
 /** Registered wording, in one place so a drift is a one-line diff. */
 export const LEDGER_DESCRIPTION =

@@ -1,4 +1,4 @@
-// Context-hook checks for the ACP for OpenCode plugin.
+// Context-hook checks for the folder-oc2 plugin.
 // Run: bun checks/hook.ts
 //
 // The plugin's hook body is driven directly with a stub backend, so the summary

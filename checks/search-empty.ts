@@ -1,4 +1,4 @@
-// What `acp_search` answers when nothing matches.
+// What `fold_search` answers when nothing matches.
 //
 // Run: bun checks/search-empty.ts
 //
@@ -41,7 +41,7 @@ function check(name: string, ok: boolean, detail = "") {
   if (!ok) failures++
 }
 
-/** The registered `acp_search` spec, against a backend that answers with `reply`. */
+/** The registered `fold_search` spec, against a backend that answers with `reply`. */
 async function toolFor(reply: unknown) {
   const added: any[] = []
   const ctx = {
@@ -71,7 +71,7 @@ async function toolFor(reply: unknown) {
     maxResults: 10,
   })
   const search = added.find((spec) => spec.name === SEARCH_TOOL)
-  if (search === undefined) throw new Error("acp_search was not registered")
+  if (search === undefined) throw new Error("fold_search was not registered")
   return search
 }
 

@@ -1,4 +1,4 @@
-// Daemon-half mutation coverage for the ACP for OpenCode plugin.
+// Daemon-half mutation coverage for the folder-oc2 plugin.
 //
 //   bun checks/mutants-rust.ts            run the manifest
 //   bun checks/mutants-rust.ts --self-test  prove the runner itself goes red

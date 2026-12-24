@@ -279,7 +279,7 @@ export class EventLog {
         this.warned = true
         try {
           const reason = error instanceof Error ? error.message : String(error)
-          console.error(`[acp-oc2] the event log ${this.path} cannot be written (${reason}); events are dropped, requests continue`)
+          console.error(`[folder-oc2] the event log ${this.path} cannot be written (${reason}); events are dropped, requests continue`)
         } catch {
           // stderr may be closed
         }

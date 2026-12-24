@@ -1,4 +1,4 @@
-// G5 acceptance for the ACP for OpenCode retrieval verbs.
+// G5 acceptance for folder-oc2's retrieval verbs.
 //
 //   bun checks/expand-equality.ts
 //

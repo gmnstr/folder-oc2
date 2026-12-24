@@ -184,18 +184,18 @@ try {
 // 1: the turn is timed end to end, and every daemon call is timed on its own.
 // ---------------------------------------------------------------------------
 {
-  const hook = eyes.lines.filter((line) => /^\[acp-oc2\] context hook: \d+ ms$/.test(line))
+  const hook = eyes.lines.filter((line) => /^\[folder-oc2\] context hook: \d+ ms$/.test(line))
   check("the turn is timed from entry to exit", hook.length === 1, hook.join(" | ") || "(no line)")
 
-  const sync = eyes.lines.filter((line) => /^\[acp-oc2\] backend sync: \d+ ms$/.test(line))
-  const commit = eyes.lines.filter((line) => /^\[acp-oc2\] backend commit: \d+ ms$/.test(line))
+  const sync = eyes.lines.filter((line) => /^\[folder-oc2\] backend sync: \d+ ms$/.test(line))
+  const commit = eyes.lines.filter((line) => /^\[folder-oc2\] backend commit: \d+ ms$/.test(line))
   check("the daemon round trip is timed on the sync", sync.length >= 1, `${sync.length} line(s)`)
   check("the daemon round trip is timed on the commit", commit.length === 1, commit.join(" | ") || "(no line)")
 
   // The turn encloses its daemon calls, so no round trip can outlast it: a line
   // dated past the turn's own duration would be measuring something else.
-  const turnMs = Number((hook[0] ?? "").replace(/\D+$/, "").replace(/^\[acp-oc2\] context hook: /, ""))
-  const verbMs = [...sync, ...commit].map((line) => Number(line.replace(/^\[acp-oc2\] backend [a-z_]+: /, "").replace(/ ms$/, "")))
+  const turnMs = Number((hook[0] ?? "").replace(/\D+$/, "").replace(/^\[folder-oc2\] context hook: /, ""))
+  const verbMs = [...sync, ...commit].map((line) => Number(line.replace(/^\[folder-oc2\] backend [a-z_]+: /, "").replace(/ ms$/, "")))
   check(
     "each round trip fits inside the turn that made it",
     hook.length === 1 && verbMs.length > 0 && verbMs.every((ms) => ms <= turnMs),
@@ -205,7 +205,7 @@ try {
     "every daemon line is a verb and a duration, nothing else",
     eyes.lines
       .filter((line) => line.includes("] backend "))
-      .every((line) => /^\[acp-oc2\] backend [a-z_]+: \d+ ms$/.test(line)),
+      .every((line) => /^\[folder-oc2\] backend [a-z_]+: \d+ ms$/.test(line)),
     eyes.lines.filter((line) => line.includes("] backend ")).join(" | ").slice(0, 240),
   )
 }

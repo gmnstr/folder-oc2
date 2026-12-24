@@ -2,10 +2,10 @@
 // which expands past the default macro recursion limit.
 #![recursion_limit = "256"]
 
-//! `folder-oc2d` — the ACP host for OpenCode v2 sessions.
+//! `folder-oc2d` — the folder host for OpenCode v2 sessions.
 //!
 //! One long-lived process, one JSON request per stdin line, one JSON reply per
-//! stdout line. Every ACP decision (which span to fold, what the summary prompt
+//! stdout line. Every context decision (which span to fold, what the summary prompt
 //! says, when a fold is due, what is durable) is made here. The plugin on the
 //! OpenCode side only forwards the session's persisted rows and applies the
 //! answer it gets back.

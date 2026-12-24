@@ -1,7 +1,7 @@
 // Read-only retrieval tools (WP8, plan C8).
 //
 // Two surfaces over the kernel's retained material: `fold_expand` returns the
-// original rows a condensed record replaced, `acp_search` finds where earlier
+// original rows a condensed record replaced, `fold_search` finds where earlier
 // material was condensed. Both are ordinary model-callable tools, both speak the
 // versioned wire envelope through the plugin's existing daemon connection, and
 // neither may throw: a tool that throws costs the model a turn, while a tool that
@@ -15,7 +15,7 @@
 import { createHash } from "node:crypto"
 
 export const EXPAND_TOOL = "fold_expand"
-export const SEARCH_TOOL = "acp_search"
+export const SEARCH_TOOL = "fold_search"
 
 /** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved.
  *

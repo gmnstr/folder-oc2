@@ -615,19 +615,19 @@ async function main() {
       }
     }
 
-    // (6) fold_search, now acp_search, with scope behind_summary finds a row that only the summary stands for.
-    const searchListed = stubRecords.some((r) => r.kind === "primary" && r.tools.split(",").includes("acp_search"))
+    // (6) fold_search, now fold_search, with scope behind_summary finds a row that only the summary stands for.
+    const searchListed = stubRecords.some((r) => r.kind === "primary" && r.tools.split(",").includes("fold_search"))
     if (!folded || !searchListed || coveredMarkers.length === 0) {
-      verdicts["6_search_behind_summary"] = notAvailable("acp_search is not in the tool list, or nothing is covered")
+      verdicts["6_search_behind_summary"] = notAvailable("fold_search is not in the tool list, or nothing is covered")
     } else {
       const marker = coveredMarkers[0]!
-      const scoped = await callTool("acp_search", { query: marker, scope: "behind_summary" })
-      const plain = await callTool("acp_search", { query: marker })
+      const scoped = await callTool("fold_search", { query: marker, scope: "behind_summary" })
+      const plain = await callTool("fold_search", { query: marker })
       // A marker from the live tail (not behind the summary) must not be found with the scope.
       // The live tail is what the latest conversation request still carries as it was sent.
       const latest = rows(readRequest(stubRecords.filter((r) => r.kind === "primary").at(-1)!.n))
       const tail = [...turnTexts].findLast(([key, text]) => key.startsWith("E2E-") && latest.includes(text))?.[0] ?? ""
-      const tailScoped = tail === "" ? "" : await callTool("acp_search", { query: tail, scope: "behind_summary" })
+      const tailScoped = tail === "" ? "" : await callTool("fold_search", { query: tail, scope: "behind_summary" })
       verdicts["6_search_behind_summary"] = {
         verdict: scoped.includes(marker) && (tail === "" || tailScoped.startsWith("no matches")) ? "pass" : "fail",
         evidence: {

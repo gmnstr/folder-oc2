@@ -23,7 +23,7 @@ Bun.plugin({
   },
 })
 
-const { ACPOpenCode } = await import("../plugin/index.ts")
+const { FolderOpenCode } = await import("../plugin/index.ts")
 
 const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const dir = mkdtempSync(join(tmpdir(), "acp-state-dir-"))
@@ -95,7 +95,7 @@ function context(projectDirectory: string | undefined, options: Record<string, u
 async function spawnWith(options: Record<string, unknown>, projectDirectory?: string): Promise<string[]> {
   const recorded = stub()
   const { ctx, added } = context(projectDirectory, { ...options, backend: recorded.bin, settingsFile: SHIPPED })
-  await ACPOpenCode.setup(ctx)
+  await FolderOpenCode.setup(ctx)
   const expand = added.find((entry: any) => entry.name === "fold_expand")
   if (expand !== undefined) {
     await expand.execute({ handle: "blk:0" }, { sessionID: "ses_state" }).catch(() => undefined)

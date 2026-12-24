@@ -218,7 +218,7 @@ function main(): void {
   return void registered.then(() => {
     const spec = stub.specs[0]
     check("exactly one tool is registered", stub.specs.length === 1 && spec !== undefined, `count ${stub.specs.length}`)
-    check("the tool is named acp_ledger", spec?.name === LEDGER_TOOL, String(spec?.name))
+    check("the tool is named fold_ledger", spec?.name === LEDGER_TOOL, String(spec?.name))
     check("the description is the registered wording", spec?.description === LEDGER_DESCRIPTION)
     check(
       "the schema is a closed empty object",

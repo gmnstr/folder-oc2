@@ -19,7 +19,7 @@ Bun.plugin({
   },
 })
 
-const { ACPOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
+const { FolderOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 const { EXPAND_TOOL, PREVIEW_CHARS, SEARCH_TOOL, expand: expandCall, search: searchCall, registerRetrieval } =
   await import("../plugin/retrieval.ts")
 const { LEDGER_TOOL } = await import("../plugin/checkpoint.ts")
@@ -108,7 +108,7 @@ async function setUp(backendPath: string) {
       },
     },
   }
-  await ACPOpenCode.setup(ctx)
+  await FolderOpenCode.setup(ctx)
   return {
     ctx,
     added,
@@ -204,7 +204,7 @@ function sentLines(marker: string): any[] {
 {
   const missing = join(root, "no-such-daemon")
   const { added, ctx, expand, search } = await setUp(missing)
-  await ACPOpenCode.setup(ctx)
+  await FolderOpenCode.setup(ctx)
   const names = added.map((entry) => entry.name).sort()
   check(
     "a second setup registers nothing twice",
@@ -231,7 +231,7 @@ function sentLines(marker: string): any[] {
   const { expand, search } = await setUp(bin)
   check("the expand description is DECISIONS.md D6 verbatim", expand.description === D6_EXPAND, JSON.stringify(expand.description?.slice(0, 60)))
   check("the search description is DECISIONS.md D6 verbatim", search.description === D6_SEARCH, JSON.stringify(search.description?.slice(0, 60)))
-  check("the tools are named as the protocol names them", expand.name === "fold_expand" && search.name === "acp_search", `${expand.name},${search.name}`)
+  check("the tools are named as the protocol names them", expand.name === "fold_expand" && search.name === "fold_search", `${expand.name},${search.name}`)
   check(
     "both tools are read-only and non-codemode",
     expand.options?.codemode === false && search.options?.codemode === false && expand.options?.permission === "allow",

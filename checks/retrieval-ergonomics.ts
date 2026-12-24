@@ -29,7 +29,7 @@ Bun.plugin({
   },
 })
 
-const { ACPOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
+const { FolderOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 const { checkpointEnvelope } = (await import("../plugin/projection.ts")) as typeof import("../plugin/projection.ts")
 const { EXPAND_TOOL } = (await import("../plugin/retrieval.ts")) as typeof import("../plugin/retrieval.ts")
 
@@ -118,7 +118,7 @@ async function specFor(bin: string): Promise<any> {
       },
     },
   }
-  await ACPOpenCode.setup(ctx)
+  await FolderOpenCode.setup(ctx)
   return added.find((entry) => entry.name === EXPAND_TOOL)
 }
 

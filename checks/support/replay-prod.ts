@@ -3,7 +3,7 @@
 // Run:  bun checks/replay-prod.ts [--flag value ...]
 //
 // What is real here: the shipped TypeScript shim entered through its own
-// `ACPOpenCode.setup(ctx)` (so `ContextDeps` is whatever production builds, not a
+// `FolderOpenCode.setup(ctx)` (so `ContextDeps` is whatever production builds, not a
 // hand-made subset), the hook it registers, the `Backend` it spawns, the Rust
 // daemon binary, protocol v2 over the real pipe, the shipped settings file, the
 // retrieval tools it registers, and its event log.
@@ -822,7 +822,7 @@ const SYSTEM = [
   { type: "text", text: "# Your Model\n- Name: replay\n" },
 ]
 const TOOLS = Object.fromEntries(
-  ["read", "bash", "grep", "edit", "glob", "question", "fold_expand", "acp_search"].map((name, index) => [
+  ["read", "bash", "grep", "edit", "glob", "question", "fold_expand", "fold_search"].map((name, index) => [
     name,
     { description: prose(rng(100 + index), 900, `tool-${name}`), input: { type: "object", properties: { path: { type: "string" }, n: { type: "integer" } } } },
   ]),
@@ -991,7 +991,7 @@ function say(text: string): void {
 }
 
 const pluginModule: any = await import(PLUGIN)
-const ACPOpenCode = pluginModule.ACPOpenCode
+const FolderOpenCode = pluginModule.FolderOpenCode
 const readSettings = pluginModule.readSettings
 
 /** Resolve a path the way the plugin does before it spawns, tolerating a path
@@ -1060,7 +1060,7 @@ function daemonArgv(stateDir: string): string[][] {
 async function setUp(wiring: string = WIRING, settingsFile: string = SHIPPED, stateDir: string = STATE): Promise<void> {
   host.hook = null
   host.tools = new Map()
-  const teardown = await ACPOpenCode.setup(makeCtx(wiring, settingsFile, stateDir))
+  const teardown = await FolderOpenCode.setup(makeCtx(wiring, settingsFile, stateDir))
   host.teardown = typeof teardown === "function" ? teardown : null
   host.setups += 1
   if (host.hook === null) throw new Error(`setup registered no context hook: ${host.logs.slice(-3).join(" | ")}`)
@@ -1183,7 +1183,7 @@ async function probeSetup(wiring: string, settingsFile: string, stateDir: string
   host.logs.length = 0
   let teardown: any = null
   try {
-    teardown = await ACPOpenCode.setup(makeCtx(wiring, settingsFile, stateDir))
+    teardown = await FolderOpenCode.setup(makeCtx(wiring, settingsFile, stateDir))
   } catch (error) {
     host.logs.push(`setup threw: ${String(error)}`)
   }

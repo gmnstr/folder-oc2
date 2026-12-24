@@ -30,7 +30,7 @@ Bun.plugin({
   },
 })
 
-const { ACPOpenCode } = await import("../plugin/index.ts")
+const { FolderOpenCode } = await import("../plugin/index.ts")
 
 const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const dir = mkdtempSync(join(tmpdir(), "acp-host-config-"))
@@ -113,7 +113,7 @@ async function open(surface: Record<string, unknown>, options: Record<string, un
   console.log = (...parts: unknown[]) => void printed.push(parts.map(String).join(" "))
   console.error = (...parts: unknown[]) => void printed.push(parts.map(String).join(" "))
   try {
-    await ACPOpenCode.setup(ctx)
+    await FolderOpenCode.setup(ctx)
   } finally {
     console.log = log
     console.error = error

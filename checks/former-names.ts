@@ -27,7 +27,7 @@ Bun.plugin({
     build.module("@opencode/plugin", () => ({ loader: "object", exports: { Plugin: { define: (x: unknown) => x } } }))
   },
 })
-const { ACPOpenCode } = await import("../plugin/index.ts")
+const { FolderOpenCode } = await import("../plugin/index.ts")
 
 const FIXTURE = `${import.meta.dir}/fixtures/former-names`
 const SESSION = "ses_former"
@@ -136,7 +136,7 @@ function project(tag: string): string {
 /** Set the shim up in `directory` with the real daemon, as a host does, and end it. */
 async function setup(directory: string, options: Record<string, unknown> = {}, backend = DAEMON) {
   const added: any[] = []
-  const teardown = await ACPOpenCode.setup({
+  const teardown = await FolderOpenCode.setup({
     options: { settingsFile: SHIPPED_SETTINGS, backend, ...options },
     directory,
     config: { get: async () => ({ compaction: { auto: false } }) },
@@ -213,6 +213,18 @@ try {
     check("setup moves the state", existsSync(join(dir, CURRENT, `${SESSION}.journal`)) && !existsSync(join(dir, FORMER)))
     check("the event log moved with it", readFileSync(join(dir, CURRENT, "plugin-events.jsonl"), "utf8").startsWith('{"seq":7}\n'))
     check("the tool is registered under the current name only", added.some((spec) => spec.name === "fold_expand") && !added.some((spec) => spec.name === "acp_expand"))
+    check("no tool is registered under a former name", !added.some((spec) => String(spec.name).startsWith("acp")), added.map((spec) => String(spec.name)).join(", "))
+    teardown()
+  }
+
+  // 3b. A plain file with the former name is not state: it stays, and is not used as a directory.
+  {
+    const dir = join(root, "plain-file")
+    mkdirSync(dir)
+    writeFileSync(join(dir, FORMER), "a note")
+    const { teardown } = await setup(dir)
+    check("a plain file with the former name is left alone", readFileSync(join(dir, FORMER), "utf8") === "a note")
+    check("and the current directory is used", existsSync(join(dir, CURRENT)))
     teardown()
   }
 

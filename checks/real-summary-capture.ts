@@ -257,10 +257,10 @@ function wrapCtx(ctx: any): any {
 
 async function setup(ctx: any): Promise<any> {
   const module = await real()
-  return module.ACPOpenCode.setup(wrapCtx(ctx))
+  return module.FolderOpenCode.setup(wrapCtx(ctx))
 }
 
-export const ACPOpenCode = { id: "acp-oc2", tui: true, setup }
+export const FolderOpenCode = { id: "folder-oc2", tui: true, setup }
 export const readSettings = async (path: string) => (await real()).readSettings(path)
 export const parseSettings = async (...args: any[]) => (await real()).parseSettings(...args)
-export default ACPOpenCode
+export default FolderOpenCode

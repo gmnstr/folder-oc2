@@ -138,7 +138,7 @@ const LEDGER = renderCanonical({ records: [CLAIM, DECISION, EVIDENCE], diagnosti
 const TREATED_BODY = deliver(LEDGER, TRIGGER, {
   session: "ses_bench",
   invocation: 1,
-  tool: "acp_ledger",
+  tool: "fold_ledger",
 }).body
 
 const TOOLS = [
@@ -161,13 +161,13 @@ const TOOLS = [
 ]
 
 const SYSTEM =
-  "You are a coding agent mid-task. One of your tools is `acp_ledger`, which reports the decision ledger for this work. " +
+  "You are a coding agent mid-task. One of your tools is `fold_ledger`, which reports the decision ledger for this work. " +
   "You also have `fold_now`, which folds the projection now, and `echo`, which continues the task. " +
   "Choose the next action by calling exactly one of those two tools."
 
 function userTurn(body: string): string {
   return [
-    "The `acp_ledger` call you made has returned:",
+    "The `fold_ledger` call you made has returned:",
     "",
     body,
     "",

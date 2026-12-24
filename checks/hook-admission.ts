@@ -1,4 +1,4 @@
-// Admission checks for the ACP for OpenCode plugin's context hook.
+// Admission checks for the folder-oc2 plugin's context hook.
 // Run: bun checks/hook-admission.ts
 //
 // The hook body is driven directly with a stub backend, so the admission arms run

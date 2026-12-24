@@ -18,7 +18,7 @@ Formerly `acp-oc2`, the first client of folder (formerly `acp-rust`).
 - The plugin sends the session's rows to the daemon with each request, as one JSON line.
 - The daemon decides whether a fold is due and which rows it covers. If one is due, it asks the plugin to have the model write a summary.
 - The plugin makes that model call and sends the text back. The daemon checks it, records it in a journal, and answers with the projection: the request the model should see, where each summary stands where its rows stood.
-- The original rows stay in the store. `fold_expand` reads them back, and `acp_search` finds where earlier material was condensed.
+- The original rows stay in the store. `fold_expand` reads them back, and `fold_search` finds where earlier material was condensed.
 - If the daemon cannot be reached, the plugin leaves the request as OpenCode built it, unless that request is over budget. Then it is refused, not sent.
 
 Summaries are written in the background ("detached") in the `bili` profile: a turn that fits is not held up; a turn that does not fit waits. Search has a scope behind summaries, and expand accepts a row range.
@@ -66,7 +66,7 @@ Add the plugin to the OpenCode 2 configuration, with the absolute paths from you
 }
 ```
 
-The plugin's `id` in the code is `acp-oc2`, the name it was built under.
+The plugin's `id` is `folder-oc2`.
 
 | option | default | meaning |
 |---|---|---|
@@ -84,7 +84,7 @@ Do not add the plugin to a shared configuration while other sessions are running
 ## Tools the agent gets
 
 - `fold_expand` reads back what a condensed record replaced. The handle is `blk:<n>` for a summary or `row:<n>` for a withheld exchange. Without `depth`, it returns the next summary level up. With `depth: "full"`, it returns the original rows, in pages.
-- `acp_search` finds where earlier material was condensed. It returns handles and a short location line. The tool keeps its `acp_` name; `fold_expand` is the name that replaced `acp_expand`.
+- `fold_search` finds where earlier material was condensed. It returns handles and a short location line.
 
 ## Checks without a private host
 

@@ -177,6 +177,12 @@ names are still read.
 | `acp-oc2-held`, `acp-oc2-lineage` | `folder-oc2-held`, `folder-oc2-lineage` | Both headers are read. The next write rewrites the file under the current header. |
 | `ACP_OC2_*` environment variables | `FOLDER_OC2_*` | The old name is honoured when the new one is not set. |
 | `acp_expand` | `fold_expand` | Not registered. Every pointer the plugin renders names `fold_expand`. A call to the old name gets the host's unknown-tool error. |
+| `acp_search`, `acp_ledger` | `fold_search`, `fold_ledger` | Not registered, like `acp_expand`. |
+| plugin id `acp-oc2`, log prefix `[acp-oc2]` | `folder-oc2`, `[folder-oc2]` | Only the current ones are used. |
+
+Three former names stay on purpose, because recorded bytes depend on them: `source="acp-oc2"` in the frame
+around a summary, the tag `acp-oc2/projection-digest/1` inside the projection digest, and the kernel's file
+marks `ACPTXNLG`, `ACPF` and `ACPTXNFL`.
 
 A daemon from before the rename needs its state directory renamed back by hand, and it refuses a lineage
 file that was already converted. `--adopt-state-dir <former> <current>` moves a state directory and exits.

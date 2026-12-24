@@ -22,7 +22,7 @@ Bun.plugin({
   },
 })
 
-const { ACPOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
+const { FolderOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 
 const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
@@ -169,7 +169,7 @@ async function setUpPlugin(value: unknown, tag: string) {
   let teardown: unknown
   let thrown = ""
   try {
-    teardown = await ACPOpenCode.setup(ctx as any)
+    teardown = await FolderOpenCode.setup(ctx as any)
   } catch (error) {
     thrown = String(error)
   } finally {

@@ -407,7 +407,7 @@ async function main(): Promise<void> {
   check("the silent reply fits its target", silentTerminal === "within", `terminal ${silentTerminal}`)
   const silentExpectation = expectationOf(silent)
   const silentBody = `ledger head=3 items=1 records=3\ndiagnostics none`
-  const silentDelivered = deliver(silentBody, silentExpectation, { session: "t9-silent", invocation: 1, tool: "acp_ledger" })
+  const silentDelivered = deliver(silentBody, silentExpectation, { session: "t9-silent", invocation: 1, tool: "fold_ledger" })
   check("silence is asserted, not assumed", silentExpectation === null && silentDelivered.delivery === null && silentDelivered.body === silentBody && !hasKey(silent, "deferred") && !silentDelivered.body.includes(EXPECTATION_LABEL))
 
   const deferred = isObject(eligible.deferred) ? eligible.deferred : null
@@ -429,11 +429,11 @@ async function main(): Promise<void> {
 
   // 3. String-level placement: appended, never inserted; the body object is untouched.
   const body = ledgerFixture(BASE).body
-  const delivered = deliver(body, fromDaemon, { session: "t9-eligible", invocation: 2, tool: "acp_ledger" })
+  const delivered = deliver(body, fromDaemon, { session: "t9-eligible", invocation: 2, tool: "fold_ledger" })
   check("the delivered body keeps the rendered body as its exact prefix", delivered.body.startsWith(body))
   check("exactly one line is added", delivered.body.split("\n").length === body.split("\n").length + 1)
   check("the added line is the expectation, last", delivered.body.split("\n").at(-1) === renderExpectation(fromDaemon as Trigger))
-  check("the delivery names the response it joined", delivered.delivery !== null && delivered.delivery.channel === "ledger_tool_response" && delivered.delivery.tool === "acp_ledger")
+  check("the delivery names the response it joined", delivered.delivery !== null && delivered.delivery.channel === "ledger_tool_response" && delivered.delivery.tool === "fold_ledger")
   check("the body handed in is unchanged", body === ledgerFixture(BASE).body)
 
   // 4. The log: three lists, and the denominator is eligible occasions.
@@ -441,8 +441,8 @@ async function main(): Promise<void> {
   noteOpportunity(log, { id: "opp:a", session: "s", invocation: 1, eligible: false, reason: null })
   noteOpportunity(log, { id: "opp:b", session: "s", invocation: 2, eligible: true, reason: LIFETIME })
   noteOpportunity(log, { id: "opp:c", session: "s", invocation: 3, eligible: true, reason: LIFETIME })
-  const first = deliver("a", fromDaemon, { session: "s", invocation: 2, tool: "acp_ledger" }).delivery
-  const second = deliver("b", fromDaemon, { session: "s", invocation: 3, tool: "acp_ledger" }).delivery
+  const first = deliver("a", fromDaemon, { session: "s", invocation: 2, tool: "fold_ledger" }).delivery
+  const second = deliver("b", fromDaemon, { session: "s", invocation: 3, tool: "fold_ledger" }).delivery
   if (first) noteDelivery(log, first)
   if (second) noteDelivery(log, second)
   const beforeAction = tally(log)
@@ -460,7 +460,7 @@ async function main(): Promise<void> {
   )
   const blind = openLog({ kind: "unobservable", blocker: ACTION_BLOCKER })
   noteOpportunity(blind, { id: "opp:d", session: "s", invocation: 4, eligible: true, reason: LIFETIME })
-  const blindDelivery = deliver("c", fromDaemon, { session: "s", invocation: 4, tool: "acp_ledger" }).delivery
+  const blindDelivery = deliver("c", fromDaemon, { session: "s", invocation: 4, tool: "fold_ledger" }).delivery
   if (blindDelivery) noteDelivery(blind, blindDelivery)
   const blindTally = tally(blind)
   let refused = false
