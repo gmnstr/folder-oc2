@@ -2458,6 +2458,30 @@ function beginHandoff(deps: ContextDeps, sessionID: string, carried: ReadonlyArr
   state.held.set(sessionID, { old: held?.old ?? last.entries, ticket: begun.ticket })
 }
 
+/** An older projection with the rows the host appended since, or undefined when it cannot
+ * be extended honestly. The entries name the rows that existed when they were made, so a
+ * row that arrived later is in none of them: sent as it is, the old view would drop the
+ * newest user message. Every row after the last one the entries name is added verbatim. */
+export function extendProjection(
+  entries: ReadonlyArray<ProjectionEntry>,
+  messages: ReadonlyArray<Message>,
+): ProjectionEntry[] | undefined {
+  const named = new Set<string>()
+  for (const entry of entries as ReadonlyArray<any>) {
+    if (typeof entry.id === "string") named.add(entry.id)
+    for (const id of entry.covers ?? []) named.add(id)
+  }
+  let last = messages.length - 1
+  while (last >= 0 && !(messages[last]?.id !== undefined && named.has(messages[last]!.id!))) last--
+  if (last < 0) return undefined
+  const appended: ProjectionEntry[] = []
+  for (const message of messages.slice(last + 1)) {
+    if (message.id === undefined) return undefined
+    appended.push({ kind: "message", id: message.id } as ProjectionEntry)
+  }
+  return [...entries, ...appended]
+}
+
 /** The dispatch decision for one foreground request under the handoff. Returns the array
  * to send. Records what was dispatched, so the next commit and the next summary call know
  * which projection the provider has seen. */
@@ -2481,15 +2505,19 @@ function handoffDispatch(
   let shown: ProjectionEntry[] = input.final === (input.messages as unknown) ? [] : input.entries
   let oldFits = false
   let oldArray: Message[] | undefined
+  let old: ProjectionEntry[] | undefined
   if (held !== undefined) {
-    oldArray = held.old.length === 0 ? (input.messages as Message[]) : applyProjection(input.messages, held.old)
-    oldFits = (held.old.length === 0 || oldArray !== (input.messages as unknown)) && input.fits(oldArray)
+    old = held.old.length === 0 ? [] : extendProjection(held.old, input.messages)
+    if (old !== undefined) {
+      oldArray = old.length === 0 ? (input.messages as Message[]) : applyProjection(input.messages, old)
+      oldFits = (old.length === 0 || oldArray !== (input.messages as unknown)) && input.fits(oldArray)
+    }
   }
   const before = state.machine.stats(sessionID)
   const decision = state.machine.project(sessionID, { ...anchor, forked: input.event?.forked === true, oldFits })
-  if (decision.use === "old" && held !== undefined && oldArray !== undefined) {
+  if (decision.use === "old" && old !== undefined && oldArray !== undefined) {
     final = oldArray
-    shown = held.old
+    shown = old
   }
   if (decision.use === "new" && before.state !== "idle") {
     // The hold ended on this request: its one line, then no hold.

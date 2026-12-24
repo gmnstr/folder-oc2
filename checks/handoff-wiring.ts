@@ -446,6 +446,11 @@ async function guarded(name: string, body: () => Promise<void>) {
   const next = await turn(w, hostRows(["a later row", "one more"]))
   check("the next foreground request sends A", summaryIn(next) && !containsText(next, SUMMARY_B), JSON.stringify(next.map((m: any) => m.id)))
   check("then B is held on top of A", w.deps.handoffState.machine.stats(w.sid).state === "holding")
+  // The held view is a projection made before these rows existed. They must be in it.
+  const ids = (array: any[]) => array.map((m: any) => m.id)
+  check("the held view carries every row the host appended since", ids(next).slice(-2).join() === ids(hostRows(["a later row", "one more"])).slice(-2).join(), JSON.stringify(ids(next)))
+  const later = await turn(w, hostRows(["a later row", "one more", "the newest"]))
+  check("and the newest user message is last in it", summaryIn(later) && later.at(-1)?.id === hostRows(["a later row", "one more", "the newest"]).at(-1)?.id, JSON.stringify(ids(later)))
 }
 
 // ---------------------------------------------------------------------------
