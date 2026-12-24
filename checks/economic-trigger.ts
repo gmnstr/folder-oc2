@@ -24,7 +24,7 @@ const BILI = JSON.parse(readFileSync(join(ROOT, "project", "profiles", "bili.jso
 const SHIPPED = JSON.parse(readFileSync(join(ROOT, "project", "settings-v3.json"), "utf8"))
 
 // Bounded: a hung daemon is a named failure, not a stalled sweep.
-const WATCHDOG_MS = 300_000
+const WATCHDOG_MS = 900_000
 const watchdog = setTimeout(() => {
   console.error(`FAIL checks/economic-trigger.ts exceeded its ${WATCHDOG_MS} ms bound; killing the run`)
   process.exit(1)
@@ -85,6 +85,34 @@ async function scenario(tag: string, overrides: Record<string, unknown>, body: (
     await backend.stop()
     rmSync(dir, { recursive: true, force: true })
   }
+}
+
+// Tool exchanges, in the row shape checks/tiers.ts sends: a call on one row and its
+// result on the next, every PAIR rows.
+const PAIR = 24
+const CALL_AT = 11
+// The filler length moves the 20K mark and the 8K tail against the pairs: the planner
+// always starts at the oldest row, so only the row sizes change where a run ends.
+const fillOf = (r: number) => "lorem ipsum dolor sit amet ".repeat(r)
+const rowId = (i: number) => `msg_${String(i).padStart(3, "0")}`
+const isCallRow = (i: number) => i % PAIR === CALL_AT
+function toolRow(i: number, r = 60) {
+  const FILL = fillOf(r)
+  const id = rowId(i)
+  if (isCallRow(i)) {
+    return { id, type: "assistant", raw: { type: "assistant", content: [{ type: "tool-call", id: `call_${i}`, name: "read", input: { path: `file ${i}`, body: FILL } }] } }
+  }
+  if (i % PAIR === CALL_AT + 1) {
+    return { id, type: "tool", raw: { type: "tool", content: [{ type: "tool-result", id: `call_${i - 1}`, result: { output: `contents ${i} ${FILL}` } }] } }
+  }
+  return { id, type: "user", raw: { type: "user", text: `row ${i} ${FILL}` } }
+}
+const toolRows = (n: number, r = 60) => Array.from({ length: n }, (_, i) => toolRow(i, r))
+
+const isMerge = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the conversation summaries below")
+
+async function commitOf(backend: any, session: string, fold: any, summary: string): Promise<Record<string, any>> {
+  return backend.call({ version: 2, verb: "commit", session, fold: fold.token, summary }, 60_000)
 }
 
 const oldError = console.error
@@ -180,11 +208,122 @@ try {
     rmSync(shippedDir, { recursive: true, force: true })
   }
 
-  // Merges need both the tier threshold and the mass share. A share the window cannot
-  // reach means no merge is ever due, whatever the thresholds say.
-  await scenario("merge-share", { tier_mass_share: 1, tier_nudge_tokens: { t1: 1, t2: 1, t3: 1 } }, async (backend) => {
-    const first = await sync(backend, "ses_merge", rows(150))
-    check("an unreachable mass share still lets a leaf fold through", Boolean(first.fold) && first.fold?.trigger === "economic")
+  // Tool exchanges: a call and its result are one unit. For every history length in
+  // the sweep, the 20K mark and the 8K tail each land wherever the arithmetic puts them;
+  // no offered fold may contain one half of a pair. The sweep is wide enough that the
+  // boundary falls between a call and its result for several lengths.
+  await scenario("tool-exchanges", {}, async (backend) => {
+    let offers = 0
+    let cuts: string[] = []
+    let markAtCall = 0
+    let endsOnResult = 0
+    let tailOnResult = 0
+    let markBetween = 0
+    const n = 130
+    for (let r = 30; r <= 70; r++) {
+      const session = `ses_tool_${r}`
+      // Where the newest 8K tokens begin, by the row sizes the check sent (chars / 4).
+      let acc = 0
+      let tailStart = 0
+      for (let i = n - 1; i >= 0; i--) {
+        acc += Math.ceil(JSON.stringify(toolRow(i, r).raw).length / 4)
+        if (acc >= TAIL) {
+          tailStart = i
+          break
+        }
+      }
+      if (tailStart % PAIR === CALL_AT + 1) tailOnResult++
+      // Where the oldest run reaches the range, by the same sizes: a call there means the
+      // 20K mark falls between that call and its result.
+      let run = 0
+      let mark = -1
+      for (let i = 0; i < n; i++) {
+        run += Math.ceil(JSON.stringify(toolRow(i, r).raw).length / 4)
+        if (run >= RANGE) {
+          mark = i
+          break
+        }
+      }
+      if (mark >= 0 && isCallRow(mark)) markBetween++
+      const reply = await backend.call({ version: 2, verb: "sync", session, target_tokens: TARGET, deficit: 0, rows: toolRows(n, r) }, 60_000)
+      const fold = reply.fold
+      if (!fold) continue
+      offers++
+      const ids = new Set(sourcesOf(fold))
+      for (let c = CALL_AT; c + 1 < n; c += PAIR) {
+        const call = rowId(c)
+        const result = rowId(c + 1)
+        if (ids.has(call) !== ids.has(result)) cuts.push(`r=${r} ${call}/${result}`)
+      }
+      const last = sourcesOf(fold).at(-1)
+      if (last !== undefined && isCallRow(Number(last.replace(/^msg_/, "")))) markAtCall++
+      if (last !== undefined && Number(last.replace(/^msg_/, "")) % PAIR === CALL_AT + 1) endsOnResult++
+      await backend.call({ version: 2, verb: "abandon", session, fold: fold.token }, 60_000)
+    }
+    check("tool-exchange sweep offers folds", offers > 0, `offers=${offers}`)
+    check("the 8K tail begins between a call and its result for some lengths", tailOnResult > 0, `lengths=${tailOnResult}`)
+    check(
+      "the 20K mark falls between a call and its result for some lengths, and no fold cuts a pair",
+      markBetween > 0 && markAtCall === 0 && cuts.length === 0,
+      `mark between a pair=${markBetween} folds ending on a call=${markAtCall} folds ending on a result=${endsOnResult} halves cut=${cuts.length}${cuts.length ? ` first=${cuts[0]}` : ""}`,
+    )
+  })
+
+  // Merges fire only when both the tier threshold and the mass share are met. The
+  // positive run commits leaves until a merge is offered; the merge must be economic,
+  // commit, and leave a parent over children of one tier.
+  const leafSummary = (k: number) => `Leaf ${k}. ${"recorded decision, reason, file path and exact value. ".repeat(160)}`.slice(0, 12000)
+  const mergeLimits = { tier_mass_share: 0.35, tier_nudge_tokens: { t1: 4000, t2: 4000, t3: 4000 } }
+
+  await scenario("merge-fires", mergeLimits, async (backend) => {
+    let leaves = 0
+    let merge: any = null
+    for (let n = 40; n <= 400 && !merge; n++) {
+      const reply = await sync(backend, "ses_merge", rows(n))
+      const fold = reply.fold
+      if (!fold) continue
+      if (isMerge(fold)) {
+        merge = fold
+        break
+      }
+      await commitOf(backend, "ses_merge", fold, leafSummary(leaves))
+      leaves++
+    }
+    check("two leaves are committed before a merge is offered", leaves >= 2, `leaves=${leaves}`)
+    check("the merge is offered once the threshold and the share are met", Boolean(merge));
+    check("the merge carries trigger economic", merge?.trigger === "economic", `trigger=${merge?.trigger}`)
+    if (merge) {
+      const done = await commitOf(backend, "ses_merge", merge, "A merged summary of the earlier leaves.")
+      check("the merge commits", done.applied === true, JSON.stringify(done).slice(0, 160))
+      const status = await backend.call({ version: 2, verb: "status", session: "ses_merge" }, 60_000)
+      const blocks: any[] = status.tiers ?? []
+      const parent = blocks.find((b) => b.active && Array.isArray(b.children) && b.children.length >= 2)
+      const childTiers = parent ? parent.children.map((id: number) => blocks.find((b) => b.id === id)?.tier) : []
+      check(
+        "the parent has children of one tier",
+        Boolean(parent) && childTiers.every((tier: unknown) => tier === childTiers[0]),
+        `children=${JSON.stringify(childTiers)}`,
+      )
+    }
+  })
+
+  // The same thresholds with a share the window cannot give: the threshold is met, the
+  // share is not, and no merge is offered.
+  await scenario("merge-share-unmet", { ...mergeLimits, tier_mass_share: 0.99 }, async (backend) => {
+    let leaves = 0
+    let mergeOffered = false
+    for (let n = 40; n <= 260; n++) {
+      const reply = await sync(backend, "ses_share", rows(n))
+      const fold = reply.fold
+      if (!fold) continue
+      if (isMerge(fold)) {
+        mergeOffered = true
+        break
+      }
+      await commitOf(backend, "ses_share", fold, leafSummary(leaves))
+      leaves++
+    }
+    check("with the threshold met and the share not, no merge is offered", leaves >= 2 && !mergeOffered, `leaves=${leaves}`)
   })
 } finally {
   console.error = oldError
