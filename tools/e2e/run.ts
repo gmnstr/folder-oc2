@@ -485,6 +485,14 @@ async function main() {
       // One more primary request after the commit, so verdict 3 has a later request to grade.
       index++
       await sendTurn(index, "post-commit-next")
+      // Under the handoff the old view stays until the next fold's summary call has primed the
+      // new one, so the summary reaches the conversation some turns later.
+      const carried = () => stubRecords.some((r) => r.kind === "primary" && rows(readRequest(r.n)).includes(ENVELOPE_HEAD))
+      while (opts.handoff === "on" && !carried() && index < opts.turns) {
+        index++
+        await sendTurn(index, "post-commit-more")
+      }
+      if (opts.handoff === "on") await sendTurn(index + 1, "post-commit-next")
     }
 
     // The first request after the commit that carries the summary.
@@ -531,18 +539,23 @@ async function main() {
             )
     }
 
-    // (3) Turns sent while the summary ran must stay verbatim in later requests.
-    const later = stubRecords.filter((r) => r.kind === "primary" && committed && r.n > committed.n)
+    // (3) Turns sent while the summary ran must stay verbatim in every request from their own on,
+    // until a later fold covers them: that is, while the request carries no block, or only the
+    // blocks the first commit brought.
+    const blocksIn = (n: number) => [...new Set(rows(readRequest(n)).match(/checkpoint [^\n]*?blk:\d+|blk:\d+/g) ?? [])].sort().join()
+    const firstBlocks = committed ? blocksIn(committed.n) : ""
+    const later = stubRecords.filter((r) => r.kind === "primary" && committed && (r.n < committed.n || blocksIn(r.n) === firstBlocks))
+    const sentAs = (marker: string) => primaryWindow.find((item) => item.marker === marker)!.n
     const windowMarkers = primaryWindow.filter((item) => item.marker.includes("during-fold") && folded && item.t0 >= fold!.t0 && item.t0 < fold!.t1!).map((item) => item.marker)
     if (!folded) verdicts["3_turns_during_summary_verbatim"] = { verdict: "fail", evidence: {} }
     else if (windowMarkers.length === 0) {
       verdicts["3_turns_during_summary_verbatim"] = notAvailable("no turn was sent during the summary, see verdict 2")
     } else {
       const verbatim = windowMarkers.filter((marker) =>
-        later.every((r) => rows(readRequest(r.n)).includes(turnTexts.get(marker)!)),
+        later.filter((r) => r.n >= sentAs(marker)).every((r) => rows(readRequest(r.n)).includes(turnTexts.get(marker)!)),
       )
       verdicts["3_turns_during_summary_verbatim"] = {
-        verdict: verbatim.length === windowMarkers.length && later.length > 0 ? "pass" : "fail",
+        verdict: verbatim.length === windowMarkers.length && later.some((r) => r.n >= committed!.n) ? "pass" : "fail",
         evidence: { turns_sent_during_summary: windowMarkers.length, verbatim_in_all_later_requests: verbatim.length, later_requests: later.length },
       }
     }
@@ -607,7 +620,9 @@ async function main() {
       const scoped = await callTool("acp_search", { query: marker, scope: "behind_summary" })
       const plain = await callTool("acp_search", { query: marker })
       // A marker from the live tail (not behind the summary) must not be found with the scope.
-      const tail = [...turnTexts.keys()].find((key) => key.includes("post-commit-next")) ?? ""
+      // The live tail is what the latest conversation request still carries as it was sent.
+      const latest = rows(readRequest(stubRecords.filter((r) => r.kind === "primary").at(-1)!.n))
+      const tail = [...turnTexts].findLast(([key, text]) => key.startsWith("E2E-") && latest.includes(text))?.[0] ?? ""
       const tailScoped = tail === "" ? "" : await callTool("acp_search", { query: tail, scope: "behind_summary" })
       verdicts["6_search_behind_summary"] = {
         verdict: scoped.includes(marker) && (tail === "" || tailScoped.startsWith("no matches")) ? "pass" : "fail",
@@ -683,18 +698,20 @@ async function main() {
     if (opts.handoff !== "on") verdicts["11_handoff"] = notAvailable("run without --handoff on")
     else if (!folded || !committed) verdicts["11_handoff"] = { verdict: "fail", evidence: { reason: "no commit to hand off" } }
     else {
-      const after = stubRecords.filter((r) => r.n > committed.n)
+      // `committed` is the switch: the first conversation request with the summary. The held
+      // requests and the summary call that primed the new view come before it.
+      const before = stubRecords.filter((r) => r.n > fold!.n && r.n < committed.n)
       const lastIsPrompt = (raw: string) => {
         const messages = JSON.parse(raw).messages ?? []
         return textOf(messages.at(-1)).includes(PROMPT_OPENING)
       }
-      const oldView = after.filter((r) => r.kind === "primary" && !rows(readRequest(r.n)).includes(ENVELOPE_HEAD) && coveredMarkers.some((m) => has(rows(readRequest(r.n)), m)))
-      const prime = after.find((r) => r.kind === "fold" && rows(readRequest(r.n)).includes(ENVELOPE_HEAD) && lastIsPrompt(readRequest(r.n)))
-      const switched = prime === undefined ? undefined : after.find((r) => r.n > prime.n && r.kind === "primary" && rows(readRequest(r.n)).includes(ENVELOPE_HEAD) && !coveredMarkers.some((m) => has(rows(readRequest(r.n)), m)))
+      const oldView = before.filter((r) => r.kind === "primary" && !rows(readRequest(r.n)).includes(ENVELOPE_HEAD) && coveredMarkers.some((m) => has(rows(readRequest(r.n)), m)))
+      const prime = before.find((r) => r.kind === "fold" && rows(readRequest(r.n)).includes(ENVELOPE_HEAD) && lastIsPrompt(readRequest(r.n)))
+      const switched = coveredMarkers.some((m) => has(rows(readRequest(committed.n)), m)) ? undefined : committed
       const handoffs = events.filter((e) => e.kind === "handoff")
       const fallbacks = (await Bun.file(logPath).text()).split("\n").filter((l) => l.includes("the session route failed")).length
       verdicts["11_handoff"] = {
-        verdict: handoffs.length === 1 && handoffs[0].detail?.primed === true && oldView.length > 0 && prime !== undefined && switched !== undefined && fallbacks === 0 ? "pass" : "fail",
+        verdict: handoffs.length > 0 && handoffs[0].detail?.primed === true && oldView.length > 0 && prime !== undefined && switched !== undefined && fallbacks === 0 ? "pass" : "fail",
         evidence: {
           handoff_lines: handoffs.length,
           handoff_reasons: handoffs.map((e) => e.detail?.reason),

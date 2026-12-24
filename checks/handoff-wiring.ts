@@ -247,11 +247,17 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
   await finishFold(w)
   const prime = w.stub.sessionCalls.at(-1)
   check("the prime carries the new projection, and the prompt last", prime !== undefined && summaryIn(prime.after.slice(0, -1)) && prime.after.at(-1)?.id === "prompt")
+  const wrapped = (array: unknown) => containsText(array, 'conversation-checkpoint source=')
+  check("the summary in the prime stands in its envelope", wrapped(prime?.after), JSON.stringify(prime?.after).slice(0, 200))
+  check("the prime also carries the row that arrived during the hold", containsText(prime?.after.slice(0, -1), "a later row"))
   check("the prime call has only sessionID and prompt", JSON.stringify(prime?.keys) === JSON.stringify(["prompt", "sessionID"]))
   check("the prime ended the hold with one primed line", handoffLines(w).length === 1 && handoffLines(w)[0]?.reason === "primed" && handoffLines(w)[0]?.cached_tokens === 4321, JSON.stringify(handoffLines(w)))
   const t3 = await turn(w, hostRows(["a later row", "one more"]))
   check("after the prime settles the conversation switches", summaryIn(t3), JSON.stringify(t3.map((m: any) => m.id)))
   check("no second handoff line after the switch", handoffLines(w).length === 1)
+  check("the switched view keeps the envelope", wrapped(t3), JSON.stringify(t3).slice(0, 200))
+  const primed = prime?.after.slice(0, -1) ?? []
+  check("the switched view starts with exactly what the prime sent", primed.length > 0 && JSON.stringify(t3.slice(0, primed.length)) === JSON.stringify(primed), JSON.stringify({ primed, t3 }).slice(0, 600))
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +454,7 @@ async function guarded(name: string, body: () => Promise<void>) {
   check("then B is held on top of A", w.deps.handoffState.machine.stats(w.sid).state === "holding")
   // The held view is a projection made before these rows existed. They must be in it.
   const ids = (array: any[]) => array.map((m: any) => m.id)
+  check("no notice claims B while the view without it is sent", !readFileSync(w.events.status().path, "utf8").split("\n").some((line: string) => line.includes('"kind":"fold"') && line.includes("blk:8")))
   check("the held view carries every row the host appended since", ids(next).slice(-2).join() === ids(hostRows(["a later row", "one more"])).slice(-2).join(), JSON.stringify(ids(next)))
   const later = await turn(w, hostRows(["a later row", "one more", "the newest"]))
   check("and the newest user message is last in it", summaryIn(later) && later.at(-1)?.id === hostRows(["a later row", "one more", "the newest"]).at(-1)?.id, JSON.stringify(ids(later)))

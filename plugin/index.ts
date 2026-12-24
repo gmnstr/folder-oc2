@@ -2163,7 +2163,9 @@ function startDetachedFold(
         if (!handles.includes(handle)) handles.push(handle)
       }
       state.owed.set(sessionID, { handles, rows: coveredRowsOf(carried) })
-      beginHandoff(deps, sessionID, carried)
+      // Framed exactly as the next turn frames it: a summary is never sent bare, and the primed
+      // bytes must be the bytes the conversation continues with.
+      beginHandoff(deps, sessionID, enveloped(carried, undefined, deps.settings.shared_guidance === 1))
       notice.done()
       info(`fold ${fold.token}: committed in the background; the next turn that dispatches it writes the notice`)
       return
@@ -2324,7 +2326,9 @@ function sessionPlan(
   if (state === undefined || last === undefined) return undefined
   const held = state.held.get(sessionID)
   const target = held !== undefined ? held.ticket.target : last.entries
-  const shaped = applyProjection(last.messages as Message[], target as ProjectionEntry[])
+  const entries = target.length === 0 ? [] : extendProjection(target, last.messages)
+  if (entries === undefined) return undefined
+  const shaped = applyProjection(last.messages as Message[], entries)
   if (target.length > 0 && shaped === (last.messages as unknown)) return undefined
   const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: prompt }] }
   if (!last.fits([...shaped, promptRow])) return undefined
@@ -2555,7 +2559,10 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
     const prompt = messages[messages.length - 1]
     if (!carriesPrompt(prompt, armed.prompt)) return
     const host = messages.slice(0, -1)
-    const applied = applyProjection(host, armed.target as ProjectionEntry[])
+    // Rows that arrived since the projection was made go in too: the more of the coming
+    // conversation this request carries, the more of it is cached when the view switches.
+    const entries = armed.target.length === 0 ? [] : extendProjection(armed.target, host)
+    const applied = entries === undefined ? (host as Message[]) : applyProjection(host, entries)
     // The request keeps its own prompt last. A projection that cannot be materialised must
     // not leave the raw transcript in the request: the throw rejects this one call (OC2 runs
     // the hook inside the request, as with `context`), and `askSession` falls back.
@@ -4271,7 +4278,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           removed: messages.length - final.length,
           dispatch: dispatched,
         })
-        const owed = dispatched === "projection" ? takeOwedNotice(deps, sessionID, entries) : undefined
+        const owed = dispatched === "projection" ? takeOwedNotice(deps, sessionID, handoffOf(deps)?.last.get(sessionID)?.entries ?? entries) : undefined
         if ((commits > 0 || owed !== undefined) && dispatched === "projection") {
           // The turn's one completion notice: a fold happened, so say what it removed
           // and where the material went. Emitted once per dispatched turn that
@@ -4280,7 +4287,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           // `notify` shows it in the conversation when this evaluation has a chat
           // surface.
           // A background commit that the turn never waited for is named here, once, with the
-          // commits this turn made. Its own rows and blocks are the owed ones.
+          // commits this turn made. Its own rows and blocks are the owed ones. While a handoff
+          // holds the old view, the request does not carry the block yet and nothing is owed.
           const rows = (foldedRows > 0 ? foldedRows : commits > 0 ? messages.length - final.length : 0) + (owed?.rows ?? 0) || messages.length - final.length
           const handles = [...new Set([...(owed?.handles ?? []), ...committedBlocks])]
           const before = count(messages).est
