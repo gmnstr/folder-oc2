@@ -2241,14 +2241,23 @@ const N1_EARLY_SHARE = 0.95
 // 200,000 window), so N1 blames only a fold that happens before the band.
 const bandStep = Number(settings.min_pressure_benefit_tokens ?? 0)
 const pressureJustified = BAND_TARGET > 0 && firstFoldHostEst + bandStep >= BAND_TARGET
+// The default profile also folds by mass, long before the band. That is no double charge once the
+// host's own array, counted once, holds the range and the kept tail. A double charge reaches the
+// same figure with about half of it, and stays blamed.
+const economy = JSON.parse(readFileSync(EXPECTED_SETTINGS, "utf8"))
+const economicMass = Number(economy.fold_range_tokens ?? 0) > 0 ? Number(economy.fold_range_tokens) + Number(economy.fold_keep_tail_tokens ?? 0) : 0
+const massJustifies = (hostEst: number, mass: number) => mass > 0 && hostEst >= mass
+const economicJustified = massJustifies(firstFoldHostEst, economicMass)
 const n1Blames = (at: number, hostFits: boolean, hostShare: number, justified = false) => at > 0 && hostFits && hostShare <= N1_EARLY_SHARE && !justified
 const n1SelfTest = (() => {
   const doubleCharged = n1Blames(24, true, 0.52)
   const borderline = n1Blames(79, true, 0.994)
   const repaired = n1Blames(25, false, 1.02)
   const noFold = n1Blames(0, false, 0)
-  const ok = doubleCharged && !borderline && !repaired && !noFold
-  return { ok, detail: `double-charged trace (52 % of budget) blamed=${doubleCharged}, 99.4 % borderline blamed=${borderline}, repaired trace blamed=${repaired}, no-fold blamed=${noFold}` }
+  const byMass = n1Blames(31, true, 0.34, massJustifies(54_000, 28_000))
+  const halfMass = n1Blames(12, true, 0.1, massJustifies(16_000, 28_000))
+  const ok = doubleCharged && !borderline && !repaired && !noFold && !byMass && halfMass
+  return { ok, detail: `double-charged trace (52 % of budget) blamed=${doubleCharged}, 99.4 % borderline blamed=${borderline}, repaired trace blamed=${repaired}, no-fold blamed=${noFold}, fold by mass blamed=${byMass}, fold at half the mass blamed=${halfMass}` }
 })()
 
 // N10/N11 are vacuous on arms without `--pressure` (they must never turn an
@@ -2380,7 +2389,7 @@ const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   { id: "F2 no refusal while the unfolded array fits the hard budget", ok: refusedHostFits.length === 0, detail: `${refusedHostFits.length} of ${refused.length} refusal(s) happened with a host array inside the ${HARD} hard budget; codes ${JSON.stringify(byCode)}` },
   { id: "F3 the planner falls back to a leaf fold under pressure", ok: longestRefusalRun <= 2 && (pressured.length === 0 || folds.length >= 3), detail: `longest refusal run ${longestRefusalRun} (${longestRefusalRunAll} unfiltered, ${suppressedRefusals} inside injected summariser-fault windows), ${folds.length} fold(s), ${rollups.length} rollup(s), ${pressured.length} pressured request(s)` },
   { id: "F3o the refusal-run filter only excuses injected summariser windows", ok: SUMMARY_FAIL_AT.size + SUMMARY_OVERSIZE_AT.size > 0 || suppressedRefusals === 0, detail: `${suppressedRefusals} suppressed refusal(s); ${SUMMARY_FAIL_AT.size} fail window(s), ${SUMMARY_OVERSIZE_AT.size} oversize window(s) armed` },
-  { id: "N1 a lowered tool result is not charged twice", ok: !n1Blames(firstFoldAt, firstFoldHostFits, firstFoldHostShare, pressureJustified), detail: firstFoldAt === 0 ? "no fold happened" : `first fold at invocation ${firstFoldAt} with the host array at ${(firstFoldHostShare * 100).toFixed(1)}% of the ${HARD} hard budget (${firstFoldHostFits ? "inside" : "over"}), ${(firstFoldRatio * 100).toFixed(1)}% dispatched after the fold${pressureJustified ? `; the fold is demanded by the ${BAND_RATE} band (host estimated ${firstFoldHostEst} + one ${bandStep}-token benefit step reaches the ${BAND_TARGET}-token target), so it is not a double charge` : "; a double charge folds while the host array still fits well inside"}` },
+  { id: "N1 a lowered tool result is not charged twice", ok: !n1Blames(firstFoldAt, firstFoldHostFits, firstFoldHostShare, pressureJustified || economicJustified), detail: firstFoldAt === 0 ? "no fold happened" : `first fold at invocation ${firstFoldAt} with the host array at ${(firstFoldHostShare * 100).toFixed(1)}% of the ${HARD} hard budget (${firstFoldHostFits ? "inside" : "over"}), ${(firstFoldRatio * 100).toFixed(1)}% dispatched after the fold${pressureJustified ? `; the fold is demanded by the ${BAND_RATE} band (host estimated ${firstFoldHostEst} + one ${bandStep}-token benefit step reaches the ${BAND_TARGET}-token target), so it is not a double charge` : economicJustified ? `; the host array counted once (${firstFoldHostEst} estimated tokens) holds the profile's ${economicMass}-token range and tail, so the fold is due by mass` : "; a double charge folds while the host array still fits well inside"}` },
   { id: "N1o the N1 oracle still trips on a double-charged trace", ok: n1SelfTest.ok, detail: n1SelfTest.detail },
   { id: "N2 the span planner looks past a run it declines", ok: backlogRefusals.length === 0, detail: `${backlogRefusals.length} refusal(s) with a legal fold available behind the last admitted request (run of >= selection.min_covered rows clearing the configured floor)` },
   { id: "N6 paging is complete and reported honestly", ok: pagingGaps.length === 0 && expandFailures === 0, detail: `${pagingGaps.length} page-count disagreement(s), ${expandFailures} expansion failure(s), ${walkRestarts} walk(s) started again after a commit${pagingGaps.length > 0 ? `; first ${pagingGaps[0]}` : ""}` },
