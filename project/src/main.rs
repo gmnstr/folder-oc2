@@ -56,11 +56,12 @@ const LOCK_NB: i32 = 4;
 use folder_core::identity::RecoveryPoint;
 use folder_core::history::{Authored, History, Message};
 use folder_core::kernel::{
-    AcceptOutcome, Binding, BlockRef, Disposition, FoldRange, FrontierPart, Kernel, MsgRef,
+    Accounted, AcceptOutcome, Binding, BlockRef, Disposition, FoldRange, FrontierPart, Kernel, MsgRef,
     Op, Prepared, ProposalDef, RangePoint, Reconciliation, Rendered, RenderSlot,
     RenderView,
 };
-use folder_core::selection::Rollup;
+use folder_core::reestablish::{Detached, ReestablishError};
+use folder_core::selection::{Rollup, SelectedSpan, Selection, SourceMessage};
 use folder_core::store::{DurableHost, FloorFile};
 use folder_core::{
     budget, policy, settings, tiers, BlockId, CommitRev, GroupId, Incarnation, MsgId, ProposalId,
@@ -937,11 +938,14 @@ impl Daemon {
         // exactly when the fold is in the journal, which is what `commit_rev`
         // already proves. A refusal never reaches here — it is an `Err` that the
         // envelope turns into `{ok:false, error:{code,detail}}` — so the reply is
-        // always an accepted commit and there is nothing to test.
+        // always an accepted commit and there is nothing to test. A `duplicate` answer
+        // is a repeat of a fold applied earlier, so it is `applied: false`, as a repeat
+        // is everywhere else, and nothing new is recorded.
+        let duplicate = reply.get("duplicate").and_then(|v| v.as_bool()).unwrap_or(false);
         if let Some(object) = reply.as_object_mut() {
-            object.insert("applied".into(), serde_json::Value::from(true));
+            object.insert("applied".into(), serde_json::Value::from(!duplicate));
         }
-        if let Some(rev) = reply.get("commit_rev").and_then(|v| v.as_u64()) {
+        if let Some(rev) = reply.get("commit_rev").and_then(|v| v.as_u64()).filter(|_| !duplicate) {
             // The commit is durable before this write, so a failure here is reported
             // as `post_commit`: the fold landed, and a repeated commit or a sync with
             // this token answers from the kernel's own record (`reconciled`).
@@ -1178,6 +1182,12 @@ struct Pending {
     /// re-offered from this value, so the token, the prompt and the bounds are the ones
     /// the summariser was first asked with, and no second record is written for them.
     offered: serde_json::Value,
+    /// The material each unit stands for, captured when the proposal was made: one
+    /// entry per unit of a batch, or one for a rollup. The commit re-establishes each
+    /// on a fresh view with `Detached::reestablish`, so rows appended meanwhile stay
+    /// verbatim and a fold whose own material moved is refused. `None` when a unit's
+    /// rows could not be read at planning time.
+    detached: Option<Vec<Detached>>,
 }
 
 /// The transaction a proposal will commit: exactly the moves that need replacement
@@ -6133,6 +6143,13 @@ impl Session {
                 })
             })
             .collect();
+        // The material each unit stands for is captured now, when the proposal is
+        // made, so the commit can check it against a fresh view and not against
+        // whatever the history holds by then.
+        let detached: Option<Vec<Detached>> = match &plan {
+            Plan::Fold { .. } => units.iter().map(|unit| detach_span(host, &view, &unit.covered)).collect(),
+            Plan::Rollup { rollup } => Detached::of_rollup(&host.kernel, &host.history, rollup).map(|d| vec![d]),
+        };
         // Stated before the plan is moved into `pending`, and only when the host
         // opted in: an opted-out proposal is byte-identical to the one that shipped.
         let facts = if policy.auto_compression {
@@ -6180,6 +6197,7 @@ impl Session {
             target,
             units,
             offered: fold.clone(),
+            detached,
         });
         Ok(Some(fold))
     }
@@ -6606,64 +6624,39 @@ impl Session {
             .kernel
             .issue_view(&host.history)
             .map_err(|e| Failure::new("view", &format!("{e:?}")))?;
-        let def = match &pending.plan {
-            Plan::Fold { span } => {
-                // One range per unit, in the order the prompt presented them, each a
-                // childless fold of the rows it covers. The units are cut from the
-                // span by `cut_span`, so the ranges are contiguous, non-overlapping
-                // and cover the span exactly; the kernel resolves the whole vector as
-                // one proposal, which is what makes the batch one commit.
-                let mut owner: HashMap<MsgId, usize> = HashMap::new();
-                let mut ops: Vec<Op> = Vec::with_capacity(pending.units.len());
-                for (index, unit) in pending.units.iter().enumerate() {
-                    let (start, end) = covered_range(host, base, &unit.covered)?;
-                    for id in &unit.covered {
-                        owner.insert(*id, index);
-                    }
-                    let summary = parts
-                        .get(index)
-                        .cloned()
-                        .ok_or_else(|| Failure::new("defect", "a unit of this batch has no section"))?;
-                    ops.push(Op::FoldRange {
-                        range: FoldRange { start: RangePoint::Msg(start), end: RangePoint::Msg(end) },
-                        children: Vec::new(),
-                        summary,
-                        tier: LEAF_TIER,
-                    });
+        // Every unit is re-established on the fresh view, so the commit is decided by
+        // what the rows are now. A repeat of an applied fold is answered as a repeat;
+        // any other mismatch is refused, and the pending proposal goes with it.
+        let def = match reestablished(host, &pending, &parts, base) {
+            Ok(def) => def,
+            Err(Some(ReestablishError::AlreadyApplied { .. })) => {
+                self.pending = None;
+                self.fold_state = FoldState::Idle;
+                let rev = self
+                    .reconciled(proposal)
+                    .ok_or_else(|| Failure::new("fold_moved", "the fold is applied, but no revision is recorded for it"))?;
+                let mut reply = self.report()?;
+                if let Some(object) = reply.as_object_mut() {
+                    object.insert("commit_rev".into(), serde_json::Value::from(rev));
+                    object.insert("duplicate".into(), serde_json::Value::from(true));
                 }
-                if let Some(why) = partition_defect(&pending.units, span) {
-                    return Err(Failure::new("defect", why));
-                }
-                // `cover` names the unit's own position among the proposal's
-                // block-producing ops — the kernel reads it "in order" of the ops,
-                // so a row of the second unit that said 0 would be gathered into the
-                // first block, which would then stand for rows its range does not
-                // name. The frozen `0` is right only because a frozen fold has one op.
-                // Everything the units do not fold is *carried*, not retained:
-                // a projection can hold more than one block now, and `retain` on
-                // a row another block still stands for would withdraw its
-                // coverage while the block kept naming it — the same bytes
-                // rendered once verbatim and once inside a summary.
-                let dispositions = host
-                    .history
-                    .items()
-                    .iter()
-                    .map(|message| match owner.get(&message.id) {
-                        Some(index) => Disposition::cover(message.id, *index),
-                        None => Disposition::carry(message.id),
-                    })
-                    .collect();
-                ProposalDef {
-                    id: ProposalId(pending.proposal),
-                    base_view: base,
-                    ops,
-                    dispositions,
-                }
+                return Ok(reply);
             }
-            Plan::Rollup { rollup } => rollup
-                .proposal(&host.kernel, &host.history, ProposalId(pending.proposal), base, text)
-                .map_err(|e| Failure::new("prepare", &format!("{e}")))?,
+            Err(why) => {
+                self.pending = None;
+                self.fold_state = FoldState::Idle;
+                let reason = match why {
+                    Some(error) => error.to_string(),
+                    None => "the fold's material was not captured when it was offered".to_string(),
+                };
+                return Err(Failure::new("fold_moved", &format!("the fold no longer matches the history: {reason}")));
+            }
         };
+        if let Plan::Fold { span } = &pending.plan {
+            if let Some(why) = partition_defect(&pending.units, span) {
+                return Err(Failure::new("defect", why));
+            }
+        }
         let prepared = prepare(host, def)?;
         let (accept, commit_rev) = apply(host, prepared)?;
         // `D15`: the view was issued for this one commit. A retained view is
@@ -9779,6 +9772,7 @@ mod lease_tests {
             } },
             units: Vec::new(),
             offered: serde_json::Value::Null,
+            detached: None,
             bound: u64::MAX,
             target: u64::MAX,
         }
@@ -10757,6 +10751,117 @@ fn prepare(host: &DurableHost, def: ProposalDef) -> Result<Prepared, Failure> {
 }
 
 /// The first and last reference the issued view holds for these messages.
+/// Captures the material of one span when its proposal is made. The selection
+/// names the span's endpoints, rows and group membership as the view shows them;
+/// `Detached::of_span` reads the rest from the kernel and the history. `None` when a
+/// covered row is not in the view.
+fn detach_span(host: &DurableHost, view: &RenderView, covered: &[MsgId]) -> Option<Detached> {
+    let first = covered.first()?;
+    let last = covered.last()?;
+    let reference = |id: &MsgId| {
+        view.slots.iter().find_map(|slot| match slot {
+            RenderSlot::Message { msg } if msg.id == *id => Some(msg.clone()),
+            _ => None,
+        })
+    };
+    let start = reference(first)?;
+    let end = reference(last)?;
+    let sources = covered
+        .iter()
+        .map(|id| {
+            let message = host.history.get(*id)?;
+            Some(SourceMessage {
+                msg: message.id,
+                seq: message.seq,
+                group: message.group,
+                content: message.content.clone(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // The gross figure the selection states: what the covered contents measure as.
+    let estimated_release = covered
+        .iter()
+        .filter_map(|id| host.history.get(*id))
+        .map(|message| budget::estimate_tokens(&message.content))
+        .sum();
+    let source_text = sources.iter().map(|source| source.content.as_str()).collect::<Vec<_>>().join("\n");
+    let selection = Selection {
+        view: view.id,
+        epoch: host.history.epoch(),
+        history_rev: host.history.rev(),
+        order: host.history.items().iter().map(|message| message.id).collect(),
+        span: Some(SelectedSpan {
+            start: RangePoint::Msg(start),
+            end: RangePoint::Msg(end),
+            covered: covered.to_vec(),
+            sources,
+            accounted: covered
+                .iter()
+                .map(|id| {
+                    host.kernel
+                        .state()
+                        .accounting
+                        .get(id)
+                        .copied()
+                        .unwrap_or(Accounted { retain: true, cover: None, omit: None })
+                })
+                .collect(),
+            tier: LEAF_TIER,
+            source_text,
+            estimated_release,
+        }),
+    };
+    Detached::of_span(&host.kernel, &host.history, &selection)
+}
+
+/// The commit's proposal, built by re-establishing every captured unit on `base`.
+/// The units' operations are kept in the order the prompt presented them, and each
+/// message covered by a unit is covered by that unit's index; every other message
+/// is carried, so rows appended since the offer stay verbatim. `Err(None)` means the
+/// material was never captured; `Err(Some(_))` names the rule that failed.
+fn reestablished(
+    host: &DurableHost,
+    pending: &Pending,
+    parts: &[String],
+    base: ViewId,
+) -> Result<ProposalDef, Option<ReestablishError>> {
+    let captured = pending.detached.as_ref().ok_or(None)?;
+    let id = ProposalId(pending.proposal);
+    match &pending.plan {
+        Plan::Fold { .. } => {
+            if captured.len() != parts.len() || captured.len() != pending.units.len() {
+                return Err(None);
+            }
+            let mut ops = Vec::with_capacity(captured.len());
+            let mut owner: HashMap<MsgId, usize> = HashMap::new();
+            for (index, ((unit, material), part)) in pending.units.iter().zip(captured).zip(parts).enumerate() {
+                let def = material
+                    .reestablish(&host.kernel, &host.history, id, base, part)
+                    .map_err(Some)?;
+                ops.extend(def.ops);
+                for msg in &unit.covered {
+                    owner.insert(*msg, index);
+                }
+            }
+            let dispositions = host
+                .history
+                .items()
+                .iter()
+                .map(|message| match owner.get(&message.id) {
+                    Some(index) => Disposition::cover(message.id, *index),
+                    None => Disposition::carry(message.id),
+                })
+                .collect();
+            Ok(ProposalDef { id, base_view: base, ops, dispositions })
+        }
+        Plan::Rollup { .. } => {
+            let [material] = captured.as_slice() else { return Err(None) };
+            let [text] = parts else { return Err(None) };
+            material.reestablish(&host.kernel, &host.history, id, base, text).map_err(Some)
+        }
+    }
+}
+
 fn covered_range(host: &DurableHost, base: ViewId, covered: &[MsgId]) -> Result<(MsgRef, MsgRef), Failure> {
     let view = host.kernel.view(base).ok_or_else(|| Failure::new("view", "the issued view is missing"))?;
     let mut start: Option<MsgRef> = None;
@@ -13483,6 +13588,49 @@ mod incremental_tests {
             proposal_before,
             "a re-offer mints no proposal and writes no record"
         );
+    }
+
+    /// A fold offered over twelve rows commits after two more rows were appended. The
+    /// commit is re-established on the fresh view: the twelve rows are covered by the
+    /// one summary, and the appended rows are carried, not swept into the summary.
+    #[test]
+    fn a_commit_after_appended_rows_covers_only_the_offered_rows() {
+        let mut daemon = Daemon::new(scratch("append-commit"), plain_policy());
+        let request = |rows: &[Row]| {
+            serde_json::json!({
+                "version": 2, "verb": "sync",
+                "session": "ses_append_commit",
+                "target_tokens": 400,
+                "rows": wire(rows),
+            })
+        };
+        let first = ask(&mut daemon, request(&material(12)));
+        let token = first["fold"]["token"].as_str().expect("a fold is proposed").to_string();
+        let _ = ask(&mut daemon, request(&material(14)));
+        let committed = ask(
+            &mut daemon,
+            serde_json::json!({
+                "version": 2, "verb": "commit",
+                "session": "ses_append_commit",
+                "fold": token,
+                "summary": "A short summary standing for the offered rows.",
+            }),
+        );
+        assert_eq!(committed["ok"], serde_json::Value::from(true), "{committed}");
+        assert!(committed["commit_rev"].as_u64().is_some(), "{committed}");
+
+        // The session holds the fourteen rows, and the summary stands for the offered
+        // twelve only: the appended rows are still shown verbatim.
+        let session = daemon.sessions.get("ses_append_commit").expect("session");
+        let host = session.host.as_ref().expect("open");
+        let appended: Vec<MsgId> = host.history.items()[12..].iter().map(|m| m.id).collect();
+        for id in &appended {
+            assert_eq!(
+                host.kernel.state().accounting.get(id).and_then(|a| a.cover),
+                None,
+                "an appended row is not covered by the fold: {id:?}"
+            );
+        }
     }
 
     /// An exact host id wins over the sequence readings `m<n>` and a bare decimal
