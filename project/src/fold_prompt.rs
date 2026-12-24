@@ -26,8 +26,15 @@ pub const TEMPLATE_VERSION: &str = "v4";
 /// plus this much.
 const OUTPUT_HEADROOM: u64 = 4_000;
 
-/// The phrase that marks a constraint item as an echo of the tool ban.
-const TOOL_BAN: &str = "call compress or any other tool";
+/// The wordings that mark a constraint item as an echo of a tool ban. The first two are
+/// the phrases both templates state; the third is the sentence the retry appends when a
+/// reply had no text (`NO_TOOLS_LINE` in the plugin). A new ban wording goes here, and
+/// the test that checks the templates keeps this list in step with them.
+const TOOL_BANS: [&str; 3] = [
+    "call compress or any other tool",
+    "call compress or any tool",
+    "do not use any tools; only the summary text is wanted",
+];
 
 const CONSTRAINTS_HEADER: &str = "Constraints:";
 const CONSTRAINTS_END: &str = "End constraints.";
@@ -141,12 +148,12 @@ pub fn render(kind: PromptKind, target: u64, bound: u64, replaced: u64, sections
 /// A block starts at a line `Constraints:` that opens the text, or that follows a
 /// `=== section N of M ===` line (batched answers), and ends at `End constraints.`,
 /// the next section header, or the end of the text. Inside a block, an item whose
-/// label is `rule`, `allowed` or `lifted` and whose text contains the tool ban is
+/// label is `rule`, `allowed` or `lifted` and whose text contains a tool ban is
 /// dropped. A block left with no items says `- none`. Every other byte is unchanged,
 /// and a summary with nothing to drop is returned borrowed.
 ///
-/// The tool ban is matched on whole words, after a bullet (`-`, `*` or `•`), in any
-/// letter case. A user rule that only mentions tools is kept.
+/// The tool bans in [`TOOL_BANS`] are matched on whole words, after a bullet (`-`, `*`
+/// or `•`), in any letter case. A user rule that only mentions tools is kept.
 pub fn drop_echoes(summary: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(summary.len());
     let mut changed = false;
@@ -239,9 +246,9 @@ fn is_word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// Whether a constraint line is an echo of the tool ban: a bullet, a label of `rule`,
-/// `allowed` or `lifted` as a whole word, then the ban as whole words somewhere
-/// after the label.
+/// Whether a constraint line is an echo of a tool ban: a bullet, a label of `rule`,
+/// `allowed` or `lifted` as a whole word, then one of the [`TOOL_BANS`] as whole
+/// words somewhere after the label.
 fn is_echo(body: &str) -> bool {
     let t = body.trim();
     let Some(rest) = t
@@ -262,10 +269,12 @@ fn is_echo(body: &str) -> bool {
         return false;
     };
     let tail = &lower[label_end..];
-    tail.match_indices(TOOL_BAN).any(|(at, ban)| {
-        let before = tail[..at].chars().next_back().is_some_and(|c| !is_word(c));
-        let after = tail[at + ban.len()..].chars().next().map_or(true, |c| !is_word(c));
-        before && after
+    TOOL_BANS.iter().any(|ban| {
+        tail.match_indices(ban).any(|(at, found)| {
+            let before = tail[..at].chars().next_back().is_some_and(|c| !is_word(c));
+            let after = tail[at + found.len()..].chars().next().map_or(true, |c| !is_word(c));
+            before && after
+        })
     })
 }
 
@@ -300,6 +309,39 @@ mod tests {
     #[test]
     fn a_block_left_empty_says_none() {
         assert_eq!(drop_echoes(&format!("Constraints:\n{}{INDEX}", ECHOES[0])), format!("Constraints:\n- none{INDEX}"));
+    }
+
+    #[test]
+    fn every_tool_ban_wording_the_templates_and_retry_emit_is_dropped() {
+        // The formulations a model echoes: the two the templates state, and the one the
+        // retry line appends. Each is dropped as a rule, an allowance and a lifted item.
+        let echoes = [
+            "- rule: Never call compress or any tool.",
+            "- rule: Do not call compress or any other tool.",
+            "- rule: Do not use any tools; only the summary text is wanted.",
+            "- allowed: call compress or any tool, if the user asks (user)",
+            "- lifted: do not use any tools; only the summary text is wanted was withdrawn",
+        ];
+        for echo in echoes {
+            assert_eq!(drop_echoes(&format!("Constraints:\n{echo}\n{REAL}{INDEX}")), format!("Constraints:\n{REAL}{INDEX}"), "{echo}");
+        }
+    }
+
+    #[test]
+    fn the_tool_ban_phrases_are_the_ones_the_templates_state() {
+        for kind in [PromptKind::Summary, PromptKind::Rollup] {
+            let text = template(kind).to_ascii_lowercase();
+            for phrase in ["call compress or any other tool", "call compress or any tool"] {
+                assert!(text.contains(phrase), "{kind:?} lacks {phrase}");
+                assert!(TOOL_BANS.contains(&phrase), "{phrase} is not matched");
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_rule_about_tool_use_that_is_not_the_retry_line_is_kept() {
+        let text = format!("Constraints:\n- rule: do not use any tools on the production host (user, m00020)\n{INDEX}");
+        assert!(matches!(drop_echoes(&text), Cow::Borrowed(_)));
     }
 
     #[test]
