@@ -268,5 +268,42 @@ const rows = () => [user("u1", body), user("u2", body), user("u3", "the row the 
   check("and does not ask the catalogue for variants", models.calls.length === 0, `${models.calls.length}`)
 }
 
+// ---------------------------------------------------------------------------
+// 7: OpenCode's hooks name the model without its limits. The answer's limit comes from the
+// catalogue: a smaller one is respected, a larger one is used up to 32,000 tokens, and a host
+// that cannot say leaves the configured floor.
+// ---------------------------------------------------------------------------
+{
+  const BARE = { providerID: "deepseek", id: "deepseek-flash" }
+  const quiet = {
+    async call(request: any) {
+      return { version: 2, ok: true, verb: "sync", state: "within", tokens: 300, target_tokens: Number(request.target_tokens), moves: [], terminal: { kind: "within" } }
+    },
+  }
+  const askedFor = async (name: string, models: any, turns = 1) => {
+    const { deps } = harness(join(root, name), quiet, recorder(), models)
+    ;(deps as any).outputs = new Map()
+    let last = 0
+    for (let turn = 0; turn < turns; turn++) {
+      const e = event([user("u1", `a short turn ${turn}`)], BARE, `ses_${name}`)
+      await handleContext(deps, e)
+      last = Number((e.options as any).maxTokens)
+    }
+    return last
+  }
+  const entry = (output: number) => [{ providerID: "deepseek", id: "deepseek-flash", variants: [], limit: { context: 200_000, output } }]
+  const small = catalogue(entry(4_096))
+  const smallAsked = await askedFor("out-small", small, 2)
+  check("a model with a small output limit is asked for no more than it", smallAsked === 4_096, `${smallAsked}`)
+  check("a found output limit is remembered", small.calls.length === 1, `${small.calls.length}`)
+  const large = await askedFor("out-large", catalogue(entry(131_072)))
+  check("a model with a large output limit is asked for up to 32,000", large === 32_000, `${large}`)
+  const other = await askedFor("out-other", catalogue([{ providerID: "elsewhere", id: "deepseek-flash", limit: { output: 1_000 } }]))
+  check("another provider's entry of the same name is not used", other === settings.output_reserve_floor, `${other}`)
+  const down = catalogue({ fails: true })
+  const downAsked = await askedFor("out-down", down, 2)
+  check("a host that cannot say leaves the configured floor, and is asked again", downAsked === settings.output_reserve_floor && down.calls.length === 2, `${downAsked} after ${down.calls.length} calls`)
+}
+
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)
 process.exit(failures === 0 ? 0 : 1)
