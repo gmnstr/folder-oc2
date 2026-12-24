@@ -614,7 +614,8 @@ export async function catalogOutputOf(deps: Pick<ContextDeps, "ctx" | "outputs">
  * It is the number OpenCode itself uses for a model whose limit it does not know. */
 const LOOKED_UP_OUTPUT_MAX = 32_000
 
-/** The model a fold's summary is written with.
+/** The model a fold's summary is written with when its call is stateless. A call through the
+ * session is served at the session's own variant: the host takes no model there.
  *
  * The summariser is on the turn's critical path: it runs inside the same request
  * the user is waiting for, and on the deployed profile it inherited the
@@ -642,7 +643,6 @@ async function summariserModel(deps: ContextDeps, model: unknown): Promise<unkno
   if (ref === null || typeof ref !== "object") return model
   const variants = await variantsOf(deps.ctx as any, String(ref.providerID ?? ""), String(ref.id ?? ""), deps.variants)
   const chosen = summaryModelOf(model, variants)
-  if (chosen !== model) log(`the summary is written at the low variant of ${String(ref.providerID ?? "")}/${String(ref.id ?? "")}`)
   return chosen
 }
 
@@ -1945,6 +1945,8 @@ interface Generation {
   readonly work: Promise<unknown>
   /** Set when the turn stopped waiting. A settlement after this is late. */
   given: boolean
+  /** Ends when the call has settled and a late answer has been committed or dropped. */
+  ended: Promise<void>
 }
 
 const generations = new Map<string, Generation>()
@@ -1958,9 +1960,9 @@ const generations = new Map<string, Generation>()
  * lease, so the ordinary `commit` lands the answer if it still stands, and the log
  * says which of the two happened. */
 function beginGeneration(deps: ContextDeps, sessionID: string, fold: string, coverage: FoldCoverage, work: Promise<unknown>): Generation {
-  const generation: Generation = { fold, coverage, started: Date.now(), work, given: false }
+  const generation: Generation = { fold, coverage, started: Date.now(), work, given: false, ended: Promise.resolve() }
   generations.set(sessionID, generation)
-  const settled = (value: unknown, failed: boolean) => {
+  const settled = async (value: unknown, failed: boolean): Promise<void> => {
     if (generations.get(sessionID) === generation) generations.delete(sessionID)
     if (!generation.given) return
     // Durations and the fold token only: the answer's text is never on a log line
@@ -1973,12 +1975,18 @@ function beginGeneration(deps: ContextDeps, sessionID: string, fold: string, cov
       )
       return
     }
-    void landLateAnswer(deps, sessionID, generation, ms, value)
+    await landLateAnswer(deps, sessionID, generation, ms, value)
   }
-  work.then(
-    (value) => settled(value, false),
-    () => settled(undefined, true),
-  )
+  generation.ended = work
+    .then(
+      (value) => settled(value, false),
+      () => settled(undefined, true),
+    )
+    .catch(() => log(`fold ${fold}: the late answer could not be landed`))
+    .finally(() => {
+      const { late } = detachedOf(deps)
+      if (late.get(sessionID) === generation) late.delete(sessionID)
+    })
   return generation
 }
 
@@ -2229,6 +2237,9 @@ export interface DetachedState {
   /** Per session: the token whose attempt failed. It is not started again while the
    * daemon keeps offering it. */
   readonly failed: Map<string, string>
+  /** Per session: the summary call a fold stopped waiting for, until it settles. The daemon keeps
+   * its proposal and offers it again, and no second call is bought for it meanwhile. */
+  readonly late: Map<string, Generation>
   /** Completion notices no request has carried yet, oldest first. A held view can wait through
    * more than one background commit, and each of them owes its own block. */
   readonly owed: Map<string, OwedNotice[]>
@@ -2244,7 +2255,7 @@ export interface DetachedState {
 
 function detachedOf(deps: ContextDeps): DetachedState {
   if (deps.detached === undefined) {
-    deps.detached = { running: new Map(), failed: new Map(), owed: new Map(), known: new Map(), sent: new Map(), stopped: false }
+    deps.detached = { running: new Map(), failed: new Map(), late: new Map(), owed: new Map(), known: new Map(), sent: new Map(), stopped: false }
   }
   return deps.detached
 }
@@ -2293,6 +2304,7 @@ function startDetachedFold(
   // No fold starts while a commit of this session is unresolved: its reconciliation comes first.
   if (lostCommits(deps).has(sessionID)) return false
   if (state.failed.get(sessionID) === fold.token) return false
+  if (state.late.get(sessionID)?.fold === fold.token) return false
   const timeoutMs = deps.settings.summariser_timeout_ms
   const notice = new FoldTurn({
     record: (detail) => deps.events?.append("notice", sessionID, detail),
@@ -2467,8 +2479,6 @@ interface ArmedSummary {
   readonly target: ReadonlyArray<ProjectionEntry> | undefined
   readonly allowance: number | undefined
   readonly catalog: number
-  /** The model reference to serve this call with, while the host has not resolved it yet. */
-  model: unknown
   /** The request this call is making now. */
   attempt: SummaryAttempt | undefined
   shaped: boolean
@@ -2667,7 +2677,8 @@ async function askSession(
   wanted: SummaryCall,
 ): Promise<unknown> {
   try {
-    // The session serves its own model unless the resolve hook changes it, and then the hook says so.
+    // The session serves its own model at its own variant. The host's model hook could change that,
+    // but it does not say which request it is asked about, so another request could be changed.
     return await attemptSummary(wanted, sessionModel, (attempt) => {
       armed.attempt = attempt
       armed.mark = randomUUID()
@@ -2718,12 +2729,8 @@ export async function summaryWork(
   const onFallback = () => {
     fellBack = true
   }
-  const armed: ArmedSummary = { mark: undefined, target: plan?.target, allowance, catalog, model: undefined, attempt: undefined, shaped: false }
-  const ask = (text: string) => {
-    // A call that carries the conversation keeps the session's variant, as the conversation does.
-    if (plan === undefined && summaryModel !== sessionModel) armed.model = summaryModel
-    return askSession(deps, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
-  }
+  const armed: ArmedSummary = { mark: undefined, target: plan?.target, allowance, catalog, attempt: undefined, shaped: false }
+  const ask = (text: string) => askSession(deps, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
   route.armed.set(sessionID, armed)
   wanted.release = () => {
     // A call that never ends would hold its prompt and projection for the life of the process, and
@@ -2912,20 +2919,6 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
     log(`the host has no generate hook; summaries go to the stateless call: ${detailOf(error)}`)
     return
   }
-  try {
-    // `session.generate` takes no model. This experimental hook is where one call can be served at
-    // the cheaper variant. The armed model is taken once, by the call it was set for.
-    await ctx.session.hook("experimental.model.resolve", (event: any) => {
-      if (event?.kind !== "generate") return
-      const armed = route.armed.get(String(event?.sessionID ?? ""))
-      if (armed?.model === undefined) return
-      event.model = armed.model
-      if (armed.attempt !== undefined) armed.attempt.model = armed.model
-      armed.model = undefined
-    })
-  } catch (error) {
-    log(`the host cannot change a summary's variant; it keeps the session's: ${detailOf(error)}`)
-  }
   deps.summaryRoute = route
 }
 
@@ -3064,6 +3057,7 @@ async function foldOnce(
       // second writer. The daemon-side proposal is deliberately left standing — see
       // `landLateAnswer` — so the answer this call paid for can still be committed.
       generation.given = true
+      if (wanted.open !== undefined) rememberSession(deps, detachedOf(deps).late, sessionID, generation)
       if (generations.get(sessionID) === generation) generations.delete(sessionID)
       throw error
     }
@@ -4142,6 +4136,20 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     // A commit may have lost its reply since the sync that offered this fold was answered. No
     // fold starts over an unresolved commit: the caller's next sync carries the token first.
     if (lost.get(sessionID) !== undefined) return
+    // A summary of this very proposal was asked for, and its fold stopped waiting. The answer can
+    // still land, so the turn waits for it as long as it would wait for a new call. If it does not
+    // come, the proposal is given back, and the next sync offers another.
+    const { late } = detachedOf(deps)
+    const earlier = late.get(sessionID)
+    if (earlier?.fold === fold.token) {
+      info(`fold ${fold.token}: its summary was already asked for; the turn waits for that answer`)
+      const landed = await withTimeout(earlier.ended.then(() => true), settings.summariser_timeout_ms, "the earlier answer did not come").catch(() => false)
+      if (!landed) {
+        if (late.get(sessionID) === earlier) late.delete(sessionID)
+        await abandonFold(deps, sessionID, fold.token)
+      }
+      return
+    }
     const coverage = foldCoverage(fold)
     const span = coverage.sources
     folds++
@@ -4644,7 +4652,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
               tried.set(coverage.key, { sections, failed: false })
             }
           }
-        } else if (reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn) {
+        } else if (
+          reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn &&
+          detachedOf(deps).late.get(sessionID)?.fold !== reply.fold.token
+        ) {
           const coverage = foldCoverage(reply.fold)
           const span = coverage.sources
           const spanKey = coverage.key

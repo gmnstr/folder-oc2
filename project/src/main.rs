@@ -604,9 +604,9 @@ impl Daemon {
             .filter(|(_, seen)| seen.cover.is_some())
             .map(|(message, _)| *message)
             .collect();
-        let history = history_from_binding(&state.binding)?;
-        let journaled: BTreeSet<String> = history
-            .items()
+        let journaled: BTreeSet<String> = state
+            .binding
+            .items
             .iter()
             .filter(|item| covered.contains(&item.id))
             .map(|item| id_of(&item.content))
@@ -1773,6 +1773,8 @@ struct Session {
     lineage_dirty: std::cell::Cell<bool>,
     /// The history in memory may hold a change the lineage log does not: a write of it failed.
     lineage_behind: std::cell::Cell<bool>,
+    /// The stamps file is flushed, with every stamp in it. False until this process flushed it.
+    stamps_flushed: std::cell::Cell<bool>,
     /// The section a row was delivered with, once one was.
     ///
     /// A section is not a function of the history — it is a function of what the
@@ -2399,6 +2401,7 @@ impl Session {
             lineage_defer: std::cell::Cell::new(false),
             lineage_dirty: std::cell::Cell::new(false),
             lineage_behind: std::cell::Cell::new(false),
+            stamps_flushed: std::cell::Cell::new(false),
             #[cfg(test)]
             durable_lineage: std::cell::RefCell::new(None),
         }
@@ -3380,7 +3383,14 @@ impl Session {
                 history.clone()
             }
             Err(mismatch) if self.inflight_path().exists() => {
-                let rebuilt = history_from_binding(&kernel.state().binding)?;
+                // Ids the rewrite dropped or minted are spent, and the surviving rows do not
+                // show them. The lineage counts those spent before it, and the marker those
+                // spent by it.
+                let binding = &kernel.state().binding;
+                let highest = binding.items.iter().map(|message| message.id.0).max().unwrap_or(0);
+                let next_id = self.next_id.max(highest + 1).max(self.inflight_next_id()?);
+                let rebuilt = history_from_binding(binding, next_id)?;
+                self.next_id = next_id;
                 kernel.check_binding(&rebuilt).map_err(|error| {
                     Failure::new(
                         "recovery",
@@ -3788,7 +3798,9 @@ impl Session {
     /// digest of the policy in force (SHA-256 of the canonical printed settings).
     fn write_stamps(&self, blocks: &[BlockId], commit_rev: u64, provenance: &serde_json::Value) -> Result<(), Failure> {
         if blocks.is_empty() {
-            return Ok(());
+            // Stamps that are already there may have been written by a process that left before
+            // it flushed them.
+            return self.flush_stamps();
         }
         let mut text = String::new();
         for block in blocks {
@@ -3825,8 +3837,9 @@ impl Session {
                     .map_err(|error| Failure::new("stamps", &format!("cannot repair {}: {error}", path.display())))?;
             }
         }
-        file.seek(std::io::SeekFrom::End(0))
+        let end = file.seek(std::io::SeekFrom::End(0))
             .map_err(|error| Failure::new("stamps", &format!("cannot seek {}: {error}", path.display())))?;
+        self.stamps_flushed.set(false);
         file.write_all(text.as_bytes())
             .map_err(|error| Failure::new("stamps", &format!("cannot write {}: {error}", path.display())))?;
         // The write is not done until each stamp reads back from the file. A stamp that does
@@ -3843,6 +3856,29 @@ impl Session {
                 ));
             }
         }
+        // The record these came from is kept until they are on disk. A failed flush can leave
+        // them readable and lost, so they are taken out again and written anew the next time.
+        self.flush_stamps().inspect_err(|_| {
+            let _ = file.set_len(end);
+        })
+    }
+
+    /// Makes the stamps file durable, and its name in the directory.
+    fn flush_stamps(&self) -> Result<(), Failure> {
+        let path = self.stamps_path();
+        if self.stamps_flushed.get() || !path.exists() {
+            return Ok(());
+        }
+        let flushed = if fault_once(&FAULT_STAMP_SYNC) {
+            Err(io::Error::other("injected fault: the stamps are written and not flushed"))
+        } else {
+            fs::File::open(&path)
+                .and_then(|file| file.sync_all())
+                .and_then(|()| fs::File::open(&self.dir))
+                .and_then(|directory| directory.sync_all())
+        };
+        flushed.map_err(|error| Failure::new("stamps", &format!("cannot flush {}: {error}", path.display())))?;
+        self.stamps_flushed.set(true);
         Ok(())
     }
 
@@ -3915,14 +3951,24 @@ impl Session {
         entry.get(0).is_some_and(|token| token.is_string()) && entry.get(1).is_some_and(|rev| rev.is_u64())
     }
 
-    /// A proposal record. An earlier build named only the token and the span, so the other
-    /// fields may be missing, but one that is there has its shape.
+    /// The proposal a token names. A token from an earlier build names none.
+    fn token_proposal(token: &str) -> Option<u64> {
+        token.rsplit_once('-').and_then(|(_, id)| id.parse().ok())
+    }
+
+    /// A proposal record. One whose token names its proposal is of this build and has every
+    /// field, and the same proposal in it. An earlier build wrote fewer fields, so there one may
+    /// be missing, but one that is there has its shape.
     fn whole_proposal(entry: &serde_json::Value) -> bool {
         let ids = |value: &serde_json::Value| value.as_array().is_some_and(|ids| ids.iter().all(|id| id.is_u64()));
-        let absent_or = |key: &str, whole: &dyn Fn(&serde_json::Value) -> bool| {
-            entry.get(key).is_none_or(|value| value.is_null() || whole(value))
+        let Some(token) = entry.get("token").and_then(|token| token.as_str()) else { return false };
+        let named = Session::token_proposal(token);
+        let absent_or = |key: &str, whole: &dyn Fn(&serde_json::Value) -> bool| match entry.get(key) {
+            None => named.is_none(),
+            Some(value) => whole(value),
         };
-        entry.get("token").is_some_and(|token| token.is_string())
+        let filled = |key: &str| entry.get(key).and_then(|value| value.as_array()).is_some_and(|list| !list.is_empty());
+        (named.is_none() || filled("units") || filled("children"))
             && entry.get("span").is_some_and(|span| ids(span) && span.as_array().is_some_and(|span| !span.is_empty()))
             && absent_or("children", &ids)
             && absent_or("units", &|units| {
@@ -3930,9 +3976,9 @@ impl Session {
                     units.iter().all(|unit| ids(unit) && unit.as_array().is_some_and(|pair| pair.len() == 2))
                 })
             })
-            && absent_or("proposal", &|proposal| proposal.is_u64())
+            && absent_or("proposal", &|proposal| proposal.as_u64().is_some_and(|id| named.is_none_or(|named| named == id)))
             && absent_or("provenance", &|stamp| {
-                stamp.get("first_block").is_some_and(|block| block.is_u64())
+                (named.is_none() && stamp.is_null()) || stamp.get("first_block").is_some_and(|block| block.is_u64())
                     && ["template_version", "template_digest", "policy_digest"]
                         .iter()
                         .all(|key| stamp.get(key).is_some_and(|value| value.is_string()))
@@ -4087,11 +4133,12 @@ impl Session {
 
     /// Whether nothing can be said about a token that `reconciled` did not find. Both records
     /// keep a limited number of entries, and a token outlives its entry. The token names its
-    /// proposal: when the journal applied one with that id, this fold may be the one.
+    /// proposal: when the journal applied one with that id, this fold may be the one, also when
+    /// a record of it is there and does not match what the journal holds.
     fn forgotten(&self, token: &str) -> Result<bool, Failure> {
-        let Some(proposal) = token.rsplit_once('-').and_then(|(_, id)| id.parse().ok()) else { return Ok(false) };
+        let Some(proposal) = Session::token_proposal(token) else { return Ok(false) };
         let applied = self.host.as_ref().is_some_and(|host| host.kernel.state().applied.contains_key(&ProposalId(proposal)));
-        Ok(applied && self.remembered_entry(token)?.is_none())
+        Ok(applied && self.reconciled(token)?.is_none())
     }
 
     /// The revision at which the journal holds the fold of this proposal record, if it does.
@@ -4904,6 +4951,19 @@ impl Session {
     /// the kernel history in memory may have advanced while nothing has been
     /// recorded, and an append-only comparison would then treat the rows the
     /// rewrite never bound as plain appends.
+    /// The first id that the interrupted rewrite had not spent, as its marker states it.
+    /// A marker from an earlier build states none, and the lineage and the journal decide.
+    fn inflight_next_id(&self) -> Result<u64, Failure> {
+        let path = self.inflight_path();
+        let unusable = |detail: String| Failure::new("recovery", &format!("marker {} is not usable: {detail}", path.display()));
+        let bytes = fs::read(&path).map_err(|error| unusable(error.to_string()))?;
+        let marker: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| unusable(error.to_string()))?;
+        match marker.get("next_id") {
+            None if marker.is_object() => Ok(1),
+            next_id => next_id.and_then(|value| value.as_u64()).ok_or_else(|| unusable("it names no next id".to_string())),
+        }
+    }
+
     fn clear_inflight(&self) -> Result<(), Failure> {
         match fs::remove_file(self.inflight_path()) {
             Ok(()) => Ok(()),
@@ -5049,7 +5109,7 @@ impl Session {
         #[cfg(test)]
         note_durable(&self.durable_lineage, &lineage_durable_path(&self.dir, &self.name));
         }
-        write_atomic(&inflight_path, inflight_body().as_bytes())?;
+        write_atomic(&inflight_path, inflight_body(self.next_id + fresh as u64).as_bytes())?;
         host.history.rewrite(&authored).map_err(|e| Failure::new("rewrite", &format!("{e:?}")))?;
         // Ids the rewrite minted are spent whether or not its state is ever recorded,
         // so the counter moves with the history that mints them.
@@ -9697,16 +9757,22 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
 /// lineage is then stale, and the journal's own binding is the only record of the
 /// ids, order and content the kernel now holds.
 ///
-/// The kernel mints ids consecutively from 1 and never reuses one, so appending
-/// exactly the highest bound id recreates every identity, and `epoch - 1` rewrites
+/// The kernel mints ids consecutively from 1 and never reuses one, so appending up to
+/// `next_id`, the first id never minted, recreates every identity and leaves the ids of
+/// dropped rows spent, and `epoch - 1` rewrites
 /// reach the bound epoch — the last one carrying the bound items verbatim. The
 /// result is checked by `Kernel::check_binding` like any other history, so this is
 /// the journal being held to its own record, never a rebuild from rows and never a
 /// silent fresh start.
-fn history_from_binding(binding: &Binding) -> Result<History, Failure> {
-    let highest = binding.items.iter().map(|message| message.id.0).max().unwrap_or(0);
+fn history_from_binding(binding: &Binding, next_id: u64) -> Result<History, Failure> {
     let mut history = History::new();
-    for _ in 0..highest {
+    if u128::from(next_id) + u128::from(binding.epoch.0) > REPLAY_WORK_LIMIT {
+        return Err(Failure::new(
+            "recovery",
+            &format!("rebuilding {next_id} ids over {} epochs is past the {REPLAY_WORK_LIMIT}-step bound", binding.epoch.0),
+        ));
+    }
+    for _ in 1..next_id {
         history.append("");
     }
     let steps = binding.epoch.0.saturating_sub(1);
@@ -9927,7 +9993,7 @@ fn lineage_base_record(target: &Lineage) -> String {
 
 /// The smallest record that turns `previous` into `target`, or None when they say
 /// the same thing. `append` is what a growing history costs: one line, no rewrite of
-/// anything already on disk. A withdrawal or a replacement is a `rewrite`, which
+/// anything already on disk, and it states the metadata only when that changed too. A withdrawal or a replacement is a `rewrite`, which
 /// names only the rows that changed. Metadata on its own is a `state` record.
 fn lineage_record(previous: &Lineage, target: &Lineage) -> Option<String> {
     let meta = lineage_meta(target);
@@ -9972,6 +10038,15 @@ fn lineage_record(previous: &Lineage, target: &Lineage) -> Option<String> {
             "items".into(),
             lineage_items(&target.items[previous.items.len()..]),
         );
+        // New rows and new metadata can come together: the write before this one failed, or
+        // the epoch moved with the rows. The record then states both.
+        if lineage_meta(previous) != meta {
+            if let Some(fields) = meta.as_object() {
+                for (key, value) in fields {
+                    record.insert(key.clone(), value.clone());
+                }
+            }
+        }
         return Some(serde_json::Value::Object(record).to_string());
     }
     let mut drop: Vec<u64> = Vec::new();
@@ -10116,6 +10191,7 @@ fn lineage_read(text: &str, path: &Path) -> Result<LineageLog, Failure> {
                     at.insert(item.id, items.len());
                     items.push(item);
                 }
+                lineage_absorb(&value, &mut state).map_err(unusable)?;
             }
             "rewrite" => {
                 if let Some(drops) = value.get("drop").and_then(|field| field.as_array()) {
@@ -10602,11 +10678,12 @@ fn store_tag(store: StoreId) -> String {
     format!("{:032x}", store.0)
 }
 
-/// The body of the in-flight marker. Only the stage is recorded: what matters is
-/// that a rewrite was begun, not how far it got — an unfinished transition is
-/// replayed whole from the rows.
-fn inflight_body() -> String {
-    format!("{{\"stage\":\"{INFLIGHT_STAGE}\"}}")
+/// The body of the in-flight marker: the stage, and the first id the rewrite leaves unspent.
+/// How far the rewrite got is not recorded, because an unfinished one is replayed whole from
+/// the rows. The id is, because a rewrite can drop the newest rows, and then neither file
+/// shows that their ids are spent.
+fn inflight_body(next_id: u64) -> String {
+    format!("{{\"stage\":\"{INFLIGHT_STAGE}\",\"next_id\":{next_id}}}")
 }
 
 static FAULT_RECONCILE: AtomicBool = AtomicBool::new(false);
@@ -10614,6 +10691,7 @@ static FAULT_REPROJECT: AtomicBool = AtomicBool::new(false);
 static FAULT_DIRSYNC: AtomicBool = AtomicBool::new(false);
 static FAULT_FLOOR: AtomicBool = AtomicBool::new(false);
 static FAULT_GAP: AtomicBool = AtomicBool::new(false);
+static FAULT_STAMP_SYNC: AtomicBool = AtomicBool::new(false);
 static FAULT_COMPACT: AtomicBool = AtomicBool::new(false);
 #[cfg(debug_assertions)]
 static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
@@ -15034,11 +15112,13 @@ mod incremental_tests {
         // Rewrite the record as an earlier build wrote it, and drop the applied record
         // so the journal alone can answer.
         let session = daemon.sessions.get("ses_legacy").expect("session");
+        let legacy = token.rsplit_once('-').expect("the token names its proposal").0.to_string();
         let text = fs::read_to_string(session.proposal_path()).expect("the proposal record");
         let mut record: serde_json::Value = serde_json::from_str(&text).expect("the record is JSON");
         for entry in record["entries"].as_array_mut().expect("its entries").iter_mut() {
             if let Some(object) = entry.as_object_mut() {
                 object.remove("units");
+                object.insert("token".into(), legacy.clone().into());
             }
         }
         fs::write(session.proposal_path(), record.to_string()).expect("rewrite");
@@ -15048,7 +15128,7 @@ mod incremental_tests {
             &mut daemon,
             serde_json::json!({
                 "version": 2, "verb": "sync", "session": "ses_legacy", "target_tokens": 400,
-                "rows": wire(&material(12)), "fold_token": token,
+                "rows": wire(&material(12)), "fold_token": legacy,
             }),
         );
         assert_eq!(settled["reconciliation"]["applied"], serde_json::Value::from(true), "{settled}");
@@ -15399,6 +15479,14 @@ mod incremental_tests {
             with(&|record| record["entries"][0]["span"][1] = "two".into()),
             with(&|record| record["entries"][0]["proposal"] = "one".into()),
             with(&|record| record["entries"][0]["units"] = serde_json::json!([[1]])),
+            with(&|record| record["entries"][0]["units"] = serde_json::Value::Null),
+            with(&|record| record["entries"][0]["units"] = serde_json::json!([])),
+            with(&|record| drop(record["entries"][0].as_object_mut().and_then(|entry| entry.remove("units")))),
+            with(&|record| record["entries"][0]["proposal"] = serde_json::Value::Null),
+            with(&|record| record["entries"][0]["proposal"] = 77.into()),
+            with(&|record| record["entries"][0]["provenance"] = serde_json::Value::Null),
+            with(&|record| drop(record["entries"][0].as_object_mut().and_then(|entry| entry.remove("proposal")))),
+            with(&|record| drop(record["entries"][0].as_object_mut().and_then(|entry| entry.remove("provenance")))),
             with(&|record| record["entries"][0]["provenance"]["first_block"] = serde_json::Value::Null),
         ];
         for damaged in damages {
@@ -15429,6 +15517,18 @@ mod incremental_tests {
         let session = &daemon.sessions[name];
         let rev = session.reconciled(&token).expect("the records").expect("the fold is in the journal");
         assert!(session.stamps().expect("the stamps").iter().any(|stamp| stamp["commit_rev"] == rev), "the stamp is written from the kept record");
+
+        // A record that has its shape and does not match the journal is no proof either way.
+        drop(daemon);
+        fs::remove_file(dir.join(format!("{name}.applied"))).expect("the receipt");
+        fs::write(&record, with(&|record| record["entries"][0]["units"] = serde_json::json!([[1, 1]]))).expect("another unit");
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let asked = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": name, "target_tokens": 400,
+            "rows": wire(&material(12 + 9)), "fold_token": token,
+        }));
+        assert_eq!(asked["ok"], serde_json::Value::from(true), "{asked}");
+        assert!(asked["reconciliation"].is_object() && asked["reconciliation"]["applied"].is_null(), "{asked}");
     }
 
     fn held_pending(token: &str) -> Pending {
@@ -20770,6 +20870,161 @@ mod f1_powercut_tests {
         let mut daemon = Daemon::new(dir.clone(), plain_policy());
         let reopened = ask(&mut daemon, sync(15));
         assert_eq!(reopened["ok"], serde_json::Value::from(true), "the store opens again: {reopened}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Puts the lineage out of reach while `during` runs, and back afterwards.
+    fn without_lineage(dir: &Path, name: &str, during: impl FnOnce()) {
+        let (lineage, aside) = (dir.join(format!("{name}.lineage")), dir.join("aside"));
+        fs::rename(&lineage, &aside).expect("the lineage is out of reach");
+        fs::create_dir(&lineage).expect("a directory in its place");
+        during();
+        fs::remove_dir(&lineage).expect("the directory");
+        fs::rename(&aside, &lineage).expect("the lineage is back");
+    }
+
+    /// `material(n)` with the text of the rows named in `edited` changed.
+    fn changed_rows(n: usize, edited: &[usize]) -> Vec<Row> {
+        let mut rows = material(n);
+        for &at in edited {
+            rows[at].raw["text"] = format!("row {at} was edited").into();
+        }
+        rows
+    }
+
+    fn quiet_sync(name: &str, rows: &[Row]) -> serde_json::Value {
+        serde_json::json!({ "version": 2, "verb": "sync", "session": name, "target_tokens": 1_000_000, "rows": wire(rows) })
+    }
+
+    /// The write of new rows fails, and the next sync edits one of them. The file then gets the
+    /// new rows and the new epoch in one record, and has to state both.
+    #[test]
+    fn a_rewrite_after_a_failed_append_records_its_epoch() {
+        let _guard = serial();
+        for edited in [2, 0] {
+            let dir = scratch(&format!("append-rewrite-{edited}"));
+            let name = "ses_append_rewrite";
+            let mut daemon = Daemon::new(dir.clone(), plain_policy());
+            assert_eq!(ask(&mut daemon, quiet_sync(name, &material(2)))["ok"], true);
+            without_lineage(&dir, name, || {
+                assert_eq!(ask(&mut daemon, quiet_sync(name, &material(3)))["ok"], false);
+            });
+            let rewritten = ask(&mut daemon, quiet_sync(name, &changed_rows(3, &[edited])));
+            assert_eq!(rewritten["ok"], true, "{rewritten}");
+            assert!(!dir.join(format!("{name}.inflight")).exists(), "the rewrite is complete");
+            drop(daemon);
+            let mut daemon = Daemon::new(dir.clone(), plain_policy());
+            let reopened = ask(&mut daemon, quiet_sync(name, &changed_rows(3, &[edited])));
+            assert_eq!(reopened["ok"], true, "the store opens again: {reopened}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A rewrite that drops the newest rows stops after the journal. The ids of those rows are
+    /// spent, though no surviving row shows it: the store opens, and the next row gets a new id.
+    #[test]
+    fn an_interrupted_rewrite_keeps_the_ids_of_dropped_rows_spent() {
+        let _guard = serial();
+        let name = "ses_spent";
+        // Each case: the syncs that complete, the ones that stop, and the last of those is kept.
+        let first = || material(1);
+        type Case = (&'static str, Vec<Vec<Row>>, Vec<Vec<Row>>, u64);
+        let cases: Vec<Case> = vec![
+            ("dropped", vec![material(3)], vec![material(2)], 4),
+            ("minted-by-a-rewrite", vec![first(), changed_rows(3, &[0])], vec![changed_rows(2, &[0])], 4),
+            // The first stops after the journal has the new row, and the second after it dropped it.
+            ("minted-and-dropped-unrecorded", vec![material(2)], vec![changed_rows(3, &[0]), changed_rows(2, &[0])], 4),
+        ];
+        for (case, complete, stopped, next) in cases {
+            let dir = scratch(&format!("spent-{case}"));
+            let mut daemon = Daemon::new(dir.clone(), plain_policy());
+            for rows in &complete {
+                assert_eq!(ask(&mut daemon, quiet_sync(name, rows))["ok"], true, "{case}");
+            }
+            if stopped.len() == 1 {
+                without_lineage(&dir, name, || {
+                    assert_eq!(ask(&mut daemon, quiet_sync(name, &stopped[0]))["ok"], false, "{case}");
+                });
+            } else {
+                for rows in &stopped {
+                    FAULT_REPROJECT.store(true, Ordering::SeqCst);
+                    let failed = ask(&mut daemon, quiet_sync(name, rows));
+                    assert_eq!(failed["error"]["code"], "reproject", "{case}: {failed}");
+                }
+            }
+            drop(daemon);
+            let mut rows = stopped.last().expect("a stopped sync").clone();
+            for reopen in 0..2 {
+                let mut daemon = Daemon::new(dir.clone(), plain_policy());
+                let reopened = ask(&mut daemon, quiet_sync(name, &rows));
+                assert_eq!(reopened["ok"], true, "{case}, open {reopen}: {reopened}");
+                if reopen == 0 {
+                    assert_eq!(daemon.sessions[name].next_id, next, "{case}: the recovered count is the one recorded");
+                    rows.push(material(9).pop().expect("a row"));
+                    let grown = ask(&mut daemon, quiet_sync(name, &rows));
+                    assert_eq!(grown["ok"], true, "{case}: {grown}");
+                }
+                let session = &daemon.sessions[name];
+                let newest = session.host.as_ref().expect("open").history.items().last().expect("a row").id.0;
+                assert_eq!(newest, next, "{case}: the new row has an id no row had");
+                assert_eq!(session.next_id, next + 1, "{case}: the session counts as the history does");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A stamp that is written and not flushed can still be lost, so it stays owed.
+    #[test]
+    fn a_stamp_is_owed_until_it_is_flushed() {
+        let _guard = serial();
+        let dir = scratch("stamp-flush");
+        let name = "ses_stamp_flush";
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let rows = material(12);
+        let sync = serde_json::json!({ "version": 2, "verb": "sync", "session": name, "target_tokens": 400, "rows": wire(&rows) });
+        let offered = ask(&mut daemon, sync.clone());
+        let token = offered["fold"]["token"].as_str().expect("a fold is offered").to_string();
+        FAULT_STAMP_SYNC.store(true, Ordering::SeqCst);
+        let landed = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "commit", "session": name, "fold": token, "summary": "A short summary of the rows.",
+        }));
+        FAULT_STAMP_SYNC.store(false, Ordering::SeqCst);
+        assert_eq!(landed["error"]["code"], "post_commit", "{landed}");
+        let session = &daemon.sessions[name];
+        assert!(session.stamp_owed.contains(&token), "the stamp is still owed");
+        assert!(session.stamps().expect("the stamps").is_empty(), "a stamp that was not flushed is not taken for written");
+        let settled = ask(&mut daemon, sync.clone());
+        assert_eq!(settled["ok"], true, "{settled}");
+        let session = &daemon.sessions[name];
+        assert_eq!(session.stamps().expect("the stamps").len(), 1);
+        assert!(session.stamps_flushed.get() && !session.stamp_owed.contains(&token));
+        // The next process cannot know that they were flushed, and flushes them once.
+        drop(daemon);
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        assert_eq!(ask(&mut daemon, sync)["ok"], true);
+        assert!(daemon.sessions[name].stamps_flushed.get());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `adopt` counts what the journal holds. It needs no lineage, in the first epoch either.
+    #[test]
+    fn adopt_reports_a_store_that_is_still_in_its_first_epoch() {
+        let _guard = serial();
+        let dir = scratch("adopt-first");
+        let name = "ses_adopt";
+        let mut daemon = Daemon::new(dir.clone(), plain_policy());
+        let rows = material(12);
+        let offered = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "sync", "session": name, "target_tokens": 400, "rows": wire(&rows),
+        }));
+        let token = offered["fold"]["token"].as_str().expect("a fold is offered").to_string();
+        let landed = ask(&mut daemon, serde_json::json!({
+            "version": 2, "verb": "commit", "session": name, "fold": token, "summary": "A short summary of the rows.",
+        }));
+        assert_eq!(landed["applied"], true, "{landed}");
+        let report = ask(&mut daemon, serde_json::json!({ "version": 2, "verb": "adopt", "session": name, "rows": wire(&rows) }));
+        assert_eq!(report["ok"], true, "{report}");
+        assert!(report["journaled"].as_u64().is_some_and(|rows| rows > 0), "{report}");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -15,6 +15,7 @@
 //      lease is committed once, under the token the proposal was minted with. What
 //      a timeout costs is a late turn, not a paid answer.
 //   3. The slot is released when the orphan settles, so the session folds again.
+//   4. While that proposal stands, no second call is bought for it.
 //
 // What remains impossible, and is not asserted here: reclaiming the orphan itself.
 // A generation that never settles keeps its session from folding until it does.
@@ -178,11 +179,11 @@ function depsFor(backend: any, summariser: any, tag: string, summariserTimeout: 
   }
 }
 
-function turn(deps: any, sessionID: string) {
+function turn(deps: any, sessionID: string, messages: unknown[] = rows()) {
   return handleContext(deps, {
     sessionID,
     model: MODEL,
-    messages: rows(),
+    messages,
     options: { maxTokens: 1_024 },
     system: null,
     tools: null,
@@ -315,6 +316,82 @@ async function until(ready: () => boolean, cap = 500) {
     backend.commits.length === 1 && backend.commits[0]?.summary === "RECOVERED SUMMARY",
     `${backend.commits.length} commit(s)`,
   )
+}
+
+// ---------------------------------------------------------------------------
+// 4: the proposal of a call that timed out is offered again while its lease stands. No turn
+// buys a second call for it: one that fits goes on, one that does not waits for the answer.
+// ---------------------------------------------------------------------------
+/** Offers one standing token until it is committed or abandoned. */
+function standingDaemon() {
+  let minted = 1
+  const abandons: string[] = []
+  const commits: any[] = []
+  return {
+    abandons,
+    commits,
+    async call(request: any) {
+      if (request.verb === "commit") {
+        commits.push(JSON.parse(JSON.stringify(request)))
+        return { ...FOLD_OK, projection: [{ kind: "summary", block: 3, at: "u1", covers: ["u1", "u2"], text: "x" }] }
+      }
+      if (request.verb === "abandon") {
+        abandons.push(String(request.fold))
+        minted++
+        return { version: 2, ok: true, verb: "abandon", dropped: true }
+      }
+      const offered = commits.length === 0
+      const fold = { token: `s${minted}`, sources: ["u1", "u2"], span: ["u1", "u2"], prompt: "Condense the two rows.", summary_target_tokens: 400, bound_tokens: 500 }
+      return {
+        version: 2, ok: true, verb: "sync", state: offered ? "over" : "within", tokens: offered ? 26_224 : 300,
+        target_tokens: Number(request.target_tokens), moves: offered ? [{ kind: "fold", span: ["u1", "u2"] }] : [],
+        ...(offered ? { fold } : {}), terminal: { kind: "within" },
+      }
+    },
+  }
+}
+for (const mode of ["fits", "detached", "forced", "never"] as const) {
+  const summariser = stalled()
+  const backend = standingDaemon()
+  const { deps } = depsFor(backend, summariser, `again-${mode}`, 120) as { deps: any }
+  if (mode === "detached") deps.settings = { ...deps.settings, detached_folds: 1 }
+  const sid = `ses_again_${mode}`
+  const eyes = capture()
+  try {
+    // The first turn fits. Its call times out, and its proposal stands.
+    await turn(deps, sid)
+    await until(() => deps.detached?.late.has(sid), 1_000)
+    await until(() => !deps.detached?.running.has(sid), 1_000)
+    check(`${mode}: one call was made and its proposal stands`, summariser.calls.length === 1 && backend.abandons.length === 0, `${summariser.calls.length} call(s)`)
+    // A detached fold that failed is not started again anyway. Only the open call is judged here.
+    deps.detached?.failed.clear()
+    if (mode === "forced" || mode === "never") deps.windows.set(KEY, 40_000)
+    // A new row, so the turn is decided anew and not replayed.
+    const second = turn(deps, sid, [...rows(), user("u4", "one more question")]).catch((error: unknown) => error)
+    if (mode === "forced") {
+      await Bun.sleep(40)
+      summariser.answer("THE FIRST ANSWER")
+    }
+    if (mode === "never") {
+      await until(() => summariser.calls.length === 2, 1_000)
+      check("never: the proposal is given back before another call is bought", backend.abandons.join() === "s1", backend.abandons.join())
+      summariser.answer("THE SECOND ANSWER")
+    }
+    await second
+    if (mode === "fits" || mode === "detached") {
+      await Bun.sleep(20)
+      check(`${mode}: a turn that fits buys no second call`, summariser.calls.length === 1, `${summariser.calls.length} call(s)`)
+      summariser.answer("THE FIRST ANSWER")
+      await until(() => backend.commits.length > 0)
+    }
+    if (mode === "forced") check("forced: the turn waits for the answer already paid for", summariser.calls.length === 1, `${summariser.calls.length} call(s)`)
+    const token = mode === "never" ? "s2" : "s1"
+    check(`${mode}: the fold lands under ${token}`, backend.commits.some((entry) => entry.fold === token), JSON.stringify(backend.commits.map((entry) => entry.fold)))
+    await until(() => !deps.detached?.late.has(sid))
+    check(`${mode}: nothing is kept about the call once it settled`, !deps.detached?.late.has(sid))
+  } finally {
+    eyes.restore()
+  }
 }
 
 console.log(failures === 0 ? "PASS" : `FAIL (${failures})`)

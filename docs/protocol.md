@@ -291,7 +291,9 @@ was not pending. A second abandon of the same token gives `false`.
 
 ## expand
 
-`expand` returns the text behind a handle. It reads and does not change state.
+`expand` returns the text behind a handle. It folds nothing and does not change the history. Like every
+verb that opens a session, its first use after a restart can finish what a crash left: an owed stamp or
+receipt, or the marker of a rewrite that was complete.
 
 ### Handles
 
@@ -346,7 +348,8 @@ block. Its `detail` says which.
 
 ## search
 
-`search` finds rows by text.
+`search` finds rows by text. It folds nothing and does not change the history. Opening the session can
+finish what a crash left, as with `expand`.
 
 ### Request
 
@@ -380,7 +383,8 @@ each match, and its reply carries `scope` and `more`.
 
 ## status
 
-`status` reads the session's state. It proposes nothing and changes nothing.
+`status` reads the session's state. It proposes nothing and does not change the history. Opening the
+session can finish what a crash left, as with `expand`.
 
 ### Reply
 
@@ -446,8 +450,9 @@ before the reset is refused, and it cannot be reconciled against the new store.
 
 ## adopt
 
-`adopt` is a read-only report on a session's state directory. It changes nothing. A caller can
-use it to decide whether to take over a store another process left.
+`adopt` is a read-only report on a session's state directory. It changes nothing. It reads the journal
+and counts which of the caller's rows a block already covers. It does not read the lineage, so it does
+not say whether the store will open: the first request that opens the session checks that.
 
 ### Reply
 
@@ -460,11 +465,7 @@ With no journal in the state directory, the store is adoptable and empty.
 {"adoptable":true,"journaled":0,"ok":true,"reason":"no journal in the state directory: there is nothing to adopt over","row_count":3,"session":"ses_new","unaccounted":["msg_001","msg_002","msg_003"],"unaccounted_rows":3,"verb":"adopt","version":2}
 ```
 
-With a journal that the daemon cannot bind to its lineage, `adopt` refuses with `recovery`:
-
-```json
-{"code":"recovery","detail":"the bound history is still in its first epoch, so it cannot differ from the lineage: refusing to rebuild","error":{"code":"recovery","detail":"the bound history is still in its first epoch, so it cannot differ from the lineage: refusing to rebuild"},"ok":false,"verb":"adopt","version":2}
-```
+A journal that cannot be read is refused with `adopt`.
 
 ## Error codes
 

@@ -29,7 +29,7 @@ const TOOLS = { read: { description: "Read a file", input: { type: "object" } },
 const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
 
 /** A host that resolves the model and builds the request in the order OpenCode does. */
-function host(options: { answers?: string[]; list?: () => Promise<unknown>; noGenerateHook?: boolean; noModelHook?: boolean } = {}) {
+function host(options: { answers?: string[]; list?: () => Promise<unknown>; noGenerateHook?: boolean } = {}) {
   const hooks = new Map<string, (event: any) => any>()
   const sent: any[] = []
   const stateless: any[] = []
@@ -47,7 +47,6 @@ function host(options: { answers?: string[]; list?: () => Promise<unknown>; noGe
     session: {
       hook: async (name: string, fn: (event: any) => any) => {
         if (name === "generate" && options.noGenerateHook) throw new Error("unknown hook")
-        if (name === "experimental.model.resolve" && options.noModelHook) throw new Error("unknown hook")
         hooks.set(name, fn)
       },
       generate: async (input: { prompt: string }) => send(input.prompt),
@@ -82,8 +81,9 @@ function room(limit: number) {
   check("the request carries the prompt and no row of the conversation", request?.messages.length === 1 && JSON.stringify(request.messages).includes("Condense the two rows"), JSON.stringify(request?.messages))
   check("the session's tools and system prompt are left as they were", JSON.stringify(request?.tools) === JSON.stringify(TOOLS) && request?.system.length === 1)
   check("the output limit is the daemon's allowance", request?.options.maxTokens === 12_000, `maxTokens ${request?.options.maxTokens}`)
-  check("the call is served at the cheaper variant", request?.model.variant === "low", JSON.stringify(request?.model))
+  check("the call is served at the session's variant", request?.model.variant === "high", JSON.stringify(request?.model))
   check("the answer comes back with its token counts", (answer as any)?.tokens?.input === 900)
+  check("the plugin does not touch how the host resolves a model", !stub.hooks.has("experimental.model.resolve"), [...stub.hooks.keys()].join(" "))
   stub.send("Someone else's question")
   const other = stub.sent[1]
   check("a later call that is not a summary is left alone", other.messages.length === 3 && other.options.maxTokens === undefined && other.model.variant === "high", JSON.stringify({ model: other.model, options: other.options }))
@@ -93,10 +93,10 @@ function room(limit: number) {
   const { told, wanted } = waiting()
   await work(deps, wanted)
   check("each of the two requests is reported, at the variant and limit it had", JSON.stringify(told) === JSON.stringify([
-    { variant: "low", limit: 12_000, text: "", failed: false },
-    { variant: "low", limit: 12_000, text: "A summary.", failed: false },
+    { variant: "high", limit: 12_000, text: "", failed: false },
+    { variant: "high", limit: 12_000, text: "A summary.", failed: false },
   ]), JSON.stringify(told))
-  check("an answer without text is asked for once more, in the same shape", stub.sent.length === 2 && stub.sent.every((r) => r.messages.length === 1 && r.options.maxTokens === 12_000 && r.model.variant === "low"))
+  check("an answer without text is asked for once more, in the same shape", stub.sent.length === 2 && stub.sent.every((r) => r.messages.length === 1 && r.options.maxTokens === 12_000 && r.model.variant === "high"))
   check("the second request forbids tools in words and still carries them", JSON.stringify(stub.sent[1]?.messages).includes("Do not use any tools") && Object.keys(stub.sent[1]?.tools).length === 2)
 }
 {
@@ -205,13 +205,6 @@ function room(limit: number) {
   const { deps, stub } = await world({ noGenerateHook: true })
   await work(deps)
   check("a host without the generate hook gets the stateless call with the cheaper variant", stub.sent.length === 0 && stub.stateless[0]?.model?.variant === "low")
-}
-{
-  const { deps, stub } = await world({ noModelHook: true })
-  const { told, wanted } = waiting()
-  await work(deps, wanted)
-  check("and is reported at the variant it kept", told.length === 1 && told[0].variant === "high", JSON.stringify(told))
-  check("a host that cannot change the variant still gets the limit and the tools", stub.sent[0]?.options.maxTokens === 12_000 && stub.sent[0]?.model.variant === "high")
 }
 
 if (failures > 0) {

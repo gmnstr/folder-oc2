@@ -233,7 +233,7 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
 {
   const w = world("hold", { handoff: true, route: true })
   await wire(w)
-  check("with handoff on the http, generate and model hooks are registered", [...w.stub.hooks.keys()].sort().join(",") === "experimental.model.resolve,generate,http.request")
+  check("with handoff on the http and generate hooks are registered", [...w.stub.hooks.keys()].sort().join(",") === "generate,http.request")
   const t1 = await turn(w, hostRows())
   await finishFold(w)
   check("the first summary goes over the session route with the host array", w.stub.sessionCalls.length === 1 && w.stub.sessionCalls[0].after.length === 4, ` session calls`)

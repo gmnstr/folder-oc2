@@ -105,9 +105,10 @@ mapping.
 ### Interrupted transitions
 
 A rewrite of history is several steps: a marker, the history, the reconciliation, the re-projection and
-the floor. Before the first step the daemon writes `<session>.inflight` with `{"stage":"rewrite"}`, and it
-removes the marker only when the whole transition is recorded. A `sync` that finds the marker finishes the
-transition. Only with the marker there does a reopen whose lineage disagrees with the journal rebuild the
+the floor. Before the first step the daemon writes `<session>.inflight` with
+`{"stage":"rewrite","next_id":N}`, where `N` is the first message id the rewrite leaves unspent. It
+removes the marker only when the whole transition is recorded. A `sync` that finds the marker finishes
+the transition. Only with the marker there does a reopen whose lineage disagrees with the journal rebuild the
 history from the journal's binding, and only when that binding holds enough to do so. Without the marker,
 or with a binding that does not, the same disagreement is refused.
 
