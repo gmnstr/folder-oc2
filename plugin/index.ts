@@ -517,6 +517,39 @@ async function variantsOf(
   return ids
 }
 
+/** The model's own output limit from the host's catalogue, or 0 when the host cannot say.
+ *
+ * OpenCode 2.5.1 gives its hooks only the model's reference, so `event.model` states no
+ * limit. Without this lookup every answer was capped at the reserve floor, and a summary at
+ * the daemon's allowance, whatever the model takes. A found limit is remembered for the life
+ * of the plugin; a failed lookup is asked again. */
+export async function catalogOutputOf(deps: Pick<ContextDeps, "ctx" | "outputs">, model: unknown): Promise<number> {
+  const ref = model as { providerID?: unknown; id?: unknown; limit?: { output?: unknown } } | null | undefined
+  const stated = Number(ref?.limit?.output ?? 0) || 0
+  if (stated > 0) return stated
+  const providerID = String(ref?.providerID ?? "")
+  const id = String(ref?.id ?? "")
+  if (id === "") return 0
+  const key = `${providerID}/${id}`
+  const known = deps.outputs?.get(key)
+  if (known !== undefined) return known
+  try {
+    const list: any = await deps.ctx.model?.list?.()
+    const models = Array.isArray(list) ? list : Array.isArray(list?.data) ? list.data : Array.isArray(list?.models) ? list.models : []
+    const entry = models.find((item: any) => String(item?.providerID ?? "") === providerID && String(item?.id ?? "") === id)
+    const output = Number(entry?.limit?.output ?? 0) || 0
+    if (output > 0) deps.outputs?.set(key, output)
+    return output
+  } catch (error) {
+    log(`model limits unavailable: ${detailOf(error)}`)
+    return 0
+  }
+}
+
+/** The most this plugin asks for one answer on a looked-up limit, however much the model takes.
+ * It is the number OpenCode itself uses for a model whose limit it does not know. */
+const LOOKED_UP_OUTPUT_MAX = 32_000
+
 /** The model a fold's summary is written with.
  *
  * The summariser is on the turn's critical path: it runs inside the same request
@@ -576,6 +609,8 @@ export interface ContextDeps {
    * `null` for "the host could not say". Memoised so a fold does not re-ask the
    * catalogue every time it looks for a cheaper variant. */
   variants?: Map<string, ReadonlyArray<string> | null>
+  /** The output limit of each (provider, model) the host's catalogue stated. See `catalogOutputOf`. */
+  outputs?: Map<string, number>
   /** Per (provider, model) calibration, in memory for the life of the plugin. */
   calibration?: Map<string, Calibration>
   /** Admitted arrays, keyed by prepared request, so a retry of the same body is
@@ -2452,7 +2487,7 @@ export async function summaryWork(
     if (answerTextOf(answer).length === 0 && mayRepeatSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
     return answer
   }
-  const catalog = Number((sessionModel as { limit?: { output?: unknown } } | undefined)?.limit?.output ?? 0) || 0
+  const catalog = await catalogOutputOf(deps, sessionModel)
   const armed = { target: plan.target, prompt, shaped: false, allowance, catalog }
   state.armed.set(sessionID, armed)
   let fellBack = false
@@ -3414,6 +3449,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   // hook is about to overwrite. The reserve is taken from the catalog instead.
   const hostMaxTokens = Number((event?.options as { maxTokens?: unknown } | undefined)?.maxTokens ?? 0) || 0
   const catalogOutputLimit = Number(model?.limit?.output ?? 0) || 0
+  // What the answer may ask for when the hook's model states no limit: the catalogue's own,
+  // up to the bound above. It caps the answer only. The reserve below stays the
+  // configured floor, so the input budget does not shrink for a model with a large limit.
+  const lookedUp = catalogOutputLimit > 0 ? 0 : Math.min(await catalogOutputOf(deps, model), LOOKED_UP_OUTPUT_MAX)
   // F11: one reserve, computed once and used by both sides of the admission. The
   // catalogue's output limit when it states one, the configured floor otherwise;
   // `inputBudget` subtracts exactly this number and `setOutputLimit` refuses a room
@@ -3458,7 +3497,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       // valid range is [1, 393216]"). The configured reserve floor is the number this
       // hook already charges the answer at (`reserve` above), so the fallback is the
       // same policy on both sides instead of an accidental "give it everything".
-      catalogOutputLimit: catalogOutputLimit > 0 ? catalogOutputLimit : settings.output_reserve_floor,
+      catalogOutputLimit: catalogOutputLimit > 0 ? catalogOutputLimit : lookedUp > 0 ? lookedUp : settings.output_reserve_floor,
       admittedInput,
       margin: settings.admission_margin,
       floor: settings.output_floor_tokens,
@@ -4869,6 +4908,7 @@ export const ACPOpenCode = Plugin.define({
       // The catalogue is asked once per (provider, model) for the variants it
       // offers, so a fold can pick a cheaper variant of the same model.
       variants: new Map(),
+      outputs: new Map(),
       enabled: true,
       events,
       // A chat surface exists only in an evaluation the host gives one to; the server

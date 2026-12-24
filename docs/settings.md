@@ -99,7 +99,7 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `turn_work_budget_ms` | 90000 | 90000 | How long one turn may spend choosing folds. |
 | `summariser_timeout_ms` | 120000 | 120000 | The plugin's bound on a summary model call. |
 | `daemon_request_timeout_ms` | 120000 | 120000 | The plugin's bound on one daemon request. |
-| `output_reserve_floor` | 8192 | 8192 | The room a request leaves for the answer. |
+| `output_reserve_floor` | 8192 | 8192 | The room a request leaves for the answer. The answer itself may use more: up to the model's own output limit, at most 32,000 tokens, as far as the window has room. |
 | `output_floor_tokens` | 1024 | 1024 | The smallest answer the plugin accepts. |
 | `admission_margin` | 2048 | 2048 | The margin between an admitted estimate and the window. |
 | `estimator_prior_tokens_per_char` | 0.3125 | 0.3125 | The tokens per character the estimate starts from. |

@@ -45,6 +45,9 @@ const PLUGIN_DIR = join(CHECKOUT, "plugin")
 const FOLD_MARK = "Summarise the conversation section below"
 const MERGE_MARK = "Merge the summaries below into one summary"
 const PROMPT_OPENING = "This is an internal request from the context manager"
+/** The stub model's output limit. Under the plugin's 8,192 floor and the 12,000 allowance, so
+ * a request that ignores the catalogue is seen. */
+const MODEL_OUTPUT = 8000
 const ENVELOPE_HEAD = "Condensed record of earlier conversation"
 
 type Opts = {
@@ -314,7 +317,7 @@ async function main() {
         models: {
           m: {
             name: "m",
-            limit: { context: 200000, output: 8000 },
+            limit: { context: 200000, output: MODEL_OUTPUT },
             capabilities: { tools: true, input: ["text"], output: ["text"] },
           },
         },
@@ -692,6 +695,19 @@ async function main() {
         title_requests_without_tools: stubRecords.filter(titleRequest).length,
         tool_names: [...new Set([...lists.keys()].flatMap((k) => (k === "" ? [] : k.split(","))))],
       },
+    }
+
+    // (12) No request asks for more output than the model's catalogue entry allows, and the
+    // conversation is not held under it when there is room. OpenCode gives the hooks only the
+    // model's reference, so this holds only when the plugin looks the limit up.
+    {
+      const asked = (kind: string) => stubRecords.filter((r) => r.kind === kind).map((r) => Number(JSON.parse(readRequest(r.n)).max_completion_tokens ?? 0)).filter((n) => n > 0)
+      const primary = asked("primary")
+      const summaries = asked("fold")
+      verdicts["12_output_limit"] = {
+        verdict: primary.length > 0 && [...primary, ...summaries].every((n) => n <= MODEL_OUTPUT) && Math.max(...primary) === MODEL_OUTPUT ? "pass" : "fail",
+        evidence: { catalogue: MODEL_OUTPUT, primary_max: Math.max(...primary), primary_min: Math.min(...primary), summaries },
+      }
     }
 
     // (11) The handoff: old view while holding, the session-route summary with the new view and the
