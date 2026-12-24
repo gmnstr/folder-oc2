@@ -196,6 +196,14 @@ function signalled(pid: number, at = DIR): number | null {
   return null
 }
 
+/** The same, waiting up to `ms` for the child to write it. The shim sends the signal and
+ * the child records it: two processes, so a read right after the send can come first. The
+ * wait is half the grace, so a record it finds was written before the SIGKILL was due. */
+async function signalledWithin(pid: number, at = DIR, ms = GRACE_MS / 2): Promise<number | null> {
+  await until(Date.now() + ms, () => signalled(pid, at) !== null)
+  return signalled(pid, at)
+}
+
 /** The spawn record of generation `gen`, waiting up to `ms` for it to be written. */
 async function spawnedWithin(gen: number, at = DIR, ms = 1_000): Promise<Spawned | null> {
   const seen = spawned(gen, at)
@@ -254,7 +262,7 @@ async function wedgeOnce(): Promise<number | null> {
   // to within a microtask — the same clock the first sample is dated from.
   const sentAt = Date.now()
   const first = await spawnedWithin(1, at)
-  if (first === null || signalled(first.pid, at) === null) return null
+  if (first === null || (await signalledWithin(first.pid, at)) === null) return null
   const diedAt = await until(sentAt + OBSERVE_MS, () => !alive(first.pid))
   return diedAt === null ? null : diedAt - sentAt
 }
@@ -280,7 +288,7 @@ try {
   // has to wait, and under the old code it is the turn that spawned into a live lock.
   const second = attempt(2, RETIRE_BUDGET_MS)
 
-  const signalledAt = firstPid > 0 ? signalled(firstPid) : null
+  const signalledAt = firstPid > 0 ? await signalledWithin(firstPid) : null
   check(
     "the shim sent SIGTERM to the child that timed out",
     signalledAt !== null,
