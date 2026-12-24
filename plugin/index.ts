@@ -1761,6 +1761,8 @@ export interface FoldOutcome {
  *
  * `span` stays what the wire says it is — a two-id descriptor `[first, last]` for
  * evidence and display, never a key. */
+export type FoldCoverage = ReturnType<typeof foldCoverage>
+
 export function foldCoverage(fold: NonNullable<SyncReply["fold"]>): {
   readonly sources: ReadonlyArray<string>
   readonly span: ReadonlyArray<string> | null
@@ -1826,6 +1828,8 @@ function foldSections(fold: NonNullable<SyncReply["fold"]>): number {
  * proposal is released. */
 interface Generation {
   readonly fold: string
+  /** What the fold covers, so a late commit can record an unknown outcome the way an ordinary one does. */
+  readonly coverage: FoldCoverage
   readonly started: number
   readonly work: Promise<unknown>
   /** Set when the turn stopped waiting. A settlement after this is late. */
@@ -1842,8 +1846,8 @@ const generations = new Map<string, Generation>()
  * stopped. Those are not discarded any more: the daemon holds the proposal for its
  * lease, so the ordinary `commit` lands the answer if it still stands, and the log
  * says which of the two happened. */
-function beginGeneration(deps: ContextDeps, sessionID: string, fold: string, work: Promise<unknown>): Generation {
-  const generation: Generation = { fold, started: Date.now(), work, given: false }
+function beginGeneration(deps: ContextDeps, sessionID: string, fold: string, coverage: FoldCoverage, work: Promise<unknown>): Generation {
+  const generation: Generation = { fold, coverage, started: Date.now(), work, given: false }
   generations.set(sessionID, generation)
   const settled = (value: unknown, failed: boolean) => {
     if (generations.get(sessionID) === generation) generations.delete(sessionID)
@@ -1858,7 +1862,7 @@ function beginGeneration(deps: ContextDeps, sessionID: string, fold: string, wor
       )
       return
     }
-    void landLateAnswer(deps, sessionID, generation.fold, ms, value)
+    void landLateAnswer(deps, sessionID, generation, ms, value)
   }
   work.then(
     (value) => settled(value, false),
@@ -1881,21 +1885,19 @@ function beginGeneration(deps: ContextDeps, sessionID: string, fold: string, wor
 async function landLateAnswer(
   deps: ContextDeps,
   sessionID: string,
-  fold: string,
+  generation: Generation,
   ms: number,
   value: unknown,
 ): Promise<void> {
+  const fold = generation.fold
   const late = typeof (value as any)?.text === "string" ? (value as any).text.trim() : ""
   if (late.length === 0) {
     log(`fold ${fold}: the summary model settled after ${ms} ms with no text; there is nothing to land`)
     return
   }
-  try {
-    const reply = (await deps.backend.call(
-      { verb: "commit", session: sessionID, fold, summary: late },
-      deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
-    )) as CommitReply
-    if (reply.applied === false) {
+  const landing = await landCommit(deps, sessionID, fold, generation.coverage, late)
+  if (landing.result === "committed") {
+    if (landing.alreadyHeld) {
       info(`fold ${fold}: the answer arrived after ${ms} ms and the journal already held it`)
       return
     }
@@ -1903,13 +1905,22 @@ async function landLateAnswer(
       `fold ${fold}: the summary model answered after ${ms} ms, after the turn stopped waiting; ` +
         `the answer was landed with ${Array.from(late).length} chars`,
     )
-  } catch (error) {
-    if (isDaemonError(error) && (error.code === "no_fold" || error.code === "stale_fold")) {
-      info(`fold ${fold}: the answer arrived after ${ms} ms, after the proposal was released; the answer was discarded`)
-      return
-    }
-    log(`fold ${fold}: the late answer could not be committed`)
+    return
   }
+  if (landing.result === "unresolved") {
+    log(`fold ${fold}: the late answer's commit outcome is unknown (${landing.code}); the next sync reconciles it`)
+    return
+  }
+  if (landing.code === "no_fold" || landing.code === "stale_fold") {
+    info(`fold ${fold}: the answer arrived after ${ms} ms, after the proposal was released; the answer was discarded`)
+    return
+  }
+  if (landing.code === "proposal_ended") {
+    // A structural move ended the proposal: the token is released and nothing is recorded.
+    info(`fold ${fold}: the answer arrived after ${ms} ms, after a structural move ended the proposal (proposal_ended); the answer was discarded`)
+    return
+  }
+  log(`fold ${fold}: the late answer could not be committed`)
 }
 
 /** Every token an automatic fold may record as its reason.
@@ -2055,7 +2066,7 @@ async function autoFold(
     `fold ${fold.token}: the ledger holds this span's findings (${decision.refs.length} records, ` +
       `head ${decision.head}, ${tokens} of ${bound ?? "?"} tokens); committing without a model call`,
   )
-  const outcome = await commitFold(deps, sessionID, fold.token, decision.text, notice, {
+  const outcome = await commitFold(deps, sessionID, fold.token, foldCoverage(fold), decision.text, notice, {
     started,
     asked: typeof fold.summary_target_tokens === "number" ? fold.summary_target_tokens : undefined,
     allowed: bound ?? undefined,
@@ -2108,14 +2119,41 @@ export interface DetachedState {
    * daemon keeps offering it. */
   readonly failed: Map<string, string>
   readonly owed: Map<string, OwedNotice>
+  /** Per session: the checkpoint handles in the last projection the daemon sent, by sync or by
+   * commit. A commit reply lists the whole projection, so a block is new to the conversation
+   * only when it is not in this set before the commit. Bounded: see `noteCarried`. */
+  readonly known: Map<string, Set<string>>
   stopped: boolean
 }
 
 function detachedOf(deps: ContextDeps): DetachedState {
   if (deps.detached === undefined) {
-    deps.detached = { running: new Map(), failed: new Map(), owed: new Map(), stopped: false }
+    deps.detached = { running: new Map(), failed: new Map(), owed: new Map(), known: new Map(), stopped: false }
   }
   return deps.detached
+}
+
+/** The checkpoint handles in the last projection this session received, as a copy.
+ * Taken before a commit, so the commit's own blocks can be told from the older ones it lists. */
+function knownBlocks(deps: ContextDeps, sessionID: string): Set<string> {
+  return new Set(detachedOf(deps).known.get(sessionID) ?? [])
+}
+
+/** Sessions `known` remembers. The longest unused is forgotten first; its next sync, which
+ * carries the projection, puts it back before any commit reads it. */
+const KNOWN_SESSIONS = 256
+
+/** Record the handles a projection carries, for `knownBlocks`. The set is replaced, not
+ * added to, so it never holds more than the blocks one projection has. */
+function noteCarried(deps: ContextDeps, sessionID: string, projection: ReadonlyArray<ProjectionEntry>): void {
+  const state = detachedOf(deps)
+  const known = new Set<string>()
+  for (const entry of projection) {
+    if (wrapsInEnvelope(entry)) known.add(checkpointHandle(entry.block))
+  }
+  state.known.delete(sessionID)
+  state.known.set(sessionID, known)
+  if (state.known.size > KNOWN_SESSIONS) state.known.delete(state.known.keys().next().value as string)
 }
 
 /** Start the offered fold in the background, unless one is already running for this
@@ -2147,16 +2185,21 @@ function startDetachedFold(
   // Registered before the first await, so a second offer in the same tick sees it.
   state.running.set(sessionID, entry)
   const attempt = (async (): Promise<void> => {
+    // The blocks the conversation already has, read before this commit lists its projection.
+    const before = knownBlocks(deps, sessionID)
     const outcome = await foldOnce(deps, sessionID, fold, model, timeoutMs, notice, rows)
     if (outcome.result === "committed") {
       const carried = outcome.projection ?? []
+      // The notice owes only what this commit created: the blocks and rows it added, not the
+      // older summaries its projection repeats.
+      const created = carried.filter((entry) => wrapsInEnvelope(entry) && !before.has(checkpointHandle(entry.block)))
       const handles: string[] = []
-      for (const carriedEntry of carried) {
-        if (!wrapsInEnvelope(carriedEntry)) continue
-        const handle = checkpointHandle(carriedEntry.block)
+      for (const createdEntry of created) {
+        if (!wrapsInEnvelope(createdEntry)) continue
+        const handle = checkpointHandle(createdEntry.block)
         if (!handles.includes(handle)) handles.push(handle)
       }
-      state.owed.set(sessionID, { handles, rows: coveredRowsOf(carried) })
+      state.owed.set(sessionID, { handles, rows: coveredRowsOf(created) })
       // Framed exactly as the next turn frames it: a summary is never sent bare, and the primed
       // bytes must be the bytes the conversation continues with.
       beginHandoff(deps, sessionID, enveloped(carried, undefined, deps.settings.shared_guidance === 1))
@@ -2166,12 +2209,7 @@ function startDetachedFold(
     }
     notice.settle()
     if (outcome.result === "unresolved") {
-      // The commit may or may not be durable. The next sync reconciles it before anything else.
-      lostCommits(deps).set(sessionID, {
-        fold_token: fold.token,
-        span: coverage.sources.length > 0 ? coverage.sources : undefined,
-        count: coverage.count,
-      })
+      // The record is written by `landCommit`; the next sync reconciles the commit before anything else.
       log(`fold ${fold.token}: the commit's outcome is unknown (${outcome.code ?? "no_reply"}); the next sync reconciles it`)
       return
     }
@@ -2217,9 +2255,12 @@ async function waitForDetached(entry: DetachedFold): Promise<void> {
 function takeOwedNotice(deps: ContextDeps, sessionID: string, projection: ReadonlyArray<ProjectionEntry>): OwedNotice | undefined {
   const owed = deps.detached?.owed.get(sessionID)
   if (owed === undefined) return undefined
-  const carries =
-    owed.handles.length === 0 ||
-    projection.some((entry) => wrapsInEnvelope(entry) && owed.handles.includes(checkpointHandle(entry.block)))
+  // Every block the commit created must be in the projection being dispatched: one older
+  // block in it says nothing about the new one. An owed record with no handles waits for any
+  // projection, as it always has.
+  const carries = owed.handles.every((handle) =>
+    projection.some((entry) => wrapsInEnvelope(entry) && checkpointHandle(entry.block) === handle),
+  )
   if (!carries) return undefined
   deps.detached?.owed.delete(sessionID)
   return owed
@@ -2347,6 +2388,19 @@ function sessionPlan(
   return { target, ticket }
 }
 
+/** Whether a repeated summary call may be made for this fold now: the turn still waits for it,
+ * the plugin is not stopping, and no other fold has taken the session's generation slot.
+ *
+ * Checked immediately before every repeated call, on both routes: the no-text retry and the
+ * fallback to the stateless route. A call made after the turn stopped waiting, or beside a newer
+ * fold's call, is a second paid request nobody is owed. A fold that has not registered a
+ * generation yet owns nothing, so only the first two conditions apply to it. */
+function mayRepeatSummary(deps: ContextDeps, sessionID: string, wanted: { live: boolean; fold?: string }): boolean {
+  if (!wanted.live || deps.detached?.stopped === true) return false
+  const owner = generations.get(sessionID)
+  return owner === undefined || owner.fold === wanted.fold
+}
+
 /** One summary attempt. On the session route it is the host's `session.generate` with the
  * projection written in by the generate hook. A rejection or a synchronous throw falls back
  * to the stateless call once, and never after the fold stopped waiting or the plugin is
@@ -2357,7 +2411,7 @@ function askSession(
   text: string,
   summaryModel: unknown,
   onFallback: () => void,
-  wanted: { live: boolean },
+  wanted: { live: boolean; fold?: string },
 ): Promise<unknown> {
   let started: Promise<unknown>
   try {
@@ -2366,7 +2420,7 @@ function askSession(
     started = Promise.reject(error)
   }
   return started.catch((error: unknown) => {
-    if (!wanted.live || deps.detached?.stopped === true) throw error
+    if (!mayRepeatSummary(deps, sessionID, wanted)) throw error
     onFallback()
     log("the session route failed; the summary call goes to the stateless route")
     return generateText(deps.ctx, text, summaryModel)
@@ -2383,7 +2437,7 @@ export async function summaryWork(
   prompt: string,
   summaryModel: unknown,
   sessionModel: unknown,
-  wanted: { live: boolean },
+  wanted: { live: boolean; fold?: string },
   allowance?: number,
 ): Promise<unknown> {
   const state = handoffOf(deps)
@@ -2395,7 +2449,7 @@ export async function summaryWork(
   if (state === undefined || plan === undefined) {
     const ask = (text: string) => Promise.resolve(generateText(deps.ctx, text, summaryModel))
     let answer = await ask(prompt)
-    if (answerTextOf(answer).length === 0) answer = await ask(prompt + NO_TOOLS_LINE)
+    if (answerTextOf(answer).length === 0 && mayRepeatSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
     return answer
   }
   const catalog = Number((sessionModel as { limit?: { output?: unknown } } | undefined)?.limit?.output ?? 0) || 0
@@ -2409,7 +2463,7 @@ export async function summaryWork(
   }
   try {
     let answer = await askSession(deps, sessionID, prompt, summaryModel, onFallback, wanted)
-    if (answerTextOf(answer).length === 0) {
+    if (answerTextOf(answer).length === 0 && mayRepeatSummary(deps, sessionID, wanted)) {
       // Exactly one more attempt, with the no-tools line, on the same route and projection.
       answer = await askSession(deps, sessionID, prompt + NO_TOOLS_LINE, summaryModel, onFallback, wanted)
     }
@@ -2691,11 +2745,12 @@ async function foldOnce(
       notice.stopped({ reason: "no-answer" })
       return { result: "abandoned", detail: "a summary model call from this session is still running" }
     }
-    const wanted = { live: true }
+    const wanted = { live: true, fold: fold.token }
     const generation = beginGeneration(
       deps,
       sessionID,
       fold.token,
+      foldCoverage(fold),
       summaryWork(deps, sessionID, prompt, summaryModel, model, wanted, fold.output_allowance_tokens),
     )
     let generated: any
@@ -2799,7 +2854,7 @@ async function foldOnce(
     notice.stopped({ reason: "no-text" })
     return { result: "abandoned", detail: "the summariser returned empty text" }
   }
-  return commitFold(deps, sessionID, fold.token, text, notice, {
+  return commitFold(deps, sessionID, fold.token, foldCoverage(fold), text, notice, {
     started,
     asked,
     allowed,
@@ -2818,10 +2873,91 @@ async function foldOnce(
  * makes the two paths bill identically rather than merely add up the same.
  *
  * `via` appears on the log line only; it never changes what is sent or what is returned. */
+/** How a commit's reply, or its failure, reads. One closed set for every route that commits. */
+type CommitLanding =
+  | {
+      readonly result: "committed"
+      /** The journal already held this answer: the daemon applied nothing. */
+      readonly alreadyHeld: boolean
+      readonly projection: ReadonlyArray<ProjectionEntry> | undefined
+    }
+  | { readonly result: "unresolved"; readonly code: UnresolvedCode }
+  | { readonly result: "refused"; readonly code: string; readonly message: string }
+
+/** The one place a commit's reply, or its failure, is classified and its bookkeeping written.
+ *
+ * The ordinary commit (`commitFold`) and a late answer (`landLateAnswer`) both call this, so
+ * an answer that arrives after its turn stopped waiting is classified and recorded exactly as
+ * one that arrives inside it. A post-commit failure, a floor and a lost reply are all outcomes
+ * the daemon may or may not have applied: each is recorded as unresolved, so the next sync
+ * reconciles it before anything else. Any other daemon refusal is the daemon's answer, and
+ * the caller decides what it means. A committed reply records the handles its projection
+ * carried, which is what `knownBlocks` reads before the next commit. */
+async function landCommit(
+  deps: ContextDeps,
+  sessionID: string,
+  token: string,
+  coverage: FoldCoverage,
+  text: string,
+): Promise<CommitLanding> {
+  const unresolved = (code: UnresolvedCode): CommitLanding => {
+    // C5 (c): the commit may be durable and may not be. The record is what makes the next
+    // sync reconcile it before anything is admitted.
+    lostCommits(deps).set(sessionID, {
+      fold_token: token,
+      span: coverage.sources.length > 0 ? coverage.sources : undefined,
+      count: coverage.count,
+    })
+    return { result: "unresolved", code }
+  }
+  try {
+    // The same timeout the sync calls use: `deps.daemonTimeoutMs` is the caller's
+    // bound on this turn, and a commit that ignored it would be the one unbounded
+    // call in the middle of a bounded turn.
+    const reply = (await deps.backend.call(
+      { verb: "commit", session: sessionID, fold: token, summary: text },
+      deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
+    )) as CommitReply
+    // The daemon repeats the post-commit projection on this reply, so the turn
+    // can dispatch the history the commit wrote without a second sync
+    // (project/src/main.rs:777-778). A reply that carries none — or carries a
+    // shape that is not an array — leaves the caller nothing to dispatch.
+    const projection = Array.isArray(reply.projection) ? reply.projection : undefined
+    if (projection !== undefined) noteCarried(deps, sessionID, projection)
+    return { result: "committed", alreadyHeld: reply.applied === false, projection }
+  } catch (error) {
+    if (isDaemonError(error)) {
+      // A floor persistence error is emitted after the commit was applied, and
+      // `post_commit` is any failure after the commit became durable: the fold landed
+      // whatever the reply said. The token must be reconciled before this session can
+      // prepare another fold, so none of these is an abandonment.
+      if (error.code === "commit_unresolved" || error.code === "floor" || error.code === "post_commit") {
+        return unresolved(error.code)
+      }
+      return { result: "refused", code: error.code, message: error.message }
+    }
+    // No reply within the timeout. The commit may or may not be in the journal;
+    // only the next sync's reconciliation can say, and no admission may happen
+    // before that answer.
+    return unresolved("no_reply")
+  }
+}
+
+/** One commit, whichever producer wrote the text.
+ *
+ * This is the one place a replacement becomes history, and it is deliberately the same
+ * function for both producers: the daemon counts the same tokens against the same
+ * `bound_tokens`, the reply carries the same projection, and a failure is classified the
+ * same way (`landCommit`). The only difference between the two callers is where `text` came
+ * from — `foldOnce`'s summariser or a ledger-backed replacement (`autoFold`) — which is what
+ * makes the two paths bill identically rather than merely add up the same.
+ *
+ * `via` appears on the log line only; it never changes what is sent or what is returned. */
 async function commitFold(
   deps: ContextDeps,
   sessionID: string,
   token: string,
+  coverage: FoldCoverage,
   text: string,
   notice: FoldTurn,
   timing: {
@@ -2832,15 +2968,9 @@ async function commitFold(
     modelMs?: number
   },
 ): Promise<FoldOutcome> {
-  try {
-    // The same timeout the sync calls use: `deps.daemonTimeoutMs` is the caller's
-    // bound on this turn, and a commit that ignored it would be the one unbounded
-    // call in the middle of a bounded turn.
-    const reply = (await deps.backend.call(
-      { verb: "commit", session: sessionID, fold: token, summary: text },
-      deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
-    )) as CommitReply
-    if (reply.applied === false) info(`fold ${token} was already committed; the journal says so`)
+  const landing = await landCommit(deps, sessionID, token, coverage, text)
+  if (landing.result === "committed") {
+    if (landing.alreadyHeld) info(`fold ${token} was already committed; the journal says so`)
     info(
       `fold ${token}: committed in ${Date.now() - timing.started} ms ` +
         (timing.via === "model"
@@ -2848,40 +2978,20 @@ async function commitFold(
           : "(ledger-backed, no model call)"),
     )
     notice.landed()
-    // The daemon repeats the post-commit projection on this reply, so the turn
-    // can dispatch the history the commit wrote without a second sync
-    // (project/src/main.rs:777-778). A reply that carries none — or carries a
-    // shape that is not an array — leaves the caller nothing to dispatch, and it
-    // re-syncs rather than guess at what the reply meant.
-    return {
-      result: "committed",
-      projection: Array.isArray(reply.projection) ? reply.projection : undefined,
-    }
-  } catch (error) {
-    if (isDaemonError(error)) {
-      // A floor persistence error is emitted after the commit was applied, and
-      // `post_commit` is any failure after the commit became durable: the fold landed
-      // whatever the reply said. The token must be reconciled before this session can
-      // prepare another fold, so none of these is an abandonment.
-      if (error.code === "commit_unresolved" || error.code === "floor" || error.code === "post_commit") {
-        notice.unknown()
-        return { result: "unresolved", code: error.code }
-      }
-      log("the daemon refused the commit")
-      info(
-        `fold ${token}: refused after ${Date.now() - timing.started} ms with ${text.length} chars` +
-          (timing.asked === undefined ? "" : `, asked for at most ${timing.asked} tokens`) +
-          (timing.allowed === undefined ? "" : ` of ${timing.allowed} allowed`),
-      )
-      notice.stopped({ reason: "refused" })
-      return { result: "abandoned", detail: error.message }
-    }
-    // No reply within the timeout. The commit may or may not be in the journal;
-    // only the next sync's reconciliation can say, and no admission may happen
-    // before that answer.
-    notice.unknown()
-    return { result: "unresolved", code: "no_reply" }
+    return { result: "committed", projection: landing.projection }
   }
+  if (landing.result === "unresolved") {
+    notice.unknown()
+    return { result: "unresolved", code: landing.code }
+  }
+  log("the daemon refused the commit")
+  info(
+    `fold ${token}: refused after ${Date.now() - timing.started} ms with ${text.length} chars` +
+      (timing.asked === undefined ? "" : `, asked for at most ${timing.asked} tokens`) +
+      (timing.allowed === undefined ? "" : ` of ${timing.allowed} allowed`),
+  )
+  notice.stopped({ reason: "refused" })
+  return { result: "abandoned", detail: landing.message }
 }
 
 /** Why the shim is taking a proposal back, when it knows.
@@ -3723,13 +3833,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       rowsOf(messages),
     )
     if (outcome.result === "unresolved") {
-      // C5 (c): the commit may be durable and may not be. The record is what makes
-      // the next attempt safe, so it is written before the refusal.
-      lost.set(sessionID, {
-        fold_token: fold.token,
-        span: span.length > 0 ? span : undefined,
-        count: coverage.count,
-      })
+      // C5 (c): `landCommit` wrote the record that makes the next attempt safe; the refusal follows it.
       const refusal = new Refusal("commit_unresolved", lostMessage, {
         fold_token: fold.token,
         span: span.length > 0 ? span : null,
@@ -3780,6 +3884,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       throw refusal
     }
 
+    // C5 (c), read again on every pass: a background commit can lose its reply while this turn
+    // waits in `takeFold`, and the record it leaves must reach the sync below before anything
+    // is planned or admitted on the answer.
+    pending = lost.get(sessionID)
     const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
     // T8: a caller that already builds this context may name a file whose text
     // rides the head of the request as one augmentation entry. It is read here
@@ -3866,6 +3974,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       // a reply that states none clears it — the expectation travels on the next
       // ledger tool response, never as a turn of its own.
       rememberTrigger(sessionID, expectationOf(reply))
+      // The blocks that stand before anything this reply offers is committed.
+      if (Array.isArray(reply.projection)) noteCarried(deps, sessionID, reply.projection)
       moves++
     } catch (error) {
       // C5 (c): with a commit outstanding the daemon's state is unknown, so no
@@ -4206,6 +4316,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           if (mayTake(spanKey, sections)) {
             folds++
             tried.set(spanKey, { sections, failed: false })
+            // The blocks the conversation already has, read before this commit lists its projection.
+            const knownBefore = knownBlocks(deps, sessionID)
             const outcome = await foldOnce(
               deps,
               sessionID,
@@ -4216,11 +4328,6 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
               rowsOf(messages),
             )
             if (outcome.result === "unresolved") {
-              lost.set(sessionID, {
-                fold_token: reply.fold.token,
-                span: span.length > 0 ? span : undefined,
-                count: coverage.count,
-              })
               const refusal = new Refusal(
                 "commit_unresolved",
                 `a commit of fold ${reply.fold.token} was sent and its outcome was not confirmed, so ` +
@@ -4254,7 +4361,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
               for (const entry of carried) {
                 if (!wrapsInEnvelope(entry)) continue
                 const handle = checkpointHandle(entry.block)
-                if (!committedBlocks.includes(handle)) committedBlocks.push(handle)
+                if (!knownBefore.has(handle) && !committedBlocks.includes(handle)) committedBlocks.push(handle)
               }
               if (carried.length === 0) {
                 // This verdict is the accepting arm and carries no `deficit`; what is
@@ -4276,7 +4383,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
               // The model gets the same account the chat surface and the event log
               // get (m04377): the row count and both estimates, measured on the
               // array the commit actually produced.
-              foldedRows = coveredRowsOf(carried)
+              foldedRows += coveredRowsOf(carried.filter((entry) => wrapsInEnvelope(entry) && !knownBefore.has(checkpointHandle(entry.block))))
               const settled = applyProjection(messages, accounted(carried))
               const settledCount = count(settled)
               const settledVerdict = decideSize(budget, settledCount, settings.size_gate)

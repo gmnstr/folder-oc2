@@ -1,0 +1,369 @@
+/**
+ * Background commits and what follows a commit whose outcome is not known:
+ *
+ * - a turn that waited for a background fold reads the unresolved-commit record again
+ *   before its next sync, so the reconciling sync carries the token;
+ * - a late answer, which lands after its turn stopped waiting, classifies the commit
+ *   reply the way an ordinary commit does and records an unknown outcome;
+ * - a repeated summary call (the no-text retry, the fallback to the stateless route)
+ *   starts only while the fold is still wanted, the plugin is not stopping and the fold
+ *   still owns the session's generation;
+ * - a background completion notice names only the blocks its own commit created.
+ *
+ * Run: bun checks/background-commit.ts
+ *
+ * Order is asserted, never elapsed time. The summary timeout is the one place time
+ * matters, and it is short so the timeout fires inside the check.
+ */
+import { mkdirSync, mkdtempSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+Bun.plugin({
+  name: "stub-opencode-plugin",
+  setup(build) {
+    build.module("@opencode/plugin", () => ({
+      loader: "object",
+      exports: { Plugin: { define: (spec: unknown) => spec } },
+    }))
+  },
+})
+
+const { handleContext, wireHandoff, summaryWork, EventLog } = (await import("../plugin/index.ts")) as any
+const { readSettings } = await import("../plugin/settings.ts")
+
+const SHIPPED = join(import.meta.dir, "..", "project", "settings-v3.json")
+const root = mkdtempSync(join(tmpdir(), "acp-background-commit-"))
+const baseSettings = await readSettings(SHIPPED)
+const ON = { ...baseSettings, detached_folds: 1 }
+const OFF = { ...baseSettings, detached_folds: 0 }
+const SHORT = { ...OFF, summariser_timeout_ms: 25 }
+
+const MODEL = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: 200_000, output: 32_000 } }
+const KEY = "anthropic/claude-opus-4-6"
+const SUMMARY = "Two early rows condensed."
+const SUMMARY_B = "The later row condensed."
+const body = "lorem ipsum dolor sit amet ".repeat(1_850)
+const A = { kind: "summary", block: 7, at: "u1", covers: ["u1", "u2"], text: SUMMARY }
+const B = { kind: "summary", block: 8, at: "u3", covers: ["u3"], text: SUMMARY_B }
+
+let failures = 0
+function check(name: string, ok: boolean, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
+  if (!ok) failures++
+}
+
+// Unhandled rejections are a failure of their own, whichever scenario caused them.
+let unhandled = 0
+process.on("unhandledRejection", () => {
+  unhandled++
+})
+
+function user(id: string, text: string) {
+  return { id, role: "user", content: [{ type: "text", text }] }
+}
+function event(messages: unknown, sessionID: string) {
+  return { sessionID, model: MODEL, messages, options: { maxTokens: 1_024 }, system: null, tools: null }
+}
+function daemonFault(code: string, detail: string): Error {
+  const error: any = new Error(`${code}: ${detail}`)
+  error.name = "DaemonError"
+  error.code = code
+  return error
+}
+const FITS = () => [user("u1", body), user("u2", body), user("u3", "the row the fold leaves behind")]
+
+/** Let every already-queued microtask and a few macrotasks run. Order only, no time. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 30; i++) await new Promise((resolve) => setImmediate(resolve))
+}
+
+/** A model whose calls wait until the check answers or fails them. */
+function scriptedModel() {
+  const pending: Array<{ resolve(v: unknown): void; reject(e: unknown): void }> = []
+  const model = {
+    calls: 0,
+    pendingCount: () => pending.length,
+    generate(): Promise<unknown> {
+      model.calls++
+      return new Promise((resolve, reject) => pending.push({ resolve, reject }))
+    },
+    answer(text: string) {
+      pending.shift()?.resolve({ text })
+    },
+  }
+  return model
+}
+
+interface Fault {
+  /** The commit call (1-based) that fails. */
+  readonly on: number
+  readonly error: unknown
+  /** Whether the daemon applied the commit before the reply was lost. */
+  readonly landed: boolean
+}
+
+/** A stub daemon. It offers `offer` while it stands, commits what it is asked, and answers
+ * the reconciliation a lost commit needs. `events` records every commit and every sync, with
+ * the fold token a sync carried, so an order can be asserted. */
+function daemon(options: { fault?: Fault; projections?: ReadonlyArray<ReadonlyArray<unknown>> } = {}) {
+  const state = {
+    events: [] as string[],
+    commits: 0,
+    landed: new Set<string>(),
+    offer: { token: "f1", sources: ["u1", "u2"] } as { token: string; sources: string[] } | undefined,
+    nextOffer: undefined as { token: string; sources: string[] } | undefined,
+    current: undefined as unknown[] | undefined,
+    syncProjection: undefined as unknown[] | undefined,
+    call: async (request: any): Promise<any> => {
+      if (request.verb === "abandon") {
+        state.events.push("abandon")
+        state.offer = undefined
+        return { version: 2, ok: true, verb: "abandon", dropped: true }
+      }
+      if (request.verb === "commit") {
+        state.events.push("commit")
+        state.commits++
+        const token = String(request.fold)
+        const projection = options.projections?.[state.commits - 1] ?? [A]
+        state.offer = state.nextOffer
+        state.nextOffer = undefined
+        const fault = options.fault
+        if (fault !== undefined && fault.on === state.commits) {
+          if (fault.landed) {
+            state.landed.add(token)
+            state.current = [...projection]
+          }
+          throw fault.error
+        }
+        state.landed.add(token)
+        state.current = [...projection]
+        return { version: 2, ok: true, verb: "commit", applied: true, projection }
+      }
+      state.events.push(`sync:${request.fold_token ?? "-"}`)
+      const base = { version: 2, ok: true, verb: "sync", target_tokens: Number(request.target_tokens), terminal: { kind: "within" } }
+      if (request.fold_token !== undefined) {
+        return { ...base, state: "within", tokens: 300, moves: [], reconciliation: { applied: state.landed.has(String(request.fold_token)) } }
+      }
+      const projection = state.syncProjection ?? state.current
+      const withProjection = projection === undefined ? {} : { projection }
+      if (state.offer !== undefined) {
+        return {
+          ...base,
+          state: "over",
+          tokens: 26_224,
+          moves: [{ kind: "fold", span: state.offer.sources }],
+          fold: { token: state.offer.token, sources: state.offer.sources, span: state.offer.sources, prompt: "Condense the rows." },
+          ...withProjection,
+        }
+      }
+      return { ...base, state: "within", tokens: 300, moves: [], ...withProjection }
+    },
+  }
+  return state
+}
+
+function harness(name: string, settings: unknown, backend: any, model: any, ctx?: any) {
+  const dir = join(root, name)
+  mkdirSync(dir, { recursive: true })
+  const events = EventLog.open(dir)
+  const deps: any = {
+    backend,
+    ctx: ctx ?? { session: { context: async () => [] }, generate: { text: (input: any) => model.generate(input) } },
+    options: {},
+    windows: new Map([[KEY, 200_000]]),
+    settings,
+    requests: new Map(),
+    calibration: new Map(),
+    enabled: true,
+    events,
+    notify: { show: () => undefined },
+    unresolved: new Map(),
+  }
+  return { deps, events }
+}
+
+// ---------------------------------------------------------------------------
+// 1. A turn that waited for a background commit reconciles it before its next sync.
+// ---------------------------------------------------------------------------
+{
+  const model = scriptedModel()
+  const backend = daemon({ fault: { on: 1, error: new Error("the socket closed before the reply"), landed: false } })
+  const { deps } = harness("waited-commit", ON, backend, model)
+  const sid = "ses_waited"
+  // The admitted turn starts the background fold and returns while the model call is pending.
+  await handleContext(deps, event(FITS(), sid))
+  await settle()
+  // A window the host's array does not fit, so the next turn must move: it waits for the fold.
+  deps.windows.set(KEY, 50_000)
+  const forced = handleContext(deps, event(FITS(), sid)).catch((error: unknown) => error)
+  await settle()
+  model.answer(SUMMARY)
+  await forced
+  await deps.detached?.running.get(sid)?.done
+  await settle()
+  const afterCommit = backend.events.slice(backend.events.indexOf("commit"))
+  const nextSync = afterCommit.find((event) => event.startsWith("sync"))
+  check(
+    "a turn that waited for a background commit that lost its reply sends its token on the next sync",
+    nextSync === "sync:f1",
+    `events ${backend.events.join(" ")}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 2. A late answer classifies its commit reply as an ordinary commit does.
+// ---------------------------------------------------------------------------
+for (const [label, error, landed] of [
+  ["post_commit", daemonFault("post_commit", "the commit landed; a later write failed"), true],
+  ["lost-reply", new Error("the socket closed before the reply"), false],
+] as const) {
+  const model = scriptedModel()
+  const backend = daemon({ fault: { on: 1, error, landed } })
+  const { deps } = harness(`late-${label}`, SHORT, backend, model)
+  const sid = `ses_late_${label}`
+  // The turn stops waiting at the summary timeout; the answer arrives afterwards.
+  await handleContext(deps, event(FITS(), sid)).catch((error: unknown) => error)
+  model.answer(SUMMARY)
+  await settle()
+  check(
+    `a late answer whose commit fails (${label}) records an unknown outcome for the next sync`,
+    backend.events.includes("commit") && deps.unresolved.get(sid)?.fold_token === "f1",
+    `events ${backend.events.join(" ")}, record ${JSON.stringify(deps.unresolved.get(sid) ?? null)}`,
+  )
+}
+
+{
+  // A late answer the daemon ended with a structural move: released, not retried, not recorded.
+  const model = scriptedModel()
+  const backend = daemon({ fault: { on: 1, error: daemonFault("proposal_ended", "a structural move ended the proposal"), landed: false } })
+  const { deps } = harness("late-proposal-ended", SHORT, backend, model)
+  const sid = "ses_late_ended"
+  await handleContext(deps, event(FITS(), sid)).catch((error: unknown) => error)
+  model.answer(SUMMARY)
+  await settle()
+  check(
+    "a late answer ended by proposal_ended is released without a record or a retry",
+    backend.events.filter((event) => event === "commit").length === 1 && deps.unresolved.get(sid) === undefined,
+    `events ${backend.events.join(" ")}, record ${JSON.stringify(deps.unresolved.get(sid) ?? null)}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 3. A repeated summary call starts only while the fold is still wanted.
+// ---------------------------------------------------------------------------
+{
+  // Positive control: a turn that still waits is asked again once after an empty answer.
+  const model = scriptedModel()
+  const { deps } = harness("retry-control", OFF, daemon(), model)
+  const turn = handleContext(deps, event(FITS(), "ses_control")).catch((error: unknown) => error)
+  await settle()
+  model.answer("")
+  await settle()
+  model.answer("")
+  await turn
+  check("an empty answer the turn still waits for is asked once more (stateless route)", model.calls === 2, `calls ${model.calls}`)
+}
+{
+  // The turn stopped waiting, then the empty answer arrives: no second paid call.
+  const model = scriptedModel()
+  const { deps } = harness("retry-stopped", SHORT, daemon(), model)
+  await handleContext(deps, event(FITS(), "ses_stopped")).catch((error: unknown) => error)
+  const before = model.calls
+  model.answer("")
+  await settle()
+  check("stateless route: an empty answer after the turn stopped waiting is not asked again", model.calls === before, `calls ${before} then ${model.calls}`)
+}
+{
+  // The same on the session route, with a summary call that stopped waiting.
+  const sessionModel = scriptedModel()
+  const statelessModel = scriptedModel()
+  const host = {
+    session: { hook: async () => undefined, context: async () => [], generate: () => sessionModel.generate() },
+    generate: { text: () => statelessModel.generate() },
+  }
+  const { deps } = harness("session-stopped", OFF, daemon(), statelessModel, host)
+  const state = await wireHandoff(deps, host)
+  state.routes.add("ses_session")
+  state.last.set("ses_session", { anchor: undefined, entries: [], messages: [], fits: () => true })
+  const wanted = { live: true, fold: "f1" }
+  const work = summaryWork(deps, "ses_session", "Condense.", MODEL, MODEL, wanted)
+  await settle()
+  check("session route: the first call went to the session", sessionModel.calls === 1 && statelessModel.calls === 0, `session ${sessionModel.calls}, stateless ${statelessModel.calls}`)
+  wanted.live = false
+  sessionModel.answer("")
+  // The work is not awaited: when a second call is made it is never answered here, so waiting
+  // on the work would wait on that call. The count is what this check reads.
+  await settle()
+  check("session route: an empty answer after the fold stopped waiting is not asked again", sessionModel.calls === 1, `session calls ${sessionModel.calls}`)
+  void work
+  // Positive control on the session route: a fold that still waits is asked again once.
+  const liveModel = scriptedModel()
+  const liveHost = {
+    session: { hook: async () => undefined, context: async () => [], generate: () => liveModel.generate() },
+    generate: { text: () => scriptedModel().generate() },
+  }
+  const live = harness("session-control", OFF, daemon(), liveModel, liveHost)
+  const liveState = await wireHandoff(live.deps, liveHost)
+  liveState.routes.add("ses_live")
+  liveState.last.set("ses_live", { anchor: undefined, entries: [], messages: [], fits: () => true })
+  const liveWork = summaryWork(live.deps, "ses_live", "Condense.", MODEL, MODEL, { live: true, fold: "f1" })
+  await settle()
+  liveModel.answer("")
+  await settle()
+  liveModel.answer(SUMMARY)
+  await liveWork
+  check("session route: an empty answer the fold still waits for is asked once more", liveModel.calls === 2, `session calls ${liveModel.calls}`)
+}
+
+// ---------------------------------------------------------------------------
+// 4. A completion notice names only the blocks its own commit created.
+// ---------------------------------------------------------------------------
+{
+  const model = scriptedModel()
+  // The first commit's projection holds A. The second commit's holds A and the block it made, B.
+  const backend = daemon({ projections: [[A], [A, B]] })
+  const { deps } = harness("owed-new-blocks", ON, backend, model)
+  const sid = "ses_owed"
+  backend.nextOffer = { token: "f2", sources: ["u3"] }
+  await handleContext(deps, event(FITS(), sid))
+  await settle()
+  model.answer(SUMMARY)
+  await deps.detached?.running.get(sid)?.done
+  // The next turn dispatches A's projection, which writes A's notice and clears the record.
+  await handleContext(deps, event([...FITS(), user("u4", "a later row")], sid))
+  await settle()
+  // The turn's offer is f2: its background call commits B, whose projection repeats A.
+  await handleContext(deps, event([...FITS(), user("u4", "a later row")], sid))
+  await settle()
+  model.answer(SUMMARY_B)
+  await deps.detached?.running.get(sid)?.done
+  await settle()
+  const owed = deps.detached?.owed.get(sid)
+  check("the owed notice for the second commit names one block, not the repeated one", owed !== undefined && owed.handles.length === 1, `owed ${JSON.stringify(owed ?? null)} events ${backend.events.join(" ")}`)
+  // A projection that does not yet show B must not consume that notice.
+  backend.syncProjection = [A]
+  await handleContext(deps, event([...FITS(), user("u4", "a later row"), user("u5", "one more row")], sid))
+  check("a dispatched projection without the new block leaves the notice owed", deps.detached?.owed.has(sid) === true, `owed ${deps.detached?.owed.has(sid)}`)
+}
+
+{
+  // After a restart the plugin remembers no block. The sync that offers the fold carries the
+  // standing ones, so the notice still names only the new block.
+  const model = scriptedModel()
+  const backend = daemon({ projections: [[A, B]] })
+  backend.current = [A]
+  const { deps } = harness("owed-after-restart", ON, backend, model)
+  const sid = "ses_owed_restart"
+  await handleContext(deps, event(FITS(), sid))
+  await settle()
+  model.answer(SUMMARY_B)
+  await deps.detached?.running.get(sid)?.done
+  await settle()
+  const owed = deps.detached?.owed.get(sid)
+  check("after a restart the notice still names only the new block", owed !== undefined && owed.handles.length === 1, JSON.stringify(owed ?? null))
+}
+
+check("no unhandled rejection in any scenario", unhandled === 0, `${unhandled}`)
+console.log(failures === 0 ? "all background-commit checks passed" : `${failures} background-commit check(s) failed`)
+process.exit(failures === 0 ? 0 : 1)
