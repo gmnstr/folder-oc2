@@ -256,6 +256,15 @@ function room(limit: number) {
   check("the next summary of that model goes to the call without tools at once", stub.sent.length === 1 && stub.stateless.length === 2)
 }
 {
+  // The same when the stateless answer is empty: the retry does not try the session again.
+  const { deps, stub } = await world({ unseen: true })
+  const answers = ["", "A stateless summary."]
+  stub.ctx.generate.text = async (arg: any) => (stub.stateless.push(arg), { text: answers.shift() })
+  const answer: any = await work(deps)
+  check("the retry of a model whose responses are not shown makes no second session request", answer?.text === "A stateless summary." && stub.sent.length === 1 && stub.stateless.length === 2, JSON.stringify({ session: stub.sent.length, stateless: stub.stateless.length }))
+  check("and that request carries the no-tools line", stub.stateless[1]?.prompt.includes("Do not use any tools"))
+}
+{
   // Every format a provider spells a tool call in, and the same words as text of the summary.
   const body = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`
   for (const [name, text, called] of [

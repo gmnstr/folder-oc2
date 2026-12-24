@@ -2798,7 +2798,12 @@ export async function summaryWork(
     fellBack = true
   }
   const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
-  const ask = (text: string) => askSession(deps, route, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
+  const ask = (text: string) => {
+    if (!route.unwatched.has(modelKey(sessionModel))) return askSession(deps, route, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
+    // The first attempt found that out: another session request would be paid for and not used.
+    onFallback()
+    return attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel))
+  }
   route.armed.set(sessionID, armed)
   wanted.release = () => {
     // A call that never ends would hold its prompt and projection for the life of the process, and
