@@ -43,6 +43,11 @@ export const SEARCH_DESCRIPTION =
 /** A preview is a location line, never the payload. */
 export const PREVIEW_CHARS = 200
 
+/** Page counts of walks in progress, keyed by session, handle and depth. Bounded:
+ * the oldest walk is forgotten first, and a walk that reaches its last page leaves. */
+const WALK_LIMIT = 256
+const walks = new Map<string, number>()
+
 /** The default number of search hits, from PROTOCOL-V2.md. */
 export const DEFAULT_MAX_RESULTS = 10
 
@@ -242,6 +247,28 @@ export async function expand(
   const pageCount =
     typeof reply.pages === "number" ? reply.pages : typeof first.pages === "number" ? first.pages : 1
   const served = typeof reply.served === "string" && reply.served.length > 0 ? reply.served : undefined
+  // Paging is cut from the live block on every call, so a background commit between
+  // two page requests can change the count. A walk that started at page 1 with one
+  // count and now reads another has no honest continuation: refuse it with a clear
+  // restart, rather than let the model read a gap or a duplicate as the whole record.
+  const walkKey = `${target.session}\u0000${handle}\u0000${depth ?? ""}`
+  const walked = walks.get(walkKey)
+  if (pageNumber === 1) {
+    walks.delete(walkKey)
+    if (pageCount > 1) {
+      if (walks.size >= WALK_LIMIT) walks.delete(walks.keys().next().value as string)
+      walks.set(walkKey, pageCount)
+    }
+  } else if (walked !== undefined && walked !== pageCount) {
+    walks.delete(walkKey)
+    return {
+      ok: false,
+      unavailable: false,
+      error: `the record changed while you were reading it: it now has ${pageCount} page(s) and had ${walked} when you started. Start again at page 1.`,
+    }
+  } else if (pageNumber >= pageCount) {
+    walks.delete(walkKey)
+  }
   // C2/C3: the model reads `content`, so the page position, the continuation and
   // each item's identity are part of the text — a caller must not have to inspect
   // `structured` to learn that three more pages exist or which handle a row belongs
