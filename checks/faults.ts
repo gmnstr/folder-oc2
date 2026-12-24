@@ -32,7 +32,7 @@ function start(dir: string, fault?: string): Daemon {
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",
-    env: fault ? { ...process.env, ACP_OC2_FAULT: fault } : process.env,
+    env: fault ? { ...process.env, FOLDER_OC2_FAULT: fault } : process.env,
   })
   let buffer = ""
   // The bound every call is held to. A request with no reply inside it fails and
@@ -174,7 +174,7 @@ const isRollup = (fold: any) => String(fold?.prompt ?? "").startsWith("Merge the
   //
   // The fault is `reconcile`, not `floor`: the re-projection persists the floor
   // itself (`project/src/main.rs:2686-2698`) and never passes through `advance()`,
-  // where `fault_once(&FAULT_FLOOR)` lives (`:4018-4025`), so `ACP_OC2_FAULT=floor`
+  // where `fault_once(&FAULT_FLOOR)` lives (`:4018-4025`), so `FOLDER_OC2_FAULT=floor`
   // cannot fail a withdrawal's floor write. `dirsync` is no use either — it fires
   // on the `.inflight` marker write and answers `durability` before the rewrite is
   // recorded. `reconcile` is the fault this path really has: the rewrite is in

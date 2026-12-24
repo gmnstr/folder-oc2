@@ -541,13 +541,13 @@ async function killAfterCommitLands(label: string, deterministic: boolean): Prom
   const dir = stateDir(label.toLowerCase());
   const journal = journalPath(dir, session);
 
-  // Measured: `ACP_OC2_FAULT=compact` cannot fire at bootstrap. `compact_if_due`
+  // Measured: `FOLDER_OC2_FAULT=compact` cannot fire at bootstrap. `compact_if_due`
   // is reached only from `advance`, after a commit pair is durable
   // (`project/src/main.rs:4183`, `:4212`), and the hook sits at the end of that
   // function (`:4261`) — so C7 arms it from the first request. `floor` fires in
   // `advance` after the journal pair is durable, so the commit stands and only the
   // reply is spoiled — the applied-but-unacknowledged case this scenario needs.
-  const first = tracked(Daemon.start(dir, session, deterministic ? { ACP_OC2_FAULT: "floor" } : {}));
+  const first = tracked(Daemon.start(dir, session, deterministic ? { FOLDER_OC2_FAULT: "floor" } : {}));
   const fold = await propose(first, rows, deterministic ? 900 : 1400);
   if (!fold) return;
   const token = String(fold.token);
@@ -756,7 +756,7 @@ async function C4(): Promise<void> {
   const seqB = { n: 4000 };
   const rowsB = [...rewritten.map((row) => ({ ...row, id: `cm_${seqB.n++}` })), ...rowsA.slice(12)];
 
-  const first = tracked(Daemon.start(dir, session, { ACP_OC2_FAULT: "reproject" }));
+  const first = tracked(Daemon.start(dir, session, { FOLDER_OC2_FAULT: "reproject" }));
   const fold = await propose(first, rowsA, 900);
   if (!fold) return;
   const sources = coveredSources(fold);
@@ -1008,7 +1008,7 @@ type CompactionDrive = {
  * restarts from there (`project/src/main.rs:4237-4240`). `compact_if_due` is only
  * ever called from `advance`, i.e. after a commit pair is durable
  * (`project/src/main.rs:4183`, `:4212`) — never from the bootstrap path — so
- * `ACP_OC2_FAULT=compact` can be armed before the first request.
+ * `FOLDER_OC2_FAULT=compact` can be armed before the first request.
  */
 async function driveToCompaction(
   label: string,
@@ -1019,7 +1019,7 @@ async function driveToCompaction(
 ): Promise<CompactionDrive> {
   const journal = journalPath(dir, session);
   const size = (): number => (existsSync(journal) ? statSync(journal).size : 0);
-  const daemon = tracked(Daemon.start(dir, session, fault ? { ACP_OC2_FAULT: "compact" } : {}));
+  const daemon = tracked(Daemon.start(dir, session, fault ? { FOLDER_OC2_FAULT: "compact" } : {}));
   const drive: CompactionDrive = {
     answers: [],
     token: null,
@@ -1428,14 +1428,15 @@ function releaseBinaryCheck(): void {
     `${ROOT}/../folder/target/release/folder-oc2d`,
   ].filter((path): path is string => typeof path === "string" && existsSync(path));
   if (candidates.length === 0) {
-    skip("the release build does not read ACP_OC2_FAULT", "no release binary was built next to the debug one; run `cargo build --release --bin folder-oc2d` in project/ and re-run");
+    skip("the release build does not read FOLDER_OC2_FAULT", "no release binary was built next to the debug one; run `cargo build --release --bin folder-oc2d` in project/ and re-run");
     return;
   }
   for (const path of candidates) {
     const info = statSync(path);
     note(`release binary ${path} sha256=${fileDigest(path)} bytes=${info.size} mtime=${new Date(info.mtimeMs).toISOString()}`);
-    const found = readFileSync(path).includes("ACP_OC2_FAULT");
-    check("the release build does not read ACP_OC2_FAULT", !found, found ? `the string is present in ${path}` : "");
+    const bytes = readFileSync(path);
+    const found = bytes.includes("FOLDER_OC2_FAULT") || bytes.includes("ACP_OC2_FAULT");
+    check("the release build does not read FOLDER_OC2_FAULT", !found, found ? `the string is present in ${path}` : "");
   }
 }
 

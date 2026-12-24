@@ -158,7 +158,7 @@ const marker = (dir: string) => join(dir, `${session}.inflight`)
 // 1. A directory that cannot be synced is a failed write, not a quiet one.
 {
   const dir = mkdtempSync(join(tmpdir(), "acp-durability-dir-"))
-  const faulty = daemon({ ACP_OC2_FAULT: "dirsync" })(dir)
+  const faulty = daemon({ FOLDER_OC2_FAULT: "dirsync" })(dir)
   const failed = await faulty.call({ version: 2, verb: "sync", session, target_tokens: LIMIT, deficit: 0, rows: rows(6) })
   await faulty.stop()
   check("a write whose directory cannot be synced fails the call", failed?.ok === false, JSON.stringify(failed))

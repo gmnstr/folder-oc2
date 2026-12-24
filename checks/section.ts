@@ -2,7 +2,7 @@
 //
 // Run: bun checks/section.ts
 //
-// `ACP_OC2D=<path>` runs the same seven cases against another daemon build — the
+// `FOLDER_OC2D=<path>` runs the same seven cases against another daemon build — the
 // baseline `d39970c` artifact of an evidence bundle, for instance — on a host with
 // no toolchain. It selects the binary only; the argument vector, the policy file
 // and every assertion are unchanged.
@@ -17,7 +17,7 @@
 // The seven cases are the ones SPEC.md § Testing Decisions names: sequential
 // overlap is the novel lines plus a valid pointer; an exact repeat is a pointer
 // alone; a modified version is sent whole; an earlier turn's entries and digest
-// never move; a folded carrier confirms nothing; `acp_expand` still reads the row
+// never move; a folded carrier confirms nothing; `fold_expand` still reads the row
 // back byte for byte; and the price follows the emitted text while the stored
 // history is untouched.
 
@@ -391,7 +391,7 @@ const v1 = body(1, 900)
   }
 }
 
-// 6. Recovery: `acp_expand` reads the stored row back, byte for byte, and the
+// 6. Recovery: `fold_expand` reads the stored row back, byte for byte, and the
 //    projection it interrupted is unchanged.
 {
   const daemon = open("recovery")

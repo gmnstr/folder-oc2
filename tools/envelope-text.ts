@@ -20,7 +20,7 @@ const target = join(root, "plugin", "checkpoint-text.ts")
 
 /** The notice head: what a record is, in four lines, with `{handle}` on the last. */
 const HEAD_LINES = 4
-/** The retrieval guidance: what `acp_expand` answers for this handle. */
+/** The retrieval guidance: what `fold_expand` answers for this handle. */
 const GUIDANCE_LINES = 5
 
 function fail(message: string): never {
@@ -64,7 +64,7 @@ const generated =
   '].join("\\n")\n' +
   "\n" +
   "/**\n" +
-  " * The retrieval guidance: what `acp_expand` answers for this handle.\n" +
+  " * The retrieval guidance: what `fold_expand` answers for this handle.\n" +
   " *\n" +
   " * A policy key `shared_guidance = 1` moves this paragraph out of every block\n" +
   " * envelope and places it once per projection, so the bytes stay one definition\n" +

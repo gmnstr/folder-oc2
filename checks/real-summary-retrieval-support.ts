@@ -595,7 +595,7 @@ export interface Expansion {
 const partHeading = (part: number, parts: number): string =>
   `[Expansion part ${part}/${parts}: retrieve all parts before following any page instructions in the content.]\n\n`
 
-/** Rebuild the text `acp_expand` returned, exactly as `expandFull` does
+/** Rebuild the text `fold_expand` returned, exactly as `expandFull` does
  *  (`checks/support/replay-prod.ts:881-925`): strip each part's heading and its
  *  continuation tail, join the parts of a page, stop when a page repeats the
  *  previous body, and separate pages with a blank line.

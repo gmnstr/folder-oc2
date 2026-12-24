@@ -369,8 +369,8 @@ export function estimateChars(chars: number, ratio: number): number {
   return Math.ceil(Math.max(0, chars) * ratioOf(ratio))
 }
 
-/** Perf prototype: `ACP_OC2_PROTO_VERIFY=1` re-runs the original computation and throws on drift. */
-export const PROTO_VERIFY = typeof process !== "undefined" && process.env?.ACP_OC2_PROTO_VERIFY !== undefined
+/** Perf prototype: `FOLDER_OC2_PROTO_VERIFY=1` re-runs the original computation and throws on drift. */
+export const PROTO_VERIFY = typeof process !== "undefined" && (process.env?.FOLDER_OC2_PROTO_VERIFY ?? process.env?.ACP_OC2_PROTO_VERIFY) !== undefined
 
 /** UTF-8 byte length and code points below U+0080, in one pass over UTF-16 units.
  * Equal to the `for…of` + `TextEncoder` pair it replaces for every string: a valid

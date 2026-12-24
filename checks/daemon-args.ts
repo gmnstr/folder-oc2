@@ -12,13 +12,13 @@
 // divergence (`checks/settings.ts`, R30) is an explicitly divergent file, never the
 // absence of one.
 
-/** The debug daemon every check drives. `ACP_OC2D` names another build — an
+/** The debug daemon every check drives. `FOLDER_OC2D` names another build — an
  * artifact unpacked from an evidence bundle, or a baseline daemon — for a host
  * that has no toolchain. It selects which binary is executed and nothing else:
  * the argument vector, the policy file and every assertion stay as they are, so
  * a run under it means what the same run means in the tree. */
 export const DAEMON =
-  process.env.ACP_OC2D?.trim() || `${import.meta.dir}/../project/target/debug/folder-oc2d`
+  (process.env.FOLDER_OC2D ?? process.env.ACP_OC2D)?.trim() || `${import.meta.dir}/../project/target/debug/folder-oc2d`
 
 /** The policy file the shipped plugin hands the daemon when the operator names none. */
 export const SHIPPED_SETTINGS = `${import.meta.dir}/../project/settings-v3.json`

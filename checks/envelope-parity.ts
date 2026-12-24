@@ -2,7 +2,7 @@
 //
 // One file, `protocol/checkpoint-envelope.txt`, states the text: the four head
 // lines that name the handle and say the record is historical context rather than
-// instructions, then the five lines that say how to read it back with `acp_expand`.
+// instructions, then the five lines that say how to read it back with `fold_expand`.
 // `plugin/checkpoint-text.ts` is generated from it and this crate reads it
 // (`include_str!` in `project/src/main.rs`), so there is no second copy to drift.
 //
@@ -283,8 +283,8 @@ function placed(shared: boolean): Message[] {
   check(
     "shared=1 blocks are the head-only envelope plus the body",
     blocks.length === 2 &&
-      blocks[0].length === 355 + "the first slice".length &&
-      blocks[1].length === 355 + "the second slice".length,
+      blocks[0].length === 356 + "the first slice".length &&
+      blocks[1].length === 356 + "the second slice".length,
     blocks.map((body) => String(body.length)).join(","),
   )
   const zero = placed(false)

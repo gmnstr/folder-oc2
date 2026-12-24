@@ -64,9 +64,9 @@ Nothing warns-and-continues: a missing sibling (`no folder checkout at ../../fol
 a checkout that cannot be read, a revision mismatch or a dirty tree all stop the build, and
 `checks/pin.ts` fails on the same four conditions. A consumer without the sibling checkout
 beside it cannot build at all — that is the point, because a build without the source it
-compiled against proves nothing about the revision the checks describe. `ACP_OC2_ALLOW_DIRTY=1`
+compiled against proves nothing about the revision the checks describe. `FOLDER_OC2_ALLOW_DIRTY=1`
 downgrades *only* the tracked-modification condition (to a `cargo:warning` and a
-`pin: dirty … allowed by ACP_OC2_ALLOW_DIRTY=1` line), for working against a kernel branch;
+`pin: dirty … allowed by FOLDER_OC2_ALLOW_DIRTY=1` line), for working against a kernel branch;
 it never excuses a wrong or unreadable revision.
 
 When the sibling checkout has moved past the pin — another agent is working in it, for
@@ -147,7 +147,7 @@ neutralises every `<` that could begin an opening or closing delimiter (case- an
 spacing-insensitive) with a zero-width space before the body is wrapped, deterministically
 and idempotently, and an envelope that carries a second such delimiter is not treated as an
 envelope. Only the rendered, model-visible copy is transformed: the stored summary bytes are
-authoritative and `acp_expand` returns them unchanged. The daemon applies the same transform
+authoritative and `fold_expand` returns them unchanged. The daemon applies the same transform
 when it renders and bills a summary, so the two sides count the same characters. `keep`
 and `drop` are still reported for diagnostics, and name the same rows.
 
@@ -368,7 +368,7 @@ processes append to is not a log. At start the daemon takes an exclusive advisor
 any journal. A second daemon on the same directory prints one line —
 
 ```
-[folder-oc2d] refusing to start: state_dir_locked: /home/op/.acp-oc2
+[folder-oc2d] refusing to start: state_dir_locked: /home/op/.folder-oc2
 ```
 
 — and exits `3` without answering a single request, so a caller sees a refusal rather than
@@ -449,7 +449,7 @@ through the rewrite path again — a new epoch and a journal commit for rows tha
 bound. A marker whose lineage never caught up with the journal is the other case, and it is
 still replayed.
 
-`ACP_OC2_FAULT` is a test hook: each of `reconcile`, `reproject`, `dirsync`, `floor`, `gap`
+`FOLDER_OC2_FAULT` is a test hook: each of `reconcile`, `reproject`, `dirsync`, `floor`, `gap`
 and `compact` fails exactly one step in one daemon process, so a check can drive a
 half-recorded transition and prove the replay repairs it (`reconcile` and `reproject` in
 `checks/retry.ts`, `dirsync` in `checks/durability.ts`, `floor` in `checks/faults.ts`, `gap`
@@ -495,7 +495,7 @@ starts the counter one short of the cadence so its first commit checkpoints.
 A failed checkpoint is reported, never raised: `status.compaction` carries either the
 checkpoint (`bytes_before`, `bytes_after`, `records_removed`, `commit_rev`) or the error,
 and the failure costs bytes, not state — the counter stays at the cadence, so the next
-commit retries. `ACP_OC2_FAULT=compact` ends the process immediately after a checkpoint has
+commit retries. `FOLDER_OC2_FAULT=compact` ends the process immediately after a checkpoint has
 replaced the journal with one committed pair, and `checks/journal.ts` uses it to prove the
 store still opens, still renders the same projection and still commits after a rewrite it
 never got to report.
@@ -533,6 +533,22 @@ The model call that writes a summary is bounded separately (`SUMMARY_TIMEOUT_MS`
 rejects or runs long, the request is forwarded untouched, which is the same fail-open
 behaviour as a daemon that is not installed.
 
+## Names from before the rename
+
+Until 2026-12-24 this project wrote some of its names with an `acp` stem. The current name is
+the only one written; the former one is still read, apart from the tool (`project/src/former.rs`,
+`checks/former-names.ts`).
+
+| Former | Current | What happens to the former |
+|---|---|---|
+| `.acp-oc2` | `.folder-oc2` | The default state directory is moved, once, under the daemon's own lock. While a daemon still runs in it, or when the binary cannot do the move, the state is used where it is and moved at a later start. If both exist the current one is used and the former one is left alone, with a line in the log. A `stateDir` the operator names is never moved. |
+| `acp-oc2-held`, `acp-oc2-lineage` | `folder-oc2-held`, `folder-oc2-lineage` | Both headers replay. The first write to a file rewrites it whole, atomically, under the current header. |
+| `ACP_OC2_*` | `FOLDER_OC2_*` | Honoured when the current name is unset, with one line on the daemon's stderr per name. |
+| `acp_expand` | `fold_expand` | Not registered any more. Every pointer the shim renders names `fold_expand`, also for folds made earlier; a call to the former name gets the host's unknown-tool error. |
+
+Going back to a daemon from before the rename needs the state directory renamed back by hand,
+and that daemon refuses a lineage file that was already converted.
+
 ## Policy settings
 
 The daemon's policy is a versioned JSON file, and there is no compiled fallback: the daemon
@@ -542,7 +558,7 @@ shipped `project/settings-v3.json` — to an absolute real path, fails visibly i
 missing or is not a regular file, and passes the same path to the daemon, so both sides
 always run one policy. The daemon's state directory is likewise resolved once at setup to an
 absolute path under the host's project directory (`ctx.directory ?? process.cwd()` plus
-`.acp-oc2`), never a bare name the child would resolve against its own working directory.
+`.folder-oc2`), never a bare name the child would resolve against its own working directory.
 
 The file is version 3, flat, and states every field. There are no partial defaults and no
 named profile: a policy that leaves a number out is refused rather than completed from
@@ -622,7 +638,8 @@ rest of the session.
 | `accounting` | the dispatch verdict is sized by the request, not by the projection: the first sync carries no measurement, a measured request inside the window is `safe` and one over it `unsafe`, a fold is due again once the window is tight, and an unchanged id-less lowered message is still counted — the shim measures the array it dispatches, because `applyProjection` keeps content the daemon cannot bill to a row |
 | `floor-retry` | the floor failure and what survives it: a commit whose floor cannot be read or written fails as `kind:"floor"` saying the commit was applied, the spent fold token cannot be replayed (`kind:"no_fold"`), a retry does not roll the accepted commit back, and a daemon started while the floor still lags the journal recovers the accepted state instead of refusing to open, re-proposes no spent fold, and writes the floor on the next commit — the same sequence with a writable floor is the control |
 | `review_copy_split` | a split is not taken apart twice: a part is a copy, a copy carries no children, and the splitter only picks a block that has some, so the same rows are not split again and the block count stays where the split left it; a parent is never larger than its children (`fold.bound <= fold.replaces`), the neutral split it permits is pinned, a part over its own share is left alone with the turn reported `unsafe` rather than split into nothing, and a restart finds the same partition |
-| `faults` | with `ACP_OC2_FAULT=floor` the exclusion lands but the floor does not, and the next exclusion still commits under a fresh proposal id; the same for a split; a proposal made before a structural move is not honoured afterwards |
+| `former-names` | a store written by the last daemon before the rename answers the same held digest and the same projection after `.acp-oc2` became `.folder-oc2`, its headers are converted by the first write and its fold still expands; the shim moves the directory before its event log is opened; a directory a daemon still holds, a missing binary and an existing `.folder-oc2` each leave the state where it is; `ACP_OC2_TRACE` is honoured and names its replacement |
+| `faults` | with `FOLDER_OC2_FAULT=floor` the exclusion lands but the floor does not, and the next exclusion still commits under a fresh proposal id; the same for a split; a proposal made before a structural move is not honoured afterwards |
 | `structure` | two leaves are merged by a rollup (identity is `fold.sources`; v2 publishes no `parent` flag), shrinking the window splits an oversized rollup back into its children (`kind:"decompose"`, `parts: 2`), an over-bound merge is refused like any other plan and its spent proposal cannot be committed afterwards (the re-offer at a smaller ask and the second-refusal stand-down are pinned by the daemon's own tests, not by this check), and the largest legal merge is not split a second time |
 | `bound` | a summary over the leaf bound is refused with `kind:"over_bound"`, the proposal is dropped, and the fold is offered again and accepted at a legal size (the smaller ask on that re-offer and the second-refusal stand-down are pinned by the daemon's own tests, not by this check); the ask in the prompt is always below `bound_tokens`, and the `summary_max_tokens` cap on that ask is pinned by a daemon test rather than by this check, and a summary above the ask but under the bound still lands; a single row larger than the window is reported `over` with an `irreducible` terminal and never excluded; with material several times the window the bound is the window's ceiling, not a quarter of the material |
 | `upgrade` | a journal, floor, lineage and store written by the previous daemon still open; its summary renders where its rows stood; new rows append; a fold after the upgrade joins the old summary instead of replacing it |
@@ -633,15 +650,15 @@ rest of the session.
 | `preserve` | an id-less checkpoint, notice or unknown tool result keeps its position in the projection; a projection that would orphan a tool result is refused whole rather than guessed at |
 | `hook` | the summary path: a fold reply plus a model answer mutates the request and commits the fold id; a rejecting or silent model leaves the request untouched; an abandon the daemon refuses is logged rather than thrown; `unsafe` still materialises the projection; a request the shim measures over the window is refused with both sizes and the daemon's reason (and makes no further backend call), while a projection that brings it under the window is dispatched; a reply that names no window still faces the one the hook told the daemon, the measured prompt and tool schemas are added to the messages before the comparison, and with no window from either side the request goes out while its size is still reported |
 | `settings` | an empty `--settings` path stops the daemon with a message naming the empty `settingsFile` path, a missing value is still refused as `--settings needs a file path`, the shim passes an empty `settingsFile` through instead of dropping it, and with no option the spawned argv stays exactly the shipped one |
-| `pin` | the sibling `folder` checkout is at `project/folder.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `ACP_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
+| `pin` | the sibling `folder` checkout is at `project/folder.rev` and carries no tracked modifications (also enforced at build time by `project/build.rs`, with `FOLDER_OC2_ALLOW_DIRTY=1` excusing only the dirty tree) |
 | `ledger-adapter` | the ledger adapter behind a single interface: the renderer half imports no filesystem, no store reader and no plugin (asserted as source text), so a caller holding records renders with no store on disk; a store line that fails the writer's own shape is refused with a named diagnostic and a line number and becomes no item, a missing store is an empty store, and an interrupted final append is named `torn-tail` rather than corruption; every record type the adapter claims to know reads as a fixed epistemic status (a note stays hedged, a finding stays asserted even when it cites a digested artifact, a decision naming `supersedes` reads as a correction of that seq, an evidence pointer reads as verified only when it carries a digest, and a type the ledger does not have stays `unknown` with its literal tag); two runs over the same records are byte-equal, an unchanged store yields `delta head=N->N count=0`, and a changed fixture produces exactly the expected addition, supersession and invalidation lines one by one (a decision replacing one the checkpoint never showed is an addition, and so is a record rewritten under the same seq); provenance (`ref=<item>#<seq>`, `src=<actor>`, `at=<ts>`, `last=<item>#<seq>`) stays inline on one line per item in id order, and no bare checkpoint delimiter survives rendering — neutralisation inserts one zero-width space and leaves every other byte as the store wrote it |
 | `floor` | a floor that cannot be written fails the call with `kind:"floor"`, says the commit or rewrite was applied, and leaves a session the next `sync` can still repair |
 | `durability` | a write whose directory cannot be synced fails with `kind:"durability"` while a clean run still opens the directory; a marker left by a completed transition is cleared instead of replaying the rewrite, and a marker whose lineage never caught up is still replayed |
 | `lossless` | a tool result changed past the old 4 000-character cap is drift, reasoning changed is drift and counts toward `tokens`, an equal-count attachment swap is drift, and settled rows are not |
 | `lineage` | blocks, `commit_rev` and the active block survive a restart; folding resumes; shrink, reorder, replacement and append-after-deletion all reopen by replay and append after a deletion lands as appends, not a rewrite; a tampered lineage is refused as `kind:"recovery"` |
-| `retry` | a failed reconcile and a failed re-projection (`ACP_OC2_FAULT`) are repaired by the next daemon without `reset`: the rewrite is replayed, the re-projection commits, folding resumes and nothing is applied twice |
+| `retry` | a failed reconcile and a failed re-projection (`FOLDER_OC2_FAULT`) are repaired by the next daemon without `reset`: the rewrite is replayed, the re-projection commits, folding resumes and nothing is applied twice |
 | `hardening` | bounded intermediate replay work, legacy filename collisions refused, pending folds protected under eviction pressure, summary placement, and inactive session reopening |
-| `journal` | the store stays bounded with the session, not with the commit count: 600 turns over an 8k window all commit and the whole directory's size stays bounded rather than growing with the number of commits, `status.compaction` names a checkpoint at a `commit_rev` that exists, a stale `<journal>.compact.tmp` is not one, and a process killed at `ACP_OC2_FAULT=compact` right after a checkpoint reopens to the same projection and still commits |
+| `journal` | the store stays bounded with the session, not with the commit count: 600 turns over an 8k window all commit and the whole directory's size stays bounded rather than growing with the number of commits, `status.compaction` names a checkpoint at a `commit_rev` that exists, a stale `<journal>.compact.tmp` is not one, and a process killed at `FOLDER_OC2_FAULT=compact` right after a checkpoint reopens to the same projection and still commits |
 | `obligations` | a withheld row is a promise, not a discount: the record of what a projection leaves out is keyed by the rows it was made under and dropped when they change, it is durable across a restart (a lost one shows up as rows re-sent), a marker and daemon that disagree stop the shim checking instead of passing silently, and the daemon will not shrink a projection it already sized — driven straight against a stub `@opencode/plugin` |
 | `review_pinned_anchor` | a summary's `at` is the arrival index of the first row it covers, so anchors may tie but never go backwards, with a control that mutates this tree's own comparison to `<=` and shows the same request then refused |
 | `review_split_remerge` | a split is not undone by the merge that recreates it: across a restart and for a second block, a record already at its cap offers no merge, a record that cannot be written leaves the block whole and says so, and a record written just before the process died is honoured on recovery |

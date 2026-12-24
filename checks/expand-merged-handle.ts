@@ -168,7 +168,7 @@ async function expand(handle: string, depth: string | undefined, page: number, b
   return call({ verb: "expand", handle, ...(depth === undefined ? {} : { depth }), page, max_tokens: budget })
 }
 
-/** The registered `acp_expand` spec, obtained the way the host obtains it, with
+/** The registered `fold_expand` spec, obtained the way the host obtains it, with
  * its backend pointed at this check's real daemon — so the `structured` answer
  * under test comes from the same bytes the wire assertions read. */
 async function expandSpec(): Promise<any> {
@@ -197,7 +197,7 @@ async function expandSpec(): Promise<any> {
     timeoutMs: CALL_TIMEOUT_MS,
     maxTokens: 60,
   })
-  return added.find((entry) => entry.name === "acp_expand")
+  return added.find((entry) => entry.name === "fold_expand")
 }
 
 /** The rows a page served, as handle+text pairs: what a caller walking pages has

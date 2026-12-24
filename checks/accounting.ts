@@ -639,7 +639,7 @@ const WHOLE = [
   // with the envelope and the account in it (`count(placed).est`). If the
   // estimator or the fixture changes, this line has to be re-derived by hand:
   // that is what makes it an oracle rather than a mirror.
-  const ACCOUNT = "This projection replaced 1 row: estimated 49 → 321 tokens."
+  const ACCOUNT = "This projection replaced 1 row: estimated 49 → 322 tokens."
   const verbs = backend.calls.map((call: any) => call?.request?.verb)
   check(
     "a committed fold costs one sync and one commit, not a second sync",

@@ -358,12 +358,16 @@ export function readNotices(path: string, cursor: NoticeCursor): NoticeEntry[] {
  * Reading starts at the end of the file: a TUI that loads mid-session must not
  * replay every fold the session ever made.
  */
-export function watchNotices(path: string, notifier: ChatNotifier, intervalMs = 1000): () => void {
-  const start = sizeOf(path)
+export function watchNotices(source: string | (() => string), notifier: ChatNotifier, intervalMs = 1000): () => void {
+  // A function is asked on every pass: the server's copy of the plugin may move the
+  // state directory to its current name after this watcher started. It is the same
+  // file under another path, so the cursor stays valid.
+  const locate = typeof source === "function" ? source : () => source
+  const start = sizeOf(locate())
   const cursor: NoticeCursor = { offset: start > 0 ? start : 0, seen: [] }
   const timer = setInterval(() => {
     try {
-      for (const entry of readNotices(path, cursor)) notifier.show(entry.text, entry.sessionID || undefined)
+      for (const entry of readNotices(locate(), cursor)) notifier.show(entry.text, entry.sessionID || undefined)
     } catch {
       // A watcher must never take the host down: the next pass tries again.
     }

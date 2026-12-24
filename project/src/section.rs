@@ -4,7 +4,7 @@
 //! trimmed to the window, a range re-read after an edit, the same file opened
 //! twice. Sending those lines again is the largest repeated payload a coding
 //! session produces (51.7% of read tokens in the measured run), and the earlier
-//! copy is still in the conversation — addressable by `acp_expand("row:<seq>")`,
+//! copy is still in the conversation — addressable by `fold_expand("row:<seq>")`,
 //! which reads the immutable history.
 //!
 //! This module decides, for one observed row, how much of it still has to be
@@ -59,7 +59,7 @@ pub struct Pointer {
     pub from: u64,
     pub to: u64,
     /// The sequence number of the row that carries the text; `row:<seq>` names
-    /// it to `acp_expand`.
+    /// it to `fold_expand`.
     pub seq: u64,
     /// The carrier row itself, so a delivered section can be checked against
     /// what the projection still presents without resolving the handle.
@@ -249,7 +249,7 @@ fn render(observation: &Observation, pointers: &[Pointer], covered: &[bool]) -> 
                 pointer.from, pointer.to
             ));
         }
-        text.push_str(&format!("; acp_expand(\"{handle}\")\n"));
+        text.push_str(&format!("; fold_expand(\"{handle}\")\n"));
     }
     text.push_str("</coverage>\n<content>\n");
     for (index, line) in observation.lines.iter().enumerate() {

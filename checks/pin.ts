@@ -12,7 +12,7 @@
 // to compile unless the revision file is readable, the sibling checkout exists, it
 // is a git checkout whose HEAD is the pinned commit, and its tracked files are
 // unmodified; the check fails on the same four conditions so a green suite cannot
-// describe a kernel the build never looked at. `ACP_OC2_ALLOW_DIRTY=1` downgrades
+// describe a kernel the build never looked at. `FOLDER_OC2_ALLOW_DIRTY=1` downgrades
 // the dirty-tree condition alone, exactly as it does in the build.
 
 import { readFileSync, statSync } from "node:fs"
@@ -20,7 +20,7 @@ import { join } from "node:path"
 
 const root = join(import.meta.dir, "..")
 const kernel = join(root, "..", "folder")
-const allowDirty = process.env.ACP_OC2_ALLOW_DIRTY === "1"
+const allowDirty = (process.env.FOLDER_OC2_ALLOW_DIRTY ?? process.env.ACP_OC2_ALLOW_DIRTY) === "1"
 
 function fail(reason: string): never {
   console.log(`pin: FAIL ${reason}`)
@@ -68,9 +68,9 @@ if (status.code !== 0) fail(`git status failed in ${kernel}: ${status.err || `gi
 if (status.out) {
   const paths = status.out.split("\n").map((line) => line.trim()).filter(Boolean)
   if (!allowDirty) {
-    fail(`folder has tracked modifications at ${expected}: ${paths.join(", ")} (set ACP_OC2_ALLOW_DIRTY=1 to build anyway)`)
+    fail(`folder has tracked modifications at ${expected}: ${paths.join(", ")} (set FOLDER_OC2_ALLOW_DIRTY=1 to build anyway)`)
   }
-  console.log(`pin: dirty ${paths.length} tracked path(s) allowed by ACP_OC2_ALLOW_DIRTY=1`)
+  console.log(`pin: dirty ${paths.length} tracked path(s) allowed by FOLDER_OC2_ALLOW_DIRTY=1`)
 }
 
 console.log(`pin: PASS ${head.out}`)

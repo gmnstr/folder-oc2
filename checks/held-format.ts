@@ -20,7 +20,7 @@ import { daemonArgv } from "./daemon-args.ts"
 const SESSION = "ses_held_format"
 const dir = mkdtempSync(join(tmpdir(), "acp-held-format-"))
 const CALL_TIMEOUT_MS = 10_000
-const HELD_HEADER = `{"format":"acp-oc2-held","version":3}`
+const HELD_HEADER = `{"format":"folder-oc2-held","version":3}`
 const LEGACY_HEADER = `{"format":"acp-oc2-held","version":2}`
 
 let failures = 0
@@ -207,7 +207,7 @@ try {
 
   // 4. A log that declares a version this daemon does not know is refused, and the
   //    refusal is not a `resync`: the rows cannot repair a format.
-  const ahead = `{"format":"acp-oc2-held","version":4}`
+  const ahead = `{"format":"folder-oc2-held","version":4}`
   writeFileSync(heldPath(), `${ahead}\n${afterWrite.split("\n").filter((line) => line.includes('"append"')).join("\n")}\n`)
   const fourth = start()
   const refused = await fourth.call({

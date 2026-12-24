@@ -294,6 +294,10 @@ if (CAPTURE) {
     "expected to change exactly once, when D6 is decided. Until then a golden diff",
     "means the wording moved without the decision.",
     "",
+    "One change preceded it: on 2026-12-24 the tool was renamed from `acp_expand` to",
+    "`fold_expand` (task t-j9kvbkrt). The goldens differ from the earlier ones in that",
+    "name and in nothing else.",
+    "",
     "## Provenance",
     "",
     "- `one-leaf-digest` and `digest-saved-output-marker` use a `row:<seq>` handle;",
@@ -385,12 +389,12 @@ for (const item of cases) {
     rendered.includes(`tool and this handle: ${item.handle}.`),
   )
   // C4/C1: the notice names the tool the model actually has, and no bare `expand(`.
-  check(`${item.name}: the notice names the registered tool`, rendered.includes("`acp_expand`"))
+  check(`${item.name}: the notice names the registered tool`, rendered.includes("`fold_expand`"))
   check(`${item.name}: the notice names no tool the model does not have`, !rendered.includes("expand(\""))
   // C1: both depths are stated, so the model knows what the default answers.
   check(
     `${item.name}: the notice states what the default depth answers`,
-    rendered.includes('or with `depth:"up"`, `acp_expand` answers one level of'),
+    rendered.includes('or with `depth:"up"`, `fold_expand` answers one level of'),
   )
   check(
     `${item.name}: the notice states that depth full returns the original rows`,

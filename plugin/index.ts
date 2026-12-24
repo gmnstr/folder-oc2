@@ -34,7 +34,8 @@
  *     the only bounds there are, and `turn_work_budget_ms` is read between moves.
  */
 import { Plugin } from "@opencode/plugin"
-import { readFileSync, realpathSync, statSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import {
   applyProjection,
@@ -82,11 +83,13 @@ export { EventLog } from "./events"
 export type { EventKind, EventStatus } from "./events"
 
 const DEFAULT_BACKEND = "folder-oc2d"
-const DEFAULT_STATE_DIR = ".acp-oc2"
+const DEFAULT_STATE_DIR = ".folder-oc2"
+/** What the default was called before the folder rename; see `adoptStateDir`. */
+const FORMER_STATE_DIR = ".acp-oc2"
 
 /** N13/D12: one absolute state directory, resolved once at setup.
  *
- * `.acp-oc2` is a *name*, not a path: the daemon resolves it against its own
+ * `.folder-oc2` is a *name*, not a path: the daemon resolves it against its own
  * working directory, so a shim that passed it raw would put the journal, the held
  * prefix and the event log wherever the host happened to be when the child was
  * spawned — two turns of one session could land in two directories. The host
@@ -96,20 +99,61 @@ const DEFAULT_STATE_DIR = ".acp-oc2"
  * `options.stateDir` is absolutised the same way, so every call site downstream —
  * the daemon argv, the event log, the lock message — names the same directory. */
 function resolveStateDir(named: string | undefined, ctx: any): string {
-  const wanted =
-    typeof named === "string" && named.length > 0
-      ? named
-      : (typeof ctx?.directory === "string" && ctx.directory.length > 0
-          ? join(ctx.directory, DEFAULT_STATE_DIR)
-          : (typeof ctx?.project?.directory === "string" && ctx.project.directory.length > 0
-              ? join(ctx.project.directory, DEFAULT_STATE_DIR)
-              : join(process.cwd(), DEFAULT_STATE_DIR)))
+  const wanted = typeof named === "string" && named.length > 0 ? named : defaultStateDir(ctx)
   const absolute = resolve(wanted)
   if (!isAbsolute(absolute)) {
     throw new Error(`the state directory ${JSON.stringify(wanted)} does not resolve to an absolute path`)
   }
   return absolute
 }
+
+function hostDirectory(ctx: any): string {
+  if (typeof ctx?.directory === "string" && ctx.directory.length > 0) return resolve(ctx.directory)
+  if (typeof ctx?.project?.directory === "string" && ctx.project.directory.length > 0) return resolve(ctx.project.directory)
+  return process.cwd()
+}
+
+/** The default directory as it stands on disk: the current name, or the former one
+ * while a project's state still lives there and nowhere else. */
+function defaultStateDir(ctx: any): string {
+  const base = hostDirectory(ctx)
+  const pinned = registry.formerStateDirs?.get(base)
+  if (pinned !== undefined) return pinned
+  const current = join(base, DEFAULT_STATE_DIR)
+  const former = join(base, FORMER_STATE_DIR)
+  return !existsSync(current) && existsSync(former) ? former : current
+}
+
+/** Move a project's state from the former default name to the current one, once.
+ *
+ * The daemon does the move, because only it can hold the directory's lock while the
+ * name changes. When it cannot — another daemon is still running there, or the binary
+ * is missing or older than this option — the state stays where it is and is used
+ * there, and that choice is kept for the life of the process so two sessions never
+ * open two directories. Runs before anything creates the current directory. */
+function adoptStateDir(named: string | undefined, bin: string, ctx: any): void {
+  if (typeof named === "string" && named.length > 0) return
+  const base = hostDirectory(ctx)
+  const current = join(base, DEFAULT_STATE_DIR)
+  const former = join(base, FORMER_STATE_DIR)
+  if (registry.formerStateDirs?.has(base) || !existsSync(former)) return
+  if (existsSync(current)) {
+    log(`the state in ${former} is not used: ${current} exists and is the current name`)
+    return
+  }
+  const moved = spawnSync(bin, ["--adopt-state-dir", former, current], { encoding: "utf8", timeout: ADOPT_TIMEOUT_MS })
+  if (existsSync(current)) {
+    log(`the state directory ${former} is now ${current}`)
+    return
+  }
+  const reason = moved.error?.message ?? (moved.stderr?.trim() || `exit ${moved.status}`)
+  log(`the state stays in ${former} for now: ${reason}`)
+  registry.formerStateDirs ??= new Map()
+  registry.formerStateDirs.set(base, former)
+}
+
+/** A rename under a lock that is never waited for; the bound is for a binary that hangs. */
+const ADOPT_TIMEOUT_MS = 5_000
 
 /** The daemon's policy file, when the operator named none. Both sides read the
  * same file; the plugin carries the path only, and reads it with the same strictness
@@ -1158,6 +1202,10 @@ type PluginRegistry = {
   leaseOf: WeakMap<Backend, string>
   handovers: Map<string, Promise<void>>
   events: Map<string, EventLog>
+  /** Projects whose state could not be moved to the current default name, by project
+   * directory. Optional: an evaluation from before the rename made the registry
+   * without it. */
+  formerStateDirs?: Map<string, string>
 }
 
 function pluginRegistry(): PluginRegistry {
@@ -3930,16 +3978,16 @@ export const ACPOpenCode = Plugin.define({
     // `settings-v3.json` still shows the folds its server made.
     const chat = chatNotifier(ctx)
     if (chat !== null && typeof ctx?.session?.hook !== "function") {
-      let where: string
+      const locate = () => join(resolveStateDir((ctx.options ?? {})?.stateDir, ctx), "plugin-events.jsonl")
+      let path: string
       try {
-        where = resolveStateDir((ctx.options ?? {})?.stateDir, ctx)
+        path = locate()
       } catch (error) {
         log(`no notices: ${detailOf(error)}`)
         return () => undefined
       }
-      const path = join(where, "plugin-events.jsonl")
       log(`showing fold notices from ${path}`)
-      return watchNotices(path, chat)
+      return watchNotices(locate, chat)
     }
     // O1: one absolute path, resolved and checked here, read here, and passed to the
     // daemon verbatim. A file that cannot be resolved or parsed is a refusal to manage
@@ -3959,6 +4007,7 @@ export const ACPOpenCode = Plugin.define({
       return () => undefined
     }
     // N13: resolved once, absolute, and handed to every consumer unchanged.
+    adoptStateDir(options.stateDir, options.backend ?? DEFAULT_BACKEND, ctx)
     const stateDir = resolveStateDir(options.stateDir, ctx)
     // One daemon per state directory, shared with the process's other sessions: the
     // daemon locks the directory for its life, so a backend per session would hand the

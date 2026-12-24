@@ -207,7 +207,7 @@ const namedIds = (reply: any): string[] => {
 const expectedIds = (n: number, from = 0) => rows(n, from).map((item) => item.id)
 
 // Protocol v2 writes the lineage as a record log, not as one JSON object: a
-// header line `{"format":"acp-oc2-lineage","version":2}`, then one record per
+// header line `{"format":"folder-oc2-lineage","version":2}`, then one record per
 // change. `kind:"state"` and `kind:"rewrite"` records carry the remembered sets
 // (`merge_memory`), and a later record overrides an earlier one, so the
 // effective state is the last record that names each field. A v1 lineage was a
@@ -218,7 +218,7 @@ const lineageRecords = (path: string): Record<string, any>[] => {
     .filter((line) => line.trim().length > 0)
   if (lines.length === 0) return []
   const first = JSON.parse(lines[0]) as Record<string, any>
-  if (first.format !== "acp-oc2-lineage") return [first]
+  if (first.format !== "folder-oc2-lineage") return [first]
   return lines.slice(1).map((line) => JSON.parse(line) as Record<string, any>)
 }
 const lineageState = (path: string): Record<string, any> => {

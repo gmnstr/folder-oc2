@@ -57,7 +57,7 @@
 // one checkpoint-guide element per prompt, per-unit asks summing to no more than the
 // shared ask — to the prompts the wire actually carried. `--incremental-settings
 // <file> [--incremental-bin <path>]` runs a third arm with the test-only daemon
-// switch `ACP_OC2_ONE_UNIT=1` (each crossing cut to its first unit, so the proposal
+// switch `FOLDER_OC2_ONE_UNIT=1` (each crossing cut to its first unit, so the proposal
 // carries one ordinary single-summary ask through the same code path) and prints its
 // numbers without grading them: the proposal names that configuration as the baseline
 // batching is measured against, and this check invents no acceptance criterion for
@@ -407,12 +407,12 @@ try {
   console.log("     note: occupancy, lcp rows and page counts above are measurements of this stub run")
 
   // --- third arm, informational: needs the test-only daemon knob ---------------
-  // `ACP_OC2_ONE_UNIT=1` cuts each crossing to its FIRST unit, so the proposal
+  // `FOLDER_OC2_ONE_UNIT=1` cuts each crossing to its FIRST unit, so the proposal
   // carries one ordinary single-summary ask through the same code path. It is not
   // graded here: the proposal names it as the configuration batching is measured
   // against, and a call count is the only figure it produces.
   if (INCREMENTAL) {
-    const third = arm("incremental", INCREMENTAL, { ACP_OC2_ONE_UNIT: "1" }, INCREMENTAL_BIN ? ["--bin", INCREMENTAL_BIN] : [])
+    const third = arm("incremental", INCREMENTAL, { FOLDER_OC2_ONE_UNIT: "1" }, INCREMENTAL_BIN ? ["--bin", INCREMENTAL_BIN] : [])
     const thirdPrompt = third.calls.reduce((sum, call) => sum + call.promptChars, 0)
     const thirdMulti = multiOp(third).length
     const thirdSections = third.calls.filter((call) => (call.sections ?? 0) > 1).length
@@ -422,7 +422,7 @@ try {
         `  multi-op ${thirdMulti}  sectioned call(s) ${thirdSections}  pass ${third.pass}  run ${third.out}`,
     )
     if (thirdSections > 0) {
-      console.log("     the daemon did not honour ACP_OC2_ONE_UNIT (it still proposed sections), so this is not the unbatched arm")
+      console.log("     the daemon did not honour FOLDER_OC2_ONE_UNIT (it still proposed sections), so this is not the unbatched arm")
     }
   } else {
     console.log("     incremental      not run — pass --incremental-settings <file> once the daemon can offer one cut unit per proposal")

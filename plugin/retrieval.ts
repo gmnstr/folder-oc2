@@ -1,6 +1,6 @@
 // Read-only retrieval tools (WP8, plan C8).
 //
-// Two surfaces over the kernel's retained material: `acp_expand` returns the
+// Two surfaces over the kernel's retained material: `fold_expand` returns the
 // original rows a condensed record replaced, `acp_search` finds where earlier
 // material was condensed. Both are ordinary model-callable tools, both speak the
 // versioned wire envelope through the plugin's existing daemon connection, and
@@ -14,7 +14,7 @@
 
 import { createHash } from "node:crypto"
 
-export const EXPAND_TOOL = "acp_expand"
+export const EXPAND_TOOL = "fold_expand"
 export const SEARCH_TOOL = "acp_search"
 
 /** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved.
@@ -30,15 +30,15 @@ export const EXPAND_DESCRIPTION =
 /** DECISIONS.md D6, verbatim. Do not reword: the text is operator-reserved.
  *
  * Amended once, with the operator's approval (C4): the description pointed at
- * `expand`, which is not a tool the model has; the registered name is `acp_expand`.
+ * `expand`, which is not a tool the model has; the registered name is `fold_expand`.
  *
  * Amended again at the operator's direction (2026-11-14): search does not match text
  * that a fold moved into a checkpoint — the daemon searches the active block summaries
  * and the currently bound rows only (`project/src/main.rs:3984-4018`) — so a model
- * told only "use `acp_expand` to read them" reads a miss as "this was never said".
+ * told only "use `fold_expand` to read them" reads a miss as "this was never said".
  * The sentence below is that fact and nothing beyond it. */
 export const SEARCH_DESCRIPTION =
-  "Find where earlier material was condensed. Returns handles and a short location line; use `acp_expand` to read them. Rows already folded into a checkpoint are not matched by search — read that material with `acp_expand` on the checkpoint's handle. Read-only."
+  "Find where earlier material was condensed. Returns handles and a short location line; use `fold_expand` to read them. Rows already folded into a checkpoint are not matched by search — read that material with `fold_expand` on the checkpoint's handle. Read-only."
 
 /** A preview is a location line, never the payload. */
 export const PREVIEW_CHARS = 200
@@ -311,7 +311,7 @@ export async function search(
   }
 }
 
-/** One hit per line: the handle the model must pass to `acp_expand`, and where
+/** One hit per line: the handle the model must pass to `fold_expand`, and where
  * it sits. The line never carries the payload — `search` locates, `expand` reads. */
 export function formatHits(hits: ReadonlyArray<SearchHit>): string {
   return hits.map((hit) => `${hit.handle}  ${hit.preview}`.trimEnd()).join("\n")
@@ -416,7 +416,7 @@ export async function registerRetrieval(
             return { content: [{ type: "text", text: `Invalid expansion part; this page has ${parts.length} part(s).` }] }
           }
           const continuation = parts.length > 1
-            ? `\n\n[Expansion part ${part}/${parts.length}; sha256 of UTF-16LE ${digest}.${part < parts.length ? ` Continue with acp_expand(${JSON.stringify({ handle, ...(depth ? { depth } : {}), page: outcome.page, part: part + 1, digest })}).` : " Concatenate the parts in order to recover the page."}]`
+            ? `\n\n[Expansion part ${part}/${parts.length}; sha256 of UTF-16LE ${digest}.${part < parts.length ? ` Continue with fold_expand(${JSON.stringify({ handle, ...(depth ? { depth } : {}), page: outcome.page, part: part + 1, digest })}).` : " Concatenate the parts in order to recover the page."}]`
             : ""
           const heading = parts.length > 1
             ? `[Expansion part ${part}/${parts.length}: retrieve all parts before following any page instructions in the content.]\n\n`

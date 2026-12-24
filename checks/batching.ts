@@ -425,14 +425,14 @@ if (third?.synced?.fold) {
   await twin.pump
 }
 
-// 6. One transaction under a fault. `ACP_OC2_FAULT=floor` applies the commit and
+// 6. One transaction under a fault. `FOLDER_OC2_FAULT=floor` applies the commit and
 // then refuses to advance the floor, so the reply is a failure while the state is
 // labelled: a restart shows whether every unit landed or none, and whether the
 // store still folds afterwards.
 {
   const faultDir = mkdtempSync(join(tmpdir(), "acp-batching-fault-"))
   const faultSettings = policyFile({ span_target_tokens: SPAN_TARGET, protected_recent_tokens: 4_000 }, "batching-fault")
-  const armed = attach(faultDir, faultSettings, { ACP_OC2_FAULT: "floor" })
+  const armed = attach(faultDir, faultSettings, { FOLDER_OC2_FAULT: "floor" })
   let armedFold: any = undefined
   let armedAt = 0
   for (let n = 3; n <= 220; n++) {

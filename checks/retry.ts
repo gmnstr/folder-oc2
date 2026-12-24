@@ -9,7 +9,7 @@
 // next `sync` either reconciled a second time (renumbering, double-bumping the epoch)
 // or refused to open at all.
 //
-// `ACP_OC2_FAULT` injects exactly one such failure per daemon process. This check
+// `FOLDER_OC2_FAULT` injects exactly one such failure per daemon process. This check
 // drives a failed reconcile and a failed re-projection, then proves that the *next*
 // daemon repairs the transition by replaying it — without `reset`, and with the rows
 // settled afterwards.
@@ -25,7 +25,7 @@ const session = "ses_retry_checks"
 
 function daemon(fault?: string) {
   const env = { ...process.env }
-  if (fault) env.ACP_OC2_FAULT = fault
+  if (fault) env.FOLDER_OC2_FAULT = fault
   const proc = Bun.spawn(daemonArgv(dir, [], policyFile()), { stdin: "pipe", stdout: "pipe", stderr: "inherit", env })
   let buffer = ""
   // The bound every call is held to. A request with no reply inside it fails and

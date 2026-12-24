@@ -2,7 +2,7 @@
 //
 // Run: bun checks/state-dir.ts
 //
-// `.acp-oc2` used to travel to the daemon exactly as written. The daemon resolves a
+// `.folder-oc2` used to travel to the daemon exactly as written. The daemon resolves a
 // relative state directory against its own working directory, so a session whose
 // host ran from two places would journal into two directories, and the event log
 // the shim writes would sit in a third. The shim now resolves the directory once,
@@ -96,7 +96,7 @@ async function spawnWith(options: Record<string, unknown>, projectDirectory?: st
   const recorded = stub()
   const { ctx, added } = context(projectDirectory, { ...options, backend: recorded.bin, settingsFile: SHIPPED })
   await ACPOpenCode.setup(ctx)
-  const expand = added.find((entry: any) => entry.name === "acp_expand")
+  const expand = added.find((entry: any) => entry.name === "fold_expand")
   if (expand !== undefined) {
     await expand.execute({ handle: "blk:0" }, { sessionID: "ses_state" }).catch(() => undefined)
   }
@@ -111,14 +111,14 @@ async function spawnWith(options: Record<string, unknown>, projectDirectory?: st
   check("the state directory is absolute", isAbsolute(argv[0] ?? ""), JSON.stringify(argv[0]))
   check(
     "the state directory is the host's project directory plus the default name",
-    argv[0] === join(project, ".acp-oc2"),
+    argv[0] === join(project, ".folder-oc2"),
     JSON.stringify(argv[0]),
   )
   check("--settings still follows the state directory", argv[1] === "--settings", JSON.stringify(argv))
   check(
     "the event log's directory is the same absolute path, created at setup",
-    existsSync(join(project, ".acp-oc2")),
-    join(project, ".acp-oc2"),
+    existsSync(join(project, ".folder-oc2")),
+    join(project, ".folder-oc2"),
   )
 }
 
@@ -148,12 +148,16 @@ async function spawnWith(options: Record<string, unknown>, projectDirectory?: st
 
 // 4. No option and no host directory: the process working directory is the only
 //    honest answer left, and it is still absolute.
+//    A directory of its own, so state left in the caller's does not decide this.
 {
+  const elsewhere = join(dir, "elsewhere")
+  mkdirSync(elsewhere)
+  process.chdir(elsewhere)
   const argv = await spawnWith({})
   check("a missing host directory still yields an absolute state directory", isAbsolute(argv[0] ?? ""), JSON.stringify(argv[0]))
   check(
     "the fallback is the process working directory plus the default name",
-    argv[0] === join(process.cwd(), ".acp-oc2"),
+    argv[0] === join(process.cwd(), ".folder-oc2"),
     JSON.stringify(argv[0]),
   )
 }

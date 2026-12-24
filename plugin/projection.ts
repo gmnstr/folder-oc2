@@ -95,7 +95,7 @@ const DELIMITER_TEST = /<(\s*\/?\s*conversation\s*-?\s*checkpoint)/i
  * leaves ordinary text alone — there is no blanket escaping.
  *
  * Only the *rendered* body is transformed. The stored summary bytes the daemon
- * committed, and what `acp_expand` returns for the block, are untouched: retrieval
+ * committed, and what `fold_expand` returns for the block, are untouched: retrieval
  * stays authoritative, and this is a presentation rule about the model-visible
  * array. The daemon never renders a projection — it prices the envelope from the
  * same text (`protocol/checkpoint-envelope.txt`) and bills it — so this transform
@@ -267,7 +267,7 @@ const placeGuidance = (
   if (text.length === 0) return false
   // One presentation definition: the guide is this module's own text, so an
   // entry carrying any other bytes is a second, unreviewed description of what
-  // `acp_expand` does — and it could name a handle, which would turn the one
+  // `fold_expand` does — and it could name a handle, which would turn the one
   // element outside every frame into a record. Refused whole.
   if (text !== checkpointGuide()) return false
   // A projection that carries a guide with nothing after it, or two guides, is

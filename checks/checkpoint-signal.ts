@@ -103,7 +103,8 @@ function startDaemon(): Daemon {
     "checkpoint-signal",
   )
   const argv = daemonArgv(dir, [], settings)
-  if (process.env.ACP_OC2_DAEMON) argv[0] = process.env.ACP_OC2_DAEMON
+  const named = process.env.FOLDER_OC2_DAEMON ?? process.env.ACP_OC2_DAEMON
+  if (named) argv[0] = named
   const proc = Bun.spawn(argv, { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   const waiting: Array<(value: Record<string, unknown>) => void> = []
   const decoder = new TextDecoder()

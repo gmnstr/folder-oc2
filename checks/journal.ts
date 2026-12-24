@@ -721,7 +721,7 @@ if (journalBeforeRestartWork >= 256 * 1024) {
 // here is the other side of the rename: a process that dies immediately after the
 // checkpoint replaced the journal, with the reply never sent. `DurableHost`
 // exposes no fault injection and the rename is not reachable from a check, so the
-// daemon arms it itself — `ACP_OC2_FAULT=compact` ends the process right after the
+// daemon arms it itself — `FOLDER_OC2_FAULT=compact` ends the process right after the
 // checkpoint is recorded, debug builds only. A store that survived this has read
 // a journalless file and still agrees with the kernel it was checkpointed at,
 // which is what a stale temp file cannot show.
@@ -735,7 +735,7 @@ const heavyRow = (i: number) => ({
 })
 
 proc?.kill()
-await start(dir, { ACP_OC2_FAULT: "compact" })
+await start(dir, { FOLDER_OC2_FAULT: "compact" })
 const crashRows: ReturnType<typeof heavyRow>[] = []
 let lastGood: { projection: string; commitRev: number; blocks: number } | null = null
 let diesAtCheckpoint = false

@@ -5,7 +5,7 @@
 // checkout, a HEAD that is not the pinned commit, and a checkout with tracked
 // modifications all fail the build with the command that fixes it.
 //
-// `ACP_OC2_ALLOW_DIRTY=1` downgrades the dirty-tree check alone to a warning: a
+// `FOLDER_OC2_ALLOW_DIRTY=1` downgrades the dirty-tree check alone to a warning: a
 // developer mid-change in the sibling can still build, but the pin itself is
 // never forgiven.
 
@@ -120,15 +120,17 @@ fn main() {
             .map(|line| line.trim().to_string())
             .collect::<Vec<_>>()
             .join("\n  ");
-        if std::env::var("ACP_OC2_ALLOW_DIRTY").as_deref() == Ok("1") {
+        // The former name, `ACP_OC2_ALLOW_DIRTY`, is still honoured.
+        let allowed = std::env::var("FOLDER_OC2_ALLOW_DIRTY").or_else(|_| std::env::var("ACP_OC2_ALLOW_DIRTY"));
+        if allowed.as_deref() == Ok("1") {
             println!(
-                "cargo:warning=folder has tracked modifications and ACP_OC2_ALLOW_DIRTY=1 is set:\n  {paths}"
+                "cargo:warning=folder has tracked modifications and FOLDER_OC2_ALLOW_DIRTY=1 is set:\n  {paths}"
             );
         } else {
             panic!(
                 "folder has tracked modifications at {expected}:\n  {paths}\n  \
                  the kernel that builds is not the kernel the checks name:\n  \
-                 git -C {SIBLING} stash    (or set ACP_OC2_ALLOW_DIRTY=1 for a deliberate local build)"
+                 git -C {SIBLING} stash    (or set FOLDER_OC2_ALLOW_DIRTY=1 for a deliberate local build)"
             );
         }
     }

@@ -8,7 +8,7 @@
  * `expand()` directly: the reachability cases take the tool spec that
  * `registerRetrieval` actually registers and call its `execute`, with a handle read
  * off the displayed frame. A regression asserting
- * `checkpointEnvelope("blk:9", "").includes("acp_expand")` would pass while the
+ * `checkpointEnvelope("blk:9", "").includes("fold_expand")` would pass while the
  * tool refused the handle; these cannot.
  *
  * Stub daemon only: replies are canned frames shaped as the daemon's `expand`
@@ -90,7 +90,7 @@ function sentLines(marker: string): any[] {
   })
 }
 
-/** The registered `acp_expand` spec, obtained the way the host obtains it. */
+/** The registered `fold_expand` spec, obtained the way the host obtains it. */
 async function specFor(bin: string): Promise<any> {
   const added: any[] = []
   const ctx = {
@@ -129,7 +129,7 @@ const frame = checkpointEnvelope("blk:7", BODY)
 
 check(
   "the checkpoint names the registered tool, not a bare expand",
-  frame.includes("`acp_expand`") && !frame.includes('expand("'),
+  frame.includes("`fold_expand`") && !frame.includes('expand("'),
   frame.split("\n").slice(1, 5).join(" | "),
 )
 check(
@@ -163,7 +163,7 @@ const ADVERTISED = /handle="([^"]+)"/.exec(frame)?.[1] ?? ""
     ],
   ])
   const spec = await specFor(bin)
-  check("the acp_expand spec is registered", spec !== undefined && typeof spec.execute === "function")
+  check("the fold_expand spec is registered", spec !== undefined && typeof spec.execute === "function")
   const result = await spec.execute({ handle: ADVERTISED }, { sessionID: SESSION })
   const text = textOf(result)
   check(
@@ -234,7 +234,7 @@ const pagedSpec = await specFor(paged.bin)
 
 // Walk the record from its first page to its last using only what each page
 // prints: the continuation call is parsed out of the text and executed as written.
-const CALL = /Next page: call acp_expand with \{ handle: "([^"]+)"(?:, depth: "([^"]+)")?, page: (\d+) \}\./
+const CALL = /Next page: call fold_expand with \{ handle: "([^"]+)"(?:, depth: "([^"]+)")?, page: (\d+) \}\./
 {
   const first = textOf(await pagedSpec.execute({ handle: ADVERTISED, depth: "full", page: 1 }, { sessionID: SESSION }))
   check("a paged answer prints its page position in the content", /page 1 of 3/.test(first), first.slice(0, 200))
@@ -326,7 +326,7 @@ const CALL = /Next page: call acp_expand with \{ handle: "([^"]+)"(?:, depth: "(
     'expand("blk:7").'
   check(
     "control: the old notice named no tool the model has",
-    !legacyNotice.includes("acp_expand") && legacyNotice.includes('expand("blk:7")'),
+    !legacyNotice.includes("fold_expand") && legacyNotice.includes('expand("blk:7")'),
   )
   check(
     "control: the old notice never separated the two depths",

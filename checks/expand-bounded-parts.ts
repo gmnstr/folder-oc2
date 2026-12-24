@@ -6,7 +6,7 @@ const original = payload
 const specs: any[] = []
 const ctx = { tool: { transform: async (fn: any) => fn({ list: () => [], add: (s: any) => specs.push(s) }) } }
 await registerRetrieval(ctx, { timeoutMs: 1000, backend: { call: async () => ({ items: [{ handle: "row:1", text: payload }], page: 1, pages: 1 }) } })
-const tool = specs.find((s) => s.name === "acp_expand")
+const tool = specs.find((s) => s.name === "fold_expand")
 if (!tool) throw new Error("tool not registered")
 const run = (input: object) => tool.execute(input, { sessionID: "test" })
 const full = await expand({ session: "test", timeoutMs: 1000, backend: { call: async () => ({ items: [{ handle: "row:1", text: original }], page: 1, pages: 1 }) } }, "row:1", "full")

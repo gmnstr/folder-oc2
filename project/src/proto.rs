@@ -10,7 +10,7 @@
 //! - `RawCache` reuses a row's serialisation only when the incoming `serde_json`
 //!   value is equal to the cached one, and equal values serialise identically.
 //!
-//! `ACP_OC2_PROTO_VERIFY=1` recomputes every cached answer the original way and
+//! `FOLDER_OC2_PROTO_VERIFY=1` recomputes every cached answer the original way and
 //! aborts on the first disagreement; the oracle runs use it.
 
 use std::os::unix::fs::MetadataExt;
@@ -18,7 +18,7 @@ use std::path::Path;
 
 pub fn verify() -> bool {
     thread_local! {
-        static ON: bool = std::env::var_os("ACP_OC2_PROTO_VERIFY").is_some();
+        static ON: bool = crate::former::var_os("FOLDER_OC2_PROTO_VERIFY", "ACP_OC2_PROTO_VERIFY").is_some();
     }
     ON.with(|on| *on)
 }
@@ -185,6 +185,8 @@ pub struct HeldMirror {
     pub stamp: Option<Stamp>,
     pub is_log: bool,
     pub declared: Option<u64>,
+    /// The file still names its format as it was called before the rename.
+    pub former: bool,
     pub ends_nl: bool,
     pub existing_len: usize,
     pub disk: Vec<(String, String)>,
@@ -278,10 +280,10 @@ mod tests {
     }
 }
 
-/// `ACP_OC2_PROTO_COMPACT_RATIO=N` (N >= 2): checkpoint on bytes only once the
+/// `FOLDER_OC2_PROTO_COMPACT_RATIO=N` (N >= 2): checkpoint on bytes only once the
 /// journal is N times the size the last checkpoint left. Unset keeps the shipped rule.
 pub fn compact_ratio() -> Option<u64> {
-    std::env::var("ACP_OC2_PROTO_COMPACT_RATIO").ok()?.parse::<u64>().ok().filter(|ratio| *ratio >= 2)
+    crate::former::var("FOLDER_OC2_PROTO_COMPACT_RATIO", "ACP_OC2_PROTO_COMPACT_RATIO")?.parse::<u64>().ok().filter(|ratio| *ratio >= 2)
 }
 
 /// A token naming one kept row list: unique within this process, and prefixed with a

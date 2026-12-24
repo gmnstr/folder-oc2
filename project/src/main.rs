@@ -71,6 +71,7 @@ mod config;
 // The digest is the model-free leaf move: `digest_oversized` reaches it from
 // `structure()` when a row is larger than a summary prompt should carry.
 mod digest;
+mod former;
 // The projection digest names the materialised projection as one string, so two
 // readers can tell they hold the same entries without comparing the entries.
 mod projection_digest;
@@ -204,7 +205,7 @@ fn settings_path(argument: &str) -> Result<PathBuf, String> {
 /// `checks/settings.ts` compares that printout against the policy the shim read from
 /// the same file, which is the only way to prove the two loaders agree on values and
 /// not only on verdicts.
-fn arguments() -> (PathBuf, PathBuf, bool) {
+fn arguments() -> (Option<PathBuf>, PathBuf, bool) {
     let mut state_dir: Option<PathBuf> = None;
     let mut settings_file: Option<PathBuf> = None;
     let mut print_settings = false;
@@ -251,11 +252,26 @@ fn arguments() -> (PathBuf, PathBuf, bool) {
         }
         std::process::exit(2);
     };
-    (
-        state_dir.unwrap_or_else(|| PathBuf::from(".acp-oc2")),
-        settings_file,
-        print_settings,
-    )
+    (state_dir, settings_file, print_settings)
+}
+
+/// `--adopt-state-dir <former> <current>`: move a state directory and exit.
+///
+/// The shim asks for this before it resolves its default directory, because the shim
+/// writes its own event log there and cannot take the daemon's lock to move it
+/// safely itself. Exit 3 is the lock and nothing else, as it is for a start.
+fn adopt_and_exit(mut argv: impl Iterator<Item = String>) -> ! {
+    let (Some(old), Some(new), None) = (argv.next(), argv.next(), argv.next()) else {
+        eprintln!("[folder-oc2d] refusing to start: --adopt-state-dir needs the former and the current path");
+        std::process::exit(2);
+    };
+    match former::adopt_state_dir(Path::new(&old), Path::new(&new)) {
+        Ok(_) => std::process::exit(0),
+        Err(detail) => {
+            eprintln!("[folder-oc2d] refusing to move the state directory: {detail}");
+            std::process::exit(if detail.starts_with("state_dir_locked") { 3 } else { 2 });
+        }
+    }
 }
 
 /// Take the state directory's exclusive advisory lock, or say who holds it.
@@ -272,6 +288,11 @@ fn state_dir_lock(dir: &Path) -> Result<std::fs::File, String> {
     if let Err(error) = std::fs::create_dir_all(dir) {
         return Err(format!("the state directory {} cannot be created: {error}", dir.display()));
     }
+    lock_in(dir)
+}
+
+/// `state_dir_lock` for a directory that has to be there already.
+fn lock_in(dir: &Path) -> Result<std::fs::File, String> {
     let path = dir.join(".lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -293,6 +314,10 @@ fn state_dir_lock(dir: &Path) -> Result<std::fs::File, String> {
 }
 
 fn main() {
+    let mut argv = std::env::args().skip(1);
+    if argv.next().as_deref() == Some("--adopt-state-dir") {
+        adopt_and_exit(argv);
+    }
     let (state_dir, settings_file, print_settings) = arguments();
     // Read before the loop, and before any session exists: a file this build
     // cannot read is not a policy to run with, and a daemon that started anyway
@@ -316,8 +341,17 @@ fn main() {
     // The state directory's lock, taken before the journal is opened and held for
     // the life of the process: `_lock` is bound here so it is dropped on every
     // return path, including the end of the stdin loop.
-    let _lock = match state_dir_lock(&state_dir) {
-        Ok(file) => file,
+    // Only the default directory has a former name; a path the caller states is opened
+    // as stated.
+    let opened = match state_dir {
+        Some(dir) => Ok(dir),
+        None => {
+            let current = PathBuf::from(former::STATE_DIR);
+            former::adopt_state_dir(Path::new(former::FORMER_STATE_DIR), &current).map(|_| current)
+        }
+    };
+    let (_lock, state_dir) = match opened.and_then(|dir| state_dir_lock(&dir).map(|file| (file, dir))) {
+        Ok(held) => held,
         Err(detail) => {
             eprintln!("[folder-oc2d] refusing to start: {detail}");
             std::process::exit(3);
@@ -358,7 +392,7 @@ struct Daemon {
     /// `None`: `main` refuses to start without `--settings`, and the tests construct
     /// a session from the shipped file explicitly.
     settings: config::Config,
-    /// The trace file the loop appends to, when `ACP_OC2_TRACE` asked for one, and
+    /// The trace file the loop appends to, when `FOLDER_OC2_TRACE` asked for one, and
     /// how many entries have been written to it. `status` publishes both so a caller
     /// can line its own view up with the file without reading it.
     events: Option<Trace>,
@@ -376,7 +410,7 @@ impl Daemon {
             Ok(here) if dir.is_relative() => here.join(&dir),
             _ => dir.clone(),
         });
-        let events = std::env::var_os("ACP_OC2_TRACE")
+        let events = former::var_os("FOLDER_OC2_TRACE", "ACP_OC2_TRACE")
             .map(|_| Trace { path: abs.join("trace.log"), seq: 0 });
         Daemon { dir, abs, sessions: HashMap::new(), tick: 0, settings, events }
     }
@@ -1691,10 +1725,12 @@ const SUPPRESSED_CAP: usize = 64;
 const COMPACT_EVERY: u32 = 8;
 
 /// The first line of a lineage record log. A file whose first line is not exactly
-/// this is a version 1 snapshot: one JSON object, as `Lineage::to_json` writes it.
+/// this is a version 1 snapshot: one JSON object, as `Lineage::to_json` writes it —
+/// or a record log under the format's former name, `former::LINEAGE_HEADER`, which
+/// replays by the same rules and is converted by the same first write.
 /// Reading never rewrites: the snapshot is converted on the first write that has to
 /// change it, and that conversion is the last whole-file write of that shape.
-const LINEAGE_HEADER: &str = r#"{"format":"acp-oc2-lineage","version":2}"#;
+const LINEAGE_HEADER: &str = r#"{"format":"folder-oc2-lineage","version":2}"#;
 
 /// The format this daemon writes, and the highest one it reads.
 ///
@@ -1715,7 +1751,7 @@ const HELD_VERSION: u64 = 3;
 /// the row list — rows to append, a prefix to keep, rows to drop, or a reset — so a
 /// sync appends only what changed, and a fold appends the rows it retired instead
 /// of rewriting every row that survived.
-const HELD_HEADER: &str = r#"{"format":"acp-oc2-held","version":3}"#;
+const HELD_HEADER: &str = r#"{"format":"folder-oc2-held","version":3}"#;
 
 /// The size at which the held-row log is rewritten rather than appended to.
 ///
@@ -4005,6 +4041,7 @@ impl Session {
                 stamp: current,
                 is_log: existing.trim_start().starts_with('{'),
                 declared,
+                former: Session::held_former_name(&existing),
                 ends_nl: existing.is_empty() || existing.ends_with('\n'),
                 existing_len: existing.len(),
                 disk,
@@ -4014,7 +4051,7 @@ impl Session {
             return Err(Failure::new("internal", "the held-row mirror is missing after a read"));
         };
         Session::held_refuse_newer(mirror.declared)?;
-        let upgrade = matches!(mirror.declared, Some(version) if version < HELD_VERSION);
+        let upgrade = mirror.former || matches!(mirror.declared, Some(version) if version < HELD_VERSION);
         let same = mirror.disk.len() == items.len()
             && mirror
                 .disk
@@ -4045,6 +4082,7 @@ impl Session {
                 stamp: proto::stamp(path),
                 is_log: whole.trim_start().starts_with('{'),
                 declared: Session::held_declared_version(&whole),
+                former: false,
                 ends_nl: whole.is_empty() || whole.ends_with('\n'),
                 existing_len: whole.len(),
                 disk: Session::held_replay(&whole).unwrap_or_default(),
@@ -4090,7 +4128,7 @@ impl Session {
         Ok(())
     }
 
-    /// `ACP_OC2_PROTO_VERIFY`: the mirror must say what a fresh read of the file says.
+    /// `FOLDER_OC2_PROTO_VERIFY`: the mirror must say what a fresh read of the file says.
     fn held_verify(&self, path: &Path, items: &[Message]) {
         if !proto::verify() {
             return;
@@ -4105,6 +4143,7 @@ impl Session {
         assert_eq!(mirror.existing_len, text.len(), "proto: held mirror length drifted");
         assert_eq!(mirror.ends_nl, text.is_empty() || text.ends_with('\n'), "proto: held mirror newline drifted");
         assert_eq!(mirror.declared, Session::held_declared_version(&text), "proto: held mirror version drifted");
+        assert_eq!(mirror.former, Session::held_former_name(&text), "proto: held mirror name drifted");
         assert_eq!(mirror.is_log, text.trim_start().starts_with('{'), "proto: held mirror shape drifted");
         assert_eq!(mirror.stamp, proto::stamp(path), "proto: held mirror stamp drifted");
     }
@@ -4123,6 +4162,17 @@ impl Session {
             .filter(|fact| fact.get("format").is_some())
             .filter_map(|fact| fact.get("version").and_then(|version| version.as_u64()))
             .max()
+    }
+
+    /// Whether a held-row file still carries the format name from before the rename.
+    ///
+    /// The facts are the same, so it replays as it always did; the first write takes
+    /// the whole-file path an older version takes, which leaves the current name.
+    fn held_former_name(text: &str) -> bool {
+        text.lines()
+            .filter(|line| line.contains(former::HELD_FORMAT))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+            .any(|fact| fact.get("format").and_then(|name| name.as_str()) == Some(former::HELD_FORMAT))
     }
 
     /// Refuse a file whose facts this daemon cannot read.
@@ -4154,7 +4204,7 @@ impl Session {
     ///
     /// Only tests call this. Production writes through `held_write_mirrored`, which
     /// keeps the file's contents between calls; it has to produce exactly the facts
-    /// and whole-file bodies pinned here, and `ACP_OC2_PROTO_VERIFY` re-reads the
+    /// and whole-file bodies pinned here, and `FOLDER_OC2_PROTO_VERIFY` re-reads the
     /// file to check that it does.
     #[cfg(test)]
     fn held_write(path: &Path, now: &[(String, String)]) -> Result<(), Failure> {
@@ -4164,7 +4214,8 @@ impl Session {
         Session::held_refuse_newer(declared)?;
         let disk = Session::held_replay(&existing).unwrap_or_default();
         let snapshot = Session::held_snapshot(now);
-        let upgrade = matches!(declared, Some(version) if version < HELD_VERSION);
+        let upgrade = Session::held_former_name(&existing)
+            || matches!(declared, Some(version) if version < HELD_VERSION);
         let oversized = Session::held_oversized(existing.len(), snapshot.len());
         if is_log && !upgrade && !oversized && disk == now {
             return Ok(());
@@ -4410,7 +4461,7 @@ impl Session {
         if fault_once(&FAULT_RECONCILE) {
             return Err(Failure::new(
                 "reconcile",
-                "injected fault: the rewrite is in memory and nothing is recorded (ACP_OC2_FAULT=reconcile)",
+                "injected fault: the rewrite is in memory and nothing is recorded (FOLDER_OC2_FAULT=reconcile)",
             ));
         }
         let (outcome, commit_rev) =
@@ -4459,7 +4510,7 @@ impl Session {
             if fault_once(&FAULT_REPROJECT) {
                 return Err(Failure::new(
                     "reproject",
-                    "injected fault: the blocks are invalidated and the rows are unaccounted (ACP_OC2_FAULT=reproject)",
+                    "injected fault: the blocks are invalidated and the rows are unaccounted (FOLDER_OC2_FAULT=reproject)",
                 ));
             }
             let retired = &mut self.retired_views;
@@ -4922,7 +4973,7 @@ impl Session {
                     // row it replaces as its anchor and as its only cover, so the
                     // shim places it there and carries no `message` entry for the
                     // row itself. The pointers it states are handles into rows
-                    // that are still in the projection, so `acp_expand` reads the
+                    // that are still in the projection, so `fold_expand` reads the
                     // covered text back verbatim.
                     if withheld.contains(msg) {
                         continue;
@@ -6997,7 +7048,7 @@ impl Session {
         self.pending = None;
         self.fold_state = FoldState::Idle;
         // A crash exactly between the record and the reply: the marker and the
-        // lineage are durable, and this turn never answers. `ACP_OC2_FAULT=gap`
+        // lineage are durable, and this turn never answers. `FOLDER_OC2_FAULT=gap`
         // arms it once, in a debug build only. This is the case the shim's
         // fail-closed branch exists for — it must refuse, not dispatch the rows
         // the daemon just promised away.
@@ -7219,12 +7270,12 @@ impl Session {
         let Some(floor) = self.floor.as_ref() else { return Ok(()) };
         // The one failure the rest of the commit path cannot reach: the kernel has
         // already accepted the proposal, so this is exactly the state a proposal id
-        // must survive. `ACP_OC2_FAULT=floor` arms it once, in a debug build only.
+        // must survive. `FOLDER_OC2_FAULT=floor` arms it once, in a debug build only.
         if fault_once(&FAULT_FLOOR) {
             return Err(Failure::new(
                 "floor",
                 &format!(
-                    "injected fault: the floor was not advanced after {rev:?}; the commit ({accept}) is applied and the floor lags it (ACP_OC2_FAULT=floor)"
+                    "injected fault: the floor was not advanced after {rev:?}; the commit ({accept}) is applied and the floor lags it (FOLDER_OC2_FAULT=floor)"
                 ),
             ));
         }
@@ -7292,7 +7343,7 @@ impl Session {
                 let _ = self.compact_lineage();
                 // The checkpoint has replaced the journal and nothing else has
                 // happened yet: the process dies here with the store holding one
-                // committed pair and the reply never sent. `ACP_OC2_FAULT=compact`
+                // committed pair and the reply never sent. `FOLDER_OC2_FAULT=compact`
                 // arms this once, in a debug build only. A stale temp file cannot
                 // stand in for it — that tests the writer's read-back, not what a
                 // reader finds after a rewrite it did not get to report.
@@ -7813,13 +7864,13 @@ fn starts_unit(host: &DurableHost, msg: MsgId) -> bool {
 ///
 /// ```text
 /// cargo build --features one-unit                        # the measurement build
-/// strings target/debug/folder-oc2d | grep ACP_OC2_ONE_UNIT  # empty for a default build
-/// env ACP_OC2_ONE_UNIT=1 target/debug/folder-oc2d …          # the arm itself
+/// strings target/debug/folder-oc2d | grep FOLDER_OC2_ONE_UNIT  # empty for a default build
+/// env FOLDER_OC2_ONE_UNIT=1 target/debug/folder-oc2d …          # the arm itself
 /// ```
 #[cfg(feature = "one-unit")]
 fn one_unit_only() -> bool {
     static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ONE.get_or_init(|| std::env::var("ACP_OC2_ONE_UNIT").map(|value| value != "0").unwrap_or(false))
+    *ONE.get_or_init(|| former::var("FOLDER_OC2_ONE_UNIT", "ACP_OC2_ONE_UNIT").map(|value| value != "0").unwrap_or(false))
 }
 
 /// The default build has no such arm: the crossing always spends every unit the
@@ -8028,7 +8079,7 @@ fn view_tokens(view: &RenderView, shared: bool) -> u64 {
 ///
 /// `protocol/checkpoint-envelope.txt` is the single definition: the four head lines
 /// that name the handle and say the record is historical context rather than
-/// instructions, then the five lines that say how to read it back with `acp_expand`.
+/// instructions, then the five lines that say how to read it back with `fold_expand`.
 /// `plugin/checkpoint-text.ts` is generated from the same file and
 /// `checks/envelope-parity.ts` fails when either side drifts from it, so the two
 /// renderers and this price cannot disagree about a character.
@@ -8628,7 +8679,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
         return Err(Failure::new(
             "durability",
             &format!(
-                "injected fault: {} was replaced and its directory was not synced (ACP_OC2_FAULT=dirsync)",
+                "injected fault: {} was replaced and its directory was not synced (FOLDER_OC2_FAULT=dirsync)",
                 path.display()
             ),
         ));
@@ -8801,7 +8852,7 @@ fn parse_obligations(value: &serde_json::Value) -> Result<Option<ObligationDocum
 
 /// What the daemon already put on disk: the state the last record left, how many
 /// records the file holds, how many bytes are durable, and whether the file is a
-/// record log at all.
+/// record log under the current header, which is the only kind that is appended to.
 ///
 /// Held in memory so the ordinary sync path appends the difference instead of
 /// reading and comparing a document proportional to the whole history (C10b).
@@ -8987,7 +9038,8 @@ fn lineage_read(text: &str, path: &Path) -> Result<LineageLog, Failure> {
         )
     };
     let header = text.split('\n').next().unwrap_or("");
-    if header != LINEAGE_HEADER {
+    let current = header == LINEAGE_HEADER;
+    if !current && header != former::LINEAGE_HEADER {
         let lineage = Lineage::parse(text.trim_end_matches('\n')).map_err(unusable)?;
         return Ok(LineageLog {
             state: lineage,
@@ -9122,7 +9174,7 @@ fn lineage_read(text: &str, path: &Path) -> Result<LineageLog, Failure> {
         )));
     }
     state.check().map_err(unusable)?;
-    Ok(LineageLog { state, records, bytes: consumed, log: true })
+    Ok(LineageLog { state, records, bytes: consumed, log: current })
 }
 
 /// Apply the metadata a record states, leaving what it does not mention alone.
@@ -9551,7 +9603,7 @@ static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
 
 /// Test-only hook: make the named step fail exactly once.
 ///
-/// `ACP_OC2_FAULT=reconcile`, `reproject`, `dirsync`, `floor`, `gap` or `compact`
+/// `FOLDER_OC2_FAULT=reconcile`, `reproject`, `dirsync`, `floor`, `gap` or `compact`
 /// arms one failure, and the first attempt at that step returns before doing it. The
 /// flag is consumed by the attempt, so the replay that follows sees a clean run —
 /// which is what lets a check prove that a retry repairs the half-finished
@@ -9569,7 +9621,7 @@ fn fault_once(flag: &AtomicBool) -> bool {
     #[cfg(debug_assertions)]
     {
         FAULT_ARMED.call_once(|| {
-            let armed = std::env::var("ACP_OC2_FAULT").unwrap_or_default();
+            let armed = former::var("FOLDER_OC2_FAULT", "ACP_OC2_FAULT").unwrap_or_default();
             for part in armed.split(',') {
                 match part.trim() {
                     "reconcile" => FAULT_RECONCILE.store(true, Ordering::SeqCst),
@@ -14012,7 +14064,7 @@ mod envelope_tests {
         for handle in ["blk:0", "blk:7", "blk:1042"] {
             assert_eq!(
                 envelope_chars(handle, false) - envelope_chars(handle, true),
-                398,
+                399,
                 "hoisting the guidance out of a block removes the five guidance lines and \
                  the newline that joined them to the head ({handle})"
             );
@@ -14554,6 +14606,34 @@ mod lineage_log_tests {
         let log = replayed(&reopened);
         assert!(log.log, "the converted file is a log");
         assert_eq!(items(&log), live(&reopened), "and it replays to the session");
+    }
+
+    /// A record log under the former header is replayed as one, and the first append
+    /// rewrites it whole under the current header with nothing lost.
+    #[test]
+    fn a_log_under_the_former_header_is_replayed_and_converted() {
+        let dir = scratch("former");
+        let mut session = plain_session(dir.clone(), "ses_log", 100_000);
+        let all = rows(5);
+        session.sync(&all[..3], None, None).expect("first rows");
+        let before = live(&session);
+        drop(session);
+        let path = dir.join("ses_log.lineage");
+        let text = fs::read_to_string(&path).expect("lineage");
+        let seed = text.replacen(LINEAGE_HEADER, former::LINEAGE_HEADER, 1);
+        assert_ne!(seed, text, "the seed carries the former header");
+        fs::write(&path, &seed).expect("seed");
+
+        let read = lineage_read(&seed, &path).expect("a former header parses");
+        assert!(!read.log, "it is not appended to");
+        assert_eq!(items(&read), before, "it says what was written");
+
+        let mut reopened = plain_session(dir.clone(), "ses_log", 100_000);
+        reopened.sync(&all, None, None).expect("append after conversion");
+        let text = fs::read_to_string(&path).expect("lineage");
+        assert_eq!(text.split('\n').next(), Some(LINEAGE_HEADER));
+        assert_eq!(items(&replayed(&reopened)), live(&reopened), "and it replays to the session");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The record log is not a place to relax validation: a row at or past its own
@@ -17530,6 +17610,37 @@ mod held_file_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A log of the current version under the former name replays unchanged, and the
+    /// first write leaves the same rows under the current name.
+    #[test]
+    fn a_log_under_the_former_name_is_converted_by_the_first_write() {
+        let dir = scratch("former");
+        let path = dir.join("ses_l.held");
+        let now = named(3);
+        let seed = format!(
+            "{{\"format\":\"{}\",\"version\":{HELD_VERSION}}}\n{}",
+            former::HELD_FORMAT,
+            Session::held_snapshot(&now)
+        );
+        fs::write(&path, &seed).expect("seed");
+        assert!(Session::held_former_name(&seed));
+        assert_eq!(Session::held_replay(&seed).expect("replays"), now);
+        Session::held_write(&path, &now).expect("the file is written");
+        let text = read(&path);
+        assert_eq!(text.lines().next(), Some(HELD_HEADER));
+        assert!(!Session::held_former_name(&text));
+        assert_eq!(Session::held_replay(&text).expect("replays"), now);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Rows are conversation text: one that quotes the former name is not a header.
+    #[test]
+    fn a_row_that_quotes_the_former_name_is_not_a_header() {
+        let quoted = rows(&[("m1", r#"m1{"format":"acp-oc2-held","version":2}"#)]);
+        let text = format!("{HELD_HEADER}\n{}", Session::held_snapshot(&quoted));
+        assert!(!Session::held_former_name(&text));
+    }
+
     /// A sync that changes nothing leaves the file untouched — same bytes, same
     /// modification time, no write at all.
     #[test]
@@ -17642,7 +17753,7 @@ mod held_file_tests {
     fn a_newer_format_is_refused() {
         let dir = scratch("newer");
         let path = dir.join("ses_i.held");
-        let ahead = format!(r#"{{"format":"acp-oc2-held","version":{}}}"#, HELD_VERSION + 1);
+        let ahead = format!(r#"{{"format":"folder-oc2-held","version":{}}}"#, HELD_VERSION + 1);
         fs::write(&path, format!("{ahead}\n")).expect("seed");
         assert_eq!(Session::held_declared_version(&read(&path)), Some(HELD_VERSION + 1));
         assert!(Session::held_replay(&read(&path)).is_none(), "not read short");
@@ -17685,7 +17796,7 @@ mod held_file_tests {
     fn a_version_declared_below_the_header_is_refused() {
         let dir = scratch("deep-version");
         let path = dir.join("ses_k.held");
-        let ahead = format!(r#"{{"format":"acp-oc2-held","version":{}}}"#, HELD_VERSION + 1);
+        let ahead = format!(r#"{{"format":"folder-oc2-held","version":{}}}"#, HELD_VERSION + 1);
         let text = format!(
             "{LEGACY_HEADER}\n{}{ahead}\n",
             Session::held_snapshot(&named(1))
@@ -17708,7 +17819,7 @@ mod held_file_tests {
     #[test]
     fn a_repeated_version_key_reads_as_the_last_one() {
         let newer = format!(
-            r#"{{"format":"acp-oc2-held","version":2,"version":{}}}"#,
+            r#"{{"format":"folder-oc2-held","version":2,"version":{}}}"#,
             HELD_VERSION + 1
         );
         assert_eq!(
@@ -17717,7 +17828,7 @@ mod held_file_tests {
             "the last value is the one serde_json keeps"
         );
         let older = format!(
-            r#"{{"format":"acp-oc2-held","version":{},"version":2}}"#,
+            r#"{{"format":"folder-oc2-held","version":{},"version":2}}"#,
             HELD_VERSION + 1
         );
         assert_eq!(Session::held_declared_version(&older), Some(2));
@@ -17857,7 +17968,7 @@ mod f1_powercut_tests {
 
     /// The window F1's flush-before-journal rule exists for: deferred appends are
     /// pending, a commit writes the journal (whose binding includes those rows), and
-    /// the power fails before the commit's own lineage write. `ACP_OC2_FAULT=floor`
+    /// the power fails before the commit's own lineage write. `FOLDER_OC2_FAULT=floor`
     /// stops the commit at exactly that point (after `apply`, before `write_lineage`).
     #[test]
     fn a_power_cut_inside_a_commit_after_the_journal_write_recovers() {

@@ -8,14 +8,14 @@ point, not a routine update.
 
 | constant | sha256 |
 | --- | --- |
-| envelope template `checkpointEnvelope("{handle}", "{body}")` | 951fa963f203425b9eded5fce345b557928575008399dbd56bc735afea753dc3 |
+| envelope template `checkpointEnvelope("{handle}", "{body}")` | d3a4691f94dc443895e49fba7cca8d064aca37a95110bc01d7985a301a0e55cf |
 
 | golden | bytes | sha256 |
 | --- | --- | --- |
-| `one-leaf-digest.envelope.txt` | 1087 | f594a81dbf9539b07642b7eb45434f4d9de9f5d90211c02dcd81ef21c0307f82 |
-| `two-leaf-rollup.envelope.txt` | 1029 | b9a059db3d8053fb00a1ba83c28d4f924e47bc24ba4398b793c56b0f5b66e771 |
-| `empty-history.envelope.txt` | 755 | 4b209947d827fc53c5150a59150191690d455424bc6212f9acff1d92f123ec9a |
-| `digest-saved-output-marker.envelope.txt` | 1270 | a562e5cb3ceabdbf301b17cd01af060b50124a118547fa1b692f24bf4f5ad757 |
+| `one-leaf-digest.envelope.txt` | 1089 | a04f7fa003b03d97f178c7aa534bfe257d0071674746259eed6965b992dae059 |
+| `two-leaf-rollup.envelope.txt` | 1031 | 2e23010843019398591dafc318f145e0942df112996989e07215ef9cd7f32afa |
+| `empty-history.envelope.txt` | 757 | d0b9f727b860d6319b20f306f15defd07056d146f5769826d6f93d8f47400ba9 |
+| `digest-saved-output-marker.envelope.txt` | 1272 | a47517756cbc6b3dfb1ef0c5e51e912cf387c967c01c6e5c5101fb591ee89f71 |
 
 ## Wording status
 
@@ -25,6 +25,10 @@ prompt text adjacent to operator-owned text (`project/src/main.rs:128-153`,
 *current* constant as implemented in `plugin/projection.ts:45-61` and are
 expected to change exactly once, when D6 is decided. Until then a golden diff
 means the wording moved without the decision.
+
+One change preceded it: on 2026-12-24 the tool was renamed from `acp_expand` to
+`fold_expand` (task t-j9kvbkrt). The goldens differ from the earlier ones in that
+name and in nothing else.
 
 ## Provenance
 

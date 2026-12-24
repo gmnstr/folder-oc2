@@ -4,7 +4,7 @@
  * Two questions, both answered from the capture alone:
  *
  *   1. Recoverability. Every host row the model can no longer see verbatim must
- *      still come back through `acp_expand` at `depth:"full"`, page by page. The
+ *      still come back through `fold_expand` at `depth:"full"`, page by page. The
  *      harness checks this for itself (`summary.json.recoverable`), so the grader
  *      reuses the harness's own fields — `final_expand[]` for handle/pages/chars
  *      and `recoverable` for the counts — and cross-checks the capture against

@@ -221,13 +221,13 @@ const QUIET = flag("quiet")
  *  only direct evidence that a second generation of folding happened. */
 const EXPECT_ROLLUPS = Number(arg("expect-rollups", "0"))
 /** Mid-commit recovery: the daemon commits durably and then exits before it can
- *  answer (`ACP_OC2_FAULT=compact`), so the next request must resynchronise. */
+ *  answer (`FOLDER_OC2_FAULT=compact`), so the next request must resynchronise. */
 const DAEMON_FAULT = arg("daemon-fault", "")
 /** Negative control for the oracle itself: corrupt what the oracle is shown. */
 const PLANT = arg("plant", "")
 /** The daemon reads this fault switch in debug builds; it is set before any
  *  backend starts so the arm exercises a real durable-commit-then-exit window. */
-if (DAEMON_FAULT.length > 0) process.env.ACP_OC2_FAULT = DAEMON_FAULT
+if (DAEMON_FAULT.length > 0) process.env.FOLDER_OC2_FAULT = DAEMON_FAULT
 /** Zero-fold control for O7: host tool text that contains a checkpoint close
  *  literal. It lives outside any envelope, so the oracle must not count it —
  *  but the row still has to be dispatched verbatim, so it cannot be rewritten. */
@@ -818,7 +818,7 @@ const SYSTEM = [
   { type: "text", text: "# Your Model\n- Name: replay\n" },
 ]
 const TOOLS = Object.fromEntries(
-  ["read", "bash", "grep", "edit", "glob", "question", "acp_expand", "acp_search"].map((name, index) => [
+  ["read", "bash", "grep", "edit", "glob", "question", "fold_expand", "acp_search"].map((name, index) => [
     name,
     { description: prose(rng(100 + index), 900, `tool-${name}`), input: { type: "object", properties: { path: { type: "string" }, n: { type: "integer" } } } },
   ]),
@@ -1061,8 +1061,8 @@ async function setUp(wiring: string = WIRING, settingsFile: string = SHIPPED, st
 }
 
 async function expandFull(session: string, handle: string): Promise<{ ok: boolean; text: string; pages: number; reported: number; error?: string }> {
-  const tool = host.tools.get("acp_expand")
-  if (!tool) return { ok: false, text: "", pages: 0, reported: 0, error: "acp_expand is not registered" }
+  const tool = host.tools.get("fold_expand")
+  if (!tool) return { ok: false, text: "", pages: 0, reported: 0, error: "fold_expand is not registered" }
   let text = ""
   let pages = 0
   let reported = 0

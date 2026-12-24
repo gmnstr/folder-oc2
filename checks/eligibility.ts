@@ -89,7 +89,8 @@ const settings = policyFile(
 // `--capture` builds the fixture from a daemon named in the environment, which is how
 // the baseline was recorded: a build of the base commit, not of the tree under test.
 const argv = daemonArgv(dir, [], settings)
-if (process.env.ACP_OC2_DAEMON) argv[0] = process.env.ACP_OC2_DAEMON
+const namedDaemon = process.env.FOLDER_OC2_DAEMON ?? process.env.ACP_OC2_DAEMON
+if (namedDaemon) argv[0] = namedDaemon
 const proc = Bun.spawn(argv, { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
@@ -158,9 +159,9 @@ const plainRequest = { version: 2, verb: "sync", session: "ses_plain", target_to
 if (capture) {
   const reply = await call(plainRequest)
   mkdirSync(join(import.meta.dir, "fixtures", "eligibility"), { recursive: true })
-  const base = process.env.ACP_OC2_BASE_COMMIT
+  const base = process.env.FOLDER_OC2_BASE_COMMIT ?? process.env.ACP_OC2_BASE_COMMIT
   if (!base) {
-    console.log("FAIL --capture needs ACP_OC2_BASE_COMMIT naming the commit the daemon was built from")
+    console.log("FAIL --capture needs FOLDER_OC2_BASE_COMMIT naming the commit the daemon was built from")
     proc.kill()
     process.exit(1)
   }
@@ -181,7 +182,7 @@ const fixtureDisposition = ((): Fixture | null => {
   try {
     return JSON.parse(readFileSync(FIXTURE, "utf8")) as Fixture
   } catch {
-    console.log(`FAIL checks/fixtures/eligibility/baseline.json is missing or unreadable; run \`ACP_OC2_DAEMON=<base build>/project/target/debug/folder-oc2d ACP_OC2_BASE_COMMIT=${EXPECTED_BASE} bun checks/eligibility.ts --capture\``)
+    console.log(`FAIL checks/fixtures/eligibility/baseline.json is missing or unreadable; run \`FOLDER_OC2_DAEMON=<base build>/project/target/debug/folder-oc2d FOLDER_OC2_BASE_COMMIT=${EXPECTED_BASE} bun checks/eligibility.ts --capture\``)
     failures++
     return null
   }

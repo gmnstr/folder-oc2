@@ -15,7 +15,7 @@
 // attacker-controlled tool output. Inserted raw inside
 // `<conversation-checkpoint …> … </conversation-checkpoint>` it can close the
 // record and open a second one, so the model-visible representation neutralises
-// every delimiter spelling while the stored bytes — what `acp_expand` returns —
+// every delimiter spelling while the stored bytes — what `fold_expand` returns —
 // are never touched.
 
 export {}

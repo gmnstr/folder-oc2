@@ -1,0 +1,44 @@
+{
+  "held": {
+    "count": 16,
+    "digest": "8d98164724aecda01d45b1733698943a5ecc90d9b32e5f0017df2788b2197890"
+  },
+  "projection": [
+    {
+      "at": "msg_000",
+      "block": 1,
+      "covers": [
+        "msg_000",
+        "msg_001",
+        "msg_002",
+        "msg_003",
+        "msg_004",
+        "msg_005",
+        "msg_006",
+        "msg_007",
+        "msg_008",
+        "msg_009",
+        "msg_010",
+        "msg_011"
+      ],
+      "kind": "summary",
+      "text": "SUMMARY-BEFORE-THE-RENAME"
+    },
+    {
+      "id": "msg_012",
+      "kind": "message"
+    },
+    {
+      "id": "msg_013",
+      "kind": "message"
+    },
+    {
+      "id": "msg_014",
+      "kind": "message"
+    },
+    {
+      "id": "msg_015",
+      "kind": "message"
+    }
+  ]
+}

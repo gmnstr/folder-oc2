@@ -1,6 +1,6 @@
 /**
  * `--plugin` proxy that records what a run's summariser actually wrote and what
- * `acp_expand` actually returned, then delegates every decision to the real
+ * `fold_expand` actually returned, then delegates every decision to the real
  * plugin. Bodies never reach a log line by design (REVIEW-2026-11-13 F2), so a
  * fidelity grader has no artifact to read unless something captures them at the
  * call site; this module is that something and nothing else.

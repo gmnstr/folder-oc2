@@ -119,7 +119,7 @@ async function open(surface: Record<string, unknown>, options: Record<string, un
     console.error = error
   }
 
-  const expand = added.find((entry: any) => entry.name === "acp_expand")
+  const expand = added.find((entry: any) => entry.name === "fold_expand")
   if (expand !== undefined) {
     await expand.execute({ handle: "blk:0" }, { sessionID: "ses_host_config" }).catch(() => undefined)
   }
