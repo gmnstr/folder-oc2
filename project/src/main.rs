@@ -57,6 +57,7 @@ const LOCK_NB: i32 = 4;
 
 use folder_core::identity::RecoveryPoint;
 use folder_core::history::{Authored, History, Message};
+use folder_core::{Epoch, HistoryRev};
 use folder_core::kernel::{
     Accounted, AcceptOutcome, Binding, BlockRef, Disposition, FrontierPart, Kernel, MsgRef,
     Op, Prepared, ProposalDef, RangePoint, Reconciliation, Rendered, RenderSlot,
@@ -148,10 +149,9 @@ const LEAF_TIER: u8 = 0;
 /// so a longer one is capped rather than trusted to fit a file system.
 const NAME_LIMIT: usize = 96;
 
-/// Element operations one lineage replay may spend. Both the append count and the
-/// rewrite count come from the lineage file, so a corrupt pair would otherwise turn
-/// a single `sync` into an unbounded loop.
-const REPLAY_WORK_LIMIT: u128 = 50_000_000;
+/// The largest id or epoch a state file may name. No session gets near it. A file that names more is
+/// damaged, and counting on from there would run out of numbers.
+const COUNTER_LIMIT: u64 = 1 << 53;
 
 /// Sessions kept resident at once. Past this the least recently used one is
 /// dropped; its state is on disk, so the next request reopens it.
@@ -3190,7 +3190,6 @@ impl Session {
         let lineage = self.read_lineage()?;
         let history = lineage.replay()?;
         self.next_id = lineage.next_id;
-        self.ids = lineage.items.iter().map(|item| id_of(&item.content)).collect();
         // A split or a refused merge under this history is still in force after a
         // restart: the rule ends when the host's rows change, not when the
         // process does. The epoch and length in the record say whether the
@@ -3208,6 +3207,9 @@ impl Session {
         // already have passed.
         self.growth = lineage.growth();
         let host = self.try_recover(store, &history)?;
+        // Taken from the history that was recovered. After an interrupted rewrite that is not the
+        // one in the lineage, and a reply names rows by their place in it.
+        self.ids = host.history.items().iter().map(|message| id_of(&message.content)).collect();
         self.attach(host, store)?;
         // The lineage is the record a restart trusts; protocol v2 has no
         // second copy for a hook to read, so nothing else has to be brought
@@ -3385,10 +3387,11 @@ impl Session {
             Err(mismatch) if self.inflight_path().exists() => {
                 // Ids the rewrite dropped or minted are spent, and the surviving rows do not
                 // show them. The lineage counts those spent before it, and the marker those
-                // spent by it.
+                // spent by it. The revision bounds them from below where neither does.
                 let binding = &kernel.state().binding;
                 let highest = binding.items.iter().map(|message| message.id.0).max().unwrap_or(0);
-                let next_id = self.next_id.max(highest + 1).max(self.inflight_next_id()?);
+                let revised = binding.history_rev.0.saturating_sub(binding.epoch.0.saturating_sub(1));
+                let next_id = self.next_id.max(highest + 1).max(revised + 1).max(self.inflight_next_id()?);
                 let rebuilt = history_from_binding(binding, next_id)?;
                 self.next_id = next_id;
                 kernel.check_binding(&rebuilt).map_err(|error| {
@@ -9757,50 +9760,29 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
 /// lineage is then stale, and the journal's own binding is the only record of the
 /// ids, order and content the kernel now holds.
 ///
-/// The kernel mints ids consecutively from 1 and never reuses one, so appending up to
-/// `next_id`, the first id never minted, recreates every identity and leaves the ids of
-/// dropped rows spent, and `epoch - 1` rewrites
-/// reach the bound epoch — the last one carrying the bound items verbatim. The
-/// result is checked by `Kernel::check_binding` like any other history, so this is
-/// the journal being held to its own record, never a rebuild from rows and never a
-/// silent fresh start.
+/// The result is checked by `Kernel::check_binding` like any other history, so this is the
+/// journal being held to its own record, never a rebuild from rows and never a silent fresh
+/// start.
 fn history_from_binding(binding: &Binding, next_id: u64) -> Result<History, Failure> {
-    let mut history = History::new();
-    if u128::from(next_id) + u128::from(binding.epoch.0) > REPLAY_WORK_LIMIT {
-        return Err(Failure::new(
-            "recovery",
-            &format!("rebuilding {next_id} ids over {} epochs is past the {REPLAY_WORK_LIMIT}-step bound", binding.epoch.0),
-        ));
-    }
-    for _ in 1..next_id {
-        history.append("");
-    }
-    let steps = binding.epoch.0.saturating_sub(1);
-    if steps == 0 {
+    if binding.epoch.0 <= 1 {
         return Err(Failure::new(
             "recovery",
             "the bound history is still in its first epoch, so it cannot differ from the lineage: refusing to rebuild",
         ));
     }
-    for step in 1..=steps {
-        let authored: Vec<Authored> = if step == steps {
-            binding
-                .items
-                .iter()
-                .map(|message| Authored {
-                    carry: Some(message.id),
-                    content: message.content.clone(),
-                    group: message.group,
-                })
-                .collect()
-        } else {
-            history.carry_all()
-        };
-        history
-            .rewrite(&authored)
-            .map_err(|e| Failure::new("recovery", &format!("cannot rebuild the bound history: {e:?}")))?;
+    if next_id > COUNTER_LIMIT {
+        return Err(Failure::new("recovery", &format!("next id {next_id} is past {COUNTER_LIMIT}: refusing to rebuild")));
     }
-    Ok(history)
+    let items = binding.items.iter().map(|message| (message.id, message.content.clone(), message.group)).collect();
+    restored(binding.epoch.0, next_id, items)
+}
+
+/// The history with these counters and rows. The revision is the highest that they allow: a file
+/// may name a lower one than the journal was bound at, and never a higher one.
+fn restored(epoch: u64, next_id: u64, items: Vec<(MsgId, String, Option<GroupId>)>) -> Result<History, Failure> {
+    let rev = next_id.saturating_sub(1).saturating_add(epoch.saturating_sub(1));
+    History::restore(Epoch(epoch), HistoryRev(rev), next_id, items)
+        .map_err(|error| Failure::new("recovery", &format!("the recorded history cannot be restored: {error:?}")))
 }
 
 /// The history the kernel bound, recorded beside the journal.
@@ -10253,14 +10235,6 @@ fn lineage_read(text: &str, path: &Path) -> Result<LineageLog, Failure> {
         records += 1;
     }
     state.items = items;
-    // A log is replay work, so the bound that guards a tampered snapshot guards a
-    // tampered log: a file that asks for unbounded replay is a file this daemon
-    // never wrote.
-    if u128::from(records) > REPLAY_WORK_LIMIT {
-        return Err(unusable(format!(
-            "a replay of {records} records is past the {REPLAY_WORK_LIMIT}-step bound"
-        )));
-    }
     state.check().map_err(unusable)?;
     Ok(LineageLog { state, records, bytes: consumed, log: current })
 }
@@ -10489,19 +10463,8 @@ impl Lineage {
                 self.rev
             ));
         }
-        // Both counts are read from the file and both drive the replay loop, so an
-        // edit that keeps them consistent can still ask for unbounded work. The
-        // bound is far above any session this daemon writes — a fold is committed
-        // once every few turns, not once per message.
-        // Before the last rewrite every minted item is retained, even when the
-        // final lineage is empty. Count loop iterations as well as carried items.
-        let work = (mints as u128).saturating_add(rewrites as u128)
-            .saturating_add((rewrites.saturating_sub(1) as u128).saturating_mul(mints as u128))
-            .saturating_add(if rewrites > 0 { self.items.len() as u128 } else { 0 });
-        if work > REPLAY_WORK_LIMIT {
-            return Err(format!(
-                "a replay of {mints} appends and {rewrites} rewrites is past the {REPLAY_WORK_LIMIT}-step bound"
-            ));
+        if self.next_id > COUNTER_LIMIT || self.epoch > COUNTER_LIMIT {
+            return Err(format!("next id {} or epoch {} is past {COUNTER_LIMIT}", self.next_id, self.epoch));
         }
         if let Some(memory) = &self.merge_memory {
             if memory.epoch == 0 {
@@ -10596,76 +10559,15 @@ impl Lineage {
 
     /// Rebuild the history the kernel was bound to.
     ///
-    /// An append mints the next id and a rewrite opens an epoch, and neither is
-    /// settable from outside the kernel. So the replay performs the sequence the
-    /// writer performed: as many appends as there were mints, carrying the recorded
-    /// content where the id is already known, then the rewrites the epoch count
-    /// implies — the last of which carries every recorded id with its recorded
-    /// content in the recorded order. Ids, order and epoch come back as they were,
-    /// and `Kernel::check_binding` refuses anything this file misdescribes.
+    /// Ids, order, content, groups and epoch come back as recorded, and `Kernel::check_binding`
+    /// refuses anything this file misdescribes. The cost follows the rows it holds.
     fn replay(&self) -> Result<History, Failure> {
-        let mut recorded: HashMap<u64, (&str, Option<GroupId>)> = HashMap::new();
-        for item in &self.items {
-            recorded.insert(item.id, (item.content.as_str(), item.group.map(GroupId)));
-        }
-        let mut history = History::new();
-        // One batch, not one append per id: a group may only be created and filled
-        // inside a single batch, so appending row by row would make the second half
-        // of every exchange an extension of a group history already holds.
-        let batch: Vec<(String, Option<GroupId>)> = (1..self.next_id)
-            .map(|id| match recorded.get(&id) {
-                Some((content, group)) => ((*content).to_string(), *group),
-                None => (String::new(), None),
-            })
+        let items = self
+            .items
+            .iter()
+            .map(|item| (MsgId(item.id), item.content.clone(), item.group.map(GroupId)))
             .collect();
-        history.append_grouped(batch).map_err(|error| {
-            Failure::new(
-                "recovery",
-                &format!("lineage replay refused at the append: {error:?}"),
-            )
-        })?;
-        let rewrites = self.epoch.saturating_sub(1);
-        for step in 0..rewrites {
-            let authored: Vec<Authored> = if step + 1 == rewrites {
-                self.items
-                    .iter()
-                    .map(|item| Authored {
-                        carry: Some(MsgId(item.id)),
-                        content: item.content.clone(),
-                        group: item.group.map(GroupId),
-                    })
-                    .collect()
-            } else {
-                history.carry_all()
-            };
-            history.rewrite(&authored).map_err(|error| {
-                Failure::new(
-                    "recovery",
-                    &format!("lineage replay refused at rewrite {}: {error:?}", step + 1),
-                )
-            })?;
-        }
-        if history.epoch().0 != self.epoch {
-            return Err(Failure::new(
-                "recovery",
-                &format!(
-                    "lineage replay reached epoch {} but the file records {}",
-                    history.epoch().0,
-                    self.epoch
-                ),
-            ));
-        }
-        if history.rev().0 < self.rev {
-            return Err(Failure::new(
-                "recovery",
-                &format!(
-                    "lineage replay reached revision {} but the file records {}",
-                    history.rev().0,
-                    self.rev
-                ),
-            ));
-        }
-        Ok(history)
+        restored(self.epoch, self.next_id, items)
     }
 }
 
@@ -10686,13 +10588,55 @@ fn inflight_body(next_id: u64) -> String {
     format!("{{\"stage\":\"{INFLIGHT_STAGE}\",\"next_id\":{next_id}}}")
 }
 
-static FAULT_RECONCILE: AtomicBool = AtomicBool::new(false);
-static FAULT_REPROJECT: AtomicBool = AtomicBool::new(false);
-static FAULT_DIRSYNC: AtomicBool = AtomicBool::new(false);
-static FAULT_FLOOR: AtomicBool = AtomicBool::new(false);
-static FAULT_GAP: AtomicBool = AtomicBool::new(false);
-static FAULT_STAMP_SYNC: AtomicBool = AtomicBool::new(false);
-static FAULT_COMPACT: AtomicBool = AtomicBool::new(false);
+/// A step that fails once when it is armed. In the unit tests, which run side by side, only the
+/// thread that armed a fault meets it.
+struct Fault(AtomicBool);
+
+#[cfg(test)]
+thread_local! {
+    static ARMED_HERE: std::cell::RefCell<HashSet<usize>> = std::cell::RefCell::new(HashSet::new());
+}
+
+impl Fault {
+    const fn new() -> Fault {
+        Fault(AtomicBool::new(false))
+    }
+
+    #[cfg(all(not(test), debug_assertions))]
+    fn store(&self, armed: bool, order: Ordering) {
+        self.0.store(armed, order);
+    }
+
+    #[cfg(all(not(test), debug_assertions))]
+    fn swap(&self, armed: bool, order: Ordering) -> bool {
+        self.0.swap(armed, order)
+    }
+
+    #[cfg(test)]
+    fn store(&self, armed: bool, order: Ordering) {
+        self.swap(armed, order);
+    }
+
+    #[cfg(test)]
+    fn swap(&self, armed: bool, _order: Ordering) -> bool {
+        let at = std::ptr::from_ref(&self.0) as usize;
+        ARMED_HERE.with_borrow_mut(|here| {
+            let was = here.remove(&at);
+            if armed {
+                here.insert(at);
+            }
+            was
+        })
+    }
+}
+
+static FAULT_RECONCILE: Fault = Fault::new();
+static FAULT_REPROJECT: Fault = Fault::new();
+static FAULT_DIRSYNC: Fault = Fault::new();
+static FAULT_FLOOR: Fault = Fault::new();
+static FAULT_GAP: Fault = Fault::new();
+static FAULT_STAMP_SYNC: Fault = Fault::new();
+static FAULT_COMPACT: Fault = Fault::new();
 #[cfg(debug_assertions)]
 static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
 
@@ -10712,7 +10656,7 @@ static FAULT_ARMED: std::sync::Once = std::sync::Once::new();
 /// Nothing reads this variable outside a check, and a release build does not read
 /// it at all: an environment variable is not the place to hold a switch that can
 /// make a deployed daemon fail on purpose.
-fn fault_once(flag: &AtomicBool) -> bool {
+fn fault_once(flag: &Fault) -> bool {
     #[cfg(debug_assertions)]
     {
         FAULT_ARMED.call_once(|| {
@@ -10733,7 +10677,7 @@ fn fault_once(flag: &AtomicBool) -> bool {
     }
     #[cfg(not(debug_assertions))]
     {
-        let _ = flag;
+        let _ = &flag.0;
         false
     }
 }
@@ -20971,6 +20915,75 @@ mod f1_powercut_tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The first request after an interrupted rewrite repeats a commit, with no sync before it. The
+    /// reply names the rows of the history that was recovered, not of the lineage it overtook.
+    #[test]
+    fn a_repeated_commit_after_an_interrupted_rewrite_names_the_right_rows() {
+        let _guard = serial();
+        let name = "ses_overtaken";
+        for case in ["moved", "dropped"] {
+            let dir = scratch(&format!("overtaken-{case}"));
+            let mut daemon = Daemon::new(dir.clone(), plain_policy());
+            let mut rows = material(12);
+            let offered = ask(&mut daemon, serde_json::json!({
+                "version": 2, "verb": "sync", "session": name, "target_tokens": 400, "rows": wire(&rows),
+            }));
+            let token = offered["fold"]["token"].as_str().expect("a fold is offered").to_string();
+            let commit = serde_json::json!({
+                "version": 2, "verb": "commit", "session": name, "fold": token, "summary": "A short summary of the rows.",
+            });
+            assert_eq!(ask(&mut daemon, commit.clone())["applied"], true);
+            rows.extend(material(16).split_off(12));
+            assert_eq!(ask(&mut daemon, quiet_sync(name, &rows))["ok"], true);
+            // The rewrite below has nothing left to flush, so it stops after the journal, not before.
+            daemon.sessions[name].flush_lineage().expect("the flush");
+            if case == "moved" { rows.swap(13, 14) } else { drop(rows.remove(13)) }
+            without_lineage(&dir, name, || {
+                assert_eq!(ask(&mut daemon, quiet_sync(name, &rows))["ok"], false, "{case}");
+            });
+            drop(daemon);
+            let shown = |reply: &serde_json::Value| -> Vec<String> {
+                let entries = reply["projection"].as_array().unwrap_or_else(|| panic!("{case}: {reply}"));
+                entries.iter().filter_map(|entry| entry["id"].as_str().map(str::to_string)).collect()
+            };
+            let mut daemon = Daemon::new(dir.clone(), plain_policy());
+            let repeated = ask(&mut daemon, commit);
+            assert_eq!(repeated["applied"], false, "{case}: {repeated}");
+            let expected: Vec<String> = rows[12..].iter().map(|row| row.id.clone()).collect();
+            assert!(shown(&repeated).ends_with(&expected), "{case}: {:?}", shown(&repeated));
+            for _ in 0..2 {
+                let synced = ask(&mut daemon, quiet_sync(name, &rows));
+                assert!(shown(&synced).ends_with(&expected), "{case}: {synced}");
+                daemon = Daemon::new(dir.clone(), plain_policy());
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Whatever the daemon records it can read again, however many ids and epochs a session has
+    /// spent. Both ways to a history take them: from the lineage, and from the journal's binding.
+    #[test]
+    fn a_session_with_many_spent_ids_and_epochs_opens_again() {
+        let (next_id, epoch) = (1_000_001, 1_000_000);
+        let content = |id: u64| Row { id: format!("m{id}"), raw: serde_json::json!({ "type": "user", "text": "kept" }) }.content();
+        let kept: Vec<LineageItem> =
+            [999_998, 7, 1_000_000].into_iter().map(|id| LineageItem { id, content: content(id), group: None }).collect();
+        let lineage = Lineage {
+            next_id, epoch, rev: next_id - 1 + epoch - 1, items: kept, merge_memory: None, obligations: None, growth: None,
+        };
+        let path = Path::new("ses_many.lineage");
+        let text = format!("{LINEAGE_HEADER}\n{}\n", lineage_base_record(&lineage));
+        let read = lineage_read(&text, path).expect("the reader takes what the writer wrote");
+        let mut from_lineage = read.state.replay().expect("restored");
+        let mut from_journal = history_from_binding(&Binding::of(&from_lineage), next_id).expect("restored");
+        assert_eq!(from_lineage, from_journal);
+        assert_eq!(from_lineage.items().iter().map(|message| message.id.0).collect::<Vec<u64>>(), [999_998, 7, 1_000_000]);
+        assert_eq!(from_lineage.append("next"), MsgId(next_id));
+        assert_eq!(from_journal.append("next"), MsgId(next_id));
+        let damaged = text.replace(&next_id.to_string(), &u64::MAX.to_string());
+        assert!(lineage_read(&damaged, path).is_err(), "a count that would run out of numbers is damage");
     }
 
     /// A stamp that is written and not flushed can still be lost, so it stays owed.

@@ -262,6 +262,52 @@ for (const [label, error, landed] of [
 }
 
 {
+  // The array of the last request answers a retry of it. Any other request in between, or a commit,
+  // means that the daemon moved on, and then the same body is a new question.
+  const model = scriptedModel()
+  const backend = daemon({})
+  const { deps } = harness("retry", ON, backend, model)
+  const sid = "ses_retry"
+  const syncs = () => backend.events.filter((event) => event.startsWith("sync")).length
+  const edited = () => [user("u1", `${body} edited`), ...FITS().slice(1)]
+  const asked: number[] = []
+  const ask = async (messages: unknown) => {
+    const before = syncs()
+    await handleContext(deps, event(messages, sid)).catch((error: unknown) => error)
+    asked.push(syncs() - before)
+  }
+  await ask(FITS())
+  await ask(FITS())
+  await ask(edited())
+  await ask(FITS())
+  await ask(FITS())
+  model.answer(SUMMARY)
+  await deps.detached?.running.get(sid)?.done
+  await settle()
+  await ask(FITS())
+  // A request whose sync lost its reply moved the daemon too.
+  await ask(FITS())
+  const call = deps.backend.call.bind(deps.backend)
+  deps.backend.call = async (request: any, ...rest: unknown[]) => {
+    await call(request, ...rest)
+    throw new Error("the socket closed before the reply")
+  }
+  await ask(edited())
+  deps.backend.call = call
+  await ask(FITS())
+  check(
+    "a request whose sync lost its reply counts as one in between",
+    asked[6] === 0 && asked[7] > 0 && asked[8] > 0,
+    `syncs per turn ${asked.join(" ")}`,
+  )
+  check(
+    "a retry is answered from memory only while nothing came in between",
+    asked[1] === 0 && asked[2] > 0 && asked[3] > 0 && asked[4] === 0 && asked[5] > 0 && backend.events.includes("commit"),
+    `syncs per turn ${asked.join(" ")}, events ${backend.events.join(" ")}`,
+  )
+}
+
+{
   // The plugin's own queue refused the commit: the daemon never saw it, so nothing is unknown.
   const model = scriptedModel()
   const backend = daemon({ fault: { on: 1, error: new QueueFull("the queue is full"), landed: false } })

@@ -325,26 +325,35 @@ async function until(ready: () => boolean, cap = 500) {
 /** Offers one standing token until it is committed or abandoned. */
 function standingDaemon() {
   let minted = 1
+  const syncs: any[] = []
+  const fault = { commit: false, abandon: false }
   const abandons: string[] = []
   const commits: any[] = []
   return {
     abandons,
     commits,
+    syncs,
+    fault,
+    expire: () => minted++,
     async call(request: any) {
       if (request.verb === "commit") {
         commits.push(JSON.parse(JSON.stringify(request)))
+        if (fault.commit) throw new Error("the socket closed before the reply")
         return { ...FOLD_OK, projection: [{ kind: "summary", block: 3, at: "u1", covers: ["u1", "u2"], text: "x" }] }
       }
       if (request.verb === "abandon") {
+        if (fault.abandon) throw new Error("the queue is full")
         abandons.push(String(request.fold))
         minted++
         return { version: 2, ok: true, verb: "abandon", dropped: true }
       }
+      syncs.push(request.fold_token ?? null)
       const offered = commits.length === 0
       const fold = { token: `s${minted}`, sources: ["u1", "u2"], span: ["u1", "u2"], prompt: "Condense the two rows.", summary_target_tokens: 400, bound_tokens: 500 }
       return {
         version: 2, ok: true, verb: "sync", state: offered ? "over" : "within", tokens: offered ? 26_224 : 300,
         target_tokens: Number(request.target_tokens), moves: offered ? [{ kind: "fold", span: ["u1", "u2"] }] : [],
+        ...(request.fold_token === undefined ? {} : { reconciliation: { fold_token: request.fold_token, applied: false } }),
         ...(offered ? { fold } : {}), terminal: { kind: "within" },
       }
     },
@@ -387,8 +396,65 @@ for (const mode of ["fits", "detached", "forced", "never"] as const) {
     if (mode === "forced") check("forced: the turn waits for the answer already paid for", summariser.calls.length === 1, `${summariser.calls.length} call(s)`)
     const token = mode === "never" ? "s2" : "s1"
     check(`${mode}: the fold lands under ${token}`, backend.commits.some((entry) => entry.fold === token), JSON.stringify(backend.commits.map((entry) => entry.fold)))
+    if (mode === "never") check("never: the answer to the proposal given back is not committed", backend.commits.length === 1, JSON.stringify(backend.commits.map((entry) => entry.fold)))
     await until(() => !deps.detached?.late.has(sid))
     check(`${mode}: nothing is kept about the call once it settled`, !deps.detached?.late.has(sid))
+  } finally {
+    eyes.restore()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5: giving the proposal back fails, so it may still stand. No second call is bought for it.
+// ---------------------------------------------------------------------------
+{
+  const summariser = stalled()
+  const backend = standingDaemon()
+  const { deps } = depsFor(backend, summariser, "kept", 60) as { deps: any }
+  const eyes = capture()
+  try {
+    await turn(deps, "ses_kept")
+    await until(() => deps.detached?.late.has("ses_kept"), 1_000)
+    deps.windows.set(KEY, 40_000)
+    backend.fault.abandon = true
+    for (const text of ["a question", "another question"]) {
+      const outcome = await turn(deps, "ses_kept", [...rows(), user("u4", text)]).then(() => "admitted", (error: any) => error.code)
+      check(`a proposal that could not be given back buys no second call (${text})`, summariser.calls.length === 1 && outcome === "over_budget", `${summariser.calls.length} call(s), ${outcome}`)
+    }
+    summariser.answer("THE FIRST ANSWER")
+    await until(() => backend.commits.length > 0)
+    check("and its answer still lands", backend.commits[0]?.fold === "s1", JSON.stringify(backend.commits))
+  } finally {
+    eyes.restore()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6: two commits of one session lose their replies. Each is reconciled, the older loss first.
+// ---------------------------------------------------------------------------
+{
+  const late = stalled()
+  const backend = standingDaemon()
+  const { deps } = depsFor(backend, late, "two-lost", 60) as { deps: any }
+  deps.unresolved = new Map()
+  const sid = "ses_two_lost"
+  const eyes = capture()
+  try {
+    await turn(deps, sid)
+    await until(() => deps.detached?.late.has(sid), 1_000)
+    // The lease of s1 ends, and the daemon offers s2. Its commit is sent and loses its reply.
+    backend.expire()
+    backend.fault.commit = true
+    deps.ctx.generate.text = deps.ctx.experimental.generate.text = immediate("THE SECOND ANSWER").text
+    await turn(deps, sid, [...rows(), user("u4", "one more question")]).catch(() => undefined)
+    check("the second commit is unresolved", deps.unresolved.get(sid)?.fold_token === "s2", JSON.stringify(deps.unresolved.get(sid)))
+    late.answer("THE FIRST ANSWER")
+    await until(() => backend.commits.length === 2)
+    await until(() => deps.unresolved.get(sid)?.later !== undefined)
+    const before = backend.syncs.length
+    await turn(deps, sid, [...rows(), user("u4", "one more question"), user("u5", "and another")])
+    check("the next turn reconciles both, one sync each", JSON.stringify(backend.syncs.slice(before)) === '["s2","s1"]', JSON.stringify(backend.syncs.slice(before)))
+    check("and nothing is left unresolved", !deps.unresolved.has(sid))
   } finally {
     eyes.restore()
   }

@@ -202,17 +202,29 @@ export interface Unresolved {
   readonly span_descriptor?: ReadonlyArray<string> | null
   /** How many rows the fold covered, when `fold.sources` was present. */
   readonly count?: number
+  /** Commits of the same session that lost their replies after this one. Each is reconciled in turn. */
+  readonly later?: ReadonlyArray<Unresolved>
 }
 
 /** By session: one plugin process talks to one daemon about many sessions.
  *
  * An obligation, not a cache: a record is written only when a commit's reply is lost, and it is
  * removed only when that session's next sync reconciles it. It is never evicted, so the number of
- * records is the number of sessions with a commit still unreconciled. */
+ * records is the number of commits still unreconciled. */
 const UNRESOLVED = new Map<string, Unresolved>()
 
 function lostCommits(deps: ContextDeps): Map<string, Unresolved> {
   return deps.unresolved ?? UNRESOLVED
+}
+
+/** Records a commit whose outcome is unknown. One that is already waiting stays first. */
+function oweReconciliation(deps: ContextDeps, sessionID: string, owed: Unresolved): void {
+  const lost = lostCommits(deps)
+  const first = lost.get(sessionID)
+  if (first === undefined) lost.set(sessionID, owed)
+  else if (![first, ...(first.later ?? [])].some((each) => each.fold_token === owed.fold_token)) {
+    lost.set(sessionID, { ...first, later: [...(first.later ?? []), owed] })
+  }
 }
 
 /** How many times one turn sends a sync while the commit it reconciles keeps changing. */
@@ -247,7 +259,13 @@ async function sendSync(
     const now = lostCommits(deps).get(sessionID)
     if (now === undefined || now.fold_token === carried?.fold_token) {
       if (failed) throw failure
-      return { reply: reply as SyncReply, carried }
+      const [next, ...later] = now?.later ?? []
+      if (next === undefined || reply?.reconciliation === undefined) return { reply: reply as SyncReply, carried }
+      // This commit is settled and another one is not. Each sync settles one, so this ends.
+      info(`fold ${now?.fold_token}: reconciled, applied ${JSON.stringify(reply.reconciliation.applied)}; fold ${next.fold_token} is next`)
+      lostCommits(deps).set(sessionID, later.length > 0 ? { ...next, later } : next)
+      attempt--
+      continue
     }
     if (attempt >= SYNC_ATTEMPTS) {
       const refusal = new Refusal(
@@ -298,7 +316,7 @@ export interface SyncReply {
   readonly target_tokens?: number
   readonly state?: "within" | "over"
   readonly est_tokens?: number
-  readonly reconciliation?: { readonly fold_token?: string; readonly applied?: boolean }
+  readonly reconciliation?: { readonly fold_token?: string; readonly applied?: boolean | null }
   readonly moves?: ReadonlyArray<Record<string, unknown>>
   readonly fold?: {
     readonly token: string
@@ -677,11 +695,11 @@ export interface ContextDeps {
   outputs?: Map<string, number>
   /** Per (provider, model) calibration, in memory for the life of the plugin. */
   calibration?: Map<string, Calibration>
-  /** Admitted arrays, keyed by prepared request, so a retry of the same body is
-   * answered from memory instead of taking a second move (P6). Stored readonly: the
+  /** Per session: the last request and the array dispatched for it, so a retry of the same
+   * body is answered from memory instead of taking a second move (P6). Stored readonly: the
    * array is written into the event and read back, never edited in place, and a mutable
    * slot would invite an edit that the memo's key no longer describes. */
-  requests?: Map<string, ReadonlyArray<Message>>
+  requests?: Map<string, { readonly key: string; readonly dispatched: ReadonlyArray<Message> }>
   /** Background folds (`detached_folds`), created on first use by `detachedOf`. */
   detached?: DetachedState
   /** How summary calls go through the session (`wireSummaryRoute`). Absent on a host without the
@@ -1947,6 +1965,8 @@ interface Generation {
   given: boolean
   /** Ends when the call has settled and a late answer has been committed or dropped. */
   ended: Promise<void>
+  /** Set when the daemon confirmed that the proposal has ended. A late answer is then dropped. */
+  dropped?: boolean
 }
 
 const generations = new Map<string, Generation>()
@@ -2012,6 +2032,10 @@ async function landLateAnswer(
   const late = typeof (value as any)?.text === "string" ? (value as any).text.trim() : ""
   if (late.length === 0) {
     log(`fold ${fold}: the summary model settled after ${ms} ms with no text; there is nothing to land`)
+    return
+  }
+  if (generation.dropped === true) {
+    info(`fold ${fold}: the answer arrived after ${ms} ms, after the proposal was given back; the answer was discarded`)
     return
   }
   const landing = await landCommit(deps, sessionID, fold, generation.coverage, late)
@@ -3169,13 +3193,15 @@ async function landCommit(
   const unresolved = (code: UnresolvedCode): CommitLanding => {
     // C5 (c): the commit may be durable and may not be. The record is what makes the next
     // sync reconcile it before anything is admitted.
-    lostCommits(deps).set(sessionID, {
+    oweReconciliation(deps, sessionID, {
       fold_token: token,
       span: coverage.sources.length > 0 ? coverage.sources : undefined,
       count: coverage.count,
     })
     return { result: "unresolved", code }
   }
+  // The array remembered for a retry rests on the projection this commit replaces.
+  deps.requests?.delete(sessionID)
   try {
     // The same timeout the sync calls use: `deps.daemonTimeoutMs` is the caller's
     // bound on this turn, and a commit that ignored it would be the one unbounded
@@ -3276,20 +3302,23 @@ async function commitFold(
  * committed, and a silence is never remembered against the rows. */
 type AbandonReason = "empty"
 
+/** Gives a proposal back. True when the daemon answered, and the proposal has ended. */
 async function abandonFold(
   deps: ContextDeps,
   sessionID: string,
   token: string,
   reason?: AbandonReason,
-): Promise<void> {
+): Promise<boolean> {
   try {
     // Same bound as the commit it is undoing — see `foldOnce`.
     await deps.backend.call(
       { verb: "abandon", session: sessionID, fold: token, ...(reason === undefined ? {} : { reason }) },
       deps.daemonTimeoutMs ?? deps.settings.daemon_request_timeout_ms,
     )
+    return true
   } catch {
     log("abandon failed")
+    return false
   }
 }
 
@@ -3950,7 +3979,12 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   // projection whose daemon state is now unknown, so replaying it would rest on the
   // one thing this attempt may not trust.
   const requestKey = preparedKey(sessionID, body)
-  const remembered = lost.get(sessionID) === undefined ? deps.requests?.get(requestKey) : undefined
+  //
+  // Only the last request of a session is remembered. Any other one in between means that the
+  // history moved, and the daemon with it, so even a body seen before is a new question.
+  const last = deps.requests?.get(sessionID)
+  if (last !== undefined && last.key !== requestKey) deps.requests?.delete(sessionID)
+  const remembered = last?.key === requestKey && lost.get(sessionID) === undefined ? last.dispatched : undefined
   if (remembered !== undefined) {
     const replayCount = count(remembered)
     const replay = decideSize(budget, replayCount, settings.size_gate)
@@ -4144,10 +4178,16 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     if (earlier?.fold === fold.token) {
       info(`fold ${fold.token}: its summary was already asked for; the turn waits for that answer`)
       const landed = await withTimeout(earlier.ended.then(() => true), settings.summariser_timeout_ms, "the earlier answer did not come").catch(() => false)
-      if (!landed) {
+      if (landed) return
+      if (await abandonFold(deps, sessionID, fold.token)) {
+        earlier.dropped = true
         if (late.get(sessionID) === earlier) late.delete(sessionID)
-        await abandonFold(deps, sessionID, fold.token)
+        return
       }
+      // The proposal may still stand, and its answer may still land, so no call is bought for it.
+      // The span is spent for this attempt, which ends the turn if the daemon has nothing else.
+      const { key } = foldCoverage(fold)
+      tried.set(key, { sections: foldSections(fold), failed: false })
       return
     }
     const coverage = foldCoverage(fold)
@@ -4841,9 +4881,9 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           reason: "the host supplies no token usage to the context hook",
         })
         if (deps.requests !== undefined) {
-          // Bounded so a long session does not hold every admitted array; eight
-          // is more than a retry needs and less than a turn's worth of requests.
-          deps.requests.set(requestKey, final)
+          // Bounded, so that the arrays of sessions long gone are not held.
+          deps.requests.delete(sessionID)
+          deps.requests.set(sessionID, { key: requestKey, dispatched: final })
           while (deps.requests.size > 8) {
             const oldest = deps.requests.keys().next().value
             if (oldest === undefined) break

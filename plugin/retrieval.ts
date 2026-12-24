@@ -202,7 +202,7 @@ function pageNote(
 }
 
 /** `expand(session, handle, depth?, page?)` — what stands behind a handle: one level
- * of detail up by default, the original rows byte-for-byte under `depth:"full"`.
+ * of detail up by default, every original row, as the daemon renders it, under `depth:"full"`.
  *
  * Each item's text is returned untouched; the only additions are boundaries a reader
  * needs — a `— handle (kind, tier)` line ahead of each item when there is more than

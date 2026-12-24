@@ -306,7 +306,7 @@ receipt, or the marker of a rewrite that was complete.
 |---|---|
 | `session` | The session name. |
 | `handle` | The handle to expand. Required. |
-| `depth` | `"full"` returns the rows a block covers, not its summary. |
+| `depth` | `"full"` returns every row a block covers, not its summary. Each row comes as the daemon's text for it: its text parts joined, and a tool call as its name, input and output. It is not the stored JSON. |
 | `page` | The page, counted from 1. Default 1. |
 | `max_tokens` | The budget for one page. Default 8000. |
 | `start_id`, `end_id` | Row ids that bound the rows of a block. Only a block handle takes them. Both are optional. |
@@ -450,14 +450,15 @@ before the reset is refused, and it cannot be reconciled against the new store.
 
 ## adopt
 
-`adopt` is a read-only report on a session's state directory. It changes nothing. It reads the journal
-and counts which of the caller's rows a block already covers. It does not read the lineage, so it does
+`adopt` is a read-only report on a session's state directory. It changes nothing. It compares the
+ids of the caller's rows with the host ids of the rows that the journal's blocks cover. It compares no
+content, so a covered id does not say that the caller's row is the one in the block. It does not read the lineage, so it does
 not say whether the store will open: the first request that opens the session checks that.
 
 ### Reply
 
-`adoptable`, `journaled` (the number of journaled rows), `row_count` (the rows sent),
-`unaccounted_rows` and `unaccounted` (the ids of rows the journal does not hold), and `reason`.
+`adoptable`, `journaled` (the number of different host ids the blocks cover, whatever the caller sent), `row_count` (the rows sent),
+`unaccounted_rows` and `unaccounted` (the sent ids that no block covers), and `reason`.
 
 With no journal in the state directory, the store is adoptable and empty.
 

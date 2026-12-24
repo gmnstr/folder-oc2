@@ -88,15 +88,14 @@ and version; each later line is one record, and a record is committed by its new
 
 Recovery reads the lineage before it recovers the durable host. The reader takes the bytes up to the last
 newline and decodes them strictly; a fragment after that newline is dropped, and invalid UTF-8 inside a
-complete record is refused. A lineage the journal does not accept, or one whose counts ask for more work
-than `REPLAY_WORK_LIMIT`, is refused with `code: "recovery"`.
+complete record is refused. A lineage the journal does not accept is refused with `code: "recovery"`.
 
-The journal alone does not hold enough to rebuild the history exactly. On recovery the daemon replays
-the lineage, and it checks the result against the journal's binding. A lineage the journal never
+The journal alone does not hold enough to rebuild the history exactly. On recovery the daemon restores
+the history from the lineage, and it checks the result against the journal's binding. A lineage the journal never
 accepted is refused. It is never rebuilt from the rows the host sends.
 
-The counts in the lineage are checked before replay. A lineage that asks for more work than
-`REPLAY_WORK_LIMIT` is refused without doing any of it.
+The lineage names the epoch and the next message id. The cost of restoring follows the rows it holds,
+however many ids and epochs the session has spent.
 
 Session names must be 1 to 96 ASCII letters, digits, `_` or `-`. A name ending in a dash followed by 16
 hexadecimal digits (`-[0-9A-Fa-f]{16}$`) is refused, because it may name a journal written by an older
