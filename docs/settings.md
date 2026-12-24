@@ -86,7 +86,7 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `min_growth_floor` | 8000 | 8000 | The least growth since the last accepted fold. |
 | `min_growth_ratio` | 0.45 | 0.45 | With `min_growth_floor`: the growth needed is `max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))`. Inside the pressure band the growth gates are bypassed. |
 | `tier_nudge_tokens` | `t1` 8000, `t2` 8000, `t3` 20000 | same | The pending mass at a rung that justifies distilling it. `t1`, `t2` and `t3` are the thresholds for rungs 1, 2 and 3. A rung above 3 has none. |
-| `max_context_pressure` | 0.75 | 0.75 | The share of the window at which the pressure band starts. The band starts at the share, not above it. |
+| `max_context_pressure` | 0.75 | 0.75 | Sets the pressure target: this share of the window, less the deductions the plugin makes. A pressure fold starts only when the projection is above three quarters of that target, not at it. Folds continue until the projection is back at or under the target. Example: a 100 000-token window, a share of 0.75 and no deductions give a target of 75 000, and a fold starts above 56 250 tokens; 56 250 itself does not fold. |
 | `min_pressure_benefit_tokens` | 5000 | 5000 | The least tokens a fold must release inside the band before a model call is made. |
 | `min_pressure_benefit_ratio` | 0.01 | 0.01 | The least benefit is the larger of `min_pressure_benefit_tokens` and this share of the window. |
 | `selection` | `keep_recent` 3, `min_covered` 2, `min_release` 0 | same | `keep_recent`: the newest slots never proposed. `min_covered`: the fewest rows a span may replace, at least 2. `min_release`: the fewest tokens a span must release, gross. |

@@ -12906,6 +12906,17 @@ mod configured_tests {
         assert_eq!(session.growth, None, "no fold committed yet, no baseline");
     }
 
+    /// The worked example in `docs/settings.md`: a 100 000-token window and a share of
+    /// 0.75 give a pressure target of 75 000, and the band starts at three quarters of
+    /// that, 56 250. Only a projection above 56 250 starts a fold.
+    #[test]
+    fn the_documented_pressure_example_starts_at_56_250() {
+        let session = Session::new(PathBuf::from("unused"), "ses_doc_example", 75_000, shipped_policy());
+        assert_eq!(session.fold_start(), 56_250);
+        assert!(!session.pressure_reached(56_250), "equal to the start does not fold");
+        assert!(session.pressure_reached(56_251));
+    }
+
     #[test]
     fn a_settings_file_moves_every_decision_point() {
         let session = configured(&explicit());
