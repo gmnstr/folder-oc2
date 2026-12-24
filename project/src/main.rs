@@ -17703,6 +17703,78 @@ mod withheld_tests {
         ]
     }
 
+    /// Rows of about 405 tokens each, as the economic tests size them.
+    fn sized_rows(range: std::ops::Range<usize>) -> Vec<Row> {
+        range
+            .map(|i| row(&format!("msg_{i:03}"), serde_json::json!({
+                "type": "user",
+                "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(60)),
+            })))
+            .collect()
+    }
+
+    /// A standing fold whose own exchange is the only thing a shrunk window can withhold:
+    /// the withholding takes that exchange, so the proposal is ended and its token says why.
+    /// A commit of the ended token is refused with the reason, and the next sync offers a fold.
+    #[test]
+    fn a_standing_fold_is_ended_when_only_its_own_exchange_can_be_withheld() {
+        let mut session = plain_session(scratch("ended-by-withhold"), "ses_ended_withhold", 4_000).configured(policy());
+        let mut rows = sized_rows(0..7);
+        rows.push(row("msg_tool_call", serde_json::json!({
+            "type": "assistant",
+            "content": [{ "type": "tool-call", "id": "call_p", "name": "read" }],
+        })));
+        rows.push(row("msg_tool_result", serde_json::json!({
+            "type": "tool",
+            "content": [{ "type": "tool-result", "id": "call_p", "result": { "output": "line of tool output ".repeat(60) } }],
+        })));
+        rows.extend(sized_rows(7..10));
+
+        let first = session.sync(&rows, None, None).expect("the offering turn");
+        assert!(first["structural"].is_null(), "under the ceiling nothing is withheld: {first}");
+        let token = first["fold"]["token"].as_str().expect("a fold stands").to_string();
+
+        // The window shrinks: the exchange now outweighs half of it, and no other row is a
+        // move, so the withholding has to take a row the standing fold covers.
+        session.limit = 400;
+        let shrunk = session.sync(&rows, None, None).expect("the shrinking turn");
+        assert_eq!(shrunk["structural"]["kind"], "omit", "{shrunk}");
+        let ended = &shrunk["structural"]["ended_proposal"];
+        assert_eq!(ended["token"], serde_json::Value::from(token.clone()), "the reply names the ended token: {shrunk}");
+        let reason = ended["reason"].as_str().expect("the reply gives a reason");
+
+        let refused = session.commit("a summary of the rows", &token).expect_err("an ended proposal is refused");
+        assert_eq!(refused.kind, "proposal_ended", "{refused:?}");
+        assert_eq!(refused.detail, reason, "the refusal names the same reason: {refused:?}");
+
+        assert!(shrunk["fold"].is_object(), "the next sync offers a new fold: {shrunk}");
+        assert_ne!(shrunk["fold"]["token"], serde_json::Value::from(token), "and it is a new proposal");
+    }
+
+    /// A withheld row is not a live search hit, and its handle still expands to its bytes.
+    #[test]
+    fn a_withheld_row_is_not_a_live_hit_but_expands_by_its_handle() {
+        let mut session = plain_session(scratch("withheld-search"), "ses_withheld_search", 400).configured(policy());
+        let reply = session.sync(&rows(), None, None).expect("the withholding turn");
+        assert_eq!(reply["structural"]["kind"], "omit", "{reply}");
+
+        let found = session
+            .search(&serde_json::json!({"query": "line of tool output", "max_results": 50}))
+            .expect("live search answers");
+        let handles: Vec<String> = found["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .map(|entry| entry["handle"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert!(!handles.contains(&"row:2".to_string()), "a withheld row is not a live hit: {handles:?}");
+
+        let answer = session
+            .expand(&serde_json::json!({"handle": "row:2", "depth": "full", "max_tokens": 100_000}))
+            .expect("expand answers the withheld row's handle");
+        assert!(!answer["items"].as_array().cloned().unwrap_or_default().is_empty(), "the bytes are still stored: {answer}");
+    }
+
     #[test]
     fn a_withheld_exchange_leaves_a_marker_the_projection_can_use() {
         let mut session = plain_session(scratch("marker"), "ses_withheld", 400)
