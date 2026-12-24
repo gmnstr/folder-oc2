@@ -110,7 +110,7 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `fold_range_tokens` | 20000 | 0 | The mass of eligible history that makes a fold due with no pressure. `0` turns the trigger off, and then only the pressure band starts a fold. |
 | `fold_keep_tail_tokens` | 8000 | 0 | The newest mass that a range fold never touches. A pressure fold keeps `protected_recent_tokens` instead. |
 | `fold_target_tokens` | 2000 | 0 | The writing target in the summary prompt, in tokens. It applies to range folds, and the answer is accepted up to twice this, but never above what the fold replaces. Required when `fold_range_tokens` is above 0. A pressure fold uses the share rule. |
-| `fold_output_floor_tokens` | 12000 | 12000 | The smallest output allowance a summary call may carry. The daemon uses it for `output_allowance_tokens`. |
+| `fold_output_floor_tokens` | 12000 | 12000 | The smallest output allowance a summary call may carry. The daemon uses it for `output_allowance_tokens`. On the session route, which `handoff: "on"` uses, the plugin sets the allowance as the request's output limit, never above the model's catalogue limit. The stateless route accepts only a prompt and a model, so no limit can be passed there, and a summary on that route runs under the host's own limit. The `usage` event's `output_limit` field names the limit the request carried, or null. |
 | `tier_mass_share` | 0.35 | 0 | The least share of the view the summaries of one tier must hold before a range merge. The tier's `tier_nudge_tokens` threshold must be met too. |
 | `models` | see below | see below | Per model, keyed `<provider>/<model>`. |
 

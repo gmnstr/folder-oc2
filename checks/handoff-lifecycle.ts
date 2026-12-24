@@ -1,0 +1,138 @@
+// The handoff's per-session state and the summary call's output allowance, checked on a
+// stub host with no daemon and no OpenCode runtime.
+//
+//   bun checks/handoff-lifecycle.ts
+//
+// Each section is one way the plugin's handoff state could disagree with the machine that
+// owns the hold, or one way a summary call could run under a limit the daemon did not ask for.
+
+export {}
+
+Bun.plugin({
+  name: "stub-opencode-plugin",
+  setup(build) {
+    build.module("@opencode/plugin", () => ({
+      loader: "object",
+      exports: { Plugin: { define: (spec: unknown) => spec } },
+    }))
+  },
+})
+
+const { wireHandoff, summaryWork } = (await import("../plugin/index.ts")) as any
+
+let failures = 0
+function check(name: string, ok: boolean, detail = "") {
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? ` ${detail}` : ""}`)
+  if (!ok) failures++
+}
+
+const KEY = "anthropic/claude-opus-4-6"
+const MODEL = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: 200_000, output: 32_000 } }
+const SMALL_MODEL = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: 200_000, output: 8_000 } }
+const SID = "s-allow"
+
+function user(id: string, text: string) {
+  return { id, role: "user", content: [{ type: "text", text }] }
+}
+
+/** A stub host. The session route runs the generate hook on the request it builds, as the
+ * host does, and the stateless route records the one argument it is given. */
+function stubHost(options: { noOptions?: boolean } = {}) {
+  const hooks = new Map<string, (event: any) => any>()
+  const sessionEvents: any[] = []
+  const statelessArgs: any[] = []
+  const ctx = {
+    session: {
+      hook: async (name: string, fn: (event: any) => any) => {
+        hooks.set(name, fn)
+      },
+      context: async () => [],
+      generate(input: { sessionID: string; prompt: string }) {
+        const event: any = {
+          sessionID: input.sessionID,
+          model: MODEL,
+          messages: [user("u1", "alpha"), user("prompt", input.prompt)],
+          ...(options.noOptions === true ? {} : { options: { maxTokens: 1_024 } }),
+        }
+        hooks.get("generate")?.(event)
+        sessionEvents.push(event)
+        return Promise.resolve({ text: "Summary of the first row.", tokens: { cache: { read: 0 } } })
+      },
+    },
+    generate: {
+      text: async (arg: any) => {
+        statelessArgs.push(arg)
+        return { text: "Summary of the first row." }
+      },
+    },
+  }
+  return { ctx, hooks, sessionEvents, statelessArgs }
+}
+
+/** A plugin instance with handoff on, and the session marked as routed through `http.request`
+ * when `routed` is set. The session has one dispatched row and an empty projection, so the
+ * summary call's plan is the host's own array. */
+async function world(options: { routed: boolean; noOptions?: boolean }) {
+  const stub = stubHost(options)
+  const deps: any = { backend: { call: async () => ({}) }, ctx: stub.ctx, events: undefined }
+  await wireHandoff(deps, stub.ctx)
+  const state = deps.handoffState
+  if (options.routed) state.routes.add(SID)
+  state.last.set(SID, {
+    anchor: { rowIds: [], model: KEY, agent: "", systemDigest: "", toolsDigest: "" },
+    entries: [],
+    messages: [user("u1", "alpha")],
+    fits: () => true,
+  })
+  return { deps, state, stub }
+}
+
+// 1. The daemon's output allowance reaches the session route's request as its output limit.
+{
+  const w = await world({ routed: true })
+  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
+  const sent = w.stub.sessionEvents.at(-1)
+  check("the session route carries the allowance as its output limit", sent?.options?.maxTokens === 12_000, `maxTokens ${sent?.options?.maxTokens}`)
+}
+
+// 2. The allowance is never above the model's own catalogue limit.
+{
+  const w = await world({ routed: true })
+  await summaryWork(w.deps, SID, "Condense.", SMALL_MODEL, SMALL_MODEL, { live: true }, 12_000)
+  const sent = w.stub.sessionEvents.at(-1)
+  check("the output limit is clamped to the catalogue limit", sent?.options?.maxTokens === 8_000, `maxTokens ${sent?.options?.maxTokens}`)
+}
+
+// 3. With no allowance named, the host's own limit stands.
+{
+  const w = await world({ routed: true })
+  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true })
+  const sent = w.stub.sessionEvents.at(-1)
+  check("without an allowance the host's limit stands", sent?.options?.maxTokens === 1_024, `maxTokens ${sent?.options?.maxTokens}`)
+}
+
+// 4. The stateless route receives only prompt and model: no limit can be passed there.
+{
+  const w = await world({ routed: false })
+  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
+  const arg = w.stub.statelessArgs.at(-1)
+  check("the stateless call receives only prompt and model", JSON.stringify(Object.keys(arg ?? {}).sort()) === '["model","prompt"]', JSON.stringify(Object.keys(arg ?? {})))
+  check("the stateless call records no applied limit", w.state.limits?.get(SID) === null, `recorded ${w.state.limits?.get(SID)}`)
+}
+
+// 5. The usage line can name the limit that was applied: the session route records it.
+{
+  const w = await world({ routed: true })
+  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
+  check("the session route records the applied limit", w.state.limits?.get(SID) === 12_000, `recorded ${w.state.limits?.get(SID)}`)
+}
+
+// 6. A session-route request that carries no options object gets no limit, and records null.
+{
+  const w = await world({ routed: true, noOptions: true })
+  await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
+  check("a request without options records no applied limit", w.state.limits?.get(SID) === null, `recorded ${w.state.limits?.get(SID)}`)
+}
+
+console.log(failures === 0 ? "all handoff-lifecycle checks passed" : `${failures} handoff-lifecycle check(s) failed`)
+if (failures > 0) process.exit(1)

@@ -2250,7 +2250,13 @@ export interface HandoffState {
   /** The summary call on the session route that is running: the projection the generate
    * hook must write into its request, the prompt that identifies it, and whether the hook
    * has written it. A call whose request was never shaped is never reported as primed. */
-  readonly armed: Map<string, { target: ReadonlyArray<ProjectionEntry>; prompt: string; shaped: boolean }>
+  readonly armed: Map<
+    string,
+    { target: ReadonlyArray<ProjectionEntry>; prompt: string; shaped: boolean; allowance: number | undefined; catalog: number }
+  >
+  /** The output limit the last summary call wrote into its session-route request, or null when
+   * none was written: the stateless route, a fallback, or a request with no options object. */
+  readonly limits: Map<string, number | null>
 }
 
 /** Appended to a summary prompt once, when the answer had no text. */
@@ -2296,6 +2302,14 @@ function carriesPrompt(message: Message | undefined, prompt: string): boolean {
   const content: unknown = message.content
   if (typeof content === "string") return content.includes(prompt)
   return Array.isArray(content) && content.some((part: any) => typeof part?.text === "string" && part.text.includes(prompt))
+}
+
+/** The output limit a summary request carries: the daemon's allowance, never above the model's
+ * catalogue limit when the catalogue states one. Undefined when the daemon named no allowance. */
+export function outputAllowanceOf(allowance: number | undefined, catalog: number): number | undefined {
+  if (allowance === undefined || !Number.isFinite(allowance) || allowance < 1) return undefined
+  const whole = Math.floor(allowance)
+  return catalog > 0 ? Math.min(whole, catalog) : whole
 }
 
 /** The cached prompt tokens `session.generate` reports for its own request, or 0. */
@@ -2366,8 +2380,10 @@ export async function summaryWork(
   summaryModel: unknown,
   sessionModel: unknown,
   wanted: { live: boolean },
+  allowance?: number,
 ): Promise<unknown> {
   const state = handoffOf(deps)
+  state?.limits.set(sessionID, null)
   // A configured summary model that is not the session's own is a choice the session route
   // would replace silently, so that call stays on the stateless route with the configured model.
   const sameModel = modelKey(summaryModel) === modelKey(sessionModel)
@@ -2378,11 +2394,14 @@ export async function summaryWork(
     if (answerTextOf(answer).length === 0) answer = await ask(prompt + NO_TOOLS_LINE)
     return answer
   }
-  const armed = { target: plan.target, prompt, shaped: false }
+  const catalog = Number((sessionModel as { limit?: { output?: unknown } } | undefined)?.limit?.output ?? 0) || 0
+  const armed = { target: plan.target, prompt, shaped: false, allowance, catalog }
   state.armed.set(sessionID, armed)
   let fellBack = false
   const onFallback = () => {
     fellBack = true
+    // The fallback call goes to the stateless route, which carries no limit.
+    state.limits.set(sessionID, null)
   }
   try {
     let answer = await askSession(deps, sessionID, prompt, summaryModel, onFallback, wanted)
@@ -2537,6 +2556,7 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
     held: new Map(),
     primedEnded: new Set(),
     armed: new Map(),
+    limits: new Map(),
   }
   deps.handoffState = state
   await ctx.session.hook("http.request", (event: any) => {
@@ -2563,6 +2583,14 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
     }
     event.messages = [...applied, prompt]
     armed.shaped = true
+    // The daemon's allowance is the output limit of this request. It is written only when the host
+    // gave the request an options object to carry it, and the record names what was written.
+    const limit = outputAllowanceOf(armed.allowance, armed.catalog)
+    const options = event.options as Record<string, unknown> | undefined
+    if (limit !== undefined && options !== undefined && options !== null && typeof options === "object") {
+      options.maxTokens = limit
+      state.limits.set(sessionID, limit)
+    }
   })
   return state
 }
@@ -2903,6 +2931,8 @@ function recordSummaryCall(
     promptChars: call.promptChars,
     answerChars: call.answerChars,
     answerTokens: call.answerChars === null ? null : Math.ceil(call.answerChars / 4),
+    // The output limit the request carried, when the session route wrote one; null on the stateless route.
+    output_limit: handoffOf(deps)?.limits.get(sessionID) ?? null,
     ms: call.ms,
     outcome: call.outcome,
     failure: call.failure,
