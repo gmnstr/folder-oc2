@@ -1517,6 +1517,9 @@ struct Policy {
     /// invites the answer that gets refused, and a longer answer is a longer model
     /// call, so this caps the ask on top of the headroom [`summary_target`] keeps.
     summary_max: u64,
+    /// `limits.fold_target_tokens`: the writing target of every fold on its first
+    /// ask, as a ceiling. Zero states none, and the bound and `summary_max` decide.
+    fold_target: u64,
     /// `limits.span_target_tokens`: tokens of history one checkpoint of a batched
     /// fold stands for. Zero proposes the selected span as a single unit, which is
     /// the unbatched shape; a positive value cuts the span at the cut points the
@@ -2420,6 +2423,7 @@ impl Session {
             // the policy alone cannot say how much room is left above the floor.
             release_cap: u64::MAX,
             summary_max: settings.limits.summary_max_tokens,
+            fold_target: settings.limits.fold_target_tokens,
             span_target: settings.limits.span_target_tokens,
             wide_merge: settings.limits.wide_merge_width,
             shared: settings.limits.shared_guidance,
@@ -10864,6 +10868,12 @@ impl Plan {
 fn summary_target(bound: u64, refused: Option<u64>, policy: &Policy) -> u64 {
     let headroom = (bound / 4).max(1);
     let base = bound.saturating_sub(headroom).max(1).min(policy.summary_max.max(1));
+    // The configured writing target caps the first ask too, for a pressure leaf and a
+    // rollup as well as an economic leaf. The refusal ladder below only lowers it.
+    let base = match policy.fold_target {
+        0 => base,
+        target => base.min(target.max(1)),
+    };
     match refused {
         Some(size) if size > 1 => base.saturating_div(2).max(1).min(size.saturating_sub(1).max(1)),
         _ => base,
@@ -20154,6 +20164,27 @@ mod economic_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
+    }
+
+    /// The bili profile states a 2 000-token writing target. Every fold writes to that
+    /// target or less on its first ask: a pressure leaf and a rollup with an 8 000-token
+    /// bound both ask for at most 2 000, where the acceptance bound alone would give 4 000.
+    /// A refusal still lowers the ask below the target.
+    #[test]
+    fn the_writing_target_caps_pressure_and_rollup_asks() {
+        let bili = config::parse(include_str!("../profiles/bili.json")).expect("the bili profile loads");
+        assert_eq!(bili.limits.fold_target_tokens, 2_000, "the profile states the target");
+        let policy = Session::new(PathBuf::from("unused"), "ses_bili_target", 100_000, bili).policy();
+        let pressure_leaf = summary_target(8_000, None, &policy);
+        let rollup = summary_target(8_000, None, &policy);
+        assert!(pressure_leaf <= 2_000, "a pressure leaf asks {pressure_leaf}");
+        assert!(rollup <= 2_000, "a rollup asks {rollup}");
+        assert!(summary_target(8_000, Some(1_500), &policy) < 1_500, "a refused ask still shrinks");
+
+        // With no target stated nothing changes: the acceptance bound and the
+        // operator's maximum decide the ask, as before.
+        let unstated = plain_session(PathBuf::from("unused"), "ses_no_target", 100_000).policy();
+        assert_eq!(summary_target(8_000, None, &unstated), 4_000);
     }
 
     /// The shipped policy with the economic trigger stated: a range of `range` tokens,
