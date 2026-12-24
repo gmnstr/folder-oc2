@@ -1,0 +1,326 @@
+/**
+ * Staged handoff for the provider's prompt cache.
+ *
+ * After a fold commits, the next request carries a shorter message array, so the
+ * provider's prompt cache misses once. The fix is to keep sending the old projection
+ * (which only grows at the end) while one background request sends the new projection,
+ * so the provider caches it; then the conversation switches to the new projection.
+ *
+ * This file does no I/O, reads no clock and calls no host. The caller reports the facts
+ * of each request, sends whichever projection it is told to, builds the prime request
+ * from the ticket's target, and reports the prime's outcome. State is per session and
+ * lives in an instance from `createHandoff`, so tests can build as many as they need.
+ */
+
+import type { ProjectionEntry } from "./projection"
+
+/** Foreground requests a hold may answer with the old projection. The next request
+ * after these switches, so a hold cannot outlive its cache benefit. */
+export const HOLD_REQUEST_CAP = 24
+
+/** Sessions kept with state. Past this the least recently used session is forgotten,
+ * and a forgotten session with a hold answers "new" at its next request. */
+export const SESSION_CAP = 32
+
+/** What a hold depends on. Ids and digests come from the host; nothing here hashes. */
+export interface Anchor {
+  /** Ordered ids of the rows the old projection was built over. */
+  readonly rowIds: readonly string[]
+  readonly model: string
+  readonly agent: string
+  readonly systemDigest: string
+  readonly toolsDigest: string
+}
+
+/** The facts of one foreground request. `forked` is set when the host reports that the
+ * session was forked; `oldFits` is the caller's check that the old projection still
+ * fits the context window. */
+export interface Facts extends Anchor {
+  readonly forked: boolean
+  readonly oldFits: boolean
+}
+
+/** Why a hold ended. Each one answers "new" at the next foreground request. */
+export type EndReason =
+  | "primed"
+  | "prime-failed"
+  | "cap"
+  | "forked"
+  | "model-changed"
+  | "agent-changed"
+  | "system-changed"
+  | "tools-changed"
+  | "rows-changed"
+  | "old-no-longer-fits"
+
+export type Reason = "idle" | "holding" | "priming" | EndReason
+
+export interface Decision {
+  readonly use: "old" | "new"
+  readonly reason: Reason
+}
+
+/** A ticket names one prime attempt. It is compared by identity, so a copy built by a
+ * caller is refused even when its fields match. `target` is the projection the prime
+ * request must send: the one the hold was last retargeted to. */
+export interface Ticket {
+  readonly session: string
+  readonly target: readonly ProjectionEntry[]
+}
+
+export type BeginRefusal = "pending-end" | EndReason
+
+export type Begun = { readonly ok: true; readonly ticket: Ticket } | { readonly ok: false; readonly code: BeginRefusal }
+
+export type TicketRefusal = "foreign" | "stale" | "reused"
+
+export type TicketStep = { readonly ok: true } | { readonly ok: false; readonly code: TicketRefusal }
+
+/** How the session's requests reach the provider. Only an HTTP route the plugin has
+ * seen through the `http.request` hook can take a hold; anything else switches at once. */
+export interface Route {
+  readonly kind: "http" | "websocket" | "unknown"
+  readonly observed: "http.request" | null
+}
+
+export interface HandoffStats {
+  readonly state: "idle" | "holding" | "priming"
+  /** Foreground requests answered with the old projection in the current or last hold. */
+  readonly held: number
+  readonly endReason: EndReason | null
+  readonly primed: boolean
+  readonly cachedTokens: number
+}
+
+export interface Handoff {
+  /** Opens a hold, or, during a hold, retargets it to `newEntries` after a second fold.
+   * A retarget keeps the anchor and the request count, so holds cannot chain past the
+   * cap, and it voids any ticket already issued or running. */
+  begin(
+    session: string,
+    input: { anchor: Anchor; newEntries: readonly ProjectionEntry[]; facts: Facts },
+  ): Begun
+  /** Asked on each foreground request. Returns "old" only while the hold stands and the
+   * current rows extend the anchored rows. */
+  project(session: string, facts: Facts): Decision
+  primeStarted(session: string, ticket: Ticket): TicketStep
+  primeSettled(
+    session: string,
+    ticket: Ticket,
+    result: { readonly ok: boolean; readonly cachedTokens: number },
+  ): TicketStep
+  forget(session: string): void
+  stats(session: string): HandoffStats
+}
+
+type Phase = "holding" | "priming" | "ended"
+
+interface Hold {
+  readonly anchor: Anchor
+  target: readonly ProjectionEntry[]
+  phase: Phase
+  /** The ticket awaiting `primeStarted`. Cleared once it starts, so it is good once. */
+  issued: Ticket | null
+  /** The ticket whose prime is running. Cleared when a retarget voids it. */
+  running: Ticket | null
+  /** Set when the hold ends; the next `project` answers with it and drops the hold. */
+  end: EndReason | null
+}
+
+interface Session {
+  hold: Hold | null
+  stats: { held: number; endReason: EndReason | null; primed: boolean; cachedTokens: number }
+}
+
+function blankStats(): Session["stats"] {
+  return { held: 0, endReason: null, primed: false, cachedTokens: 0 }
+}
+
+/** True when `current` begins with every id in `anchored`, in order: the rows were only
+ * appended to. A revert, a reorder or an edit in the middle all fail this. */
+function extendsRows(anchored: readonly string[], current: readonly string[]): boolean {
+  if (current.length < anchored.length) return false
+  for (let i = 0; i < anchored.length; i++) {
+    if (current[i] !== anchored[i]) return false
+  }
+  return true
+}
+
+/** The first reason the facts contradict the anchor, or null when they still agree. The
+ * order is fixed so the reported reason is the same for the same facts. */
+function breakReason(anchor: Anchor, facts: Facts): EndReason | null {
+  if (facts.forked) return "forked"
+  if (facts.model !== anchor.model) return "model-changed"
+  if (facts.agent !== anchor.agent) return "agent-changed"
+  if (facts.systemDigest !== anchor.systemDigest) return "system-changed"
+  if (facts.toolsDigest !== anchor.toolsDigest) return "tools-changed"
+  if (!extendsRows(anchor.rowIds, facts.rowIds)) return "rows-changed"
+  if (!facts.oldFits) return "old-no-longer-fits"
+  return null
+}
+
+/** Whether a route can take a staged hold. Anything but an HTTP route the plugin has seen
+ * through `http.request` switches immediately, because the plugin cannot read the final
+ * request bytes or the provider's cache usage on those routes. */
+export function available(input: { route: Route; enabled: boolean }): boolean {
+  return input.enabled && input.route.kind === "http" && input.route.observed === "http.request"
+}
+
+/** Length in bytes of the longest common prefix of `a` and `b`. */
+export function commonPrefixBytes(a: Uint8Array, b: Uint8Array): number {
+  const n = Math.min(a.length, b.length)
+  let i = 0
+  while (i < n && a[i] === b[i]) i++
+  return i
+}
+
+/** Whether the foreground body starts with at least `minShare` of the prime body. This
+ * confirms, from real request bytes, that the prefix the prime cached is the prefix the
+ * conversation then sends. An empty prime body, or a share outside (0, 1], never matches. */
+export function primeBodyMatches(primeBody: Uint8Array, foregroundBody: Uint8Array, minShare: number): boolean {
+  if (primeBody.length === 0 || !(minShare > 0 && minShare <= 1)) return false
+  return commonPrefixBytes(primeBody, foregroundBody) >= minShare * primeBody.length
+}
+
+/** A new machine with no sessions. */
+export function createHandoff(): Handoff {
+  // Insertion order is recency: a touched session is moved to the end.
+  const sessions = new Map<string, Session>()
+
+  function touch(session: string): Session | undefined {
+    const found = sessions.get(session)
+    if (found !== undefined) {
+      sessions.delete(session)
+      sessions.set(session, found)
+    }
+    return found
+  }
+
+  function open(session: string): Session {
+    const found = touch(session)
+    if (found !== undefined) return found
+    const fresh: Session = { hold: null, stats: blankStats() }
+    sessions.set(session, fresh)
+    while (sessions.size > SESSION_CAP) {
+      const [oldest] = sessions.keys()
+      if (oldest === undefined) break
+      sessions.delete(oldest)
+    }
+    return fresh
+  }
+
+  function end(record: Session, hold: Hold, reason: EndReason): void {
+    hold.phase = "ended"
+    hold.end = reason
+    hold.issued = null
+    hold.running = null
+    record.stats.endReason = reason
+  }
+
+  return {
+    begin(session, input) {
+      const record = open(session)
+      const held = record.hold
+      if (held !== null && held.phase === "ended") return { ok: false, code: "pending-end" }
+
+      const reason = breakReason(held !== null ? held.anchor : input.anchor, input.facts)
+      if (reason !== null) return { ok: false, code: reason }
+
+      let hold: Hold
+      if (held === null) {
+        record.stats = blankStats()
+        hold = { anchor: input.anchor, target: input.newEntries, phase: "holding", issued: null, running: null, end: null }
+        record.hold = hold
+      } else {
+        // A second fold during the hold: the target moves, the running prime is void, and
+        // the request count stands so the cap still applies to the whole chain.
+        held.target = input.newEntries
+        held.phase = "holding"
+        held.running = null
+        hold = held
+      }
+
+      const ticket: Ticket = Object.freeze({ session, target: hold.target })
+      hold.issued = ticket
+      return { ok: true, ticket }
+    },
+
+    project(session, facts) {
+      const record = touch(session)
+      const held = record?.hold
+      if (record === undefined || held === undefined || held === null) return { use: "new", reason: "idle" }
+
+      if (held.phase === "ended") {
+        record.hold = null
+        return { use: "new", reason: held.end ?? "idle" }
+      }
+
+      const reason = breakReason(held.anchor, facts)
+      if (reason !== null) {
+        end(record, held, reason)
+        record.hold = null
+        return { use: "new", reason }
+      }
+
+      if (record.stats.held >= HOLD_REQUEST_CAP) {
+        end(record, held, "cap")
+        record.hold = null
+        return { use: "new", reason: "cap" }
+      }
+
+      record.stats.held++
+      return { use: "old", reason: held.phase }
+    },
+
+    primeStarted(session, ticket) {
+      if (ticket.session !== session) return { ok: false, code: "foreign" }
+      const record = touch(session)
+      const held = record?.hold
+      if (record === undefined || held === undefined || held === null || held.phase === "ended") {
+        return { ok: false, code: "stale" }
+      }
+      if (held.issued !== ticket) {
+        return { ok: false, code: held.running === ticket ? "reused" : "stale" }
+      }
+      held.issued = null
+      held.running = ticket
+      held.phase = "priming"
+      return { ok: true }
+    },
+
+    primeSettled(session, ticket, result) {
+      if (ticket.session !== session) return { ok: false, code: "foreign" }
+      const record = touch(session)
+      const held = record?.hold
+      if (record === undefined || held === undefined || held === null) return { ok: false, code: "stale" }
+      if (held.phase !== "priming" || held.running !== ticket) return { ok: false, code: "stale" }
+
+      held.running = null
+      if (result.ok) {
+        record.stats.primed = true
+        record.stats.cachedTokens = Number.isFinite(result.cachedTokens) ? Math.max(0, Math.floor(result.cachedTokens)) : 0
+        end(record, held, "primed")
+      } else {
+        end(record, held, "prime-failed")
+      }
+      return { ok: true }
+    },
+
+    forget(session) {
+      sessions.delete(session)
+    },
+
+    stats(session) {
+      const record = touch(session)
+      const held = record?.hold ?? null
+      const state = held === null || held.phase === "ended" ? "idle" : held.phase
+      return {
+        state,
+        held: record?.stats.held ?? 0,
+        endReason: record?.stats.endReason ?? null,
+        primed: record?.stats.primed ?? false,
+        cachedTokens: record?.stats.cachedTokens ?? 0,
+      }
+    },
+  }
+}
