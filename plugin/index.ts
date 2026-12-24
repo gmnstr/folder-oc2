@@ -47,6 +47,9 @@ import {
 } from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
 import { profileFile, readSettings } from "./settings"
+import { createHandoff } from "./handoff"
+import type { Anchor, Handoff, Ticket } from "./handoff"
+import { createHash } from "node:crypto"
 import { chatNotifier, FoldTurn, foldNoticeText, watchNotices } from "./notice"
 import type { ChatNotifier } from "./notice"
 import { DEFAULT_MAX_RESULTS, registerRetrieval } from "./retrieval"
@@ -231,6 +234,9 @@ interface Options {
    * builds this context can name it. Absent leaves the request without an
    * `augmentation` key, which the daemon reads as "unchanged". */
   augmentationFile?: string
+  /** Staged handoff for the provider cache (`handoff.ts`). Absent or "off" registers nothing
+   * new and sends what it always has. "on" registers the http and generate hooks. */
+  handoff?: "on" | "off"
 }
 
 /** The daemon's reply to `sync`, v2. Fields the shim does not read are not
@@ -585,6 +591,8 @@ export interface ContextDeps {
   requests?: Map<string, ReadonlyArray<Message>>
   /** Background folds (`detached_folds`), created on first use by `detachedOf`. */
   detached?: DetachedState
+  /** The staged handoff, present only with `handoff: "on"` (`wireHandoff`). */
+  handoffState?: HandoffState
   /** C5 (c): folds whose commit reply was lost. A real run uses the module-level
    * store; a check injects its own so scenarios do not share one. */
   unresolved?: Map<string, Unresolved>
@@ -2155,6 +2163,7 @@ function startDetachedFold(
         if (!handles.includes(handle)) handles.push(handle)
       }
       state.owed.set(sessionID, { handles, rows: coveredRowsOf(carried) })
+      beginHandoff(deps, sessionID, carried)
       notice.done()
       info(`fold ${fold.token}: committed in the background; the next turn that dispatches it writes the notice`)
       return
@@ -2218,6 +2227,266 @@ function takeOwedNotice(deps: ContextDeps, sessionID: string, projection: Readon
   if (!carries) return undefined
   deps.detached?.owed.delete(sessionID)
   return owed
+}
+
+/** The staged handoff for one plugin instance (`handoff: "on"`). The machine in
+ * `handoff.ts` decides; this state holds what the host and the summary call need
+ * around it. Created by `wireHandoff`, so with the option off none of it exists. */
+export interface HandoffState {
+  readonly machine: Handoff
+  /** Sessions whose requests have passed `http.request`: the only route a hold may use. */
+  readonly routes: Set<string>
+  /** What each session last dispatched, and the anchor it was built over. */
+  readonly last: Map<string, { anchor: Anchor; entries: ProjectionEntry[] }>
+  /** A hold in flight: the old projection it keeps sending, and its prime ticket. */
+  readonly held: Map<string, { old: ProjectionEntry[]; ticket: Ticket }>
+  /** A prime whose summary call is running. The generate hook writes the new projection
+   * into a request only when its last message carries this prompt. */
+  readonly armed: Map<string, { ticket: Ticket; prompt: string; shaped: boolean }>
+  /** The provider's cached-token count for the session's last primary or generate request. */
+  readonly cached: Map<string, number>
+}
+
+/** Appended to a summary prompt once, when the answer had no text. */
+const NO_TOOLS_LINE = "\nDo not use any tools; only the summary text is wanted."
+
+function digestOf(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value ?? null) ?? "").digest("hex").slice(0, 16)
+}
+
+/** The anchor a dispatch is built over: each row's id with a digest of its content, so
+ * an edited row ends a hold, plus the model, agent, system and tool digests. */
+function anchorOf(messages: ReadonlyArray<Message>, event: any, key: string): Anchor {
+  return {
+    rowIds: messages.map((message) => `${message.id ?? ""}#${digestOf(message)}`),
+    model: key,
+    agent: String(event?.agent ?? ""),
+    systemDigest: digestOf(event?.system),
+    toolsDigest: digestOf(event?.tools),
+  }
+}
+
+function handoffOf(deps: ContextDeps): HandoffState | undefined {
+  return deps.handoffState
+}
+
+/** Whether a session's summary call may go through the session route: its requests have
+ * passed `http.request`, and the host offers `session.generate`. */
+function handoffRoute(deps: ContextDeps, sessionID: string): boolean {
+  const state = handoffOf(deps)
+  if (state === undefined || !state.routes.has(sessionID)) return false
+  return typeof (deps.ctx as any)?.session?.generate === "function"
+}
+
+/** Start a prime for a session holding its old projection: the next summary call goes
+ * over the new projection. Returns the ticket when the prime started. */
+function primeTicketFor(deps: ContextDeps, sessionID: string, prompt: string): Ticket | undefined {
+  const state = handoffOf(deps)
+  const held = state?.held.get(sessionID)
+  if (state === undefined || held === undefined || !handoffRoute(deps, sessionID)) return undefined
+  const started = state.machine.primeStarted(sessionID, held.ticket)
+  if (!started.ok) return undefined
+  state.armed.set(sessionID, { ticket: held.ticket, prompt, shaped: false })
+  return held.ticket
+}
+
+/** The summary answer's text, trimmed; a non-string or missing text is empty. */
+function answerTextOf(answer: unknown): string {
+  const text = typeof (answer as any)?.text === "string" ? (answer as any).text.trim() : ""
+  return text
+}
+
+/** One summary attempt over the session route when `armed`, else the stateless call. A
+ * session route that throws synchronously falls back to the stateless call and reports
+ * the fall back, so the prime is not counted as primed. */
+function askSummary(
+  deps: ContextDeps,
+  sessionID: string,
+  prompt: string,
+  summaryModel: unknown,
+  armed: boolean,
+): { answer: Promise<unknown>; sessionRoute: boolean } {
+  if (armed) {
+    try {
+      return { answer: Promise.resolve((deps.ctx as any).session.generate({ sessionID, prompt })), sessionRoute: true }
+    } catch {
+      // Logged by fact only: the route threw, so the stateless call answers instead.
+      log(`the session route did not start a summary call; using the stateless call`)
+    }
+  }
+  return { answer: Promise.resolve(generateText(deps.ctx, prompt, summaryModel)), sessionRoute: false }
+}
+
+/** The summary work for one fold: the first attempt, and at most one retry with the
+ * no-tools line when the answer had no text. A prime is settled when the work settles:
+ * it is primed when the session route answered with text. */
+async function summaryWork(
+  deps: ContextDeps,
+  sessionID: string,
+  prompt: string,
+  summaryModel: unknown,
+): Promise<unknown> {
+  const state = handoffOf(deps)
+  // Every summary call uses the session route when the route is available; a prime is one
+  // such call that also carries the new projection.
+  const sessionRoute = state !== undefined && handoffRoute(deps, sessionID)
+  const ticket = sessionRoute ? primeTicketFor(deps, sessionID, prompt) : undefined
+  let broken = false
+  const ask = (text: string): Promise<unknown> => {
+    const attempt = askSummary(deps, sessionID, text, summaryModel, sessionRoute && !broken)
+    if (sessionRoute && !attempt.sessionRoute) broken = true
+    return attempt.answer
+  }
+  try {
+    let answer = await ask(prompt)
+    if (state !== undefined && answerTextOf(answer).length === 0) {
+      // Exactly one more attempt, with the no-tools line. A second empty answer is an
+      // empty answer, the same as before this retry existed.
+      answer = await ask(prompt + NO_TOOLS_LINE)
+    }
+    if (ticket !== undefined) settlePrime(deps, sessionID, ticket, answerTextOf(answer).length > 0 && !broken)
+    return answer
+  } catch (error) {
+    if (ticket !== undefined) settlePrime(deps, sessionID, ticket, false)
+    throw error
+  }
+}
+
+/** Report the end of a hold: one `handoff` line, with the held requests and the cached
+ * tokens. Counts and reasons only. */
+function reportHandoff(deps: ContextDeps, sessionID: string, reason: string, before: { held: number; primed: boolean; cachedTokens: number }): void {
+  deps.events?.append("handoff", sessionID, {
+    reason,
+    held: before.held,
+    primed: before.primed,
+    cached_tokens: before.cachedTokens,
+  })
+}
+
+function settlePrime(deps: ContextDeps, sessionID: string, ticket: Ticket, ok: boolean): void {
+  const state = handoffOf(deps)
+  if (state === undefined) return
+  // A prime counts only when its request carried the new projection, not just the prompt.
+  const shaped = state.armed.get(sessionID)?.shaped === true
+  state.armed.delete(sessionID)
+  const before = state.machine.stats(sessionID)
+  const cachedTokens = state.cached.get(sessionID) ?? 0
+  const result = state.machine.primeSettled(sessionID, ticket, { ok: ok && shaped, cachedTokens })
+  if (!result.ok) return
+  state.held.delete(sessionID)
+  reportHandoff(deps, sessionID, ok ? "primed" : "prime-failed", { held: before.held, primed: ok, cachedTokens })
+}
+
+/** Begin a hold after a detached commit. The old projection is what this session last
+ * dispatched; the new one is the commit's projection. With no route, no dispatch to
+ * hold, or a refusal, nothing is held and the next request switches at once. */
+function beginHandoff(deps: ContextDeps, sessionID: string, carried: ReadonlyArray<ProjectionEntry>): void {
+  const state = handoffOf(deps)
+  if (state === undefined || carried.length === 0 || !handoffRoute(deps, sessionID)) return
+  const last = state.last.get(sessionID)
+  if (last === undefined) return
+  const begun = state.machine.begin(sessionID, {
+    anchor: last.anchor,
+    newEntries: carried,
+    facts: { ...last.anchor, forked: false, oldFits: true },
+  })
+  if (!begun.ok) return
+  const held = state.held.get(sessionID)
+  // A second commit during a hold retargets it: the old projection stays the one the hold began on.
+  state.held.set(sessionID, { old: held?.old ?? last.entries, ticket: begun.ticket })
+}
+
+/** The dispatch decision for one foreground request under the handoff. Returns the array
+ * to send. Records what was dispatched, so the next commit can begin a hold on it. */
+function handoffDispatch(
+  deps: ContextDeps,
+  sessionID: string,
+  input: {
+    messages: ReadonlyArray<Message>
+    entries: ProjectionEntry[]
+    final: ReadonlyArray<Message>
+    key: string
+    event: any
+    fits: (array: ReadonlyArray<Message>) => boolean
+  },
+): ReadonlyArray<Message> {
+  const state = handoffOf(deps)
+  if (state === undefined) return input.final
+  const anchor = anchorOf(input.messages, input.event, input.key)
+  const held = state.held.get(sessionID)
+  let final: ReadonlyArray<Message> = input.final
+  let shown: ProjectionEntry[] = input.final === (input.messages as unknown) ? [] : input.entries
+  let oldFits = false
+  let oldArray: Message[] | undefined
+  if (held !== undefined) {
+    oldArray = held.old.length === 0 ? (input.messages as Message[]) : applyProjection(input.messages, held.old)
+    oldFits = (held.old.length === 0 || oldArray !== (input.messages as unknown)) && input.fits(oldArray)
+  }
+  const before = state.machine.stats(sessionID)
+  const decision = state.machine.project(sessionID, {
+    ...anchor,
+    forked: input.event?.forked === true,
+    oldFits,
+  })
+  if (decision.use === "old" && held !== undefined && oldArray !== undefined) {
+    final = oldArray
+    shown = held.old
+  }
+  if (decision.use === "new" && before.state !== "idle") {
+    // The hold ended on this request: its one line, then no hold.
+    reportHandoff(deps, sessionID, decision.reason, { held: before.held, primed: before.primed, cachedTokens: before.cachedTokens })
+    state.held.delete(sessionID)
+  }
+  state.last.set(sessionID, { anchor, entries: shown })
+  return final
+}
+
+/** The handoff's hooks, registered only with `handoff: "on"`. The route is marked by the
+ * first `http.request`; `http.response` reads the cached-token count from a clone and
+ * stores the number, never the body; the generate hook writes the new projection into the
+ * prime's request and changes nothing else. */
+export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffState> {
+  const state: HandoffState = {
+    machine: createHandoff(),
+    routes: new Set(),
+    last: new Map(),
+    held: new Map(),
+    armed: new Map(),
+    cached: new Map(),
+  }
+  deps.handoffState = state
+  await ctx.session.hook("http.request", (event: any) => {
+    const sessionID = String(event?.sessionID ?? "")
+    if (sessionID !== "") state.routes.add(sessionID)
+  })
+  await ctx.session.hook("http.response", async (event: any) => {
+    if (event?.kind !== "primary" && event?.kind !== "generate") return
+    const sessionID = String(event?.sessionID ?? "")
+    try {
+      const text = await event.response.clone().text()
+      // Only the count is kept. The body is never stored, logged or returned.
+      const match = /"(?:cached_tokens|cache_read_input_tokens|prompt_cache_hit_tokens)"\s*:\s*(\d+)/.exec(text)
+      if (match !== null && sessionID !== "") state.cached.set(sessionID, Number(match[1]))
+    } catch {
+      // A response that cannot be cloned or read has no count; nothing is recorded.
+    }
+  })
+  await ctx.session.hook("generate", (event: any) => {
+    const sessionID = String(event?.sessionID ?? "")
+    const armed = state.armed.get(sessionID)
+    if (armed === undefined || !Array.isArray(event?.messages) || event.messages.length === 0) return
+    const messages = event.messages as Message[]
+    const prompt = messages[messages.length - 1]
+    if (!JSON.stringify(prompt ?? null).includes(armed.prompt)) return
+    const host = messages.slice(0, -1)
+    const applied = applyProjection(host, armed.ticket.target as ProjectionEntry[])
+    // The request keeps its own prompt last. A projection that cannot be materialised
+    // leaves the request as the host sent it.
+    if (applied === (host as unknown) && armed.ticket.target.length > 0) return
+    event.messages = [...applied, prompt]
+    armed.shaped = true
+  })
+  return state
 }
 
 /** One model fold: ask the model, commit the text, or take the proposal back.
@@ -2303,7 +2572,7 @@ async function foldOnce(
       deps,
       sessionID,
       fold.token,
-      Promise.resolve(generateText(deps.ctx, prompt, summaryModel)),
+      summaryWork(deps, sessionID, prompt, summaryModel),
     )
     let generated: any
     try {
@@ -3011,7 +3280,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   })
   const admissionTarget = Math.max(1, daemonBudget - daemonBasis(carried))
   // `max_context_pressure` is "the share of the window at which a projection is
-  // over budget" (README, settings table), so its denominator is the **window**, not
+  // over budget" (docs/settings.md, the settings table), so its denominator is the **window**, not
   // the admission budget: for `contextLimit` 1,048,576 and share 0.1 the band is
   // 104,858. Three figures are easy to confuse here and only one is the contract:
   // the admission budget of the live 4203 session was 1,027,743 (0.1 × that is
@@ -3741,6 +4010,22 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       return
     }
 
+    if (deps.handoffState !== undefined) {
+      // The handoff chooses the array sent: the old projection while a hold stands, else this one.
+      final = handoffDispatch(deps, sessionID, {
+        messages,
+        entries,
+        final,
+        key,
+        event,
+        fits: (array) => {
+          const view = decideSize(budget, count(array), settings.size_gate)
+          if (!view.ok) return false
+          if (!setOutputLimit(view.est + overheadTokens).ok) return false
+          return attribution(hostStructure, validateStructure(array)).origin !== "projection"
+        },
+      })
+    }
     let finalCount = count(final)
     const verdict = decideSize(budget, finalCount, settings.size_gate)
     if (!verdict.ok && stop !== undefined) {
@@ -4347,6 +4632,10 @@ export const ACPOpenCode = Plugin.define({
     log(`events are written to ${events.status().path}`)
     info(`status ${JSON.stringify(statusOf(deps))}`)
 
+    if (options.handoff !== undefined && options.handoff !== "on" && options.handoff !== "off") {
+      throw new Error("handoff must be \"on\" or \"off\"")
+    }
+    if (options.handoff === "on") await wireHandoff(deps, ctx)
     await ctx.session.hook("context", (event: any) => handleContext(deps, event))
 
     // WP8: the two read-only retrieval tools, registered after the hook and
@@ -4382,6 +4671,7 @@ export const ACPOpenCode = Plugin.define({
       // Dispose stops new background folds. A running one may finish; its failures are handled
       // where they occur, so nothing is thrown into the host and the backend queue drains.
       if (deps.detached !== undefined) deps.detached.stopped = true
+      deps.handoffState = undefined
       releaseBackend(backend)
     }
   },

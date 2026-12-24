@@ -27,6 +27,7 @@ import { join, resolve } from "node:path"
  * durations only — the prompt and the summary never reach it. */
 export type EventKind =
   | "admission"
+  | "handoff"
   | "refusal"
   | "calibration"
   | "size_gate"
