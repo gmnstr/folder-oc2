@@ -5874,13 +5874,13 @@ impl Session {
         Ok(serde_json::json!({"matches": matches}))
     }
 
-    /// The mass the economic trigger counts right now, decided by the same function
-    /// the planner uses, so status and a sync cannot disagree about the gate.
-    fn economic_mass(&self, view: &RenderView) -> Option<u64> {
+    /// What the economic trigger reads right now, decided by the same function the planner
+    /// uses, so status and a sync cannot disagree about the gate.
+    fn economic_reading(&self, view: &RenderView) -> Option<EconomicReading> {
         let host = self.host.as_ref()?;
         let withheld = self.obligations.rows(&host.history);
         let policy = self.policy();
-        economic_eligible_mass(host, view, &self.economic_limits(), &self.suppressed, &self.leaf_refusals, &self.ids, &withheld, &policy, self.release_floor(&policy, false))
+        economic_reading(host, view, &self.economic_limits(), &self.suppressed, &self.leaf_refusals, &self.ids, &withheld, &policy, self.release_floor(&policy, false))
     }
 
     /// The facts `fold_gate::verdict` is decided by, read from this session at status time.
@@ -5898,6 +5898,7 @@ impl Session {
         let stalled = self.summary_gain.is_some_and(|gain| gain <= 0)
             && self.stalled_at.is_some_and(|size| tokens <= size);
         let request = tokens.max(self.measured.unwrap_or(0)).saturating_add(self.overhead);
+        let reading = if range > 0 { self.economic_reading(view) } else { None };
         let mut facts = fold_gate::GateFacts {
             projection_tokens: Some(tokens),
             ceiling_tokens: Some(policy.ceiling),
@@ -5909,7 +5910,14 @@ impl Session {
             seam: self.seam_reached(),
             last_summary_stalled: stalled,
             economic_range_tokens: Some(range),
-            economic_eligible_tokens: if range > 0 { self.economic_mass(view) } else { None },
+            economic_eligible_tokens: match reading {
+                Some(EconomicReading::Mass(mass)) => Some(mass),
+                _ => None,
+            },
+            economic_too_few: match reading {
+                Some(EconomicReading::TooFew { found, needed }) => Some((found, needed)),
+                _ => None,
+            },
             ..Default::default()
         };
         // A lapsed lease is not a standing proposal: the next sync releases it, so status
@@ -10977,10 +10985,10 @@ fn economic_plan(
 ) -> Option<Plan> {
     match economic_leaf(host, view, econ, refused, names, withheld, policy, floor)? {
         EconomicLeaf::Due(plan) => Some(plan),
-        EconomicLeaf::NotDue(_) if merging => {
+        EconomicLeaf::NotDue(_) | EconomicLeaf::TooFew { .. } if merging => {
             economic_rollup(host, view, econ, suppressed, refused, withheld).map(|rollup| Plan::Rollup { rollup })
         }
-        EconomicLeaf::NotDue(_) => None,
+        EconomicLeaf::NotDue(_) | EconomicLeaf::TooFew { .. } => None,
     }
 }
 
@@ -10990,6 +10998,16 @@ enum EconomicLeaf {
     Due(Plan),
     /// The largest eligible mass, short of the range.
     NotDue(u64),
+    /// A run reached the range by mass but holds too few messages for any range over it.
+    TooFew { found: usize, needed: usize },
+}
+
+/// What the economic trigger reads from the history: the eligible mass, or the reason the
+/// mass cannot be due. A count shortfall is not a mass, so it is never reported as one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EconomicReading {
+    Mass(u64),
+    TooFew { found: usize, needed: usize },
 }
 
 /// The oldest run the economic trigger may fold: due by mass, and one this daemon can offer.
@@ -11030,6 +11048,9 @@ fn economic_leaf(
         let run = match planned {
             EconomicPlan::Due(selection) => selection.span?.covered,
             EconomicPlan::NotDue(NotDue::BelowThreshold { found, .. }) => return Some(EconomicLeaf::NotDue(found)),
+            EconomicPlan::NotDue(NotDue::TooFewMessages { found, needed }) => {
+                return Some(EconomicLeaf::TooFew { found, needed })
+            }
             EconomicPlan::NotDue(NotDue::NothingEligible) => return Some(EconomicLeaf::NotDue(0)),
         };
         // The run is cut to the prompt budget the pressure path uses. A prefix of the
@@ -11092,7 +11113,7 @@ fn economic_rollup(
 /// The mass the economic trigger counts for a view: the range once a due leaf run or an
 /// offerable rollup reaches it, otherwise the eligible mass the planner found short of it.
 /// Status reads this; the planner acts on the same leaf and rollup decisions.
-fn economic_eligible_mass(
+fn economic_reading(
     host: &DurableHost,
     view: &RenderView,
     econ: &EconomicLimits,
@@ -11102,11 +11123,14 @@ fn economic_eligible_mass(
     withheld: &BTreeSet<MsgId>,
     policy: &Policy,
     floor: u64,
-) -> Option<u64> {
+) -> Option<EconomicReading> {
+    let merge = || economic_rollup(host, view, econ, suppressed, refused, withheld).is_some();
     match economic_leaf(host, view, econ, refused, names, withheld, policy, floor)? {
-        EconomicLeaf::Due(_) => Some(econ.range),
-        EconomicLeaf::NotDue(_) if economic_rollup(host, view, econ, suppressed, refused, withheld).is_some() => Some(econ.range),
-        EconomicLeaf::NotDue(found) => Some(found),
+        EconomicLeaf::Due(_) => Some(EconomicReading::Mass(econ.range)),
+        EconomicLeaf::NotDue(_) if merge() => Some(EconomicReading::Mass(econ.range)),
+        EconomicLeaf::NotDue(found) => Some(EconomicReading::Mass(found)),
+        EconomicLeaf::TooFew { .. } if merge() => Some(EconomicReading::Mass(econ.range)),
+        EconomicLeaf::TooFew { found, needed } => Some(EconomicReading::TooFew { found, needed }),
     }
 }
 
@@ -20519,6 +20543,24 @@ mod economic_tests {
         assert_eq!(status["gate"]["code"], "below_economic_range", "{}", status["gate"]);
     }
 
+    /// A run that reaches the range by mass but holds too few messages is reported as
+    /// that, in words, and not as a mass shortfall or an unknown plan.
+    #[test]
+    fn a_run_short_of_messages_is_reported_as_such_and_not_as_mass() {
+        let dir = scratch("too-few-messages");
+        let mut policy = economic(1_000);
+        policy.limits.fold_keep_tail_tokens = 0;
+        policy.settings.selection.min_covered = 5;
+        let mut session = Session::new(dir, "ses_economic_short", 102_774, policy);
+        let reply = session.sync(&material(3), None, None).expect("sync");
+        assert!(reply["fold"].is_null(), "no fold of three messages when five are required: {reply}");
+        let status = session.status().expect("status");
+        assert_eq!(status["gate"]["code"], "too_few_messages", "{}", status["gate"]);
+        let line = status["gate"]["line"].as_str().expect("a line");
+        assert!(line.contains("holds 3 messages and a range needs at least 5"), "{line}");
+        assert!(!line.contains("short of the economic trigger"), "{line}");
+    }
+
     /// Past the range a fold is offered, far below the band, and the newest tokens stay
     /// out of it.
     #[test]
@@ -20591,7 +20633,10 @@ mod economic_tests {
             // The session has no host before its first sync, so the first pass has no mass.
             let mass = if session.host.is_some() {
                 let view = session.view().expect("view");
-                session.economic_mass(&view)
+                match session.economic_reading(&view) {
+                    Some(EconomicReading::Mass(mass)) => Some(mass),
+                    _ => None,
+                }
             } else {
                 None
             };

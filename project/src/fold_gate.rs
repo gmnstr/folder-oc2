@@ -71,6 +71,10 @@ pub struct GateFacts {
     /// Eligible mass of the oldest run `plan_economic` found, in tokens. `None` when
     /// the planner did not run, or it could not say.
     pub economic_eligible_tokens: Option<u64>,
+    /// The planner found a run that reaches the range by mass but holds too few messages:
+    /// `(found, needed)`, the run's message count and the minimum. Set in place of the
+    /// mass, since the run is not due and its mass is not a range that could be taken.
+    pub economic_too_few: Option<(usize, usize)>,
     /// Tokens the chosen plan releases (`replaced`).
     pub eligible_tokens: Option<u64>,
     /// The caller's minimum release (`policy.min_release`).
@@ -143,6 +147,7 @@ pub enum Reason {
     ReleaseUnknown,
     LifetimeBelowBreakEven,
     BelowEconomicRange,
+    TooFewMessages,
 }
 
 impl Reason {
@@ -162,6 +167,7 @@ impl Reason {
             Reason::ReleaseUnknown => "release_unknown",
             Reason::LifetimeBelowBreakEven => DECLINED_LIFETIME,
             Reason::BelowEconomicRange => "below_economic_range",
+            Reason::TooFewMessages => "too_few_messages",
         }
     }
 }
@@ -374,6 +380,14 @@ pub fn verdict(facts: &GateFacts) -> GateVerdict {
 /// with the number of tokens still missing. An unknown planner result keeps the band's
 /// answer: the verdict cannot say the trigger would fire, and it does not guess.
 fn economic(facts: &GateFacts, under: String) -> Result<Trigger, GateVerdict> {
+    if let Some((found, needed)) = facts.economic_too_few {
+        if facts.economic_range_tokens != Some(0) {
+            return Err(closed(
+                Reason::TooFewMessages,
+                format!("{under}; the eligible run holds {found} messages and a range needs at least {needed}"),
+            ));
+        }
+    }
     match (facts.economic_range_tokens, facts.economic_eligible_tokens) {
         (Some(0), _) => Err(closed(
             Reason::WithinBudget,
@@ -509,6 +523,7 @@ mod tests {
             frontier_cap: None,
             economic_range_tokens: None,
             economic_eligible_tokens: None,
+            economic_too_few: None,
         }
     }
 
@@ -756,6 +771,16 @@ mod tests {
         assert_eq!(verdict.trigger(), Some(Trigger::Economic));
         assert_eq!(verdict.line(), "fold open: 20,000 eligible tokens reach the 20,000-token economic range.");
         assert_eq!(verdict.to_json()["trigger"], "economic");
+    }
+
+    #[test]
+    fn fold_gate_economic_says_a_run_is_short_of_messages_not_of_tokens() {
+        let facts = GateFacts { economic_too_few: Some((2, 3)), ..economic_facts(Some(20_000), None) };
+        let verdict = verdict(&facts);
+        assert_eq!(verdict.code(), "too_few_messages");
+        let line = verdict.line();
+        assert!(line.contains("the eligible run holds 2 messages and a range needs at least 3"), "{line}");
+        assert!(!line.contains("tokens short"), "the shortfall is not a mass: {line}");
     }
 
     #[test]

@@ -210,6 +210,10 @@ A commit that is accepted.
 
 The same token again, after it applied. Nothing is written. The reply repeats the state.
 
+The repeat is answered the same way when it is the first request after a restart: the store on disk is
+attached first. A session with no store on disk is never created by a commit, so an unknown token there is
+`no_fold`, and nothing is written.
+
 ```json
 {"applied":false,"commit_rev":1,"detail":"this fold was already applied; the reply is repeated and nothing was written again","drop":["msg_001","msg_002","…"],"fold":null,"keep":["msg_004","msg_005","…"],"ok":true,"projection":[{"at":"msg_001","block":1,"covers":["msg_001","msg_002","msg_003"],"kind":"summary","text":"A short summary of the first three rows."},{"id":"msg_004","kind":"message"},"…"],"projection_digest":"20ac7a45…","reconciliation":{"applied":true,"commit_rev":1,"fold_token":"325935…"},"tokens":1044,"unresolved":false,"verb":"commit","version":2,"views":2}
 ```
@@ -395,9 +399,11 @@ each match, and its reply carries `scope` and `more`.
 | `state_dir`, `lock` | The absolute state directory, and `lock: {path, held}`. |
 | `events` | `{path, seq}` for the trace log. `path` is `null` when tracing is off. |
 
-Gate codes: `open`, `within_budget`, `below_economic_range`, `irreducible`, `plan_unknown`, `no_ceiling`,
-`ceiling_unknown`, `projection_unknown`, `release_unknown`, `nudge_declined`,
-`stalled_summary_gain`, `benefit_below_floor` and `lifetime_below_break_even`.
+Gate codes: `open`, `within_budget`, `below_economic_range`, `too_few_messages`, `irreducible`,
+`plan_unknown`, `no_ceiling`, `ceiling_unknown`, `projection_unknown`, `release_unknown`,
+`nudge_declined`, `stalled_summary_gain`, `benefit_below_floor` and `lifetime_below_break_even`.
+`too_few_messages` means a run reaches the economic range by mass but holds fewer messages than
+`selection.min_covered`. The line says so, and no mass is reported for that run.
 `gate.trigger` is `pressure_threshold`, `pressure_caller`, `pressure_seam`, `economic` or `null`.
 
 ```json
