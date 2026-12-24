@@ -251,7 +251,7 @@ async function configLeg() {
   const autoFalse = await setUpPlugin({ compaction: { auto: false } }, "false")
   check(
     "A6 compaction.auto=false: the adapter registers the context hook",
-    autoFalse.thrown === "" && autoFalse.hooks.length === 1 && autoFalse.hooks[0] === "context" && !autoFalse.notes.some((note) => note.includes("managing nothing")),
+    autoFalse.thrown === "" && autoFalse.hooks.includes("context") && !autoFalse.notes.some((note) => note.includes("managing nothing")),
     detailOf(autoFalse),
   )
   check(

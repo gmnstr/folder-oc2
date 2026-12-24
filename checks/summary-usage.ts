@@ -8,9 +8,8 @@
  * a call that never settles, and a whitespace answer), plus the late settlement
  * after a timeout, which must not add a second record.
  *
- * What the record cannot carry: the host's generate contract is `{ text: string }`
- * only (`ExperimentalGenerateTextOutput`), so provider token counts and cost are
- * not reachable at this boundary. `usage` and `costUsd` are reserved and stay null.
+ * These calls take the stateless route, whose answer is `{ text: string }` only, so
+ * `usage` and `costUsd` stay null. checks/summary-route.ts covers the session route.
  */
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"

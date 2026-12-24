@@ -76,7 +76,7 @@ import {
   Unmeasurable,
   validateStructure,
 } from "./admission"
-import type { Calibration, Counter, Failure, Structure, Violation } from "./admission"
+import type { Calibration, Counter, CountOptions, Failure, Structure, Violation } from "./admission"
 
 export { applyProjection, checkpointEnvelope } from "./projection"
 export type { Message, ProjectionEntry } from "./projection"
@@ -620,6 +620,9 @@ export interface ContextDeps {
   requests?: Map<string, ReadonlyArray<Message>>
   /** Background folds (`detached_folds`), created on first use by `detachedOf`. */
   detached?: DetachedState
+  /** How summary calls go through the session (`wireSummaryRoute`). Absent on a host without the
+   * generate hook: every summary then goes to the stateless call. */
+  summaryRoute?: SummaryRoute
   /** The staged handoff, present only with `handoff: "on"` (`wireHandoff`). */
   handoffState?: HandoffState
   /** C5 (c): folds whose commit reply was lost. A real run uses the module-level
@@ -2338,16 +2341,69 @@ export interface HandoffState {
   /** Sessions whose hold ended by a prime and is still in the machine until the next
    * call drops it. A new commit must drop it before it can begin a hold of its own. */
   readonly primedEnded: Set<string>
-  /** The summary call on the session route that is running: the projection the generate
-   * hook must write into its request, the prompt that identifies it, and whether the hook
-   * has written it. A call whose request was never shaped is never reported as primed. */
-  readonly armed: Map<
-    string,
-    { target: ReadonlyArray<ProjectionEntry>; prompt: string; shaped: boolean; allowance: number | undefined; catalog: number }
-  >
-  /** The output limit the last summary call wrote into its session-route request, or null when
-   * none was written: the stateless route, a fallback, or a request with no options object. */
+}
+
+/** What one session's window has room for, as the last admitted turn measured it. */
+interface SummaryRoom {
+  readonly limit: number
+  readonly margin: number
+  readonly kind: CountOptions["kind"]
+  readonly framingBytes: number
+  readonly calibration: Calibration
+}
+
+/** One summary call on the session route while it runs. The generate hook finds it by session
+ * and prompt, writes its messages and its output limit, and marks it shaped. */
+interface ArmedSummary {
+  readonly prompt: string
+  /** The projection a handoff's summary call carries before the prompt. Undefined: the request
+   * carries the prompt alone, which already quotes every row the fold covers. */
+  readonly target: ReadonlyArray<ProjectionEntry> | undefined
+  readonly allowance: number | undefined
+  readonly catalog: number
+  /** The model reference to serve this call with, while the host has not resolved it yet. */
+  model: unknown
+  shaped: boolean
+}
+
+/** The session route for summary calls. OpenCode's stateless `generate.text` takes a prompt and a
+ * model and nothing else. `session.generate` sends the session's own system prompt and tools and
+ * runs the generate hook, which is the one place an output limit can be set. */
+export interface SummaryRoute {
+  readonly armed: Map<string, ArmedSummary>
+  /** The output limit the last summary call wrote into its request, or null when none was written. */
   readonly limits: Map<string, number | null>
+  /** Bounded: see `noteSummaryRoom`. */
+  readonly rooms: Map<string, SummaryRoom>
+}
+
+/** Sessions the summary route remembers a window for. */
+const SUMMARY_ROOMS_MAX = 256
+
+function noteSummaryRoom(deps: ContextDeps, sessionID: string, room: SummaryRoom): void {
+  const route = deps.summaryRoute
+  if (route === undefined) return
+  route.rooms.delete(sessionID)
+  route.rooms.set(sessionID, room)
+  for (const oldest of route.rooms.keys()) {
+    if (route.rooms.size <= SUMMARY_ROOMS_MAX) break
+    route.rooms.delete(oldest)
+    route.limits.delete(oldest)
+  }
+}
+
+/** The tokens the window has left for an answer beside this request. Undefined when no turn of the
+ * session has been measured, or the request cannot be measured. */
+function summaryRoomLeft(deps: ContextDeps, sessionID: string, messages: ReadonlyArray<Message>, event: any): number | undefined {
+  const room = deps.summaryRoute?.rooms.get(sessionID)
+  if (room === undefined) return undefined
+  try {
+    const { kind, framingBytes, calibration } = room
+    const counted = countRequestWithBody(messages, { kind, framingBytes, ratio: calibration.ratio }, JSON.stringify(messages), undefined)
+    return room.limit - room.margin - counted.est - estimateChars(overheadOf(event).chars, calibration.ratio)
+  } catch {
+    return undefined
+  }
 }
 
 /** Appended to a summary prompt once, when the answer had no text. */
@@ -2373,12 +2429,17 @@ function handoffOf(deps: ContextDeps): HandoffState | undefined {
   return deps.handoffState
 }
 
-/** Whether a session's summary call may go through the session route: its requests have
- * passed `http.request`, and the host offers `session.generate`. */
+/** Whether the host lets a summary call go through the session. */
+function sessionRoute(deps: ContextDeps): boolean {
+  return deps.summaryRoute !== undefined && typeof (deps.ctx as any)?.session?.generate === "function"
+}
+
+/** Whether a session's summary call may carry the handoff's new view: its requests have passed
+ * `http.request`, so its provider can have the view in its cache. */
 function handoffRoute(deps: ContextDeps, sessionID: string): boolean {
   const state = handoffOf(deps)
   if (state === undefined || !state.routes.has(sessionID)) return false
-  return typeof (deps.ctx as any)?.session?.generate === "function"
+  return sessionRoute(deps)
 }
 
 /** The summary answer's text, trimmed; a non-string or missing text is empty. */
@@ -2411,8 +2472,8 @@ function cachedTokensOf(answer: unknown): number {
 
 /** The projection a session-route summary call carries, and the ticket of the prime it
  * starts when a hold stands. `undefined` when no projection can be shaped over the host
- * rows last dispatched and passes the size gate with the prompt: the call then goes to the
- * stateless route, which never receives the raw transcript through this path. */
+ * rows last dispatched and passes the size gate with the prompt: the call then carries the prompt
+ * alone, and never the raw transcript. */
 function sessionPlan(
   deps: ContextDeps,
   sessionID: string,
@@ -2436,14 +2497,14 @@ function sessionPlan(
   return { target, ticket }
 }
 
-/** Whether a repeated summary call may be made for this fold now: the turn still waits for it,
+/** Whether a summary call may be made for this fold now: the turn still waits for it,
  * the plugin is not stopping, and no other fold has taken the session's generation slot.
  *
- * Checked immediately before every repeated call, on both routes: the no-text retry and the
- * fallback to the stateless route. A call made after the turn stopped waiting, or beside a newer
- * fold's call, is a second paid request nobody is owed. A fold that has not registered a
- * generation yet owns nothing, so only the first two conditions apply to it. */
-function mayRepeatSummary(deps: ContextDeps, sessionID: string, wanted: { live: boolean; fold?: string }): boolean {
+ * Checked immediately before every call that follows a wait, on both routes: the first one, the
+ * no-text retry and the fallback to the stateless route. A call made after the turn stopped
+ * waiting, or beside a newer fold's call, is a paid request nobody is owed. A fold that has not
+ * registered a generation yet owns nothing, so only the first two conditions apply to it. */
+function mayAskSummary(deps: ContextDeps, sessionID: string, wanted: { live: boolean; fold?: string }): boolean {
   if (!wanted.live || deps.detached?.stopped === true) return false
   const owner = generations.get(sessionID)
   return owner === undefined || owner.fold === wanted.fold
@@ -2468,7 +2529,7 @@ function askSession(
     started = Promise.reject(error)
   }
   return started.catch((error: unknown) => {
-    if (!mayRepeatSummary(deps, sessionID, wanted)) throw error
+    if (!mayAskSummary(deps, sessionID, wanted)) throw error
     onFallback()
     log("the session route failed; the summary call goes to the stateless route")
     return generateText(deps.ctx, text, summaryModel)
@@ -2488,42 +2549,47 @@ export async function summaryWork(
   wanted: { live: boolean; fold?: string },
   allowance?: number,
 ): Promise<unknown> {
-  const state = handoffOf(deps)
-  state?.limits.set(sessionID, null)
-  // A configured summary model that is not the session's own is a choice the session route
-  // would replace silently, so that call stays on the stateless route with the configured model.
-  const sameModel = modelKey(summaryModel) === modelKey(sessionModel)
-  const plan = sameModel && handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt) : undefined
-  if (state === undefined || plan === undefined) {
+  const route = deps.summaryRoute
+  route?.limits.set(sessionID, null)
+  // The session route serves the session's own model. A summary model that is another one is a choice
+  // that route would replace silently, so its call stays on the stateless one.
+  if (route === undefined || !sessionRoute(deps) || modelKey(summaryModel) !== modelKey(sessionModel)) {
     const ask = (text: string) => Promise.resolve(generateText(deps.ctx, text, summaryModel))
     let answer = await ask(prompt)
-    if (answerTextOf(answer).length === 0 && mayRepeatSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
+    if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
     return answer
   }
+  // Every wait comes before the plan and the first call: a plan can reserve a prime, and a call
+  // started after the fold stopped waiting is a paid request nobody is owed.
   const catalog = await catalogOutputOf(deps, sessionModel)
-  const armed = { target: plan.target, prompt, shaped: false, allowance, catalog }
-  state.armed.set(sessionID, armed)
+  if (!mayAskSummary(deps, sessionID, wanted)) throw new Error("the fold stopped waiting before its summary was asked for")
+  const plan = handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt) : undefined
   let fellBack = false
   const onFallback = () => {
     fellBack = true
     // The fallback call goes to the stateless route, which carries no limit.
-    state.limits.set(sessionID, null)
+    route.limits.set(sessionID, null)
   }
+  const armed: ArmedSummary = { prompt, target: plan?.target, allowance, catalog, model: undefined, shaped: false }
+  const ask = (text: string) => {
+    // A call that carries the conversation keeps the session's variant, as the conversation does.
+    if (plan === undefined && summaryModel !== sessionModel) armed.model = summaryModel
+    return askSession(deps, sessionID, text, summaryModel, onFallback, wanted)
+  }
+  route.armed.set(sessionID, armed)
   try {
-    let answer = await askSession(deps, sessionID, prompt, summaryModel, onFallback, wanted)
-    if (answerTextOf(answer).length === 0 && mayRepeatSummary(deps, sessionID, wanted)) {
-      // Exactly one more attempt, with the no-tools line, on the same route and projection.
-      answer = await askSession(deps, sessionID, prompt + NO_TOOLS_LINE, summaryModel, onFallback, wanted)
-    }
-    if (plan.ticket !== undefined) {
+    let answer = await ask(prompt)
+    // Exactly one more attempt, with the no-tools line, on the same route and projection.
+    if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
+    if (plan?.ticket !== undefined) {
       settlePrime(deps, sessionID, plan.ticket, answerTextOf(answer).length > 0 && armed.shaped && !fellBack, cachedTokensOf(answer))
     }
     return answer
   } catch (error) {
-    if (plan.ticket !== undefined) settlePrime(deps, sessionID, plan.ticket, false)
+    if (plan?.ticket !== undefined) settlePrime(deps, sessionID, plan.ticket, false)
     throw error
   } finally {
-    if (state.armed.get(sessionID) === armed) state.armed.delete(sessionID)
+    if (route.armed.get(sessionID) === armed) route.armed.delete(sessionID)
   }
 }
 
@@ -2650,10 +2716,72 @@ function handoffDispatch(
   return final
 }
 
+/** The hooks that shape a summary call on the session route. They touch a request only when it is
+ * the call this plugin has armed for that session, and leave every other request alone. */
+export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<void> {
+  const route: SummaryRoute = { armed: new Map(), limits: new Map(), rooms: new Map() }
+  try {
+    await ctx.session.hook("generate", (event: any) => {
+      const sessionID = String(event?.sessionID ?? "")
+      const armed = route.armed.get(sessionID)
+      if (armed === undefined || !Array.isArray(event?.messages) || event.messages.length === 0) return
+      const messages = event.messages as Message[]
+      const prompt = messages[messages.length - 1]
+      if (!carriesPrompt(prompt, armed.prompt)) return
+      const shaped = armed.target === undefined ? [prompt] : [...summaryView(armed.target, messages.slice(0, -1)), prompt]
+      const limit = outputAllowanceOf(armed.allowance, armed.catalog)
+      // The size is judged here, on the messages that are sent and with this answer's own limit. The
+      // throw rejects this one call (OpenCode runs the hook inside the request, as with `context`),
+      // and `askSession` falls back.
+      const room = summaryRoomLeft(deps, sessionID, shaped, event)
+      if (room !== undefined && room < (limit ?? 1)) {
+        throw new Error(`the summary request leaves ${Math.max(0, Math.floor(room))} tokens for an answer of up to ${limit ?? 1}`)
+      }
+      event.messages = shaped
+      armed.shaped = true
+      // Written only when the host gave the request an options object to carry it, and the record
+      // names what was written.
+      const options = event.options as Record<string, unknown> | undefined
+      if (limit !== undefined && options !== undefined && options !== null && typeof options === "object") {
+        options.maxTokens = limit
+        route.limits.set(sessionID, limit)
+      }
+    })
+  } catch (error) {
+    log(`the host has no generate hook; summaries go to the stateless call: ${detailOf(error)}`)
+    return
+  }
+  try {
+    // `session.generate` takes no model. This experimental hook is where one call can be served at
+    // the cheaper variant. The armed model is taken once, by the call it was set for.
+    await ctx.session.hook("experimental.model.resolve", (event: any) => {
+      if (event?.kind !== "generate") return
+      const armed = route.armed.get(String(event?.sessionID ?? ""))
+      if (armed?.model === undefined) return
+      event.model = armed.model
+      armed.model = undefined
+    })
+  } catch (error) {
+    log(`the host cannot change a summary's variant; it keeps the session's: ${detailOf(error)}`)
+  }
+  deps.summaryRoute = route
+}
+
+/** The host's rows as a handoff's summary call sends them. Rows that arrived since the projection was
+ * made go in too: the more of the coming conversation this request carries, the more of it is cached
+ * when the view switches. A projection that cannot be materialised throws: the raw transcript must
+ * never be sent in its place. */
+function summaryView(target: ReadonlyArray<ProjectionEntry>, host: Message[]): Message[] {
+  if (target.length === 0) return host
+  const entries = extendProjection(target, host)
+  const applied = entries === undefined ? host : applyProjection(host, entries)
+  if (applied === (host as unknown)) throw new Error("the summary request could not carry the projection")
+  return applied as Message[]
+}
+
 /** The handoff's hooks, registered only with `handoff: "on"`. The route is marked by the
  * first `http.request`. No response is read: a hook that waits for a body holds up the
- * stream behind it, and `session.generate` reports the cached tokens itself. The generate hook writes the projection of the summary call
- * on the session route into that call's request, and changes nothing else. */
+ * stream behind it, and `session.generate` reports the cached tokens itself. */
 export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffState> {
   // One lifecycle for every per-session copy: the machine's record of a session is the owner.
   // When the machine forgets a session, each copy the plugin keeps for it goes too.
@@ -2664,52 +2792,20 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
         state.last.delete(session)
         state.held.delete(session)
         state.primedEnded.delete(session)
-        state.armed.delete(session)
-        state.limits.delete(session)
       },
     }),
     routes: new Set(),
     last: new Map(),
     held: new Map(),
     primedEnded: new Set(),
-    armed: new Map(),
-    limits: new Map(),
   }
   deps.handoffState = state
+  if (deps.summaryRoute === undefined) await wireSummaryRoute(deps, ctx)
   await ctx.session.hook("http.request", (event: any) => {
     const sessionID = String(event?.sessionID ?? "")
     if (sessionID === "") return
     state.routes.add(sessionID)
     state.machine.observe(sessionID)
-  })
-  await ctx.session.hook("generate", (event: any) => {
-    const sessionID = String(event?.sessionID ?? "")
-    const armed = state.armed.get(sessionID)
-    if (armed === undefined || !Array.isArray(event?.messages) || event.messages.length === 0) return
-    const messages = event.messages as Message[]
-    const prompt = messages[messages.length - 1]
-    if (!carriesPrompt(prompt, armed.prompt)) return
-    const host = messages.slice(0, -1)
-    // Rows that arrived since the projection was made go in too: the more of the coming
-    // conversation this request carries, the more of it is cached when the view switches.
-    const entries = armed.target.length === 0 ? [] : extendProjection(armed.target, host)
-    const applied = entries === undefined ? (host as Message[]) : applyProjection(host, entries)
-    // The request keeps its own prompt last. A projection that cannot be materialised must
-    // not leave the raw transcript in the request: the throw rejects this one call (OC2 runs
-    // the hook inside the request, as with `context`), and `askSession` falls back.
-    if (applied === (host as unknown) && armed.target.length > 0) {
-      throw new Error("the summary request could not carry the projection")
-    }
-    event.messages = [...applied, prompt]
-    armed.shaped = true
-    // The daemon's allowance is the output limit of this request. It is written only when the host
-    // gave the request an options object to carry it, and the record names what was written.
-    const limit = outputAllowanceOf(armed.allowance, armed.catalog)
-    const options = event.options as Record<string, unknown> | undefined
-    if (limit !== undefined && options !== undefined && options !== null && typeof options === "object") {
-      options.maxTokens = limit
-      state.limits.set(sessionID, limit)
-    }
   })
   return state
 }
@@ -2747,22 +2843,10 @@ async function foldOnce(
   // the number it refuses above (`bound_tokens`). Durations and counts only — the
   // summary's text never reaches a log line (REVIEW-2026-11-13 F2).
   //
-  // The size is counted here because the runtime will not count it: the stateless
-  // generate (`p("Generate.text")`) builds its request from `{payload:{prompt,
-  // model}}` alone — no `generation.maxTokens`, and the answer is reduced to
-  // `.text`, so there is no output cap to ask for, no finish reason that would say
-  // a provider ceiling cut the answer short, and no usage to read. A plugin cannot
-  // reach the cap either: `session.hook("generate", …)` sets `options.maxTokens`
-  // only for session-scoped requests (`SessionModelRequest.prepare`), and this call
-  // runs no hook. So the answer is measured and reported, never shortened: a
-  // summary the daemon accepts must be the summary the model wrote.
-  //
-  // What that leaves unrecorded is the call itself, so one `usage` line is written
-  // per generation from the three places its outcome is known: the answer, the
-  // failure or silence, and the empty answer. `usage` and `costUsd` stay null on it
-  // by construction — the host's contract is `{text: string}` only, so neither a
-  // provider token count nor a price crosses this boundary, and a number invented
-  // here would be a receipt nobody could check.
+  // The size is counted here, in the daemon's own basis, on every route. The answer is measured
+  // and reported, never shortened: a summary the daemon accepts must be the summary the model
+  // wrote. One `usage` line is written per generation from the three places its outcome is known:
+  // the answer, the failure or silence, and the empty answer.
   const started = Date.now()
   const asked = typeof fold.summary_target_tokens === "number" ? fold.summary_target_tokens : undefined
   const allowed = typeof fold.bound_tokens === "number" ? fold.bound_tokens : undefined
@@ -2854,6 +2938,7 @@ async function foldOnce(
         ms: modelMs,
         outcome: "answered",
         failure: null,
+        answer: generated,
       })
     }
   } catch (error) {
@@ -3076,11 +3161,9 @@ async function abandonFold(
 /** One line per paid summariser call, written where its outcome is known.
  *
  * Sizes, durations and a class only: never the prompt, the answer, a row, a handle,
- * an error body or a path. `usage` and `costUsd` are reserved and stay null because
- * the host's generate contract is `{ text: string }` only
- * (`ExperimentalGenerateTextOutput`, `@opencode/client` 2.2.5 `api.d.ts:1835-1841`):
- * a provider token count and a price never cross this boundary, and a number
- * invented here would be a receipt nobody could check. */
+ * an error body or a path. `usage` and `costUsd` are what `session.generate` reported. They
+ * are null on the stateless route, whose answer is `{ text: string }` only: a number invented
+ * here would be a receipt nobody could check. */
 function recordSummaryCall(
   deps: ContextDeps,
   sessionID: string,
@@ -3092,6 +3175,8 @@ function recordSummaryCall(
     ms: number
     outcome: "answered" | "empty" | "failed" | "timeout"
     failure: string | null
+    /** The host's answer, which states tokens and cost on the session route only. */
+    answer?: unknown
   },
 ): void {
   const ref = call.model as { providerID?: unknown; id?: unknown; variant?: unknown } | undefined
@@ -3107,13 +3192,33 @@ function recordSummaryCall(
     answerChars: call.answerChars,
     answerTokens: call.answerChars === null ? null : Math.ceil(call.answerChars / 4),
     // The output limit the request carried, when the session route wrote one; null on the stateless route.
-    output_limit: handoffOf(deps)?.limits.get(sessionID) ?? null,
+    output_limit: deps.summaryRoute?.limits.get(sessionID) ?? null,
     ms: call.ms,
     outcome: call.outcome,
     failure: call.failure,
-    usage: null,
-    costUsd: null,
+    usage: usageOf(call.answer),
+    costUsd: costOf(call.answer),
   })
+  deps.summaryRoute?.limits.delete(sessionID)
+}
+
+/** The token counts `session.generate` reports, or null when the answer states none. */
+function usageOf(answer: unknown): { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | null {
+  const tokens = (answer as any)?.tokens
+  if (tokens === null || typeof tokens !== "object") return null
+  const whole = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0)
+  return {
+    input: whole(tokens.input),
+    output: whole(tokens.output),
+    reasoning: whole(tokens.reasoning),
+    cacheRead: whole(tokens.cache?.read),
+    cacheWrite: whole(tokens.cache?.write),
+  }
+}
+
+function costOf(answer: unknown): number | null {
+  const cost = (answer as any)?.cost
+  return typeof cost === "number" && Number.isFinite(cost) ? cost : null
 }
 
 /** What the daemon means when it declines to move.
@@ -3472,6 +3577,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   // that would leave the answer less than it, so the size gate and the reserve the
   // request actually carries cannot drift apart without one of them failing.
   const reserve = Math.max(catalogOutputLimit, settings.output_reserve_floor)
+  noteSummaryRoom(deps, sessionID, { limit, margin: settings.admission_margin, kind, framingBytes, calibration })
   const budget = inputBudget({
     contextLimit: limit,
     outputLimit: reserve,
@@ -4951,6 +5057,7 @@ export const ACPOpenCode = Plugin.define({
     if (options.handoff !== undefined && options.handoff !== "on" && options.handoff !== "off") {
       throw new Error("handoff must be \"on\" or \"off\"")
     }
+    await wireSummaryRoute(deps, ctx)
     if (options.handoff === "on") await wireHandoff(deps, ctx)
     await ctx.session.hook("context", (event: any) => handleContext(deps, event))
 
@@ -4988,6 +5095,7 @@ export const ACPOpenCode = Plugin.define({
       // where they occur, so nothing is thrown into the host and the backend queue drains.
       if (deps.detached !== undefined) deps.detached.stopped = true
       deps.handoffState = undefined
+      deps.summaryRoute = undefined
       releaseBackend(backend)
     }
   },

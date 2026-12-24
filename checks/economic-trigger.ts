@@ -140,6 +140,14 @@ try {
     check("a nameless row early on does not stop the rows behind it", behind?.trigger === "economic" && sourcesOf(behind)[0] === rowId(4), `trigger=${behind?.trigger} first=${sourcesOf(behind)[0]}`)
   })
 
+  // One row that passes the range alone is no fold: a fold covers at least two rows. The next row
+  // joins it.
+  await scenario("one-large-row", {}, async (backend) => {
+    const large = rows(60, 0).map((row, i) => (i === 0 ? { ...row, text: fillOf(3_100) } : row))
+    const fold = (await sync(backend, "ses_large", large)).fold
+    check("a first row past the range on its own is folded with the next one", fold?.trigger === "economic" && sourcesOf(fold)[0] === rowId(0) && sourcesOf(fold).length === 2, `trigger=${fold?.trigger} sources=${sourcesOf(fold).length}`)
+  })
+
   // Past the range: offered far below the band; the newest 8K tokens stay out.
   await scenario("past", {}, async (backend) => {
     const reply = await sync(backend, "ses_past", rows(150))

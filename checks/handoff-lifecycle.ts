@@ -118,27 +118,28 @@ async function world(options: { routed: boolean; noOptions?: boolean }) {
   check("without an allowance the host's limit stands", sent?.options?.maxTokens === 1_024, `maxTokens ${sent?.options?.maxTokens}`)
 }
 
-// 4. The stateless route receives only prompt and model: no limit can be passed there.
+// 4. A host without `session.generate`: the stateless route receives only prompt and model.
 {
   const w = await world({ routed: false })
+  w.stub.ctx.session.generate = undefined as any
   await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
   const arg = w.stub.statelessArgs.at(-1)
   check("the stateless call receives only prompt and model", JSON.stringify(Object.keys(arg ?? {}).sort()) === '["model","prompt"]', JSON.stringify(Object.keys(arg ?? {})))
-  check("the stateless call records no applied limit", w.state.limits?.get(SID) === null, `recorded ${w.state.limits?.get(SID)}`)
+  check("the stateless call records no applied limit", w.deps.summaryRoute?.limits.get(SID) === null, `recorded ${w.deps.summaryRoute?.limits.get(SID)}`)
 }
 
 // 5. The usage line can name the limit that was applied: the session route records it.
 {
   const w = await world({ routed: true })
   await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
-  check("the session route records the applied limit", w.state.limits?.get(SID) === 12_000, `recorded ${w.state.limits?.get(SID)}`)
+  check("the session route records the applied limit", w.deps.summaryRoute?.limits.get(SID) === 12_000, `recorded ${w.deps.summaryRoute?.limits.get(SID)}`)
 }
 
 // 6. A session-route request that carries no options object gets no limit, and records null.
 {
   const w = await world({ routed: true, noOptions: true })
   await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
-  check("a request without options records no applied limit", w.state.limits?.get(SID) === null, `recorded ${w.state.limits?.get(SID)}`)
+  check("a request without options records no applied limit", w.deps.summaryRoute?.limits.get(SID) === null, `recorded ${w.deps.summaryRoute?.limits.get(SID)}`)
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +200,7 @@ function holdSession(state: any, session: string, newEntries: unknown[]) {
   state.machine.begin(SID, { anchor: ANCHOR, newEntries: [{ kind: "message", id: "row-b" }], facts: { ...ANCHOR, forked: false, oldFits: true } })
   let planned: number | undefined
   w.stub.seen.beforeHook = (sid: string) => {
-    planned = state.armed.get(sid)?.target?.length
+    planned = w.deps.summaryRoute.armed.get(sid)?.target?.length
   }
   await summaryWork(w.deps, SID, "Condense.", MODEL, MODEL, { live: true }, 12_000)
   check("a stale held target is not sent in the summary call", planned === 0, `planned target length ${planned}`)

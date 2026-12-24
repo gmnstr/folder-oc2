@@ -6619,7 +6619,7 @@ impl Session {
         // whatever the history holds by then.
         let detached: Option<Vec<Detached>> = match &plan {
             Plan::Fold { .. } => units.iter().map(|unit| detach_span(host, &view, &unit.covered)).collect(),
-            Plan::Rollup { rollup } => Detached::of_rollup(&host.kernel, &host.history, rollup).map(|d| vec![d]),
+            Plan::Rollup { rollup } => Detached::of_rollup(&host.kernel, &host.history, rollup).ok().map(|d| vec![d]),
         };
         // Stated before the plan is moved into `pending`, and only when the host
         // opted in: an opted-out proposal is byte-identical to the one that shipped.
@@ -10384,9 +10384,11 @@ mod lease_tests {
             token: token.into(),
             issued,
             plan: Plan::Rollup { rollup: folder_core::selection::Rollup {
+                store: StoreId::new(1),
                 children: vec![],
                 covered: vec![],
                 versions: vec![],
+                summaries: vec![],
                 tier: 0,
             } },
             units: Vec::new(),
@@ -10850,7 +10852,11 @@ fn economic_leaf(
     floor: u64,
 ) -> Option<EconomicLeaf> {
     let marks = history_marks(&host.history);
-    let limits = EconomicPolicy { fold_range_tokens: econ.range, fold_keep_tail_tokens: econ.tail };
+    let limits = EconomicPolicy {
+        fold_range_tokens: econ.range,
+        fold_keep_tail_tokens: econ.tail,
+        min_messages: policy.min_covered,
+    };
     let mut walls: HashSet<MsgId> = view
         .slots
         .iter()
@@ -11239,12 +11245,8 @@ fn adjacent_same_tier(
                 if !(whole_groups(&host.history, &covered) && allowed(&covered)) {
                     continue;
                 }
-                return Some(Rollup {
-                    children: children.iter().map(|row| row.2).collect(),
-                    covered,
-                    versions: children.iter().map(|row| row.4).collect(),
-                    tier: tiers::deeper(tier),
-                });
+                let picked: Vec<_> = children.iter().map(|row| (row.2, row.4)).collect();
+                return rollup_over(host, &picked, covered, tiers::deeper(tier));
             }
         }
     }
@@ -11328,13 +11330,22 @@ fn oldest_same_tier_pair(host: &DurableHost, allowed: &dyn Fn(&[MsgId]) -> bool)
     // where they stood — so an oversized pair costs a paid call that is thrown away
     // and one recorded refusal, never a merge that lands above the bound.
     let (pair, covered) = attempt(true)?;
+    rollup_over(host, &[(pair[0].2, pair[0].4), (pair[1].2, pair[1].4)], covered, tiers::deeper(pair[0].3.max(pair[1].3)))
+}
+
+/// A rollup over blocks of this store, with the summaries they hold now.
+fn rollup_over(host: &DurableHost, children: &[(BlockId, u32)], covered: Vec<MsgId>, tier: u8) -> Option<Rollup> {
+    let blocks = &host.kernel.state().blocks;
     Some(Rollup {
-        children: vec![pair[0].2, pair[1].2],
+        store: host.kernel.identity().0,
+        children: children.iter().map(|(id, _)| *id).collect(),
         covered,
-        versions: vec![pair[0].4, pair[1].4],
-        tier: tiers::deeper(pair[0].3.max(pair[1].3)),
+        versions: children.iter().map(|(_, version)| *version).collect(),
+        summaries: children.iter().map(|(id, _)| blocks.get(id).map(|block| block.summary.clone())).collect::<Option<_>>()?,
+        tier,
     })
 }
+
 /// least half of `window`, the working window the caller already reduced to the
 /// ceiling — three quarters of the provider limit, so the floor is three eighths
 /// of what the provider is told — or, when that row belongs to a tool exchange,

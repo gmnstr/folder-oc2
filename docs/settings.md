@@ -32,15 +32,23 @@ with the value in the table for the profile named.
 If the policy file cannot be read or checked, the plugin logs `managing nothing: <detail>` at
 setup and leaves context management off for that session. It does not fall back to another policy.
 
+### Summary requests
+
+A summary request goes through the session. It carries the session's system prompt and tools, then only the fold prompt, which quotes the rows it covers. The prompt forbids tool calls in words. An answer without text is asked for once more. The request states an output limit (`fold_output_floor_tokens`). When the session runs at the `high` variant and the model has a `low` one, the summary is written at `low`.
+
+The plugin falls back to OpenCode's stateless call when the host has no `session.generate` or no generate hook, when the request fails, or when the window has no room for the prompt and the full answer. That call takes only a prompt and a model: it carries no tools, and it runs under the host's own output limit.
+
+The `usage` event records each summary request. `output_limit` is the limit the request carried, `usage` and `costUsd` are what OpenCode reported. All three are null for the stateless call. OpenCode adds the cost of summaries that go through the session to the session's total.
+
 ### handoff
 
 A fold changes the start of the next request, so the provider's prompt cache usually misses once. With `handoff: "on"`, the plugin makes an attempt to reuse the cache. It is not a guarantee.
 
-After a background fold commits, the conversation keeps its old view for now. New messages are added to that view as they arrive. The next fold's summary request then goes through the session itself and carries the new view. When that request has finished, the conversation switches to the new view.
+After a background fold commits, the conversation keeps its old view for now. New messages are added to that view as they arrive. The next fold's summary request then carries the new view in front of its prompt. When that request has finished, the conversation switches to the new view.
 
 Two things are separate here. Delivery is the plugin sending the new view in the summary request. Cache reuse is the provider reading that view from its cache. The plugin counts a summary as primed when its request carried the new view, its answer had text, and no fallback answered. That is delivery, not reuse. The plugin reads no provider response, so it cannot confirm reuse itself. The `handoff` event reports the cached tokens OpenCode reports for the summary request. That number is measured, and it can be 0.
 
-The conversation switches without the warm-up when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails or falls back to the stateless route, or after 24 requests. The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once.
+The conversation switches without the warm-up when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails, does not fit the window or falls back to the stateless call, or after 24 requests. The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once.
 
 While a hold stands, the requests are larger than they would be without the handoff.
 
@@ -116,7 +124,7 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `fold_range_tokens` | 20000 | 0 | The mass of eligible history that makes a fold due with no pressure. A row nothing can name, such as a notice without an id, ends a stretch of eligible history, and the rows behind it still count. `0` turns the trigger off, and then only the pressure band starts a fold. |
 | `fold_keep_tail_tokens` | 8000 | 0 | The newest mass that a range fold never touches. A pressure fold keeps `protected_recent_tokens` instead. |
 | `fold_target_tokens` | 2000 | 0 | The writing target in the summary prompt, in tokens. It applies to range folds, and the answer is accepted up to twice this, but never above what the fold replaces. Required when `fold_range_tokens` is above 0. A pressure fold uses the share rule. |
-| `fold_output_floor_tokens` | 12000 | 12000 | The smallest output allowance a summary call may carry. The daemon uses it for `output_allowance_tokens`. On the session route, which `handoff: "on"` uses, the plugin sets the allowance as the request's output limit, never above the model's catalogue limit. The stateless route accepts only a prompt and a model, so no limit can be passed there, and a summary on that route runs under the host's own limit. The `usage` event's `output_limit` field names the limit the request carried, or null. |
+| `fold_output_floor_tokens` | 12000 | 12000 | The smallest output allowance a summary call may carry. The daemon uses it for `output_allowance_tokens`, and the plugin sets that as the output limit of the summary request, never above the model's catalogue limit. See [Summary requests](#summary-requests) for the one case without a limit. |
 | `tier_mass_share` | 0.35 | 0 | The least share of the view the summaries of one tier must hold before a range merge. The tier's `tier_nudge_tokens` threshold must be met too. |
 | `models` | see below | see below | Per model, keyed `<provider>/<model>`. |
 

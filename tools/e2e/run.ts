@@ -674,8 +674,8 @@ async function main() {
       },
     }
 
-    // (10) Conversation requests (primary and tool) and session-route summaries share one tool list.
-    // A stateless summary carries no tools by design: it shares no prefix with the conversation.
+    // (10) Conversation requests (primary and tool) and summaries share one tool list. A summary
+    // without tools took the stateless fallback, which this run gives no reason for.
     // The host also sends a conversation-title request with no tools; it is not a conversation request.
     const titleRequest = (r: Record) => readRequest(r.n).includes("You name conversations")
     const stateless = stubRecords.filter((r) => r.kind === "fold" && r.tools === "")
@@ -683,7 +683,7 @@ async function main() {
     const lists = new Map<string, number>()
     for (const r of judged) lists.set(r.tools, (lists.get(r.tools) ?? 0) + 1)
     verdicts["10_same_tool_list"] = {
-      verdict: lists.size === 1 ? "pass" : "fail",
+      verdict: lists.size === 1 && stateless.length === 0 ? "pass" : "fail",
       evidence: {
         requests_judged: judged.length,
         distinct_tool_lists: lists.size,
@@ -698,14 +698,16 @@ async function main() {
     }
 
     // (12) No request asks for more output than the model's catalogue entry allows, and the
-    // conversation is not held under it when there is room. OpenCode gives the hooks only the
+    // conversation is not held under it when there is room. Every summary states the daemon's
+    // allowance. OpenCode gives the hooks only the
     // model's reference, so this holds only when the plugin looks the limit up.
     {
       const asked = (kind: string) => stubRecords.filter((r) => r.kind === kind).map((r) => Number(JSON.parse(readRequest(r.n)).max_completion_tokens ?? 0)).filter((n) => n > 0)
       const primary = asked("primary")
       const summaries = asked("fold")
+      const folds = stubRecords.filter((r) => r.kind === "fold").length
       verdicts["12_output_limit"] = {
-        verdict: primary.length > 0 && [...primary, ...summaries].every((n) => n <= MODEL_OUTPUT) && Math.max(...primary) === MODEL_OUTPUT ? "pass" : "fail",
+        verdict: primary.length > 0 && [...primary, ...summaries].every((n) => n <= MODEL_OUTPUT) && Math.max(...primary) === MODEL_OUTPUT && folds > 0 && summaries.length === folds && summaries.every((n) => n === Math.min(12_000, MODEL_OUTPUT)) ? "pass" : "fail",
         evidence: { catalogue: MODEL_OUTPUT, primary_max: Math.max(...primary), primary_min: Math.min(...primary), summaries },
       }
     }

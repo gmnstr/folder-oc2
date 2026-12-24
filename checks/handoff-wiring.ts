@@ -233,7 +233,7 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
 {
   const w = world("hold", { handoff: true, route: true })
   await wire(w)
-  check("with handoff on the http and generate hooks are registered", [...w.stub.hooks.keys()].sort().join(",") === "generate,http.request")
+  check("with handoff on the http, generate and model hooks are registered", [...w.stub.hooks.keys()].sort().join(",") === "experimental.model.resolve,generate,http.request")
   const t1 = await turn(w, hostRows())
   await finishFold(w)
   check("the first summary goes over the session route with the host array", w.stub.sessionCalls.length === 1 && w.stub.sessionCalls[0].after.length === 4, ` session calls`)
@@ -301,7 +301,7 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
   check("an unseen route takes no hold", w.deps.handoffState.held.size === 0)
   const after = await turn(w, hostRows(["after"]))
   check("an unseen route switches at once", summaryIn(after))
-  check("an unseen route makes no session call at all", w.stub.sessionCalls.length === 0 && w.stub.statelessCalls.length >= 1)
+  check("on an unseen route the summary request carries the prompt alone", w.stub.sessionCalls.length >= 1 && w.stub.sessionCalls.every((call: any) => call.after.length === 1), JSON.stringify(w.stub.sessionCalls.map((call: any) => call.after.length)))
 }
 {
   const w = await committedWorld("throws", { throws: true })
@@ -362,7 +362,7 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
 }
 
 // ---------------------------------------------------------------------------
-// 7. Point 2: projection plus prompt over the window goes to the stateless route.
+// 7. Point 2: a prompt over the window on its own goes to the stateless route.
 // ---------------------------------------------------------------------------
 {
   const w = await committedWorld("huge")
@@ -373,7 +373,7 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
   const from = w.stub.sessionCalls.length
   await turn(w, hostRows(["after", "more"]), MODEL2)
   await finishFold(w)
-  check("a summary that does not fit with its prompt goes stateless", w.stub.sessionCalls.length - from === 0 && w.stub.statelessPrompts.some((p: string) => p.length > 700_000), ` session`)
+  check("a summary that does not fit with its prompt goes stateless", w.stub.sessionCalls.slice(from).every((call: any) => call.maxTokens === undefined) && w.stub.statelessPrompts.some((p: string) => p.length > 700_000), ` session`)
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +409,7 @@ async function guarded(name: string, body: () => Promise<void>) {
       thrown = String(error)
     }
     const after = w.stub.statelessPrompts.length - before
-    check("a fold that stopped waiting does not start a fallback", thrown.includes("session route rejected") && after === 0, `threw ${thrown.slice(0, 80)}, stateless ${after}`)
+    check("a fold that stopped waiting does not start a fallback", thrown.includes("stopped waiting") && after === 0, `threw ${thrown.slice(0, 80)}, stateless ${after}`)
   })
 }
 
