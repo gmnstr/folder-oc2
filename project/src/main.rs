@@ -3329,8 +3329,9 @@ impl Session {
         }))
     }
 
-    /// Move an unmatched journal aside instead of deleting it, and drop the two
-    /// files that described the store it belonged to.
+    /// Move an unmatched journal aside instead of deleting it, and drop the files
+    /// that described the store it belonged to. The stamps go too: block numbers start
+    /// over in the new store, and an old stamp must not describe a new block.
     fn retire(&mut self, path: &Path) -> Result<Option<PathBuf>, Failure> {
         let mut aside = None;
         if path.exists() {
@@ -3352,6 +3353,7 @@ impl Session {
             self.meta_path(),
             self.lineage_path(),
             self.inflight_path(),
+            self.stamps_path(),
         ] {
             match fs::remove_file(&side) {
                 Ok(()) => {}
@@ -13934,6 +13936,17 @@ mod incremental_tests {
         let status = ask(&mut daemon, serde_json::json!({"version": 2, "verb": "status", "session": "ses_stamps"}));
         assert_eq!(status["stamps"].as_array().map(Vec::len), Some(1), "{status}");
 
+        // A reset starts block numbers over, so the retired store's stamps go with it.
+        let expect_reset = |daemon: &mut Daemon| {
+            let reply = ask(
+                daemon,
+                serde_json::json!({"version": 2, "verb": "reset", "session": "ses_stamps", "rows": wire(&material(3))}),
+            );
+            assert_eq!(reply["ok"], serde_json::Value::from(true), "{reply}");
+            let status = ask(daemon, serde_json::json!({"version": 2, "verb": "status", "session": "ses_stamps"}));
+            assert_eq!(status["stamps"].as_array().map(Vec::len), Some(0), "{status}");
+        };
+
         // `expand` of the block shows its stamp beside its text.
         let block = daemon.sessions.get("ses_stamps").expect("session").host.as_ref().expect("open")
             .kernel.state().blocks.keys().next().copied().expect("the block");
@@ -13943,6 +13956,7 @@ mod incremental_tests {
         );
         let entry = expanded["items"].as_array().and_then(|items| items.first()).cloned().unwrap_or_default();
         assert_eq!(entry["stamp"]["block"], serde_json::Value::from(block.0), "{expanded}");
+        expect_reset(&mut daemon);
     }
 
     /// A stamp that cannot be written after the commit is durable is a `post_commit`
@@ -17605,6 +17619,7 @@ mod pressure_tests {
 #[cfg(test)]
 mod batch_tests {
     use super::*;
+    use folder_core::kernel::FoldRange;
 
     fn history_of(rows: Vec<Row>) -> History {
         match build_history(&rows) {

@@ -438,6 +438,12 @@ check("no summary holds half a tool exchange", cut.length === 0, `pairs=${pairId
       !quiet.fold || !isRollup(quiet.fold),
       JSON.stringify(quiet.fold ?? null),
     )
+    // A proposal that stands is offered again before anything new is planned, so the leaf
+    // the quiet sync offered is given up here. Otherwise it, and not the merge, comes back.
+    if (quiet.fold) {
+      const dropped = await call({ version: 2, verb: "abandon", session: again, fold: quiet.fold.token })
+      check("the leaf offered meanwhile can be given up", dropped.ok === true, JSON.stringify(dropped).slice(0, 160))
+    }
     const grown = await call({ version: 2, verb: "sync", session: again, target_tokens: wide, deficit: 0, rows: rows(built.n + 1) })
     check(
       "a new row puts the parts back in front of the counter",

@@ -304,7 +304,8 @@ const longHistory = chatty(50, 4_000) // 200,000 characters, 50 rows
   loose.stop()
 
   const tightCap = await withSettings("cap", (file) => {
-    file.summary_prompt_chars = 10_000
+    // The v4 instructions take about 4,500 characters of this; the rest is for rows.
+    file.summary_prompt_chars = 14_000
     file.summary_input_share = 0.75
     // The growth gate is not what this section measures: a two-row span is worth
     // fewer tokens than the shipped tier threshold, so the fold would be declined
@@ -328,7 +329,7 @@ const longHistory = chatty(50, 4_000) // 200,000 characters, 50 rows
     `span=${JSON.stringify(capSpan)} sources=${capCovered}`,
   )
   check("C2: the cap cuts the span when the share is looser", capCovered > 0 && capCovered < shareCovered, `covered=${capCovered} share=${shareCovered}`)
-  check("C2: the capped prompt fits summary_prompt_chars 10000", capPrompt.length > 0 && capPrompt.length <= 10_000 + 4_000, `chars=${capPrompt.length} bound=10000`)
+  check("C2: the capped prompt fits summary_prompt_chars 14000", capPrompt.length > 0 && capPrompt.length <= 14_000, `chars=${capPrompt.length} bound=14000`)
   tightCap.stop()
 }
 

@@ -459,7 +459,8 @@ check(
   // restart), `.applied` (the fold tokens already applied, so a replayed commit
   // answers instead of writing twice) and `.proposal` (the spans of proposals
   // still in flight, so a sync carrying a token whose reply was lost can say
-  // whether the journal now covers it). The marker protocol's `.obligations`
+  // whether the journal now covers it). `.stamps` holds one line per committed block:
+  // which prompt template and policy it was written under. The marker protocol's `.obligations`
   // file is gone with v2 and must not come back.
   // `.lock` files are the store's writer locks: the kernel takes one per open
   // file so two writers cannot interleave, and they live beside the record they
@@ -467,7 +468,7 @@ check(
   // a kind rather than matched loosely.
   Object.keys(end.files).every(
     (name) =>
-      /\.(journal|lineage|floor|store|held|applied|proposal|lock)$/.test(name) || name.startsWith("."),
+      /\.(journal|lineage|floor|store|held|applied|proposal|stamps|lock)$/.test(name) || name.startsWith("."),
   ) && !Object.keys(end.files).some((name) => name.endsWith(".obligations")),
   Object.keys(end.files).join(","),
 )
