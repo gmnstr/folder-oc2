@@ -11848,6 +11848,12 @@ mod configured_tests {
             "size_gate": "estimate",
             "expand_max_tokens": 8000,
             "auto_compression": 0,
+            "detached_folds": 0,
+            "fold_range_tokens": 0,
+            "fold_keep_tail_tokens": 0,
+            "fold_target_tokens": 0,
+            "fold_output_floor_tokens": 12000,
+            "tier_mass_share": 0,
             "models": {
                 "openai/gpt-5.1": {
                     "kind": "unbounded",
