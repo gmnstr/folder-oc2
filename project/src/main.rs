@@ -2356,6 +2356,8 @@ impl Session {
             gate: RollupGate {
                 thresholds: self.settings.settings.tier_nudge_tokens,
                 tier_mass_share: limits.tier_mass_share,
+                // This store writes a leaf at tier 0, so a merge of leaves is judged by `t1`.
+                leaf_tier: 0,
             },
         }
     }
