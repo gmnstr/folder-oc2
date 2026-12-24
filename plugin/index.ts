@@ -46,7 +46,7 @@ import {
   hasCheckpointEnvelope,
 } from "./projection"
 import type { Message, ProjectionEntry } from "./projection"
-import { readSettings } from "./settings"
+import { profileFile, readSettings } from "./settings"
 import { chatNotifier, FoldTurn, foldNoticeText, watchNotices } from "./notice"
 import type { ChatNotifier } from "./notice"
 import { DEFAULT_MAX_RESULTS, registerRetrieval } from "./retrieval"
@@ -218,7 +218,10 @@ interface Options {
   stateDir?: string
   /** Model context window, if it cannot be read from the model list. */
   contextLimit?: number
-  /** Versioned settings file. Absent means the shipped `project/settings-v3.json`;
+  /** Named settings profile (`plugin/settings.ts` `PROFILES`). Absent means the default
+   * profile. Given together with `settingsFile` it is refused: one policy source only. */
+  profile?: string
+  /** Versioned settings file. Absent means the profile named by `profile`, or the default one;
    * either way it is resolved to an absolute real path and passed to the daemon as
    * `--settings`, which the daemon requires (O1). */
   settingsFile?: string
@@ -580,6 +583,8 @@ export interface ContextDeps {
    * array is written into the event and read back, never edited in place, and a mutable
    * slot would invite an edit that the memo's key no longer describes. */
   requests?: Map<string, ReadonlyArray<Message>>
+  /** Background folds (`detached_folds`), created on first use by `detachedOf`. */
+  detached?: DetachedState
   /** C5 (c): folds whose commit reply was lost. A real run uses the module-level
    * store; a check injects its own so scenarios do not share one. */
   unresolved?: Map<string, Unresolved>
@@ -1724,9 +1729,15 @@ function hostInvalid(violations: ReadonlyArray<Violation>, messages: ReadonlyArr
   )
 }
 
+/** Why a commit's outcome is unknown, as a closed code (see `FoldOutcome.code`). */
+export type UnresolvedCode = "post_commit" | "floor" | "commit_unresolved" | "no_reply"
+
 export interface FoldOutcome {
   readonly result: "committed" | "abandoned" | "unresolved"
   readonly detail?: string
+  /** Set on an unresolved commit: a code from a closed set. The daemon's own message is
+   *  never carried here, so refusals and the event log cannot leak what it said. */
+  readonly code?: UnresolvedCode
   /** The post-commit projection the commit reply carried, when the reply carried
    *  one as an array. `undefined` means the reply said nothing this shim can
    *  dispatch, and the caller re-syncs against the history the commit wrote. */
@@ -2061,6 +2072,154 @@ async function autoFold(
   return outcome
 }
 
+/** A fold the turn started and did not wait for (`detached_folds`).
+ *
+ * The turn dispatches the array it already has and returns. The attempt runs through
+ * `foldOnce`, so every rule the awaited path applies applies here too: the ledger
+ * attempt, the summariser call under `summariser_timeout_ms`, the usage record, the
+ * empty and failed abandonments, and the commit through the backend. The result
+ * reaches the conversation through the next turn: the folded projection is the
+ * switch, and the completion notice is written on the first turn that dispatches a
+ * projection carrying the new block. Nothing here throws into the host. */
+interface DetachedFold {
+  readonly token: string
+  readonly started: number
+  readonly timeoutMs: number
+  /** Settles when the attempt is over. It never rejects. */
+  readonly done: Promise<void>
+}
+
+/** The completion notice a detached commit still owes the conversation. An empty
+ * `handles` means the commit's projection was not carried, so the first projection
+ * dispatched after it is the one that shows the fold. */
+interface OwedNotice {
+  readonly handles: ReadonlyArray<string>
+  readonly rows: number
+}
+
+/** Per plugin instance. `stopped` is set on dispose: no new fold starts, and a running
+ * one may finish or be dropped. */
+export interface DetachedState {
+  /** One running fold per session. */
+  readonly running: Map<string, DetachedFold>
+  /** Per session: the token whose attempt failed. It is not started again while the
+   * daemon keeps offering it. */
+  readonly failed: Map<string, string>
+  readonly owed: Map<string, OwedNotice>
+  stopped: boolean
+}
+
+function detachedOf(deps: ContextDeps): DetachedState {
+  if (deps.detached === undefined) {
+    deps.detached = { running: new Map(), failed: new Map(), owed: new Map(), stopped: false }
+  }
+  return deps.detached
+}
+
+/** Start the offered fold in the background, unless one is already running for this
+ * session, the token just failed, or the plugin is stopping. A re-offer of the token
+ * that is already running starts nothing and is not abandoned. Returns whether a fold
+ * started. */
+function startDetachedFold(
+  deps: ContextDeps,
+  sessionID: string,
+  fold: NonNullable<SyncReply["fold"]>,
+  model: unknown,
+  rows: ReadonlyArray<FoldRow>,
+  coverage: ReturnType<typeof foldCoverage>,
+): boolean {
+  const state = detachedOf(deps)
+  if (state.stopped || state.running.has(sessionID)) return false
+  if (state.failed.get(sessionID) === fold.token) return false
+  const timeoutMs = deps.settings.summariser_timeout_ms
+  const notice = new FoldTurn({
+    record: (detail) => deps.events?.append("notice", sessionID, detail),
+    show: (text) => deps.notify?.show(text, sessionID),
+    shown: deps.notify != null,
+  })
+  let finish: () => void = () => undefined
+  const done = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  const entry: DetachedFold = { token: fold.token, started: Date.now(), timeoutMs, done }
+  // Registered before the first await, so a second offer in the same tick sees it.
+  state.running.set(sessionID, entry)
+  const attempt = (async (): Promise<void> => {
+    const outcome = await foldOnce(deps, sessionID, fold, model, timeoutMs, notice, rows)
+    if (outcome.result === "committed") {
+      const carried = outcome.projection ?? []
+      const handles: string[] = []
+      for (const carriedEntry of carried) {
+        if (!wrapsInEnvelope(carriedEntry)) continue
+        const handle = checkpointHandle(carriedEntry.block)
+        if (!handles.includes(handle)) handles.push(handle)
+      }
+      state.owed.set(sessionID, { handles, rows: coveredRowsOf(carried) })
+      notice.done()
+      info(`fold ${fold.token}: committed in the background; the next turn that dispatches it writes the notice`)
+      return
+    }
+    notice.settle()
+    if (outcome.result === "unresolved") {
+      // The commit may or may not be durable. The next sync reconciles it before anything else.
+      lostCommits(deps).set(sessionID, {
+        fold_token: fold.token,
+        span: coverage.sources.length > 0 ? coverage.sources : undefined,
+        count: coverage.count,
+      })
+      log(`fold ${fold.token}: the commit's outcome is unknown (${outcome.code ?? "no_reply"}); the next sync reconciles it`)
+      return
+    }
+    state.failed.set(sessionID, fold.token)
+    info(`fold ${fold.token}: not committed in the background; it is not started again while offered`)
+  })()
+  attempt
+    .catch(() => {
+      // Logged by code only. The proposal is taken back so the daemon does not hold it.
+      log(`fold ${fold.token}: the background attempt failed unexpectedly; abandoning it`)
+      state.failed.set(sessionID, fold.token)
+      return abandonFold(deps, sessionID, fold.token)
+    })
+    .finally(() => {
+      if (state.running.get(sessionID) === entry) state.running.delete(sessionID)
+      finish()
+    })
+  return true
+}
+
+/** The running fold for this session, when one is in flight. */
+function runningDetached(deps: ContextDeps, sessionID: string): DetachedFold | undefined {
+  return deps.detached?.running.get(sessionID)
+}
+
+/** Wait for a running background fold for the rest of its timeout. A forced turn uses
+ * this instead of starting a second model call beside it. */
+async function waitForDetached(entry: DetachedFold): Promise<void> {
+  const remaining = Math.max(0, entry.started + entry.timeoutMs - Date.now())
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, remaining)
+  })
+  try {
+    await Promise.race([entry.done, expired])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** The owed completion notice, when this projection carries the block it reports.
+ * Taken once: a second dispatch of the same projection writes nothing. */
+function takeOwedNotice(deps: ContextDeps, sessionID: string, projection: ReadonlyArray<ProjectionEntry>): OwedNotice | undefined {
+  const owed = deps.detached?.owed.get(sessionID)
+  if (owed === undefined) return undefined
+  const carries =
+    owed.handles.length === 0 ||
+    projection.some((entry) => wrapsInEnvelope(entry) && owed.handles.includes(checkpointHandle(entry.block)))
+  if (!carries) return undefined
+  deps.detached?.owed.delete(sessionID)
+  return owed
+}
+
 /** One model fold: ask the model, commit the text, or take the proposal back.
  *
  * A summariser that fails is not a turn-ending event: the proposal is abandoned
@@ -2311,7 +2470,7 @@ async function commitFold(
       // prepare another fold, so none of these is an abandonment.
       if (error.code === "commit_unresolved" || error.code === "floor" || error.code === "post_commit") {
         notice.unknown()
-        return { result: "unresolved", detail: `the daemon answered ${error.code}: ${error.message}` }
+        return { result: "unresolved", code: error.code }
       }
       log("the daemon refused the commit")
       info(
@@ -2326,7 +2485,7 @@ async function commitFold(
     // only the next sync's reconciliation can say, and no admission may happen
     // before that answer.
     notice.unknown()
-    return { result: "unresolved", detail: detailOf(error) }
+    return { result: "unresolved", code: "no_reply" }
   }
 }
 
@@ -3130,6 +3289,13 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
    * its own sentence for a lost commit, because what the turn is short of differs.
    */
   const takeFold = async (fold: NonNullable<SyncReply["fold"]>, lostMessage: string): Promise<void> => {
+    // A forced turn never starts a second model call beside a background one: it waits
+    // for the running fold and syncs again, which is where that fold's commit shows.
+    const running = runningDetached(deps, sessionID)
+    if (running !== undefined) {
+      await waitForDetached(running)
+      return
+    }
     const coverage = foldCoverage(fold)
     const span = coverage.sources
     folds++
@@ -3161,7 +3327,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         span: span.length > 0 ? span : null,
         span_descriptor: coverage.span,
         count: coverage.count,
-        detail: outcome.detail ?? null,
+        code: outcome.code ?? "no_reply",
       })
       log(refusal.message)
       throw refusal
@@ -3391,7 +3557,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           "commit_unresolved",
           `fold ${pending.fold_token} may or may not have landed, and the reconciling sync carried no ` +
             `reconciliation; nothing is admitted on that, and the record stays outstanding`,
-          { fold_token: pending.fold_token, span: pending.span ?? null },
+          { fold_token: pending.fold_token, span: pending.span ?? null, code: "no_reply" },
         )
         log(refusal.message)
         throw refusal
@@ -3598,7 +3764,17 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         // a move: the daemon will not offer that span again, so buying it now keeps
         // the commit and the measurement describing the same history step. The
         // dispatch itself uses the projection this reply carried, unchanged.
-        if (reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn) {
+        if (settings.detached_folds === 1) {
+          // The fold is started and not awaited: this turn dispatches the array it has.
+          if (reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn) {
+            const coverage = foldCoverage(reply.fold)
+            const sections = foldSections(reply.fold)
+            if (mayTake(coverage.key, sections) && startDetachedFold(deps, sessionID, reply.fold, event?.model, rowsOf(messages), coverage)) {
+              folds++
+              tried.set(coverage.key, { sections, failed: false })
+            }
+          }
+        } else if (reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn) {
           const coverage = foldCoverage(reply.fold)
           const span = coverage.sources
           const spanKey = coverage.key
@@ -3631,7 +3807,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
                   span: span.length > 0 ? span : null,
                   span_descriptor: coverage.span,
                   count: coverage.count,
-                  detail: outcome.detail ?? null,
+                  code: outcome.code ?? "no_reply",
                 },
               )
               log(refusal.message)
@@ -3728,21 +3904,25 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           removed: messages.length - final.length,
           dispatch: dispatched,
         })
-        if (commits > 0 && dispatched === "projection") {
+        const owed = dispatched === "projection" ? takeOwedNotice(deps, sessionID, entries) : undefined
+        if ((commits > 0 || owed !== undefined) && dispatched === "projection") {
           // The turn's one completion notice: a fold happened, so say what it removed
           // and where the material went. Emitted once per dispatched turn that
           // committed, never per sync — a turn that re-syncs five times and folds once
           // owes one line. Two audiences share the wording: the event log keeps it, and
           // `notify` shows it in the conversation when this evaluation has a chat
           // surface.
-          const rows = foldedRows > 0 ? foldedRows : messages.length - final.length
+          // A background commit that the turn never waited for is named here, once, with the
+          // commits this turn made. Its own rows and blocks are the owed ones.
+          const rows = (foldedRows > 0 ? foldedRows : commits > 0 ? messages.length - final.length : 0) + (owed?.rows ?? 0) || messages.length - final.length
+          const handles = [...new Set([...(owed?.handles ?? []), ...committedBlocks])]
           const before = count(messages).est
           const text = foldNoticeText({
             sessionID,
             rows,
             before,
             after: finalCount.est,
-            handles: committedBlocks,
+            handles,
           })
           // This request used the commit, so the turn owes no stop line.
           notice.done()
@@ -3752,7 +3932,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
             rows,
             before,
             after: finalCount.est,
-            handles: committedBlocks,
+            handles,
             shown: deps.notify != null,
           })
           deps.notify?.show(text, sessionID)
@@ -4116,7 +4296,10 @@ export const ACPOpenCode = Plugin.define({
     let settingsFile: string
     let settings: Settings
     try {
-      settingsFile = resolveSettingsFile(options.settingsFile)
+      if (options.profile !== undefined && options.settingsFile !== undefined) {
+        throw new Error("name a settings profile or a settings file, not both: `profile` and `settingsFile` were both given")
+      }
+      settingsFile = resolveSettingsFile(options.settingsFile ?? profileFile(options.profile))
       settings = await readSettings(settingsFile)
     } catch (error) {
       log(`managing nothing: ${detailOf(error)}`)
@@ -4195,7 +4378,12 @@ export const ACPOpenCode = Plugin.define({
       log(`the ledger tool was not registered: ${detailOf(error)}`)
     }
 
-    return () => releaseBackend(backend)
+    return () => {
+      // Dispose stops new background folds. A running one may finish; its failures are handled
+      // where they occur, so nothing is thrown into the host and the backend queue drains.
+      if (deps.detached !== undefined) deps.detached.stopped = true
+      releaseBackend(backend)
+    }
   },
 })
 

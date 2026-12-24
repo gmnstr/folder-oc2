@@ -193,6 +193,7 @@ export async function expand(
   handle: string,
   depth?: "up" | "full",
   page?: number,
+  range?: { readonly startId?: string; readonly endId?: string },
 ): Promise<ExpandOutcome> {
   if (target.session.length === 0) {
     // Nothing can be asked of the daemon without a session, and a request with an
@@ -201,6 +202,9 @@ export async function expand(
   }
   const request: Record<string, unknown> = { verb: "expand", session: target.session, handle }
   if (depth === "full" || depth === "up") request.depth = depth
+  // The row range is named by its two ends; the daemon answers for the rows between them.
+  if (typeof range?.startId === "string" && range.startId.length > 0) request.start_id = range.startId
+  if (typeof range?.endId === "string" && range.endId.length > 0) request.end_id = range.endId
   if (typeof page === "number" && Number.isFinite(page) && page > 0) request.page = Math.floor(page)
   if (typeof target.maxTokens === "number" && target.maxTokens > 0) {
     request.max_tokens = target.maxTokens
@@ -287,6 +291,7 @@ export async function search(
   target: RetrievalTarget,
   query: string,
   maxResults?: number,
+  scope?: "behind_summary",
 ): Promise<SearchOutcome> {
   const text = typeof query === "string" ? query : ""
   if (target.session.length === 0) {
@@ -294,6 +299,8 @@ export async function search(
   }
   if (text.trim().length === 0) return { ok: false, error: "empty query" }
   const request: Record<string, unknown> = { verb: "search", session: target.session, query: text }
+  // `behind_summary` asks for rows a summary now stands for, which search skips by default.
+  if (scope === "behind_summary") request.scope = scope
   const limit = typeof maxResults === "number" ? maxResults : target.maxResults
   if (typeof limit === "number" && Number.isFinite(limit) && limit > 0) {
     request.max_results = Math.floor(limit)
@@ -390,6 +397,8 @@ export async function registerRetrieval(
           page: { type: "integer" },
           part: { type: "integer", minimum: 1, description: "Expansion part number, when a page requires multiple parts." },
           digest: { type: "string", description: "The sha256 reported by part 1; required for later parts." },
+          startId: { type: "string", description: "First row id of a range to read." },
+          endId: { type: "string", description: "Last row id of a range to read." },
         },
         required: ["handle"],
         additionalProperties: false,
@@ -400,7 +409,7 @@ export async function registerRetrieval(
         const handle = textOf(value.handle)
         const depth = value.depth === "full" ? "full" : value.depth === "up" ? "up" : undefined
         const page = typeof value.page === "number" ? value.page : undefined
-        const outcome = await expand(targetFor(base, sessionOf(context)), handle, depth, page)
+        const outcome = await expand(targetFor(base, sessionOf(context)), handle, depth, page, { startId: textOf(value.startId), endId: textOf(value.endId) })
         if (outcome.ok) {
           const parts = expansionParts(outcome.text)
           const part = value.part === undefined ? 1 : value.part
@@ -442,14 +451,14 @@ export async function registerRetrieval(
       description: SEARCH_DESCRIPTION,
       input: {
         type: "object",
-        properties: { query: { type: "string" } },
+        properties: { query: { type: "string" }, scope: { type: "string", enum: ["behind_summary"] } },
         required: ["query"],
         additionalProperties: false,
       },
       options: { codemode: false, permission: "allow" },
       execute: async (input: unknown, context: unknown) => {
         const value = asRecord(input)
-        const outcome = await search(targetFor(base, sessionOf(context)), textOf(value.query))
+        const outcome = await search(targetFor(base, sessionOf(context)), textOf(value.query), undefined, value.scope === "behind_summary" ? "behind_summary" : undefined)
         if (outcome.ok) {
           // A miss and a broken tool must not read the same. An empty hit list used to
           // return an empty text block, and a model cannot tell that from a tool that
