@@ -116,6 +116,10 @@ A fold ends in one of these ways.
 - It is committed, or it is refused.
 - A row it covers changes. The next `sync` then offers a new token. A commit with the old token
   is refused with `stale_fold`.
+- The request is still over the ceiling after every other structural step, and the last step needs a
+  row the fold covers. The reply's `structural.ended_proposal` then gives the token and the reason,
+  and a commit with that token is refused with `proposal_ended`. Structural steps leave the fold's
+  rows alone while any other step is possible.
 
 A commit builds on the rows that arrived meanwhile. In a test, the rows grew from 14 to 18
 while a fold over the first 11 stood. The commit of that fold left rows 12 to 18 after the
@@ -233,6 +237,7 @@ were.
 | `empty_summary` | `summary` is empty. The refusal counts against the rows, as below. |
 | `over_bound` | The summary is longer than `bound_tokens`. The detail gives both numbers. |
 | `stale_fold` | The token is not the pending fold, because the rows changed. |
+| `proposal_ended` | A structural step had to take a row this fold covers. The detail gives the reason. |
 | `post_commit` | The commit was written at `commit_rev`, and the step after it failed. The detail names the step. See below. |
 | `fold_moved` | The pending fold no longer matches the history when it is committed. The daemon drops the proposal. Ask for a new one with `sync`. |
 | `bad_request` | The session was reclaimed before the commit arrived. No fold was applied. |
@@ -465,6 +470,7 @@ With a journal that the daemon cannot bind to its lineage, `adopt` refuses with 
 | `no_summary`, `empty_summary` | `commit` | No summary, or an empty one. |
 | `over_bound` | `commit` | The summary is longer than `bound_tokens`. |
 | `stale_fold` | `commit` | The token is not the pending fold. |
+| `proposal_ended` | `commit` | A structural step ended this fold. |
 | `post_commit` | `commit` | The fold was written, and a later step failed. Ask again with the same token. |
 | `fold_moved` | `commit` | The pending fold no longer matches the history. |
 | `recovery`, `io`, `lineage` and others | any | An internal step failed. The `detail` names it. |
