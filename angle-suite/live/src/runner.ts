@@ -1,7 +1,7 @@
 // Safety: orchestrates live (paid) or fake (no-network) suite runs only when invoked with --apply.
 // Reads manifest/prompts/scoring/fixtures as frozen inputs; writes only under --out.
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { Budget, validateCaps } from "./budget"
 import { assertLivePreconditions, buildCleanEnv, effectiveBiliCompress, loadBaselineConstants, type CleanEnvPlan } from "./config"
@@ -114,12 +114,173 @@ export function hashDirectoryTree(rootDir: string): string | null {
   return sha256Hex(manifest)
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isNotFoundError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ENOENT"
+}
+
+function isPathWithinRoot(rootAbs: string, absPath: string): boolean {
+  const root = resolve(rootAbs)
+  const abs = resolve(absPath)
+  return abs === root || abs.startsWith(`${root}/`)
+}
+
+interface PackagePathInspection {
+  ok: boolean
+  exists: boolean
+  isFile: boolean
+  isDirectory: boolean
+  abs: string
+  errors: string[]
+}
+
+/**
+ * Inspect a POSIX-relative path from a package root without following symlinks.
+ * Rejects traversal (`..`), symlink components, and resolved paths outside the root.
+ */
+function inspectPackagePath(packageRootAbs: string, relPosix: string, label: string): PackagePathInspection {
+  const rootAbs = resolve(packageRootAbs)
+  const errors: string[] = []
+  const parts = relPosix.split("/")
+  const result: PackagePathInspection = {
+    ok: false,
+    exists: false,
+    isFile: false,
+    isDirectory: false,
+    abs: join(rootAbs, ...parts),
+    errors,
+  }
+  if (!relPosix || relPosix.startsWith("/") || parts.some((p) => p === "" || p === "." || p === "..")) {
+    errors.push(`${label} path outside package root refused: ${relPosix}`)
+    return result
+  }
+  let rootReal: string
+  try {
+    const rootStat = lstatSync(rootAbs)
+    if (rootStat.isSymbolicLink()) {
+      errors.push(`symlink refused for ${label} package root: ${rootAbs}`)
+      return result
+    }
+    if (!rootStat.isDirectory()) {
+      errors.push(`${label} package root is not a directory: ${rootAbs}`)
+      return result
+    }
+    rootReal = realpathSync(rootAbs)
+  } catch (error) {
+    if (isNotFoundError(error)) return result
+    errors.push(`${label} package root unreadable: ${rootAbs}: ${errorText(error)}`)
+    return result
+  }
+  let current = rootAbs
+  for (let i = 0; i < parts.length; i++) {
+    current = join(current, parts[i]!)
+    let st: ReturnType<typeof lstatSync>
+    try {
+      st = lstatSync(current)
+    } catch (error) {
+      result.abs = current
+      if (!isNotFoundError(error)) errors.push(`${label} path unreadable: ${relPosix} at ${current}: ${errorText(error)}`)
+      return result
+    }
+    result.abs = current
+    if (st.isSymbolicLink()) {
+      errors.push(`symlink refused in ${label} path: ${relPosix} at ${current}`)
+      return result
+    }
+    if (!isPathWithinRoot(rootAbs, current)) {
+      errors.push(`${label} path escapes package root: ${relPosix} at ${current}`)
+      return result
+    }
+    let real: string
+    try {
+      real = realpathSync(current)
+    } catch (error) {
+      errors.push(`${label} path unreadable: ${relPosix} at ${current}: ${errorText(error)}`)
+      return result
+    }
+    if (!isPathWithinRoot(rootReal, real)) {
+      errors.push(`${label} path resolves outside package root: ${relPosix} at ${current} -> ${real}`)
+      return result
+    }
+    if (i < parts.length - 1) {
+      if (!st.isDirectory()) return result
+    } else {
+      result.exists = true
+      result.isFile = st.isFile()
+      result.isDirectory = st.isDirectory()
+    }
+  }
+  result.ok = true
+  return result
+}
+
+interface PackageTreeScan {
+  entries: Map<string, string>
+  errors: string[]
+}
+
+function scanPackageTree(packageRootAbs: string, relStart: string, label: string): PackageTreeScan {
+  const entries = new Map<string, string>()
+  const rootInspection = inspectPackagePath(packageRootAbs, relStart, label)
+  if (rootInspection.errors.length > 0) return { entries, errors: rootInspection.errors }
+  if (!rootInspection.exists || !rootInspection.isDirectory) return { entries, errors: [] }
+  const rootAbs = resolve(packageRootAbs)
+  const rootReal = realpathSync(rootAbs)
+  const errors: string[] = []
+  const walk = (absDir: string, relDir: string): void => {
+    let names: string[]
+    try {
+      names = readdirSync(absDir).sort()
+    } catch (error) {
+      errors.push(`${label} directory unreadable: ${relDir} at ${absDir}: ${errorText(error)}`)
+      return
+    }
+    for (const name of names) {
+      const abs = join(absDir, name)
+      const rel = `${relDir}/${name}`
+      let st: ReturnType<typeof lstatSync>
+      try {
+        st = lstatSync(abs)
+      } catch (error) {
+        errors.push(`${label} path unreadable: ${rel} at ${abs}: ${errorText(error)}`)
+        continue
+      }
+      if (st.isSymbolicLink()) {
+        errors.push(`symlink refused in ${label} tree: ${rel} at ${abs}`)
+        continue
+      }
+      if (!isPathWithinRoot(rootAbs, abs)) {
+        errors.push(`${label} path escapes package root: ${rel} at ${abs}`)
+        continue
+      }
+      try {
+        const real = realpathSync(abs)
+        if (!isPathWithinRoot(rootReal, real)) {
+          errors.push(`${label} path resolves outside package root: ${rel} at ${abs} -> ${real}`)
+          continue
+        }
+      } catch (error) {
+        errors.push(`${label} path unreadable: ${rel} at ${abs}: ${errorText(error)}`)
+        continue
+      }
+      if (st.isDirectory()) walk(abs, rel)
+      else if (st.isFile()) entries.set(rel, abs)
+    }
+  }
+  walk(rootInspection.abs, relStart)
+  return { entries, errors }
+}
+
 /**
  * Whole arm-package digest for the folder plugin: package root is the plugin
  * directory's parent; includes plugin/<file> (the configured plugin directory,
  * whatever its basename), tools/**, project/settings-v3.json,
  * project/profiles/**, and protocol/** if present. Same include set for the
  * pinned-arm and fixed-worktree arms; excludes daemon binaries and build output.
+ * Refuses (throws) on symlinks or paths resolving outside the package root.
  */
 export function hashFolderPackage(pluginPath: string | null): string | null {
   if (!pluginPath) return null
@@ -127,38 +288,36 @@ export function hashFolderPackage(pluginPath: string | null): string | null {
   const packageRoot = dirname(pluginAbs)
   const pluginBase = basename(pluginAbs)
   const entries = new Map<string, string>()
-  const addFile = (abs: string, rel: string): void => {
-    entries.set(rel, sha256Hex(readFileSync(abs)))
+  const errors: string[] = []
+  const collect = (scan: PackageTreeScan): void => {
+    for (const [rel, abs] of scan.entries) entries.set(rel, abs)
+    errors.push(...scan.errors)
   }
-  const addTree = (rootDir: string, prefix: string): void => {
-    if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return
-    const visit = (absDir: string, relPrefix: string): void => {
-      for (const name of readdirSync(absDir).sort()) {
-        const abs = join(absDir, name)
-        const rel = relPrefix ? `${relPrefix}/${name}` : name
-        const st = statSync(abs)
-        if (st.isDirectory()) visit(abs, rel)
-        else if (st.isFile()) addFile(abs, `${prefix}${rel}`)
-      }
-    }
-    visit(rootDir, "")
+  const pluginInspection = inspectPackagePath(packageRoot, pluginBase, "folder package")
+  if (pluginInspection.errors.length > 0) errors.push(...pluginInspection.errors)
+  else if (pluginInspection.exists) {
+    if (pluginInspection.isDirectory) collect(scanPackageTree(packageRoot, pluginBase, "folder package"))
+    else if (pluginInspection.isFile) entries.set(pluginBase, pluginInspection.abs)
   }
-  if (existsSync(pluginAbs)) {
-    const st = statSync(pluginAbs)
-    if (st.isDirectory()) addTree(pluginAbs, `${pluginBase}/`)
-    else if (st.isFile()) addFile(pluginAbs, pluginBase)
-  }
-  addTree(join(packageRoot, "tools"), "tools/")
-  const settingsFile = join(packageRoot, "project", "settings-v3.json")
-  if (existsSync(settingsFile) && statSync(settingsFile).isFile()) addFile(settingsFile, "project/settings-v3.json")
-  addTree(join(packageRoot, "project", "profiles"), "project/profiles/")
-  addTree(join(packageRoot, "protocol"), "protocol/")
+  collect(scanPackageTree(packageRoot, "tools", "folder package"))
+  const settingsInspection = inspectPackagePath(packageRoot, "project/settings-v3.json", "folder package")
+  if (settingsInspection.errors.length > 0) errors.push(...settingsInspection.errors)
+  else if (settingsInspection.exists && settingsInspection.isFile) entries.set("project/settings-v3.json", settingsInspection.abs)
+  collect(scanPackageTree(packageRoot, "project/profiles", "folder package"))
+  collect(scanPackageTree(packageRoot, "protocol", "folder package"))
+  if (errors.length > 0) throw new Error(`folder package hash refused: ${errors.join("; ")}`)
   if (entries.size === 0) return null
-  const lines = [...entries.keys()]
-    .sort()
-    .map((rel) => `${rel}:${entries.get(rel)!}\n`)
-    .join("")
-  return sha256Hex(lines)
+  const lines: string[] = []
+  for (const rel of [...entries.keys()].sort()) {
+    const abs = entries.get(rel)!
+    try {
+      lines.push(`${rel}:${sha256Hex(readFileSync(abs))}\n`)
+    } catch (error) {
+      errors.push(`folder package file unreadable: ${rel} at ${abs}: ${errorText(error)}`)
+    }
+  }
+  if (errors.length > 0) throw new Error(`folder package hash refused: ${errors.join("; ")}`)
+  return sha256Hex(lines.join(""))
 }
 
 /** Parse one PROVENANCE.md per-file hash table row: `| bytes | [mode |] sha | path |`. */
@@ -169,6 +328,127 @@ export function parseProvenanceRows(text: string): Array<{ path: string; sha: st
     if (m) rows.push({ sha: m[1]!, path: m[2]! })
   }
   return rows
+}
+
+/**
+ * Locate the nearest ancestor directory named `pinned-arm` for a path.
+ * Returns the pinned-arm root and the POSIX-relative path beneath it.
+ */
+export function findPinnedArmRoot(path: string): { root: string; rel: string } | null {
+  const abs = resolve(path)
+  const parts = abs.split("/")
+  let idx = -1
+  for (let i = parts.length - 2; i >= 1; i--) {
+    if (parts[i] === "pinned-arm") {
+      idx = i
+      break
+    }
+  }
+  if (idx < 0) return null
+  const root = parts.slice(0, idx + 1).join("/") || "/"
+  const rel = parts.slice(idx + 1).join("/")
+  return { root, rel }
+}
+
+/**
+ * Refuse inconsistent arm selection: folderPlugin and folderDaemon must both be
+ * inside a pinned-arm tree or both outside it. Mixing silently combines frozen
+ * v0.1.0 code with worktree code.
+ */
+export function verifyPinnedArmConfiguration(folderPlugin: string | null, folderDaemon: string | null): string[] {
+  const pluginAbs = folderPlugin ? resolve(folderPlugin) : null
+  const daemonAbs = folderDaemon ? resolve(folderDaemon) : null
+  const pluginPinned = pluginAbs ? findPinnedArmRoot(pluginAbs) !== null : false
+  const daemonPinned = daemonAbs ? findPinnedArmRoot(daemonAbs) !== null : false
+  if (pluginPinned === daemonPinned) return []
+  const describe = (path: string | null, pinned: boolean): string =>
+    `${path ?? "(unset)"} (${pinned ? "inside pinned-arm" : "outside pinned-arm"})`
+  return [
+    `mixed pinned-arm configuration refused: folderPlugin and folderDaemon must both be inside or both outside a pinned-arm directory; folderPlugin=${describe(pluginAbs, pluginPinned)}; folderDaemon=${describe(daemonAbs, daemonPinned)}`,
+  ]
+}
+
+/**
+ * Fail-closed per-file provenance gate for a pinned-arm folder package: when the
+ * configured folder plugin path lies inside a `pinned-arm` directory, every file
+ * listed in that tree's PROVENANCE.md must exist, be contained in the package
+ * root, and match its recorded SHA-256; every file in the package trees must be
+ * listed; symlinks and unreadable/missing PROVENANCE refuse. Non-pinned paths are
+ * not gated here.
+ */
+export function verifyPinnedPackageProvenance(folderPlugin: string | null): string[] {
+  if (!folderPlugin) return []
+  const abs = resolve(folderPlugin)
+  const pinned = findPinnedArmRoot(abs)
+  if (!pinned) return []
+  const root = pinned.root
+  const pluginRel = pinned.rel
+  const provenancePath = join(root, "PROVENANCE.md")
+  if (!existsSync(provenancePath)) {
+    return [`pinned arm PROVENANCE.md missing: ${provenancePath}`]
+  }
+  let text: string
+  try {
+    text = readFileSync(provenancePath, "utf8")
+  } catch (error) {
+    return [`pinned arm PROVENANCE.md unreadable: ${provenancePath}: ${errorText(error)}`]
+  }
+  const rows = parseProvenanceRows(text)
+  if (rows.length === 0) {
+    return [`pinned arm PROVENANCE.md unparseable or has no verifiable file rows: ${provenancePath}`]
+  }
+  const errors: string[] = []
+  const listedPaths = new Set<string>()
+  for (const row of rows) {
+    listedPaths.add(row.path)
+    const inspection = inspectPackagePath(root, row.path, "pinned arm")
+    if (inspection.errors.length > 0) {
+      errors.push(...inspection.errors)
+      continue
+    }
+    if (!inspection.exists) {
+      errors.push(`pinned arm PROVENANCE.md lists missing file: ${row.path} at ${inspection.abs}`)
+      continue
+    }
+    if (!inspection.isFile) {
+      errors.push(`pinned arm PROVENANCE.md lists non-regular file: ${row.path} at ${inspection.abs}`)
+      continue
+    }
+    let actual: string
+    try {
+      actual = sha256Hex(readFileSync(inspection.abs))
+    } catch (error) {
+      errors.push(`pinned arm file unreadable: ${row.path} at ${inspection.abs}: ${errorText(error)}`)
+      continue
+    }
+    if (actual !== row.sha) {
+      errors.push(`pinned arm hash mismatch for ${row.path} at ${inspection.abs}: expected ${row.sha}, got ${actual}`)
+    }
+  }
+  const actualEntries = new Map<string, string>()
+  const collect = (scan: PackageTreeScan): void => {
+    for (const [rel, fileAbs] of scan.entries) actualEntries.set(rel, fileAbs)
+    errors.push(...scan.errors)
+  }
+  const pluginInspection = inspectPackagePath(root, pluginRel, "pinned arm")
+  if (pluginInspection.errors.length > 0) errors.push(...pluginInspection.errors)
+  else if (pluginInspection.exists) {
+    if (pluginInspection.isDirectory) collect(scanPackageTree(root, pluginRel, "pinned arm"))
+    else if (pluginInspection.isFile) actualEntries.set(pluginRel, pluginInspection.abs)
+  }
+  collect(scanPackageTree(root, "tools", "pinned arm"))
+  const settingsInspection = inspectPackagePath(root, "project/settings-v3.json", "pinned arm")
+  if (settingsInspection.errors.length > 0) errors.push(...settingsInspection.errors)
+  else if (settingsInspection.exists && settingsInspection.isFile) actualEntries.set("project/settings-v3.json", settingsInspection.abs)
+  collect(scanPackageTree(root, "project/profiles", "pinned arm"))
+  collect(scanPackageTree(root, "protocol", "pinned arm"))
+  collect(scanPackageTree(root, "daemon", "pinned arm"))
+  for (const rel of [...actualEntries.keys()].sort()) {
+    if (!listedPaths.has(rel)) {
+      errors.push(`pinned arm package contains unlisted file not in PROVENANCE.md: ${rel} at ${actualEntries.get(rel)!}`)
+    }
+  }
+  return errors
 }
 
 /**
@@ -275,7 +555,12 @@ export function verifyArtifacts(paths: Record<string, string | null>, artifacts:
       }
     }
   }
-  const packageDigest = hashFolderPackage(folderPluginPath)
+  let packageDigest: string | null = null
+  try {
+    packageDigest = hashFolderPackage(folderPluginPath)
+  } catch (error) {
+    errors.push(errorText(error))
+  }
   hashes.folderPackageTree = packageDigest
   if (folderPluginResolved && folderPluginExists) {
     const expectedPackage = packageArtifacts.find((a) => resolve(a.destination) === resolve(folderPluginPath!))
@@ -287,6 +572,7 @@ export function verifyArtifacts(paths: Record<string, string | null>, artifacts:
       }
     }
   }
+  errors.push(...verifyPinnedPackageProvenance(folderPluginPath))
   void manifestPath
   return { hashes, errors, notes }
 }
@@ -401,9 +687,25 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
   const runtime = loadRuntimeArtifacts(runtimeManifestPath)
   if (runtime.errors.length > 0 && options.mode === "live") throw new Error(runtime.errors.join("; "))
 
+  const armConfigErrors = verifyPinnedArmConfiguration(folderPlugin, folderDaemon)
+  if (armConfigErrors.length > 0) {
+    throw new Error(armConfigErrors.join("; "))
+  }
+
   const daemonProvenanceErrors = verifyPinnedDaemonProvenance(folderDaemon)
   if (daemonProvenanceErrors.length > 0) {
     throw new Error(`pinned daemon provenance check failed: ${daemonProvenanceErrors.join("; ")}`)
+  }
+
+  const packageProvenanceErrors = verifyPinnedPackageProvenance(folderPlugin)
+  if (packageProvenanceErrors.length > 0) {
+    throw new Error(`pinned package provenance check failed: ${packageProvenanceErrors.join("; ")}`)
+  }
+
+  try {
+    hashFolderPackage(folderPlugin)
+  } catch (error) {
+    throw new Error(`folder package check failed: ${errorText(error)}`)
   }
 
   const artifacts = { opencode: opencodeBin, folderPlugin, folderDaemon, biliPlugin, biliDist }

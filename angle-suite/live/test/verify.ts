@@ -1,7 +1,7 @@
 // Safety: fake-mode verifier only; zero provider calls, all outputs under /tmp/work/angle-live.
 // Run: bun test/verify.ts
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { equal, ok, deepEqual, notEqual } from "node:assert/strict"
@@ -9,7 +9,7 @@ import { buildSchedule, checkInterleaving, parseRepeats, rotatedArms } from "../
 import { loadManifest, loadScoringForTask, loadFactsForTask, loadProbesForTask } from "../src/manifest"
 import { buildCleanEnv } from "../src/config"
 import { computeRequestCost, sha256Hex } from "../src/util"
-import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts, hashFolderPackage, verifyPinnedDaemonProvenance } from "../src/runner"
+import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts, hashFolderPackage, verifyPinnedDaemonProvenance, verifyPinnedPackageProvenance, verifyPinnedArmConfiguration, resolveDefaults } from "../src/runner"
 import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } from "../src/grading"
 import { ANGLE_IDS, ARMS, type Arm, type RawLiveRun, type ResolvedCaps } from "../src/types"
 import { loadBaselineConstants } from "../src/config"
@@ -575,7 +575,9 @@ async function main(): Promise<void> {
     equal(worktreeRunHashes.folderPackageTree, worktreeExpected, "worktree arm per-run raw records folderPackageTree")
 
     // Mutating a tools/ file changes folderPackageTree while plugin/tree hashes stay.
-    const mutableRoot = join(root, "package-mutable", "pinned-arm")
+    // Use a copy outside any `pinned-arm` directory: worktree-arm packages are mutable;
+    // pinned-arm copies are refused by the provenance gate (covered below).
+    const mutableRoot = join(root, "package-mutable", "worktree-package-copy")
     copyTree(join(suiteDir, "pinned-arm"), mutableRoot)
     const mutablePlugin = join(mutableRoot, "plugin")
     const mutableStubs = makeStubArtifacts("package-mutable-stubs")
@@ -748,6 +750,254 @@ async function main(): Promise<void> {
       malformedMessage = error instanceof Error ? error.message : String(error)
     }
     ok(malformedMessage.includes("pinned daemon provenance check failed") && malformedMessage.includes("no entry for daemon/folder-oc2d"), "malformed/unparseable PROVENANCE refuses before launch")
+  })
+
+  await check("pinned plugin package provenance gate: both-pinned passes; changed file/unlisted/missing/malformed PROVENANCE refused fake+live before launch; verifyArtifacts enforces without runtime manifest", async () => {
+    const frozenPlugin = join(suiteDir, "pinned-arm", "plugin")
+    const frozenDaemon = join(suiteDir, "pinned-arm", "daemon", "folder-oc2d")
+    const stubs = makeStubArtifacts("package-provenance-stubs")
+    equal(verifyPinnedPackageProvenance(frozenPlugin).length, 0, "real frozen plugin package passes provenance gate")
+
+    // Both pinned paths: unchanged pair passes in fake mode and records non-null hashes.
+    const okOut = join(root, "pkg-prov-ok")
+    const okRes = await runSuite({
+      suiteDir, outDir: okOut, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+      seed: "pkg-prov-ok", caps: highCaps, mode: "fake", credentialSource: "none",
+      opencodeBin: stubs.opencodeBin, folderPlugin: frozenPlugin, folderDaemon: frozenDaemon,
+      biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+    })
+    equal(okRes.stopReport.completed, 1)
+    const okMeta = JSON.parse(readFileSync(join(okOut, "meta.json"), "utf8")) as { runtime_hashes: Record<string, string | null> }
+    ok(typeof okMeta.runtime_hashes.folderPackageTree === "string" && /^[0-9a-f]{64}$/.test(okMeta.runtime_hashes.folderPackageTree!), `fake both-pinned run records non-null folderPackageTree (got ${String(okMeta.runtime_hashes.folderPackageTree)})`)
+
+    // Scratch copy mutation (supervisor repro): append a line to plugin/index.ts.
+    const mutatedRoot = join(root, "pkg-prov-mutated", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), mutatedRoot)
+    const mutatedPlugin = join(mutatedRoot, "plugin")
+    const mutatedDaemon = join(mutatedRoot, "daemon", "folder-oc2d")
+    writeFileSync(join(mutatedPlugin, "index.ts"), readFileSync(join(mutatedPlugin, "index.ts"), "utf8") + "\n// provenance mutation\n")
+    const mutatedErrors = verifyPinnedPackageProvenance(mutatedPlugin)
+    equal(mutatedErrors.length, 1, `mutated frozen plugin should produce one provenance error: ${mutatedErrors.join("; ")}`)
+    ok(mutatedErrors[0]!.includes("hash mismatch for plugin/index.ts"), `mutated plugin error names plugin/index.ts hash mismatch (got ${mutatedErrors[0]})`)
+    const verifyMutated = verifyArtifacts({ folderPlugin: mutatedPlugin }, [], null)
+    equal(verifyMutated.errors.length, 1, `verifyArtifacts must refuse mutated pinned plugin with empty manifest: ${verifyMutated.errors.join("; ")}`)
+    ok(verifyMutated.errors[0]!.includes("hash mismatch for plugin/index.ts"), `verifyArtifacts error names mutated plugin file (got ${verifyMutated.errors[0]})`)
+    for (const mode of ["fake", "live"] as const) {
+      const out = join(root, `pkg-prov-refuse-mutated-${mode}`)
+      let message = ""
+      try {
+        await runSuite({
+          suiteDir, outDir: out, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+          seed: `pkg-prov-refuse-${mode}`, caps: highCaps, mode, credentialSource: "none",
+          opencodeBin: stubs.opencodeBin, folderPlugin: mutatedPlugin, folderDaemon: mutatedDaemon,
+          biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+          taskTimeoutMs: 1000, startupTimeoutMs: 1000,
+        })
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error)
+      }
+      ok(message.includes("pinned package provenance check failed"), `${mode} mode must refuse mutated pinned plugin (got: ${message || "(no error)"})`)
+      ok(message.includes("hash mismatch for plugin/index.ts"), `${mode} refusal names plugin/index.ts hash mismatch`)
+      ok(!existsSync(join(out, "runs")) || readdirSync(join(out, "runs")).length === 0, `${mode} mutated plugin refused before any run started`)
+    }
+
+    // Unlisted extra file in a pinned package tree is refused.
+    const extraRoot = join(root, "pkg-prov-extra", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), extraRoot)
+    const extraPlugin = join(extraRoot, "plugin")
+    const extraDaemon = join(extraRoot, "daemon", "folder-oc2d")
+    writeFileSync(join(extraPlugin, "unlisted-evil.ts"), "// unlisted file\n")
+    const extraErrors = verifyPinnedPackageProvenance(extraPlugin)
+    equal(extraErrors.length, 1, `unlisted package file should produce one provenance error: ${extraErrors.join("; ")}`)
+    ok(extraErrors[0]!.includes("unlisted file not in PROVENANCE.md: plugin/unlisted-evil.ts"), `unlisted file error names file (got ${extraErrors[0]})`)
+    const extraOut = join(root, "pkg-prov-refuse-extra")
+    let extraMessage = ""
+    try {
+      await runSuite({
+        suiteDir, outDir: extraOut, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+        seed: "pkg-prov-refuse-extra", caps: highCaps, mode: "fake", credentialSource: "none",
+        opencodeBin: stubs.opencodeBin, folderPlugin: extraPlugin, folderDaemon: extraDaemon,
+        biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+      })
+    } catch (error) {
+      extraMessage = error instanceof Error ? error.message : String(error)
+    }
+    ok(extraMessage.includes("pinned package provenance check failed") && extraMessage.includes("unlisted file not in PROVENANCE.md: plugin/unlisted-evil.ts"), `fake mode must refuse unlisted extra file (got: ${extraMessage || "(no error)"})`)
+    ok(!existsSync(join(extraOut, "runs")) || readdirSync(join(extraOut, "runs")).length === 0, "unlisted extra file refused before any run started")
+
+    // Missing file listed by PROVENANCE is refused.
+    const missingRoot = join(root, "pkg-prov-missing-file", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), missingRoot)
+    const missingPlugin = join(missingRoot, "plugin")
+    renameSync(join(missingPlugin, "notice.ts"), join(root, "pkg-prov-missing-file", "notice.ts.moved"))
+    const missingErrors = verifyPinnedPackageProvenance(missingPlugin)
+    equal(missingErrors.length, 1, `missing listed file should produce one provenance error: ${missingErrors.join("; ")}`)
+    ok(missingErrors[0]!.includes("lists missing file: plugin/notice.ts"), `missing listed file error names path (got ${missingErrors[0]})`)
+
+    // Missing or malformed/unparseable PROVENANCE is refused.
+    const malformedRoot = join(root, "pkg-prov-malformed", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), malformedRoot)
+    writeFileSync(join(malformedRoot, "PROVENANCE.md"), "# malformed provenance\n| 1 | `deadbeef` | `plugin/index.ts` |\n")
+    const malformedErrors = verifyPinnedPackageProvenance(join(malformedRoot, "plugin"))
+    equal(malformedErrors.length, 1, `malformed PROVENANCE should produce one provenance error: ${malformedErrors.join("; ")}`)
+    ok(malformedErrors[0]!.includes("PROVENANCE.md unparseable or has no verifiable file rows"), `malformed PROVENANCE error names unparseable file (got ${malformedErrors[0]})`)
+    const noProvRoot = join(root, "pkg-prov-missing-provenance", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), noProvRoot)
+    renameSync(join(noProvRoot, "PROVENANCE.md"), join(root, "pkg-prov-missing-provenance", "PROVENANCE.moved"))
+    const noProvErrors = verifyPinnedPackageProvenance(join(noProvRoot, "plugin"))
+    equal(noProvErrors.length, 1, `missing PROVENANCE should produce one provenance error: ${noProvErrors.join("; ")}`)
+    ok(noProvErrors[0]!.includes("PROVENANCE.md missing"), `missing PROVENANCE error names missing file (got ${noProvErrors[0]})`)
+  })
+
+  await check("arm-selection consistency: mixed pinned/worktree plugin+daemon refused (including default resolution); both pinned and both worktree allowed", async () => {
+    const frozenPlugin = join(suiteDir, "pinned-arm", "plugin")
+    const frozenDaemon = join(suiteDir, "pinned-arm", "daemon", "folder-oc2d")
+    const worktreePlugin = resolve(suiteDir, "..", "plugin")
+    const stubs = makeStubArtifacts("arm-config-stubs")
+
+    equal(verifyPinnedArmConfiguration(frozenPlugin, frozenDaemon).length, 0, "both pinned allowed")
+    equal(verifyPinnedArmConfiguration(worktreePlugin, stubs.folderDaemon).length, 0, "both outside allowed")
+    const mixedPlugin = verifyPinnedArmConfiguration(frozenPlugin, stubs.folderDaemon)
+    equal(mixedPlugin.length, 1, `mixed pinned plugin + worktree daemon must be refused: ${mixedPlugin.join("; ")}`)
+    ok(mixedPlugin[0]!.includes("mixed pinned-arm configuration refused"), "mixed refusal has clear prefix")
+    ok(mixedPlugin[0]!.includes(resolve(frozenPlugin)) && mixedPlugin[0]!.includes(resolve(stubs.folderDaemon)), "mixed refusal names both resolved paths")
+    const mixedDaemon = verifyPinnedArmConfiguration(worktreePlugin, frozenDaemon)
+    equal(mixedDaemon.length, 1, `mixed worktree plugin + pinned daemon must be refused: ${mixedDaemon.join("; ")}`)
+    ok(mixedDaemon[0]!.includes(resolve(worktreePlugin)) && mixedDaemon[0]!.includes(resolve(frozenDaemon)), "mixed refusal names both resolved paths (daemon pinned)")
+
+    for (const mode of ["fake", "live"] as const) {
+      const out = join(root, `arm-mixed-plugin-${mode}`)
+      let message = ""
+      try {
+        await runSuite({
+          suiteDir, outDir: out, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+          seed: `arm-mixed-${mode}`, caps: highCaps, mode, credentialSource: "none",
+          opencodeBin: stubs.opencodeBin, folderPlugin: frozenPlugin, folderDaemon: stubs.folderDaemon,
+          biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+          taskTimeoutMs: 1000, startupTimeoutMs: 1000,
+        })
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error)
+      }
+      ok(message.includes("mixed pinned-arm configuration refused"), `${mode} mode must refuse mixed pinned plugin + worktree daemon (got: ${message || "(no error)"})`)
+      ok(message.includes(resolve(frozenPlugin)) && message.includes(resolve(stubs.folderDaemon)), `${mode} mixed refusal names both paths`)
+      ok(!existsSync(join(out, "runs")) || readdirSync(join(out, "runs")).length === 0, `${mode} mixed config refused before any run started`)
+    }
+
+    const reverseOut = join(root, "arm-mixed-daemon-fake")
+    let reverseMessage = ""
+    try {
+      await runSuite({
+        suiteDir, outDir: reverseOut, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+        seed: "arm-mixed-daemon", caps: highCaps, mode: "fake", credentialSource: "none",
+        opencodeBin: stubs.opencodeBin, folderPlugin: worktreePlugin, folderDaemon: frozenDaemon,
+        biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+      })
+    } catch (error) {
+      reverseMessage = error instanceof Error ? error.message : String(error)
+    }
+    ok(reverseMessage.includes("mixed pinned-arm configuration refused"), `fake mode must refuse mixed worktree plugin + pinned daemon (got: ${reverseMessage || "(no error)"})`)
+    ok(reverseMessage.includes(resolve(worktreePlugin)) && reverseMessage.includes(resolve(frozenDaemon)), "reverse mixed refusal names both paths")
+
+    // Default resolution: one explicit pinned flag + defaulted worktree other path refuses.
+    const defaults = resolveDefaults(suiteDir, dirname(suiteDir))
+    ok(!defaults.folderPlugin.split("/").includes("pinned-arm"), `default folder plugin is worktree arm (${defaults.folderPlugin})`)
+    ok(!defaults.folderDaemon.split("/").includes("pinned-arm"), `default folder daemon is worktree arm (${defaults.folderDaemon})`)
+    const defMixedPluginOut = join(root, "arm-default-mixed-plugin")
+    let defMixedPluginMsg = ""
+    try {
+      await runSuite({
+        suiteDir, outDir: defMixedPluginOut, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+        seed: "arm-default-mixed-plugin", caps: highCaps, mode: "fake", credentialSource: "none",
+        opencodeBin: stubs.opencodeBin, folderPlugin: frozenPlugin,
+        biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+      })
+    } catch (error) {
+      defMixedPluginMsg = error instanceof Error ? error.message : String(error)
+    }
+    ok(defMixedPluginMsg.includes("mixed pinned-arm configuration refused"), `explicit pinned plugin + defaulted daemon must refuse (got: ${defMixedPluginMsg || "(no error)"})`)
+    ok(defMixedPluginMsg.includes(resolve(frozenPlugin)) && defMixedPluginMsg.includes(resolve(defaults.folderDaemon)), "default-pinned-plugin refusal names both resolved paths")
+    const defMixedDaemonOut = join(root, "arm-default-mixed-daemon")
+    let defMixedDaemonMsg = ""
+    try {
+      await runSuite({
+        suiteDir, outDir: defMixedDaemonOut, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+        seed: "arm-default-mixed-daemon", caps: highCaps, mode: "fake", credentialSource: "none",
+        opencodeBin: stubs.opencodeBin, folderDaemon: frozenDaemon,
+        biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+      })
+    } catch (error) {
+      defMixedDaemonMsg = error instanceof Error ? error.message : String(error)
+    }
+    ok(defMixedDaemonMsg.includes("mixed pinned-arm configuration refused"), `explicit pinned daemon + defaulted plugin must refuse (got: ${defMixedDaemonMsg || "(no error)"})`)
+    ok(defMixedDaemonMsg.includes(resolve(defaults.folderPlugin)) && defMixedDaemonMsg.includes(resolve(frozenDaemon)), "default-pinned-daemon refusal names both resolved paths")
+
+    // No flags: defaults resolve both outside pinned-arm, treated as worktree arm and allowed.
+    const defaultOkOut = join(root, "arm-default-ok")
+    const defaultOk = await runSuite({
+      suiteDir, outDir: defaultOkOut, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+      seed: "arm-default-ok", caps: highCaps, mode: "fake", credentialSource: "none",
+      opencodeBin: stubs.opencodeBin, biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+    })
+    equal(defaultOk.stopReport.completed, 1, "no-flag defaults resolve both worktree-arm paths and run")
+  })
+
+  await check("folder package hashing and pinned provenance refuse symlinks and escaped paths", async () => {
+    const symRoot = join(root, "symlink-package")
+    const symPlugin = join(symRoot, "plugin")
+    mkdirSync(symPlugin, { recursive: true })
+    writeFileSync(join(symPlugin, "index.ts"), "export const x = 1\n")
+    writeFileSync(join(symPlugin, "target.ts"), "export const y = 2\n")
+    symlinkSync("target.ts", join(symPlugin, "inside-link.ts"))
+    let insideErr = ""
+    try { hashFolderPackage(symPlugin) } catch (error) { insideErr = error instanceof Error ? error.message : String(error) }
+    ok(insideErr.includes("folder package hash refused") && insideErr.includes("symlink refused") && insideErr.includes("plugin/inside-link.ts"), `symlink inside package must be refused (got: ${insideErr || "(no error)"})`)
+
+    const escapeRoot = join(root, "symlink-escape-package")
+    const escapePlugin = join(escapeRoot, "plugin")
+    mkdirSync(escapePlugin, { recursive: true })
+    writeFileSync(join(escapePlugin, "index.ts"), "export const x = 1\n")
+    const outsideTarget = join(root, "symlink-escape-outside.ts")
+    writeFileSync(outsideTarget, "outside target\n")
+    symlinkSync(outsideTarget, join(escapePlugin, "escape-link.ts"))
+    let escapeErr = ""
+    try { hashFolderPackage(escapePlugin) } catch (error) { escapeErr = error instanceof Error ? error.message : String(error) }
+    ok(escapeErr.includes("folder package hash refused") && escapeErr.includes("symlink refused") && escapeErr.includes("plugin/escape-link.ts"), `symlink escaping package root must be refused (got: ${escapeErr || "(no error)"})`)
+
+    const symVerify = verifyArtifacts({ folderPlugin: symPlugin }, [], null)
+    ok(symVerify.errors.some((e) => e.includes("symlink refused") && e.includes("plugin/inside-link.ts")), `verifyArtifacts must report symlink refusal (got: ${symVerify.errors.join("; ")})`)
+
+    const symPinnedRoot = join(root, "symlink-pinned", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), symPinnedRoot)
+    const symPinnedPlugin = join(symPinnedRoot, "plugin")
+    const symPinnedDaemon = join(symPinnedRoot, "daemon", "folder-oc2d")
+    symlinkSync(join(symPinnedPlugin, "index.ts"), join(symPinnedPlugin, "extra-link.ts"))
+    const symProvErrors = verifyPinnedPackageProvenance(symPinnedPlugin)
+    ok(symProvErrors.some((e) => e.includes("symlink refused") && e.includes("plugin/extra-link.ts")), `pinned provenance checker must refuse symlink (got: ${symProvErrors.join("; ")})`)
+    const stubs = makeStubArtifacts("symlink-pinned-stubs")
+    const symOut = join(root, "symlink-pinned-refuse")
+    let symMessage = ""
+    try {
+      await runSuite({
+        suiteDir, outDir: symOut, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+        seed: "symlink-pinned-refuse", caps: highCaps, mode: "fake", credentialSource: "none",
+        opencodeBin: stubs.opencodeBin, folderPlugin: symPinnedPlugin, folderDaemon: symPinnedDaemon,
+        biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+      })
+    } catch (error) {
+      symMessage = error instanceof Error ? error.message : String(error)
+    }
+    ok(symMessage.includes("pinned package provenance check failed") && symMessage.includes("symlink refused"), `fake mode must refuse pinned symlink before launch (got: ${symMessage || "(no error)"})`)
+    ok(!existsSync(join(symOut, "runs")) || readdirSync(join(symOut, "runs")).length === 0, "pinned symlink refused before any run started")
+
+    const traversalRoot = join(root, "provenance-traversal", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), traversalRoot)
+    const outsideFile = join(root, "provenance-traversal", "outside.txt")
+    writeFileSync(outsideFile, "outside\n")
+    const outsideSha = sha256Hex(readFileSync(outsideFile))
+    writeFileSync(join(traversalRoot, "PROVENANCE.md"), readFileSync(join(traversalRoot, "PROVENANCE.md"), "utf8") + `\n| 8 | \`${outsideSha}\` | \`../outside.txt\` |\n`)
+    const traversalErrors = verifyPinnedPackageProvenance(join(traversalRoot, "plugin"))
+    ok(traversalErrors.some((e) => e.includes("outside package root") && e.includes("../outside.txt")), `PROVENANCE row escaping package root must be refused (got: ${traversalErrors.join("; ")})`)
   })
 
   await check("caps enforcement stops cleanly with stop report and skipped entries", async () => {
