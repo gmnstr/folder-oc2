@@ -6869,9 +6869,6 @@ impl Session {
                         units.iter().map(|unit| unit.target).sum(),
                     )
                 };
-                let (shown, body) = self.excerpt(host, &candidate, &units)?;
-                let prompt = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), &body);
-                let length = prompt.chars().count() as u64;
                 // The room the rows may use is the budget less this pass's header, so
                 // the next pass cuts rows rather than hoping the overflow happens to
                 // cross a boundary: rows are whole and a budget one character smaller
@@ -6879,6 +6876,10 @@ impl Session {
                 let header = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), "")
                     .chars()
                     .count() as u64;
+                let body_budget = policy.prompt_chars.saturating_sub(header.saturating_add(1));
+                let (shown, body) = self.excerpt(host, &candidate, &units, body_budget)?;
+                let prompt = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), &body);
+                let length = prompt.chars().count() as u64;
                 let fits = length <= policy.prompt_chars;
                 attempt = Some((candidate, replaced, bound, shown, prompt, length, units));
                 if fits {
@@ -7332,11 +7333,24 @@ impl Session {
     /// `summary_row_chars` is cut to its start and end (`clip_chars`), so one large tool
     /// output does not stop the rest of the history from folding. The stored row keeps its
     /// text, and `expand` returns it.
-    fn excerpt(&self, host: &DurableHost, plan: &Plan, units: &[Unit]) -> Result<(Vec<String>, String), Failure> {
+    fn excerpt(&self, host: &DurableHost, plan: &Plan, units: &[Unit], body_budget: u64) -> Result<(Vec<String>, String), Failure> {
         let mut shown = Vec::new();
         let mut body = String::new();
+        // Only an atomic, complete group that `fit_span` could not drop is split
+        // across rows under the prompt cap. Ordinary ungrouped rows keep their old
+        // budget rule: a single row that cannot fit beside the header is not offered.
+        let split_whole_group = match plan {
+            Plan::Fold { span } => {
+                let first_group = span.covered.first().and_then(|id| host.history.get(*id)).and_then(|message| message.group);
+                first_group.is_some()
+                    && span.covered.iter().all(|id| host.history.get(*id).and_then(|message| message.group) == first_group)
+                    && whole_groups(&host.history, &span.covered)
+            }
+            _ => false,
+        };
         match plan {
             Plan::Fold { .. } => {
+                let mut pieces: Vec<(String, String)> = Vec::new();
                 for (index, unit) in units.iter().enumerate() {
                     // A batched fold's sections have to be addressable in the answer,
                     // so each one opens with the exact line the answer must reproduce,
@@ -7347,16 +7361,18 @@ impl Session {
                     // unbatched shape has to stay byte-identical to the one every
                     // version before this one produced, or the two arms differ by more
                     // than the policy under test.
-                    if units.len() > 1 {
-                        body.push_str(&format!(
+                    let section_header = if units.len() > 1 {
+                        format!(
                             "\n=== section {} of {} ===\n(this section stands for {} tokens of history; at most {} tokens are asked, and more than {} is refused)\n",
                             index + 1,
                             units.len(),
                             unit.replaced,
                             unit.target,
                             unit.bound
-                        ));
-                    }
+                        )
+                    } else {
+                        String::new()
+                    };
                     for id in &unit.covered {
                     // A span is planned from the history the view was issued for, so
                     // an entry that no longer maps to a host id means the id map and
@@ -7405,7 +7421,8 @@ impl Session {
                             ));
                         }
                         let letter = host.history.items()[position].seq.0;
-                        body.push_str(&format!("\n### row:{letter} ({})\n{}\n", kind_of(&mine.content), clip_chars(&render_content(&mine.content), self.summary_row_chars())));
+                        let prefix = format!("{section_header}\n### row:{letter} ({})\n", kind_of(&mine.content));
+                        pieces.push((prefix, clip_chars(&render_content(&mine.content), self.summary_row_chars())));
                         continue;
                     }
                     let oc2 = oc2.clone();
@@ -7420,8 +7437,52 @@ impl Session {
                     // summary says it stands for the whole answer.
                     let limit = self.summary_row_chars();
                     let rendered = clip_chars(&rendered, limit);
-                    body.push_str(&format!("\n### {} ({})\n{}\n", oc2, kind_of(content), rendered));
+                    let prefix = format!("{section_header}\n### {} ({})\n", oc2, kind_of(content));
+                    pieces.push((prefix, rendered));
                     }
+                }
+                // A whole group cannot be split across folds, so an exchange whose
+                // rows together exceed the prompt budget is rendered here. Keep the
+                // headings and split the row text at safe whitespace boundaries;
+                // an indivisible row is cut only as a last resort, and still receives
+                // room proportional to its share so the cut makes measurable progress.
+                let fixed: usize = pieces.iter().map(|(prefix, _)| prefix.chars().count() + 1).sum();
+                let budget = body_budget.max(1) as usize;
+                if split_whole_group && fixed + pieces.iter().map(|(_, text)| text.chars().count()).sum::<usize>() > budget {
+                    let lengths: Vec<usize> = pieces.iter().map(|(_, text)| text.chars().count()).collect();
+                    let mut alloc = vec![0usize; pieces.len()];
+                    let mut remaining = budget.saturating_sub(fixed);
+                    loop {
+                        let active: Vec<usize> = (0..pieces.len()).filter(|i| alloc[*i] < lengths[*i]).collect();
+                        if remaining == 0 || active.is_empty() {
+                            break;
+                        }
+                        let share = (remaining / active.len()).max(1);
+                        let mut progressed = false;
+                        for i in active {
+                            let capacity = lengths[i] - alloc[i];
+                            let add = capacity.min(share).min(remaining);
+                            alloc[i] += add;
+                            remaining -= add;
+                            if add > 0 {
+                                progressed = true;
+                            }
+                            if remaining == 0 {
+                                break;
+                            }
+                        }
+                        if !progressed {
+                            break;
+                        }
+                    }
+                    for (i, (_, text)) in pieces.iter_mut().enumerate() {
+                        *text = clip_at_safe_boundary(text, alloc[i]);
+                    }
+                }
+                for (prefix, text) in pieces {
+                    body.push_str(&prefix);
+                    body.push_str(&text);
+                    body.push('\n');
                 }
             }
             Plan::Rollup { rollup } => {
@@ -8481,6 +8542,7 @@ fn fit_span(
     row_chars: u64,
     release_cap: u64,
 ) -> Option<Vec<MsgId>> {
+    let original = covered.clone();
     let mut used = 0u64;
     let mut released = 0u64;
     let mut fits = 0usize;
@@ -8518,6 +8580,41 @@ fn fit_span(
             return Some(covered);
         }
         covered.pop();
+    }
+    // An exchange (a tool call and its results) is atomic: a range that cuts one
+    // would be refused by the kernel. When the oldest whole group is larger than
+    // the ordinary row-prefix budget, dropping it made the planner choose nothing
+    // and the daemon reached `no group of rows is left that a fold could take
+    // whole`. Return the whole group instead; the prompt builder splits its row
+    // text at safe boundaries under the same character budget before sending.
+    if let Some(group) = original.first().and_then(|id| host.history.get(*id)).and_then(|message| message.group) {
+        let members: HashSet<MsgId> = host.history.members(group).iter().map(|member| member.id).collect();
+        let mut seen = HashSet::new();
+        let mut take = 0usize;
+        for id in &original {
+            let belongs = host.history.get(*id).and_then(|message| message.group) == Some(group);
+            if !belongs || !members.contains(id) || !seen.insert(*id) {
+                break;
+            }
+            take += 1;
+            if seen.len() == members.len() {
+                break;
+            }
+        }
+        if !members.is_empty() && seen.len() == members.len() && take >= min_covered {
+            let candidate = &original[..take];
+            let released: u64 = candidate
+                .iter()
+                .filter_map(|id| host.history.get(*id))
+                .map(|message| budget::estimate_tokens(stored_text(&message.content)))
+                .fold(0u64, u64::saturating_add);
+            if released <= release_cap
+                && whole_groups(&host.history, candidate)
+                && span_foldable_rows(host, candidate)
+            {
+                return Some(candidate.to_vec());
+            }
+        }
     }
     None
 }
@@ -9559,6 +9656,39 @@ fn parse_raw(raw: &str) -> Option<serde_json::Value> {
 /// summary of an oversized answer still sees both what it opened with and how it
 /// ended. Nothing is lost: the row stays in the history and `expand(row:<seq>)`
 /// returns it verbatim — the clip only bounds what the summariser is asked to read.
+fn clip_at_safe_boundary(text: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    if limit == 1 {
+        return text.chars().take(1).collect();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cut = limit - 1;
+    let floor = cut / 2;
+    if let Some(at) = chars[..cut]
+        .iter()
+        .rposition(|c| c.is_whitespace())
+        .filter(|at| *at >= floor && *at > 0)
+    {
+        let mut out: String = chars[..at].iter().collect();
+        while out.ends_with(char::is_whitespace) {
+            out.pop();
+        }
+        out.push('…');
+        return out;
+    }
+    // No safe boundary near the budget: an indivisible step is partially split
+    // only as this last resort, and still uses the room it was given so the cut
+    // makes measurable progress instead of reducing to a token stub.
+    let mut out: String = chars[..cut].iter().collect();
+    out.push('…');
+    out
+}
+
 fn clip_chars(text: &str, limit: u64) -> String {
     let limit = limit.max(1) as usize;
     let count = text.chars().count();
@@ -21944,4 +22074,62 @@ mod economic_tests {
             );
         }
     }
+    /// Fault a: an atomic exchange (one tool call plus its results) bigger than the
+    /// summary prompt budget used to be dropped whole by `fit_span`, and the daemon
+    /// refused with "no group of rows is left that a fold could take whole".
+    #[test]
+    fn an_oversized_whole_group_is_split_under_the_prompt_cap_instead_of_refused() {
+        let call = "call_oversized_group";
+        let mut rows = vec![Row {
+            id: "msg_000".to_string(),
+            raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": call, "name": "read"}]}),
+        }];
+        for i in 0..3 {
+            let output = "bounded words for the oversized tool result ".repeat(1200);
+            rows.push(Row {
+                id: format!("msg_{:03}", i + 1),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": call, "result": {"output": output}}]}),
+            });
+        }
+        rows.extend(material(4).into_iter().enumerate().map(|(i, mut row)| {
+            row.id = format!("msg_{:03}", 100 + i);
+            row
+        }));
+        rows.extend(material(60).into_iter().enumerate().map(|(i, mut row)| {
+            row.id = format!("msg_{:03}", 200 + i);
+            row
+        }));
+        let mut session = plain_session(scratch("oversized-group"), "ses_oversized_group", 40_000);
+        session.move_cap = Some(0);
+        let budget = session.policy().prompt_chars;
+        assert_eq!(budget, 120_000, "the workload is tested at the shipped prompt cap, not a retuned one");
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| {
+            panic!("the oversized whole group must be offered, not refused: {reply}")
+        });
+        let length = prompt.chars().count() as u64;
+        assert!(length <= budget, "{length} characters is past the {budget}-character budget");
+        for i in 0..3 {
+            assert!(prompt.contains(&format!("### msg_{:03}", i + 1)), "every row of the group is represented: {length} chars");
+        }
+        assert!(prompt.contains('…'), "the oversized row text is split at a safe boundary, not dropped");
+        let token = reply["fold"]["token"].as_str().expect("the proposal carries a token").to_string();
+        let committed = session.commit("the oversized group in order", &token).expect("the split prompt's fold commits");
+        assert_eq!(committed["accept"], "committed", "the whole group is taken down: {committed}");
+    }
+
+    #[test]
+    fn a_safe_boundary_split_prefers_whitespace_and_partially_splits_only_indivisible_text() {
+        let spaced = "aaaa ".repeat(100);
+        let clipped = clip_at_safe_boundary(&spaced, 23);
+        assert!(clipped.chars().count() <= 23);
+        assert_eq!(clipped, "aaaa aaaa aaaa aaaa…", "the split backs up to whitespace instead of cutting mid-token: {clipped:?}");
+
+        let indivisible = "x".repeat(10_000);
+        let cut = clip_at_safe_boundary(&indivisible, 1_000);
+        assert_eq!(cut.chars().count(), 1_000, "an indivisible step gets its whole share as a last resort");
+        assert_eq!(cut.chars().filter(|c| *c == 'x').count(), 999, "the split makes measurable progress");
+        assert!(cut.ends_with('…'));
+    }
+
 }
