@@ -8,8 +8,12 @@ function promptTokens(r: RequestRec): number {
   return r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens
 }
 
+function knownReasoningTokens(r: RequestRec): number {
+  return r.usage.reasoningTokens ?? 0
+}
+
 function allTokens(r: RequestRec): number {
-  return promptTokens(r) + r.usage.outputTokens + r.usage.reasoningTokens
+  return promptTokens(r) + r.usage.outputTokens + knownReasoningTokens(r)
 }
 
 export function rawRunTokenTotals(raw: RawLiveRun): {
@@ -19,7 +23,10 @@ export function rawRunTokenTotals(raw: RawLiveRun): {
   uncached: number
   cacheWrite: number
   output: number
-  reasoning: number
+  reasoning: number | null
+  reasoningAvailable: boolean
+  unknownReasoningRequests: number
+  totalComplete: boolean
   summariser: number
   requestCount: number
 } {
@@ -31,17 +38,33 @@ export function rawRunTokenTotals(raw: RawLiveRun): {
   let output = 0
   let reasoning = 0
   let summariser = 0
+  let unknownReasoningRequests = 0
   for (const r of raw.requests) {
     prompt += promptTokens(r)
     cached += r.usage.cacheReadTokens
     uncached += r.usage.inputTokens
     cacheWrite += r.usage.cacheWriteTokens
     output += r.usage.outputTokens
-    reasoning += r.usage.reasoningTokens
+    if (r.usage.reasoningTokens === null) unknownReasoningRequests += 1
+    else reasoning += r.usage.reasoningTokens
     if (r.kind === "summary") summariser += allTokens(r)
     total += allTokens(r)
   }
-  return { total, prompt, cached, uncached, cacheWrite, output, reasoning, summariser, requestCount: raw.requests.length }
+  const reasoningAvailable = unknownReasoningRequests === 0
+  return {
+    total,
+    prompt,
+    cached,
+    uncached,
+    cacheWrite,
+    output,
+    reasoning: reasoningAvailable ? reasoning : null,
+    reasoningAvailable,
+    unknownReasoningRequests,
+    totalComplete: reasoningAvailable,
+    summariser,
+    requestCount: raw.requests.length,
+  }
 }
 
 function asEffectiveConfig(summary: Record<string, unknown>): EffectiveConfigRec {

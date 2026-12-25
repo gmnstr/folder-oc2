@@ -14,7 +14,15 @@ import type {
 import { ANGLE_IDS } from "./types"
 import { buildExtension5, rawRunTokenTotals } from "./extension"
 import { gradeNeedleFacts, gradeProbes, gradeQuality, gradeRemember, needleCounts } from "./scoring"
-import { mean, percentile, round } from "./util"
+import {
+  PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
+  asNumber,
+  asRecord,
+  asString,
+  mean,
+  percentile,
+  round,
+} from "./util"
 
 export interface BlindQualityOverride {
   run_id: string
@@ -38,6 +46,243 @@ function unavailable(reason: string, details: Record<string, unknown> = {}): Met
 
 function notApplicable(reason: string, details: Record<string, unknown> = {}): MetricValue {
   return { value: null, source: "unavailable", applicable: false, reason, details }
+}
+
+interface HardStopSignal {
+  source: string
+  kind: string
+  code: string | null
+  text: string
+}
+
+const NON_FOLDING_FAILURE_RE =
+  /(provider\.quota|\bHTTP 429\b|Token Plan usage limit|\boutput-limit\b|output token limit|Response still truncated|\brate[- ]?limit(?:ed)?\b)/i
+
+const FATAL_REFUSAL_CODES = new Set([
+  "fold_malformed",
+  "host_invalid",
+  "projection_invalid_over_budget",
+  "daemon_unavailable_over_budget",
+  "commit_unresolved",
+  "irreducible",
+  "not_converged",
+  "summariser_unavailable",
+  "over_budget",
+  "turn_work_budget",
+  "benefit_below_floor",
+])
+
+function classifyHardStopFailure(text: string): { kind: string; code: string } | null {
+  if (NON_FOLDING_FAILURE_RE.test(text)) return null
+  if (/the daemon has no move of any class left|no group of rows is left that a fold could take whole/i.test(text)) {
+    return { kind: "irreducible", code: "irreducible" }
+  }
+  if (/the turn'?s\s+\d+\s*ms work budget|turn work budget/i.test(text)) {
+    return { kind: "turn_work_budget", code: "not_converged" }
+  }
+  if (/benefit_below_floor/i.test(text)) return { kind: "benefit_below_floor", code: "benefit_below_floor" }
+  if (/daemon repeated the same answer without a move|the turn is refused here/i.test(text)) {
+    return { kind: "over_budget", code: "over_budget" }
+  }
+  return null
+}
+
+function refusalCodeOfFold(f: RawLiveRun["folds"][number]): string | null {
+  const detail = asRecord(f.detail)
+  const recon = asRecord(detail.reconciliation)
+  const explicit = asString(detail.refusalCode) ?? asString(recon.refusalCode) ?? asString(detail.code)
+  if (explicit) return explicit
+  const fault = asString(f.fault)
+  if (fault && fault.startsWith("refusal:")) return fault.slice("refusal:".length)
+  return fault
+}
+
+function hardStopInfo(raw: RawLiveRun): {
+  count: number
+  kinds: string[]
+  signals: HardStopSignal[]
+  available: boolean
+  note: string | null
+} {
+  const failureTexts: Array<{ source: string; text: string }> = []
+  const seenTexts = new Set<string>()
+  const addText = (source: string, value: unknown) => {
+    if (typeof value !== "string") return
+    const text = value.trim()
+    if (!text) return
+    const key = text.toLowerCase()
+    if (seenTexts.has(key)) return
+    seenTexts.add(key)
+    failureTexts.push({ source, text })
+  }
+  addText("session.reason", raw.reason)
+  for (const err of raw.errors ?? []) {
+    const errRec = asRecord(err)
+    addText("session.error", typeof err === "string" ? err : asString(errRec.message ?? errRec.error ?? errRec.reason))
+  }
+  const signals: HardStopSignal[] = []
+  const kinds: string[] = []
+  const addKind = (kind: string) => { if (!kinds.includes(kind)) kinds.push(kind) }
+  const terminalKinds: string[] = []
+  for (const item of failureTexts) {
+    const classified = classifyHardStopFailure(item.text)
+    if (!classified) continue
+    signals.push({
+      source: item.source,
+      kind: classified.kind,
+      code: classified.code,
+      text: item.text.slice(0, 600),
+    })
+    addKind(classified.kind)
+    if (!terminalKinds.includes(classified.kind)) terminalKinds.push(classified.kind)
+  }
+  const seenRefusalCodes = new Set<string>()
+  const refusalKinds: string[] = []
+  // Only a failed turn counts refusal folds/events as hard stops; a non-fatal refusal on
+  // a completed run did not stop the turn. If the recorded terminal failure is exclusively
+  // provider quota/output-limit, do not attribute an unrelated refusal fold as the stop.
+  const terminalNonFolding =
+    failureTexts.length > 0 &&
+    terminalKinds.length === 0 &&
+    failureTexts.every((item) => NON_FOLDING_FAILURE_RE.test(item.text))
+  const fatalTurn = raw.status === "failed" && !terminalNonFolding
+  if (fatalTurn) {
+    for (const f of raw.folds) {
+      if (!f.refusal) continue
+      const code = refusalCodeOfFold(f)
+      if (!code || !FATAL_REFUSAL_CODES.has(code)) continue
+      if (seenRefusalCodes.has(code)) continue
+      seenRefusalCodes.add(code)
+      refusalKinds.push(code)
+      signals.push({
+        source: "fold.refusal",
+        kind: code,
+        code,
+        text: (asString(f.error) ?? code).slice(0, 600),
+      })
+      addKind(code)
+    }
+    for (const ev of raw.managerEvents ?? []) {
+      if (ev.kind !== "refusal") continue
+      const code = asString(ev.detail.code)
+      if (!code || !FATAL_REFUSAL_CODES.has(code)) continue
+      if (seenRefusalCodes.has(code)) continue
+      seenRefusalCodes.add(code)
+      refusalKinds.push(code)
+      signals.push({
+        source: "manager.refusal",
+        kind: code,
+        code,
+        text: (asString(ev.detail.reason ?? ev.detail.message) ?? code).slice(0, 600),
+      })
+      addKind(code)
+    }
+  }
+  const recordedHardStops = raw.folds.filter((f) => f.hardStop)
+  for (const f of recordedHardStops) {
+    const code = refusalCodeOfFold(f)
+    signals.push({
+      source: "fold.recordedHardStop",
+      kind: code ?? "recorded_hard_stop",
+      code,
+      text: (asString(f.error) ?? asString(f.fault) ?? "fold record marked hardStop").slice(0, 600),
+    })
+    addKind(code ?? "recorded_hard_stop")
+  }
+  const count = Math.max(recordedHardStops.length, terminalKinds.length, refusalKinds.length)
+  const available = count > 0 || raw.folds.length > 0
+  let note: string | null = null
+  if (!available) note = "no fold attempts or hard-stop refusal evidence recorded; count unavailable"
+  else if (count === 0) note = "no daemon hard-stop refusal found in recorded session failures, refusal folds, or refusal events"
+  else note = `${count} daemon hard-stop refusal(s) identified from recorded session failure reasons/logs, refusal folds, or refusal events`
+  return { count, kinds, signals, available, note }
+}
+
+function reasoningSummary(reqs: RawLiveRun["requests"]): {
+  value: number | null
+  available: boolean
+  knownTotal: number
+  unknownRequests: number
+} {
+  let knownTotal = 0
+  let unknownRequests = 0
+  for (const r of reqs) {
+    if (r.usage.reasoningTokens === null) unknownRequests += 1
+    else knownTotal += r.usage.reasoningTokens
+  }
+  const available = unknownRequests === 0
+  return { value: available ? knownTotal : null, available, knownTotal, unknownRequests }
+}
+
+function preflightFoldInfo(raw: RawLiveRun): {
+  applicable: boolean
+  folds: number
+  events: number
+  usageAvailable: boolean | null
+  usageTokens: number | null
+  reason: string | null
+  evidence: Array<Record<string, unknown>>
+} {
+  if (raw.arm !== "bili") {
+    return {
+      applicable: false,
+      folds: 0,
+      events: 0,
+      usageAvailable: null,
+      usageTokens: null,
+      reason: "bili blocking preflight is not part of this arm",
+      evidence: [],
+    }
+  }
+  const preflightFolds = raw.folds.filter((f) =>
+    asString(f.detail.trigger) === "preflight" || f.trigger === "preflight"
+  )
+  const preflightEvents = raw.managerEvents.filter((ev) => ev.kind === "preflight_fold")
+  const folds = Math.max(preflightFolds.length, preflightEvents.length)
+  const evidence: Array<Record<string, unknown>> = preflightEvents.length > 0
+    ? preflightEvents.map((ev) => ({
+      seq: ev.seq,
+      tMs: ev.tMs,
+      blocking: ev.detail.blocking ?? true,
+      trigger: "preflight",
+      ranges: ev.detail.ranges ?? null,
+      savedTokens: ev.detail.savedTokens ?? null,
+      beforeTokens: ev.detail.beforeTokens ?? null,
+      afterTokens: ev.detail.afterTokens ?? null,
+      durationMs: ev.detail.durationMs ?? null,
+      usageAvailable: false,
+      usageTokens: null,
+      usageReason: ev.detail.usageReason ?? PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
+    }))
+    : preflightFolds.map((f) => ({
+      seq: f.seq,
+      blocking: true,
+      trigger: "preflight",
+      savedTokens: f.detail.savedTokens ?? null,
+      usageAvailable: false,
+      usageTokens: null,
+      usageReason: PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
+    }))
+  if (folds === 0) {
+    return {
+      applicable: true,
+      folds: 0,
+      events: preflightEvents.length,
+      usageAvailable: true,
+      usageTokens: 0,
+      reason: null,
+      evidence,
+    }
+  }
+  return {
+    applicable: true,
+    folds,
+    events: preflightEvents.length,
+    usageAvailable: false,
+    usageTokens: null,
+    reason: PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
+    evidence,
+  }
 }
 
 export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetrics {
@@ -68,22 +313,37 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
     },
   }
 
+  const preflight = preflightFoldInfo(raw)
+  const summaryReqs = raw.requests.filter((r) => r.kind === "summary")
+  const foregroundReasoning = reasoningSummary(mainReqs)
+  const summariserReasoning = reasoningSummary(summaryReqs)
   const tokens: MetricValue = raw.requests.length === 0
-    ? unavailable("no provider requests recorded")
+    ? unavailable("no provider requests recorded", {
+      preflightFolds: preflight.folds,
+      preflightFoldUsageAvailable: preflight.usageAvailable,
+      preflightFoldUsageTokens: preflight.usageTokens,
+      preflightFoldUsageReason: preflight.reason,
+    })
     : {
       value: totals.total,
       unit: "tokens",
       source: "measured",
       applicable: true,
-      reason: null,
+      reason: totals.totalComplete ? null : `reasoning tokens unknown for ${totals.unknownReasoningRequests} request(s); total includes known components only`,
       details: {
         total: totals.total,
+        totalComplete: totals.totalComplete,
+        totalNote: totals.totalComplete
+          ? null
+          : `known prompt+output tokens only; ${totals.unknownReasoningRequests} request(s) have unknown reasoning tokens (not treated as zero)`,
         prompt: totals.prompt,
         cached: totals.cached,
         uncached: totals.uncached,
         cacheWrite: totals.cacheWrite,
         output: totals.output,
         reasoning: totals.reasoning,
+        reasoningAvailable: totals.reasoningAvailable,
+        reasoningUnknownRequests: totals.unknownReasoningRequests,
         summariser: totals.summariser,
         requestCount: totals.requestCount,
         foreground: {
@@ -92,18 +352,29 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
           cached: mainReqs.reduce((a, r) => a + r.usage.cacheReadTokens, 0),
           uncached: mainReqs.reduce((a, r) => a + r.usage.inputTokens, 0),
           output: mainReqs.reduce((a, r) => a + r.usage.outputTokens, 0),
-          reasoning: mainReqs.reduce((a, r) => a + r.usage.reasoningTokens, 0),
+          reasoning: foregroundReasoning.value,
+          reasoningAvailable: foregroundReasoning.available,
+          reasoningUnknownRequests: foregroundReasoning.unknownRequests,
         },
         summariser_detail: {
-          requests: raw.requests.filter((r) => r.kind === "summary").length,
-          prompt: raw.requests.filter((r) => r.kind === "summary").reduce((a, r) => a + r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens, 0),
-          cached: raw.requests.filter((r) => r.kind === "summary").reduce((a, r) => a + r.usage.cacheReadTokens, 0),
-          uncached: raw.requests.filter((r) => r.kind === "summary").reduce((a, r) => a + r.usage.inputTokens, 0),
-          output: raw.requests.filter((r) => r.kind === "summary").reduce((a, r) => a + r.usage.outputTokens, 0),
-          reasoning: raw.requests.filter((r) => r.kind === "summary").reduce((a, r) => a + r.usage.reasoningTokens, 0),
-          total: raw.requests.filter((r) => r.kind === "summary").reduce((a, r) => a + r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens + r.usage.outputTokens + r.usage.reasoningTokens, 0),
+          requests: summaryReqs.length,
+          prompt: summaryReqs.reduce((a, r) => a + r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens, 0),
+          cached: summaryReqs.reduce((a, r) => a + r.usage.cacheReadTokens, 0),
+          uncached: summaryReqs.reduce((a, r) => a + r.usage.inputTokens, 0),
+          output: summaryReqs.reduce((a, r) => a + r.usage.outputTokens, 0),
+          reasoning: summariserReasoning.value,
+          reasoningAvailable: summariserReasoning.available,
+          reasoningUnknownRequests: summariserReasoning.unknownRequests,
+          total: summariserReasoning.available
+            ? summaryReqs.reduce((a, r) => a + r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens + r.usage.outputTokens + (r.usage.reasoningTokens ?? 0), 0)
+            : null,
         },
-        definition: "total = input(uncached)+cacheRead+cacheWrite+output+reasoning for foreground+summariser requests",
+        preflightFolds: preflight.folds,
+        preflightFoldUsageAvailable: preflight.usageAvailable,
+        preflightFoldUsageTokens: preflight.usageTokens,
+        preflightFoldUsageReason: preflight.reason,
+        preflightFoldEvidence: preflight.evidence,
+        definition: "total = input(uncached)+cacheRead+cacheWrite+output+reasoning for foreground+summariser requests; reasoning is null when provider/telemetry did not report it",
         extension5: ext.provider_input_tokens,
       },
     }
@@ -132,7 +403,10 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
     },
   }
 
-  const costComplete = raw.requests.length > 0 && raw.requests.every((r) => r.costComplete && r.costUsd !== null)
+  const costComplete =
+    raw.requests.length > 0 &&
+    raw.requests.every((r) => r.costComplete && r.costUsd !== null) &&
+    preflight.usageAvailable !== false
   const costSum = costComplete ? raw.requests.reduce((a, r) => a + (r.costUsd ?? 0), 0) : null
   const costMismatches = raw.requests
     .filter((r) => r.costRecordedUsd !== null && r.costFormulaUsd !== null && Math.abs(r.costRecordedUsd - r.costFormulaUsd) > 1e-9)
@@ -143,7 +417,15 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
       formulaUsd: r.costFormulaUsd === null ? null : round(r.costFormulaUsd, 8),
       deltaUsd: r.costRecordedUsd === null || r.costFormulaUsd === null ? null : round(r.costRecordedUsd - r.costFormulaUsd, 8),
     }))
-  const incompleteReasons = raw.requests.filter((r) => !r.costComplete || r.costUsd === null).map((r) => `request ${r.seq}: ${r.costComplete ? "missing cost" : "incomplete pricing (cache_write?)"}`)
+  const incompleteReasons = raw.requests.filter((r) => !r.costComplete || r.costUsd === null).map((r) => {
+    const reasons: string[] = []
+    if (r.usage.reasoningTokens === null) reasons.push("reasoning tokens unknown; cost cannot treat unknown reasoning as zero")
+    if (!reasons.length) reasons.push(r.costComplete ? "missing cost" : "incomplete pricing (cache_write?)")
+    return `request ${r.seq}: ${reasons.join("; ")}`
+  })
+  if (preflight.usageAvailable === false) {
+    incompleteReasons.push(`bili blocking preflight folds: ${preflight.reason}`)
+  }
   const cost: MetricValue = raw.requests.length === 0
     ? unavailable("no provider requests recorded")
     : costComplete
@@ -163,6 +445,10 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
           recordedVsFormulaMismatches: costMismatches,
           recordedVsFormulaReconciled: costMismatches.length === 0,
           priceSheet: ctx.sheet.id,
+          preflightFolds: preflight.folds,
+          preflightFoldUsageAvailable: preflight.usageAvailable,
+          preflightFoldUsageTokens: preflight.usageTokens,
+          preflightFoldUsageReason: preflight.reason,
         },
       }
       : {
@@ -175,6 +461,12 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
           complete: false,
           partialFormulaUsd: round(raw.requests.reduce((a, r) => a + (r.costFormulaUsd ?? 0), 0), 8),
           incompleteReasons,
+          unknownReasoningRequests: raw.requests.filter((r) => r.usage.reasoningTokens === null).length,
+          preflightFolds: preflight.folds,
+          preflightFoldUsageAvailable: preflight.usageAvailable,
+          preflightFoldUsageTokens: preflight.usageTokens,
+          preflightFoldUsageReason: preflight.reason,
+          preflightFoldEvidence: preflight.evidence,
         },
       }
 
@@ -322,17 +614,43 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
   const pending = raw.folds.filter((f) => f.pending).length
   const failures = raw.folds.filter((f) => f.discarded || f.hardStop || f.fault !== null).length
   const backlog = raw.folds.filter((f) => f.pending).reduce((a, f) => a + (f.coveredTokens ?? 0), 0)
-  const hardStops = raw.folds.filter((f) => f.hardStop).length
+  const hardStop = hardStopInfo(raw)
+  const preflightFoldCount = preflight.folds
+  const foldReasonParts: string[] = []
+  if (failures > 0) foldReasonParts.push(`${failures} fold failure/discard event(s)`)
+  if (hardStop.count > 0) foldReasonParts.push(`${hardStop.count} daemon hard-stop refusal(s)`)
   const foldReliability: MetricValue = raw.arm === "control"
-    ? notApplicable("control arm has no context manager/folding")
+    ? notApplicable("control arm has no context manager/folding", {
+      hardStops: null,
+      hardStopsAvailable: false,
+      hardStopKinds: [],
+      hardStopSignals: [],
+      hardStopsReason: "control arm has no folding hard stops",
+      preflightFolds: preflight.folds,
+      preflightFoldUsageAvailable: preflight.usageAvailable,
+      preflightFoldUsageTokens: preflight.usageTokens,
+      preflightFoldUsageReason: preflight.reason,
+    })
     : foldAttempts === 0
-      ? unavailable("no fold attempts recorded; manager may not have triggered or events were unavailable", { arm: raw.arm })
+      ? unavailable("no fold attempts recorded; manager may not have triggered or events were unavailable", {
+        arm: raw.arm,
+        hardStops: hardStop.available ? hardStop.count : null,
+        hardStopsAvailable: hardStop.available,
+        hardStopKinds: hardStop.kinds,
+        hardStopSignals: hardStop.signals,
+        hardStopsReason: hardStop.note ?? (hardStop.count > 0 ? "hard stop identified from terminal failure records despite no fold attempts" : null),
+        preflightFolds: preflight.folds,
+        preflightFoldUsageAvailable: preflight.usageAvailable,
+        preflightFoldUsageTokens: preflight.usageTokens,
+        preflightFoldUsageReason: preflight.reason,
+        preflightFoldEvidence: preflight.evidence,
+      })
       : {
         value: foldAttempts > 0 ? round(exactlyOnce / foldAttempts, 4) : null,
         unit: "ratio",
         source: "measured",
         applicable: true,
-        reason: failures > 0 ? `${failures} fold failure/discard event(s)` : null,
+        reason: foldReasonParts.length > 0 ? foldReasonParts.join("; ") : null,
         details: {
           attempts: foldAttempts,
           delivered: deliveredFolds.length,
@@ -341,8 +659,17 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
           discarded,
           pending,
           backlogTokens: backlog,
-          hardStops,
+          hardStops: hardStop.count,
+          hardStopsAvailable: hardStop.available,
+          hardStopKinds: hardStop.kinds,
+          hardStopSignals: hardStop.signals,
+          hardStopsReason: hardStop.note,
           refusals: raw.folds.filter((f) => f.refusal).length,
+          preflightFolds: preflightFoldCount,
+          preflightFoldUsageAvailable: preflight.usageAvailable,
+          preflightFoldUsageTokens: preflight.usageTokens,
+          preflightFoldUsageReason: preflight.reason,
+          preflightFoldEvidence: preflight.evidence,
         },
       }
 

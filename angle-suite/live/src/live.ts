@@ -17,7 +17,18 @@ import type {
   ToolCallRec,
   UsageRec,
 } from "./types"
-import { asNumber, asRecord, asString, computeRequestCost, ensureDir, nowIso, redactText, writeJsonSync, writeTextSync } from "./util"
+import {
+  PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
+  asNumber,
+  asRecord,
+  asString,
+  computeRequestCost,
+  ensureDir,
+  nowIso,
+  redactText,
+  writeJsonSync,
+  writeTextSync,
+} from "./util"
 
 export interface LiveRunOptions {
   runId: string
@@ -132,14 +143,14 @@ function usageFrom(value: unknown): UsageRec {
   return {
     inputTokens: asNumber(rec.input, 0) ?? 0,
     outputTokens: asNumber(rec.output, 0) ?? 0,
-    reasoningTokens: asNumber(rec.reasoning, 0) ?? 0,
+    reasoningTokens: asNumber(rec.reasoning),
     cacheReadTokens: asNumber(cache.read, 0) ?? 0,
     cacheWriteTokens: asNumber(cache.write, 0) ?? 0,
   }
 }
 
 function usageTotal(u: UsageRec): number {
-  return u.inputTokens + u.outputTokens + u.reasoningTokens + u.cacheReadTokens + u.cacheWriteTokens
+  return u.inputTokens + u.outputTokens + (u.reasoningTokens ?? 0) + u.cacheReadTokens + u.cacheWriteTokens
 }
 
 function moneyUsd(value: unknown): number | null {
@@ -611,6 +622,7 @@ export function parseManagerText(arm: "folder" | "bili" | "control", text: strin
   const events: ManagerEventRec[] = []
   if (arm === "control") return events
   let seq = startSeq
+  let biliPreflightActive = false
   for (const lineRaw of text.split("\n")) {
     const line = lineRaw.trim()
     if (!line) continue
@@ -654,12 +666,56 @@ export function parseManagerText(arm: "folder" | "bili" | "control", text: strin
       continue
     }
     const tMs = parseLogTimestampMs(line)
+    if (/reached preflight target/i.test(line) && /preflight compress(?:ing)? before forward/i.test(line)) {
+      // Blocking preflight starts; subsequent compress/Compressed lines belong to this blocking preflight.
+      biliPreflightActive = true
+      continue
+    }
+    const preflightCompressed = /preflight compressed (\d+) range\(s\), ~([\d.]+) tokens saved \(([\d.]+)\s*→\s*([\d.]+)\) in (\d+)ms/i.exec(line)
+    if (preflightCompressed) {
+      const ranges = Number(preflightCompressed[1])
+      const savedExact = Number(preflightCompressed[2])
+      const beforeTokens = Number(preflightCompressed[3])
+      const afterTokens = Number(preflightCompressed[4])
+      const durationMs = Number(preflightCompressed[5])
+      seq += 1
+      events.push({
+        seq, tMs, kind: "preflight_fold", arm, tokens: Math.round(savedExact), raw: line.slice(0, 1000),
+        detail: {
+          blocking: true,
+          trigger: "preflight",
+          ranges,
+          savedTokens: Math.round(savedExact),
+          savedTokensExact: savedExact,
+          beforeTokens,
+          afterTokens,
+          durationMs,
+          usageAvailable: false,
+          usageTokens: null,
+          usageReason: PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
+          text: line,
+        },
+      })
+      biliPreflightActive = false
+      continue
+    }
     if (/\[acp-proxy: compress requested \d+ range\(s\):/.test(line)) {
       seq += 1
       const m = /compress requested (\d+) range\(s\):\s*(.*?)\]/.exec(line)
       events.push({
         seq, tMs, kind: "fold_requested", arm, tokens: null, raw: line.slice(0, 1000),
-        detail: { count: m ? Number(m[1]) : null, ranges: m ? m[2]!.trim() : null, text: line },
+        detail: {
+          count: m ? Number(m[1]) : null,
+          ranges: m ? m[2]!.trim() : null,
+          text: line,
+          ...(biliPreflightActive ? {
+            trigger: "preflight",
+            blocking: true,
+            usageAvailable: false,
+            usageTokens: null,
+            usageReason: PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
+          } : {}),
+        },
       })
       continue
     }
@@ -676,6 +732,13 @@ export function parseManagerText(arm: "folder" | "bili" | "control", text: strin
           blocks: blocksMatch ? Number(blocksMatch[1]) : null,
           savedTokens: saved,
           text: line,
+          ...(biliPreflightActive ? {
+            trigger: "preflight",
+            blocking: true,
+            usageAvailable: false,
+            usageTokens: null,
+            usageReason: PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
+          } : {}),
         },
       })
       continue
@@ -753,7 +816,7 @@ function summaryRequestFromTelemetry(detail: Record<string, unknown>, prices: Pr
   const cacheMiss = asNumber(accounting.cacheMissTokens)
   const cacheCreation = asNumber(accounting.cacheCreationTokens) ?? 0
   const outputTotal = asNumber(accounting.outputTotalTokens)
-  const reasoning = asNumber(accounting.reasoningTokens) ?? 0
+  const reasoning = asNumber(accounting.reasoningTokens)
   const uncached = cacheMiss ?? (inputTotal !== null ? Math.max(0, inputTotal - (cacheHit ?? 0) - cacheCreation) : null)
   if (uncached === null) return null
   const usage: UsageRec = {
@@ -813,7 +876,7 @@ export function summaryRequestsFromManager(
       const usage: UsageRec = {
         inputTokens: asNumber(u.input) ?? 0,
         outputTokens: asNumber(u.output) ?? 0,
-        reasoningTokens: asNumber(u.reasoning) ?? 0,
+        reasoningTokens: asNumber(u.reasoning),
         cacheReadTokens: asNumber(u.cacheRead) ?? 0,
         cacheWriteTokens: asNumber(u.cacheWrite) ?? 0,
       }
@@ -992,7 +1055,7 @@ export function foldsFromManager(arm: "folder" | "bili" | "control", events: Man
         const usage: UsageRec = {
           inputTokens: asNumber(u.input) ?? 0,
           outputTokens: asNumber(u.output) ?? 0,
-          reasoningTokens: asNumber(u.reasoning) ?? 0,
+          reasoningTokens: asNumber(u.reasoning),
           cacheReadTokens: asNumber(u.cacheRead) ?? 0,
           cacheWriteTokens: asNumber(u.cacheWrite) ?? 0,
         }
@@ -1013,7 +1076,7 @@ export function foldsFromManager(arm: "folder" | "bili" | "control", events: Man
             promptTokens,
             promptTokensFromResponse: promptTokens,
             outputTokens: usage.outputTokens,
-            summaryTokens: usage.outputTokens + usage.reasoningTokens,
+            summaryTokens: usage.reasoningTokens === null ? null : usage.outputTokens + usage.reasoningTokens,
             managerEstimateTokens: asNumber(d.managerEstimateTokens),
             generateMs: ms,
             latencyMs: ms,

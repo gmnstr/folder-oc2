@@ -15,6 +15,8 @@ import { ANGLE_IDS, ARMS, type Arm, type RawLiveRun, type ResolvedCaps } from ".
 import { loadBaselineConstants } from "../src/config"
 import { Budget } from "../src/budget"
 import { categorizeTool, classifySessionTerminalEvent, foldsFromManager, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
+import { computeAngles, type MetricsContext } from "../src/metrics"
+import { PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON } from "../src/util"
 import { buildExtension5 } from "../src/extension"
 import { gradeProbes } from "../src/scoring"
 
@@ -321,7 +323,7 @@ async function main(): Promise<void> {
       ok(existsSync(join(out, "runs", rd, "events.redacted.json")))
       ok(raw.status === "ok" || raw.status === "capped")
       ok(raw.requests.length > 0)
-      const reqTokens = raw.requests.reduce((a, r) => a + r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens + r.usage.outputTokens + r.usage.reasoningTokens, 0)
+      const reqTokens = raw.requests.reduce((a, r) => a + r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens + r.usage.outputTokens + (r.usage.reasoningTokens ?? 0), 0)
       tokenTotal += reqTokens
       let rawCost = 0
       for (const r of raw.requests) {
@@ -698,6 +700,275 @@ async function main(): Promise<void> {
     equal(bext.config.source, "pinned")
     equal(bext.config.configured.foldStartTokens, 40000)
     equal(bext.diagnostics?.floor_populated, false)
+  })
+
+  await check("fold-reliability hardStops counts fatal folder daemon stops, excludes quota/output-limit and preserves unavailable/zero", () => {
+    const task = manifest.tasks.find((t) => t.id === "needle")!
+    const ctx: MetricsContext = { sheet: loadScoringForTask(task, suiteDir).sheet, facts: [], probes: [], windowTokens: 90000 }
+    const mk = (arm: Arm, overrides: Partial<RawLiveRun>): RawLiveRun => {
+      const status = overrides.status ?? "ok"
+      const raw = {
+        schema_version: "angle-suite.live.raw.v1",
+        run_id: `fake-${arm}`,
+        schedule_id: "fake-schedule",
+        arm,
+        task: task.id,
+        repeat: 1,
+        order_index: 0,
+        mode: "fake",
+        status,
+        reason: null,
+        startedAt: new Date(0).toISOString(),
+        endedAt: new Date(1000).toISOString(),
+        wallMs: 1000,
+        providerMs: 200,
+        localMs: 800,
+        foldBlockedMs: 0,
+        foldBlockedBuckets: {},
+        requests: [],
+        folds: [],
+        toolCalls: [],
+        managerEvents: [],
+        transcript: [],
+        rawEventsPath: null,
+        finalOutput: "",
+        errors: [],
+        env: {},
+        fixture: { commit: null, expectedCommit: null, path: "", verified: true },
+        caps: { maxRequests: 100, maxTokens: 10_000_000, maxCostUsd: null },
+        model: { route: "fake-route", provider: "fake", id: "fake-model", canonicalRoute: null, recordedRoute: null },
+        configSummary: { arm },
+        status_final: status,
+        seed: "fake",
+        ...overrides,
+      } as unknown as RawLiveRun
+      raw.extension5 = buildExtension5(raw)
+      return raw
+    }
+    const folderManager = (refusalCode?: string, refusalReason?: string): { managerEvents: RawLiveRun["managerEvents"]; folds: RawLiveRun["folds"] } => {
+      const lines = [
+        JSON.stringify({ kind: "notice", detail: { kind: "fold_start", rows: 8, before: 71550, after: 66950 } }),
+        JSON.stringify({ kind: "usage", detail: { call: "summary", fold: "f1", outcome: "answered", promptChars: 100, ms: 10, usage: { input: 50, output: 10, reasoning: 2, cacheRead: 0, cacheWrite: 0 } } }),
+        JSON.stringify({ kind: "notice", detail: { kind: "fold", rows: 8, before: 71550, after: 66950 } }),
+        ...(refusalCode ? [JSON.stringify({ kind: "refusal", detail: { code: refusalCode, rows: 53, reason: refusalReason ?? refusalCode } })] : []),
+      ].join("\n")
+      const managerEvents = parseManagerText("folder", lines)
+      return { managerEvents, folds: foldsFromManager("folder", managerEvents) }
+    }
+
+    // Fatal folder "no move left" failure: counted once even though reason and error record it.
+    const irreducibleReason = 'session.execution.failed: unknown: the daemon has no move of any class left: every row outside the protected minimum is condensed or cannot be merged, split or rolled up. {"reason":"no group of rows is left that a fold could take whole","rows":53}'
+    const irreducibleManager = folderManager("irreducible", "no group of rows is left that a fold could take whole")
+    equal(irreducibleManager.folds.filter((f) => f.refusal).length, 1)
+    equal(irreducibleManager.folds.filter((f) => f.refusal)[0]!.hardStop, false)
+    const irreducibleRaw = mk("folder", { status: "failed", reason: irreducibleReason, errors: [irreducibleReason], ...irreducibleManager })
+    const irreducibleRel = computeAngles(irreducibleRaw, ctx)["fold-reliability"]
+    equal(irreducibleRel.source, "measured")
+    notEqual(irreducibleRel.value, null)
+    equal(irreducibleRel.details.hardStops, 1)
+    equal(irreducibleRel.details.hardStopsAvailable, true)
+    ok((irreducibleRel.details.hardStopKinds as string[]).includes("irreducible"), "irreducible kind identified")
+    ok((irreducibleRel.details.hardStopSignals as unknown[]).length >= 2, "terminal failure + refusal fold signal recorded")
+    ok(String(irreducibleRel.reason ?? "").includes("1 daemon hard-stop refusal"), `reason identifies hard stop (got ${irreducibleRel.reason})`)
+
+    // Fatal turn work-budget failure with refusal fold.
+    const budgetReason = "session.execution.failed: unknown: the turn's 90000ms work budget was spent between moves while the request is still 0 tokens over target; 3 move(s) were committed this attempt, the committed state is durable and the next attempt resumes from it"
+    const budgetManager = folderManager("not_converged", "turn work budget exhausted")
+    const budgetRaw = mk("folder", { status: "failed", reason: budgetReason, errors: [budgetReason], ...budgetManager })
+    const budgetRel = computeAngles(budgetRaw, ctx)["fold-reliability"]
+    equal(budgetRel.details.hardStops, 1)
+    equal(budgetRel.details.hardStopsAvailable, true)
+    ok((budgetRel.details.hardStopKinds as string[]).includes("turn_work_budget"), "turn work budget kind identified")
+
+    // Fatal benefit_below_floor failure with no fold attempts: hard stops known, ratio unavailable not zero.
+    const floorReason = "session.execution.failed: unknown: the daemon made no move while the conversation was over target: benefit_below_floor"
+    const floorRaw = mk("folder", { status: "failed", reason: floorReason, errors: [floorReason] })
+    const floorRel = computeAngles(floorRaw, ctx)["fold-reliability"]
+    equal(floorRel.source, "unavailable")
+    equal(floorRel.value, null)
+    equal(floorRel.details.hardStops, 1)
+    equal(floorRel.details.hardStopsAvailable, true)
+    ok((floorRel.details.hardStopKinds as string[]).includes("benefit_below_floor"), "benefit floor kind identified")
+
+    // Real zero: completed folder run with a delivered fold and no hard-stop evidence.
+    const okManager = folderManager()
+    const okRel = computeAngles(mk("folder", { ...okManager }), ctx)["fold-reliability"]
+    equal(okRel.source, "measured")
+    equal(okRel.details.hardStops, 0)
+    equal(okRel.details.hardStopsAvailable, true)
+    equal(okRel.details.hardStopKinds instanceof Array ? (okRel.details.hardStopKinds as string[]).length : -1, 0)
+
+    // Provider quota failure is not a folding hard stop even when a refusal fold/event is present.
+    const quotaReason = "session.execution.failed: provider.quota: HTTP 429: Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)"
+    const quotaManager = folderManager("irreducible", "no group of rows is left that a fold could take whole")
+    equal(quotaManager.folds.filter((f) => f.refusal).length, 1)
+    const quotaRaw = mk("folder", { status: "failed", reason: quotaReason, errors: [quotaReason], ...quotaManager })
+    const quotaRel = computeAngles(quotaRaw, ctx)["fold-reliability"]
+    equal(quotaRel.source, "measured")
+    equal(quotaRel.details.hardStops, 0)
+    equal(quotaRel.details.hardStopsAvailable, true)
+    equal((quotaRel.details.hardStopKinds as string[]).length, 0)
+    equal((quotaRel.details.hardStopSignals as unknown[]).length, 0)
+
+    // Control output-limit failure stays notApplicable (no folding) rather than a hard-stop count.
+    const outputLimitReason = "session.execution.failed: output-limit: Response still truncated after two output token limit continuations"
+    const controlRel = computeAngles(mk("control", { status: "failed", reason: outputLimitReason, errors: [outputLimitReason] }), ctx)["fold-reliability"]
+    equal(controlRel.source, "unavailable")
+    equal(controlRel.applicable, false)
+    equal(controlRel.value, null)
+    equal(controlRel.details.hardStops, null)
+    equal(controlRel.details.hardStopsAvailable, false)
+
+    // Folder output-limit failure with no fold attempts must not turn the failure into a hard stop or a measured zero.
+    const folderOutputRaw = mk("folder", { status: "failed", reason: outputLimitReason, errors: [outputLimitReason] })
+    const folderOutputRel = computeAngles(folderOutputRaw, ctx)["fold-reliability"]
+    equal(folderOutputRel.source, "unavailable")
+    equal(folderOutputRel.value, null)
+    equal(folderOutputRel.details.hardStops, null)
+    equal(folderOutputRel.details.hardStopsAvailable, false)
+  })
+
+  await check("bili blocking preflight folds are counted and their usage is explicitly unavailable, never zero", () => {
+    const task = manifest.tasks.find((t) => t.id === "needle")!
+    const ctx: MetricsContext = { sheet: loadScoringForTask(task, suiteDir).sheet, facts: [], probes: [], windowTokens: 90000 }
+    const prices = manifest.prices
+    const preflightLog = [
+      "2026-12-25T00:00:00Z context 81960 tokens reached preflight target 80000; preflight compressing before forward",
+      "2026-12-25T00:00:00Z [acp-proxy: compress requested 1 range(s): one range]",
+      "2026-12-25T00:00:01Z [acp-proxy: [Compressed 40 → 56 block(s), ~27234 tokens saved]]",
+      "2026-12-25T00:00:17Z preflight compressed 1 range(s), ~27234.459 tokens saved (81960.08 → 54725.62) in 16799ms",
+    ].join("\n")
+    const events = parseManagerText("bili", preflightLog)
+    equal(events.filter((e) => e.kind === "preflight_fold").length, 1)
+    const requested = events.find((e) => e.kind === "fold_requested")!
+    const delivered = events.find((e) => e.kind === "fold_delivered")!
+    equal(requested.detail.trigger, "preflight")
+    equal(requested.detail.blocking, true)
+    equal(requested.detail.usageAvailable, false)
+    equal(requested.detail.usageTokens, null)
+    equal(delivered.detail.trigger, "preflight")
+    equal(delivered.detail.usageAvailable, false)
+    equal(delivered.detail.usageTokens, null)
+    const pf = events.find((e) => e.kind === "preflight_fold")!
+    equal(pf.detail.blocking, true)
+    equal(pf.detail.ranges, 1)
+    equal(pf.detail.durationMs, 16799)
+    equal(pf.detail.usageAvailable, false)
+    equal(pf.detail.usageTokens, null)
+    equal(pf.detail.usageReason, PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON)
+    const folds = foldsFromManager("bili", events)
+    equal(folds.length, 1)
+    equal(folds[0]!.trigger, "preflight")
+    equal(folds[0]!.delivered, true)
+    const preflightSummaries = summaryRequestsFromManager("bili", events, prices, "fake-route")
+    equal(preflightSummaries.length, 0, "preflight fold has no summary usage telemetry")
+
+    const raw = {
+      schema_version: "angle-suite.live.raw.v1", run_id: "fake-bili-preflight", schedule_id: "fake-schedule",
+      arm: "bili", task: task.id, repeat: 1, order_index: 0, mode: "fake", status: "failed",
+      reason: "session.execution.failed: unknown: the turn's 90000ms work budget was spent between moves while the request is still 0 tokens over target",
+      startedAt: new Date(0).toISOString(), endedAt: new Date(1000).toISOString(),
+      wallMs: 1000, providerMs: 0, localMs: 1000, foldBlockedMs: 0, foldBlockedBuckets: {},
+      requests: [], folds, toolCalls: [], managerEvents: events, transcript: [],
+      rawEventsPath: null, finalOutput: "", errors: [], env: {},
+      fixture: { commit: null, expectedCommit: null, path: "", verified: true },
+      caps: { maxRequests: 100, maxTokens: 10_000_000, maxCostUsd: null },
+      model: { route: "fake-route", provider: "fake", id: "fake-model", canonicalRoute: null, recordedRoute: null },
+      configSummary: { arm: "bili" }, status_final: "failed", seed: "fake",
+    } as unknown as RawLiveRun
+    raw.extension5 = buildExtension5(raw)
+    const angles = computeAngles(raw, ctx)
+    const rel = angles["fold-reliability"]
+    equal(rel.details.preflightFolds, 1)
+    equal(rel.details.preflightFoldUsageAvailable, false)
+    equal(rel.details.preflightFoldUsageTokens, null)
+    equal(rel.details.preflightFoldUsageReason, PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON)
+    ok((rel.details.preflightFoldEvidence as unknown[]).length === 1, "preflight evidence retained")
+    const tokensBili = angles.tokens
+    equal(tokensBili.source, "unavailable")
+    equal(tokensBili.details.preflightFolds, 1)
+    equal(tokensBili.details.preflightFoldUsageAvailable, false)
+    equal(tokensBili.details.preflightFoldUsageTokens, null)
+
+    // No preflight folds -> real zero usage (0 is not unavailable).
+    const normalEvents = parseManagerText("bili", [
+      "2026-12-25T00:00:00Z [acp-proxy: compress requested 1 range(s): one range]",
+      "2026-12-25T00:00:01Z [acp-proxy: [Compressed 40 → 56 block(s), ~1200 tokens saved]]",
+    ].join("\n"))
+    const normalFolds = foldsFromManager("bili", normalEvents)
+    const normalRaw = { ...raw, run_id: "fake-bili-normal", folds: normalFolds, managerEvents: normalEvents, reason: null, status: "ok", status_final: "ok" } as RawLiveRun
+    normalRaw.extension5 = buildExtension5(normalRaw)
+    const normalRel = computeAngles(normalRaw, ctx)["fold-reliability"]
+    equal(normalRel.details.preflightFolds, 0)
+    equal(normalRel.details.preflightFoldUsageAvailable, true)
+    equal(normalRel.details.preflightFoldUsageTokens, 0)
+  })
+
+  await check("bili unknown summary reasoning is null/unavailable while real zero remains zero", () => {
+    const task = manifest.tasks.find((t) => t.id === "needle")!
+    const ctx: MetricsContext = { sheet: loadScoringForTask(task, suiteDir).sheet, facts: [], probes: [], windowTokens: 90000 }
+    const prices = manifest.prices
+    const telemetry = (reasoning: unknown): string => [
+      "2026-12-25T00:00:00Z " + JSON.stringify({
+        schema: "bili.fold.telemetry/v1", kind: "attempt", ids: { operationId: "op-1", attemptId: "att-1" },
+        work: { trigger: "forced", fullPreparedInputEstimate: 9860 },
+        accounting: { inputTotalTokens: 56143, cacheHitTokens: 35584, cacheMissTokens: 20559, cacheCreationTokens: null, outputTotalTokens: 2424, reasoningTokens: reasoning, billedCost: null },
+      }),
+    ].join("\n")
+    const unknownEvents = parseManagerText("bili", telemetry(null))
+    const unknownSummaries = summaryRequestsFromManager("bili", unknownEvents, prices, "fake-route")
+    equal(unknownSummaries.length, 1)
+    equal(unknownSummaries[0]!.usage.reasoningTokens, null)
+    equal(unknownSummaries[0]!.costUsd, null)
+    equal(unknownSummaries[0]!.costComplete, false)
+    equal(unknownSummaries[0]!.costFormulaUsd, null)
+    ok(String(unknownSummaries[0]!.costUsd ?? "null") !== "0", "unknown reasoning cost not reported as zero")
+    const unknownRaw = {
+      schema_version: "angle-suite.live.raw.v1", run_id: "fake-bili-unknown-reasoning", schedule_id: "fake-schedule",
+      arm: "bili", task: task.id, repeat: 1, order_index: 0, mode: "fake", status: "ok", reason: null,
+      startedAt: new Date(0).toISOString(), endedAt: new Date(1000).toISOString(),
+      wallMs: 1000, providerMs: 0, localMs: 1000, foldBlockedMs: 0, foldBlockedBuckets: {},
+      requests: unknownSummaries, folds: [], toolCalls: [], managerEvents: unknownEvents, transcript: [],
+      rawEventsPath: null, finalOutput: "", errors: [], env: {},
+      fixture: { commit: null, expectedCommit: null, path: "", verified: true },
+      caps: { maxRequests: 100, maxTokens: 10_000_000, maxCostUsd: null },
+      model: { route: "fake-route", provider: "fake", id: "fake-model", canonicalRoute: null, recordedRoute: null },
+      configSummary: { arm: "bili" }, status_final: "ok", seed: "fake",
+    } as unknown as RawLiveRun
+    unknownRaw.extension5 = buildExtension5(unknownRaw)
+    const unknownAngles = computeAngles(unknownRaw, ctx)
+    equal(unknownAngles.tokens.details.reasoning, null)
+    equal(unknownAngles.tokens.details.reasoningAvailable, false)
+    equal(unknownAngles.tokens.details.reasoningUnknownRequests, 1)
+    equal(unknownAngles.tokens.details.totalComplete, false)
+    const unknownSummariser = unknownAngles.tokens.details.summariser_detail as Record<string, unknown>
+    equal(unknownSummariser.reasoning, null)
+    equal(unknownSummariser.reasoningAvailable, false)
+    equal(unknownSummariser.total, null)
+    ok(String(unknownAngles.tokens.reason ?? "").includes("unknown"), "tokens reason marks unknown reasoning")
+    equal(unknownAngles.cost.source, "unavailable")
+    equal(unknownAngles.cost.value, null)
+    ok(String(unknownAngles.cost.reason ?? "").includes("reasoning tokens unknown"), "cost reason explains unknown reasoning")
+
+    // Real zero reasoning is a measured zero (not unavailable, not null).
+    const zeroEvents = parseManagerText("bili", telemetry(0))
+    const zeroSummaries = summaryRequestsFromManager("bili", zeroEvents, prices, "fake-route")
+    equal(zeroSummaries.length, 1)
+    equal(zeroSummaries[0]!.usage.reasoningTokens, 0)
+    equal(zeroSummaries[0]!.costComplete, true)
+    notEqual(zeroSummaries[0]!.costUsd, null)
+    const zeroRaw = { ...unknownRaw, run_id: "fake-bili-zero-reasoning", requests: zeroSummaries, managerEvents: zeroEvents } as RawLiveRun
+    zeroRaw.extension5 = buildExtension5(zeroRaw)
+    const zeroAngles = computeAngles(zeroRaw, ctx)
+    equal(zeroAngles.tokens.details.reasoning, 0)
+    equal(zeroAngles.tokens.details.reasoningAvailable, true)
+    equal(zeroAngles.tokens.details.reasoningUnknownRequests, 0)
+    equal(zeroAngles.tokens.details.totalComplete, true)
+    const zeroSummariser = zeroAngles.tokens.details.summariser_detail as Record<string, unknown>
+    equal(zeroSummariser.reasoning, 0)
+    equal(zeroSummariser.reasoningAvailable, true)
+    equal(zeroAngles.cost.source, "measured")
+    notEqual(zeroAngles.cost.value, null)
   })
 
   console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)

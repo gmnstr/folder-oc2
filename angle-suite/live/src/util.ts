@@ -95,6 +95,9 @@ export function round(value: number | null, digits = 6): number | null {
   return Math.round(value * f) / f
 }
 
+export const PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON =
+  "bili blocking preflight fold summary usage is not recorded in bili logs, metrics, or manager events; reported unavailable (null), never as zero usage"
+
 export interface CostResult {
   usd: number | null
   complete: boolean
@@ -114,20 +117,23 @@ export function computeRequestCost(
   const reasoningPrice = (summariser ? prices.per_million.summariser_output : (prices.per_million.reasoning ?? prices.per_million.output)) / 1_000_000
   const cachedPrice = prices.per_million.input_cached / 1_000_000
   const cacheWritePrice = prices.per_million.cache_write === null ? null : prices.per_million.cache_write / 1_000_000
-  let complete = true
-  let reason: string | null = null
+  const reasons: string[] = []
   if (usage.cacheWriteTokens > 0 && cacheWritePrice === null) {
-    complete = false
-    reason = "cache_write tokens present but cache_write price is unknown; cost excludes cache writes"
+    reasons.push("cache_write tokens present but cache_write price is unknown; cost excludes cache writes")
   }
+  if (usage.reasoningTokens === null) {
+    reasons.push("reasoning tokens unknown; cost cannot price or treat unknown reasoning as zero")
+  }
+  const complete = reasons.length === 0
+  const reasoningTokens = usage.reasoningTokens ?? 0
   const formula =
     usage.inputTokens * inputPrice +
     usage.cacheReadTokens * cachedPrice +
     (usage.cacheWriteTokens * (cacheWritePrice ?? 0)) +
-    (usage.outputTokens + usage.reasoningTokens) * (summariser ? outputPrice : reasoningPrice)
-  const usd = recordedUsd !== null ? recordedUsd : (complete ? formula : formula)
+    (usage.outputTokens + reasoningTokens) * (summariser ? outputPrice : reasoningPrice)
+  const usd = recordedUsd !== null ? recordedUsd : formula
   if (!complete) {
-    return { usd: null, complete: false, reason, formulaUsd: formula }
+    return { usd: null, complete: false, reason: reasons.join("; "), formulaUsd: usage.reasoningTokens === null ? null : formula }
   }
   return { usd, complete: true, reason: null, formulaUsd: formula }
 }

@@ -74,7 +74,7 @@ function usageFor(step: number, task: TaskDef, kind: "main" | "summary", rng: ()
 }
 
 function totalUsageTokens(u: UsageRec): number {
-  return u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens + u.outputTokens + u.reasoningTokens
+  return u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens + u.outputTokens + (u.reasoningTokens ?? 0)
 }
 
 function buildFinalOutput(task: TaskDef, sheet: ScoringSheet): string {

@@ -152,7 +152,8 @@ export interface ToolCallRec {
 export interface UsageRec {
   inputTokens: number
   outputTokens: number
-  reasoningTokens: number
+  /** null means the provider/telemetry did not report reasoning usage; a numeric 0 is a real measured zero. */
+  reasoningTokens: number | null
   cacheReadTokens: number
   cacheWriteTokens: number
 }
