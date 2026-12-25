@@ -11,18 +11,23 @@ three arms (`folder`, `bili`, `control`) and three tasks (`long-coding`,
 bun run angle-suite/bin/offline.ts --mode replay
 
 # Deterministic replay (offline proxy records; runnable in seconds)
-bun run angle-suite/bin/offline.ts --mode replay --out /tmp/angle-run
+bun run angle-suite/bin/offline.ts --mode replay --out /tmp/work/angle-run
 
 # Scripted mode against real pinned OpenCode + arm artifacts, local stub provider
-bun run angle-suite/bin/offline.ts --mode scripted --out /tmp/angle-scripted \
+bun run angle-suite/bin/offline.ts --mode scripted --out /tmp/work/angle-scripted \
   --opencode /app/dist/opencode-linux-x64/bin/opencode \
   --folder-daemon /tmp/work/angle-runtime/bin/folder-oc2d \
   --folder-plugin /tmp/work/angle-runtime/bin/folder-plugin \
   --bili-dist /tmp/work/angle-runtime/bin/bili-plugin
 
+# Custom permitted scratch root (--out, run dirs and fixture temp dirs must
+# stay strictly beneath it; default is /tmp/work; empty/relative// rejected)
+bun run angle-suite/bin/offline.ts --mode replay \
+  --scratch-root /home/gemini/angle-standin --out /home/gemini/angle-standin/angle-run
+
 # Subset
 bun run angle-suite/bin/offline.ts --mode replay --arms folder,control \
-  --tasks needle --out /tmp/angle-subset
+  --tasks needle --out /tmp/work/angle-subset
 
 # Tests and typecheck
 bun run angle-suite/test/run.ts
@@ -32,8 +37,15 @@ bun run angle-suite/test/run.ts
 CLI options: `--out <dir>` (required to write), `--arms all|folder,bili,control`,
 `--tasks all|id,id`, `--mode scripted|replay` (default `replay`),
 `--opencode`, `--folder-daemon`, `--folder-plugin`, `--bili-plugin` /
-`--bili-dist`, `--prices <json>`, `--seed <seed>`, `--dry-run|--plan`,
-`--no-extra-cases`, `--timeout-ms`, `--summary-ms`, `--step-ms`.
+`--bili-dist`, `--prices <json>`, `--seed <seed>`,
+`--scratch-root <abs-dir>` (default `/tmp/work`; CLI-only, must be absolute,
+non-root, and not empty/relative), `--dry-run|--plan`, `--no-extra-cases`,
+`--timeout-ms`, `--summary-ms`, `--step-ms`. Dry-run without `--out` writes
+nothing. With `--out`, the directory must be strictly beneath the scratch root
+and is created only for execute runs; scripted fixture temp dirs follow the
+same root. When the scratch root is not `/tmp/work`, scripted fixtures are
+materialized locally from `fixtures/<task>` with the pinned git commit validated
+against the manifest (the builder at `fixtures/build.ts` remains `/tmp/work`-only).
 
 Artifact paths also come from env vars: `ANGLE_OPENCODE_BIN`,
 `ANGLE_FOLDER_DAEMON`, `ANGLE_FOLDER_PLUGIN`, `ANGLE_BILI_PLUGIN` or

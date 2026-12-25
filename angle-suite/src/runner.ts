@@ -18,6 +18,7 @@ import { buildMetricsDoc, computeRunMetrics, renderReport, type MetricsContext }
 import { defaultCaseForTask, simulateReplay, type ReplayCaseId } from "./replay"
 import { runScriptedArm } from "./scripted"
 import { canonicalJson, sha256Hex, TOKENIZER_ID } from "./tokenizer"
+import { assertInsideScratchRoot, DEFAULT_SCRATCH_ROOT, validateScratchRoot } from "./scratch"
 import { ARMS, type Arm, type MetricsDoc, type Mode, type RawRun, type RunMetrics } from "./types"
 
 export interface RunnerOptions {
@@ -28,6 +29,7 @@ export interface RunnerOptions {
   tasks?: string[] | null
   seed?: string
   outDir?: string | null
+  scratchRoot?: string
   planOnly?: boolean
   overrides?: BinaryOverrides
   pricesPath?: string | null
@@ -50,6 +52,7 @@ export interface SuitePlan {
   readiness: Record<Arm, { ready: boolean; reason: string | null }>
   discovery: ReturnType<typeof discoverArms>
   clean_env_layout_keys: string[]
+  scratch_root: string
   out_dir: string | null
   replay_cases: Record<string, ReplayCaseId>
   config_errors: string[]
@@ -107,6 +110,7 @@ export function buildPlan(options: RunnerOptions, config: SuiteConfig, found: Re
     readiness,
     discovery: found,
     clean_env_layout_keys: Object.keys(cleanEnvLayout("<run-dir>")),
+    scratch_root: validateScratchRoot(options.scratchRoot ?? DEFAULT_SCRATCH_ROOT),
     out_dir: options.outDir ? resolve(options.outDir) : null,
     replay_cases: replayCases,
     config_errors: [...config.errors],
@@ -167,6 +171,9 @@ export interface RunResult {
 
 export async function runSuite(options: RunnerOptions): Promise<RunResult> {
   const mode: Mode = options.mode
+  // Validate the allowed scratch root and guard --out before any plan or write.
+  const scratchRoot = validateScratchRoot(options.scratchRoot ?? DEFAULT_SCRATCH_ROOT)
+  const outDirPath = options.outDir ? assertInsideScratchRoot(scratchRoot, options.outDir, "--out") : null
   const config = loadSuiteConfig({
     suiteDir: options.suiteDir,
     workspaceDir: options.workspaceDir,
@@ -185,12 +192,12 @@ export async function runSuite(options: RunnerOptions): Promise<RunResult> {
   const found = discoverArms(config, options.overrides ?? {})
   const arms = selectArms(config, options.arms)
   const tasks = selectTasks(config, options.tasks)
-  const planOnly = options.planOnly === true || !options.outDir
-  const plan = buildPlan({ ...options, planOnly }, config, found, arms, tasks, mode)
+  const planOnly = options.planOnly === true || !outDirPath
+  const plan = buildPlan({ ...options, outDir: outDirPath, scratchRoot, planOnly }, config, found, arms, tasks, mode)
   const seed = options.seed ?? defaultSeed()
 
-  if (planOnly) {
-    return { plan, wrote: false, metrics: null, outDir: options.outDir ? resolve(options.outDir) : null, rawRuns: [] }
+  if (planOnly || !outDirPath) {
+    return { plan, wrote: false, metrics: null, outDir: outDirPath, rawRuns: [] }
   }
   if (config.errors.length > 0) {
     const fatal = config.errors.filter((e) => e.includes("parse error") || e.includes("unknown task id"))
@@ -212,7 +219,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunResult> {
     }
   }
 
-  const outDir = resolve(options.outDir as string)
+  const outDir = outDirPath
   mkdirSync(outDir, { recursive: true })
   writeFileSync(resolve(outDir, "plan.json"), JSON.stringify(plan, null, 2) + "\n")
 
@@ -232,6 +239,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunResult> {
           mode: "scripted",
           seed,
           runDir: resolve(outDir, "workspaces", taskId, arm),
+          scratchRoot,
           found,
           timeoutMs: options.timeoutMs,
           summaryMs: options.summaryMs,

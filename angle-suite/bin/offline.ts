@@ -7,7 +7,8 @@
 // Usage: bun run angle-suite/bin/offline.ts --out <dir> [--arms all|folder,bili,control]
 //   [--tasks all|id,id] [--opencode <bin>] [--folder-daemon <bin>]
 //   [--folder-plugin <path>] [--bili-plugin <path>] [--mode scripted|replay]
-//   [--prices <json>] [--seed <seed>] [--dry-run|--plan] [--no-extra-cases]
+//   [--prices <json>] [--seed <seed>] [--scratch-root <abs-dir>]
+//   [--dry-run|--plan] [--no-extra-cases]
 
 import { resolve } from "node:path"
 import { runSuite } from "../src/runner"
@@ -27,6 +28,7 @@ interface Args {
   mode: Mode
   prices: string | null
   seed: string | null
+  scratchRoot: string | null
   plan: boolean
   extraCases: boolean
   timeoutMs: number | null
@@ -39,7 +41,7 @@ function parseArgs(argv: string[]): Args {
   const args: Args = {
     out: null, arms: null, tasks: null, opencode: null, folderDaemon: null,
     folderPlugin: null, biliPlugin: null, biliDist: null, mode: "replay", prices: null,
-    seed: null, plan: false, extraCases: true, timeoutMs: null, summaryMs: null,
+    seed: null, scratchRoot: null, plan: false, extraCases: true, timeoutMs: null, summaryMs: null,
     stepMs: null, help: false,
   }
   const need = (i: number, flag: string): string => {
@@ -76,6 +78,7 @@ function parseArgs(argv: string[]): Args {
       }
       case "--prices": args.prices = need(i, a); i++; break
       case "--seed": args.seed = need(i, a); i++; break
+      case "--scratch-root": args.scratchRoot = need(i, a); i++; break
       case "--dry-run": case "--plan": args.plan = true; break
       case "--no-extra-cases": args.extraCases = false; break
       case "--timeout-ms": { args.timeoutMs = Number(need(i, a)); i++; break }
@@ -106,6 +109,8 @@ Usage: bun run angle-suite/bin/offline.ts [options]
                          (explicit path missing => arm reported unavailable)
   --prices <json>        Override proxy price sheet
   --seed <seed>          Deterministic seed (default angle-suite-v1)
+  --scratch-root <dir>   Absolute permitted scratch root for --out, run dirs and
+                         fixture temp dirs (default /tmp/work; never /)
   --dry-run, --plan      Print plan only; never write
   --no-extra-cases       Skip auxiliary window-200k/window-1m case matrix
   --help                 Show this help
@@ -135,6 +140,7 @@ async function main(): Promise<void> {
       tasks: args.tasks,
       seed: args.seed ?? undefined,
       outDir: args.out,
+      scratchRoot: args.scratchRoot ?? undefined,
       planOnly,
       overrides: {
         opencode: args.opencode ? resolve(args.opencode) : null,

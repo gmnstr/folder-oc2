@@ -5,9 +5,9 @@
 // Safety: writes only into the caller-supplied run directory; spawns local
 // processes with a clean environment; never prints secrets or auth headers.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, writeFileSync, readFileSync } from "node:fs"
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync, readFileSync } from "node:fs"
 import { createServer } from "node:http"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { spawn, spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import {
@@ -22,6 +22,7 @@ import { diffNormalizedBodies, normalizeRequestBodyJson } from "./cache"
 import { buildDeterministicAnswer } from "./grader"
 import type { SuiteConfig, TaskDef } from "./manifest"
 import { startStubProvider, toolPluginSource, type StubResponseRecord } from "./stub"
+import { assertInsideScratchRoot, DEFAULT_SCRATCH_ROOT, isStrictlyInside, validateScratchRoot } from "./scratch"
 import { canonicalJson, countTokens, seededTextForTokens, sha256Hex } from "./tokenizer"
 import type { Arm, EstimatorSample, FoldRec, ManagerEventRec, RawRun, RequestRec, ToolCallRec } from "./types"
 
@@ -89,6 +90,7 @@ export interface ScriptedOptions {
   mode: "scripted" | "replay"
   seed: string
   runDir: string
+  scratchRoot?: string
   found: DiscoveryResult
   timeoutMs?: number
   summaryMs?: number
@@ -300,25 +302,175 @@ function fixtureFileList(root: string, prefix = ""): string[] {
   return out
 }
 
-function prepareCanonicalFixture(o: ScriptedOptions, layout: ReturnType<typeof cleanEnvLayout>): CanonicalFixture {
+interface FixtureSourceConfig {
+  task: string
+  commitMessage: string
+  authorName: string
+  authorEmail: string
+  authorDate: string
+  staged?: boolean
+  stagedDescription?: string
+}
+
+export interface MaterializedFixture {
+  commit: string
+  repo_files: number
+  staged_files: number
+  staged_description: string | null
+  materializer: string
+}
+
+function toText(value: string | Uint8Array): string {
+  return typeof value === "string" ? value : Buffer.from(value).toString("utf8")
+}
+
+function fullProcessEnv(): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === "string") env[key] = value
+  }
+  return env
+}
+
+function fixtureSourceFileList(root: string, rel = ""): string[] {
+  const dir = rel ? join(root, rel) : root
+  const out: string[] = []
+  const entries = readdirSync(dir, { withFileTypes: true })
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  for (const entry of entries) {
+    if (entry.name === ".git") throw new Error(`fixture source must not contain nested .git: ${join(dir, entry.name)}`)
+    const childRel = rel ? `${rel}/${entry.name}` : entry.name
+    if (entry.isDirectory()) out.push(...fixtureSourceFileList(root, childRel))
+    else if (entry.isFile()) out.push(childRel)
+    else throw new Error(`unsupported fixture entry (not a regular file or directory): ${join(dir, entry.name)}`)
+  }
+  return out
+}
+
+function copyFixtureFile(sourceRoot: string, destRoot: string, rel: string): void {
+  const src = join(sourceRoot, rel)
+  const dest = join(destRoot, rel)
+  mkdirSync(dirname(dest), { recursive: true })
+  copyFileSync(src, dest)
+  const mode = statSync(src).mode & 0o111 ? 0o755 : 0o644
+  chmodSync(dest, mode)
+}
+
+function runFixtureGit(cwd: string | null, args: string[], env: Record<string, string>, label: string): string {
+  const result = spawnSync("git", args, { ...(cwd ? { cwd } : {}), env, timeout: 120000 })
+  if (result.error) throw new Error(`git ${label} error: ${result.error.message}`)
+  if (result.status !== 0) {
+    const detail = (toText(result.stderr) || toText(result.stdout)).slice(-500)
+    throw new Error(`git ${label} failed (exit ${result.status}): ${detail}`)
+  }
+  return toText(result.stdout).trim()
+}
+
+/**
+ * Materialize a canonical fixture directly from the fixture source directories
+ * when the configured scratch root is outside the out-of-scope builder's fixed
+ * /tmp/work guard. Uses exactly the builder's repo/staged copy and deterministic
+ * git commit semantics; the caller verifies the resulting commit against the
+ * manifest pin (fail-closed).
+ */
+export function materializeFixtureFromSource(fixturesRoot: string, taskId: string, repoDir: string): MaterializedFixture {
+  if (!taskId || taskId.includes("/") || taskId.includes("\\") || taskId.includes("..")) {
+    throw new Error("invalid fixture task id")
+  }
+  const configPath = join(fixturesRoot, taskId, "fixture.json")
+  if (!existsSync(configPath)) throw new Error(`missing fixture config: ${configPath}`)
+  let raw: Partial<FixtureSourceConfig>
+  try {
+    raw = JSON.parse(readFileSync(configPath, "utf8")) as Partial<FixtureSourceConfig>
+  } catch {
+    throw new Error(`fixture config is not valid JSON: ${configPath}`)
+  }
+  if (!raw.task || raw.task !== taskId) throw new Error(`fixture.json task mismatch for ${taskId}`)
+  if (!raw.commitMessage || !raw.authorName || !raw.authorEmail || !raw.authorDate) {
+    throw new Error(`fixture.json missing commit metadata for ${taskId}`)
+  }
+  const config = raw as FixtureSourceConfig
+  const sourceRoot = join(fixturesRoot, config.task, "repo")
+  if (!existsSync(sourceRoot)) throw new Error(`missing fixture repo source: ${sourceRoot}`)
+  const repoFiles = fixtureSourceFileList(sourceRoot)
+  if (repoFiles.length === 0) throw new Error(`fixture repo source is empty: ${sourceRoot}`)
+  const stagedRoot = join(fixturesRoot, config.task, "staged")
+  const hasStagedDir = existsSync(stagedRoot)
+  const stagedFiles = hasStagedDir ? fixtureSourceFileList(stagedRoot) : []
+  if (config.staged && stagedFiles.length === 0) {
+    throw new Error(`fixture ${config.task} declares staged change but staged/ is empty`)
+  }
+  if (existsSync(repoDir)) throw new Error(`refusing to reuse existing path; start a fresh directory: ${repoDir}`)
+  mkdirSync(repoDir, { recursive: true })
+  for (const rel of repoFiles) copyFixtureFile(sourceRoot, repoDir, rel)
+  const gitEnv: Record<string, string> = {
+    ...fullProcessEnv(),
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_AUTHOR_NAME: config.authorName,
+    GIT_AUTHOR_EMAIL: config.authorEmail,
+    GIT_AUTHOR_DATE: config.authorDate,
+    GIT_COMMITTER_NAME: config.authorName,
+    GIT_COMMITTER_EMAIL: config.authorEmail,
+    GIT_COMMITTER_DATE: config.authorDate,
+    GIT_TERMINAL_PROMPT: "0",
+    LC_ALL: "C",
+    TZ: "UTC",
+  }
+  const common = [
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.autocrlf=false",
+    "-c", "core.filemode=false",
+    "-c", "commit.gpgsign=false",
+    "-c", "tag.gpgsign=false",
+    "-c", "init.defaultBranch=main",
+  ]
+  runFixtureGit(null, [...common, "init", "-q", "--template=", "-b", "main", repoDir], gitEnv, "init")
+  // Explicit paths only: no directory adds and no `git add -A`.
+  runFixtureGit(repoDir, [...common, "add", "--", ...repoFiles], gitEnv, "add")
+  runFixtureGit(repoDir, [...common, "commit", "-q", "--no-gpg-sign", "-m", config.commitMessage], gitEnv, "commit")
+  const commit = runFixtureGit(repoDir, ["rev-parse", "HEAD"], gitEnv, "rev-parse")
+  let stagedCount = 0
+  if (stagedFiles.length > 0) {
+    for (const rel of stagedFiles) copyFixtureFile(stagedRoot, repoDir, rel)
+    runFixtureGit(repoDir, [...common, "add", "--", ...stagedFiles], gitEnv, "add -- staged")
+    stagedCount = runFixtureGit(repoDir, ["diff", "--cached", "--name-only"], gitEnv, "diff --cached").split("\n").filter(Boolean).length
+  }
+  return {
+    commit,
+    repo_files: repoFiles.length,
+    staged_files: stagedCount,
+    staged_description: config.stagedDescription ?? null,
+    materializer: "local-materializer",
+  }
+}
+
+function prepareCanonicalFixture(o: ScriptedOptions, layout: ReturnType<typeof cleanEnvLayout>, scratchRoot: string): CanonicalFixture {
   const builder = join(o.config.suiteDir, "fixtures", "build.ts")
   if (!existsSync(builder)) throw new Error(`fixture builder not found: ${builder}`)
   const repoDir = join(layout.work, "repo")
-  const res = spawnSync("bun", [builder, "--task", o.task.id, "--out", repoDir, "--apply"], { timeout: 120000 })
-  if (res.error) throw new Error(`fixture builder error: ${res.error.message}`)
-  if (res.status !== 0) {
-    const err = typeof res.stderr === "string" ? res.stderr : Buffer.from(res.stderr).toString("utf8")
-    throw new Error(`fixture builder exited ${res.status}: ${err.slice(-500)}`)
+  assertInsideScratchRoot(scratchRoot, repoDir, "fixture temp dir")
+  let commit = ""
+  const usedBuilder: string = isStrictlyInside("/tmp/work", repoDir) ? builder : "local-materializer (builder scratch guard is /tmp/work)"
+  if (isStrictlyInside("/tmp/work", repoDir)) {
+    const res = spawnSync("bun", [builder, "--task", o.task.id, "--out", repoDir, "--apply"], { timeout: 120000 })
+    if (res.error) throw new Error(`fixture builder error: ${res.error.message}`)
+    if (res.status !== 0) {
+      throw new Error(`fixture builder exited ${res.status}: ${(toText(res.stderr) || toText(res.stdout)).slice(-500)}`)
+    }
+    const outText = toText(res.stdout)
+    let parsed: { commit?: string } = {}
+    try {
+      parsed = JSON.parse(outText) as { commit?: string }
+    } catch {
+      throw new Error("fixture builder produced non-JSON output")
+    }
+    commit = typeof parsed.commit === "string" ? parsed.commit : ""
+    if (!commit) throw new Error("fixture builder output lacks commit")
+  } else {
+    const materialized = materializeFixtureFromSource(join(o.config.suiteDir, "fixtures"), o.task.id, repoDir)
+    commit = materialized.commit
   }
-  const outText = typeof res.stdout === "string" ? res.stdout : Buffer.from(res.stdout).toString("utf8")
-  let parsed: { commit?: string } = {}
-  try {
-    parsed = JSON.parse(outText) as { commit?: string }
-  } catch {
-    throw new Error("fixture builder produced non-JSON output")
-  }
-  const commit = typeof parsed.commit === "string" ? parsed.commit : ""
-  if (!commit) throw new Error("fixture builder output lacks commit")
   const expectedCommit = o.task.expected_commit ?? o.config.fixture_expected_commits[o.task.id] ?? null
   const commitMatch = expectedCommit ? commit === expectedCommit : null
   if (expectedCommit && !commitMatch) {
@@ -331,7 +483,7 @@ function prepareCanonicalFixture(o: ScriptedOptions, layout: ReturnType<typeof c
     parts.push(`=== FILE: ${rel} ===\n${content}\n`)
   }
   const payload = parts.join("")
-  const payloadPath = join(o.runDir, "fixture-payload.txt")
+  const payloadPath = join(layout.root, "fixture-payload.txt")
   writeFileSync(payloadPath, payload)
   return {
     repoDir,
@@ -343,11 +495,13 @@ function prepareCanonicalFixture(o: ScriptedOptions, layout: ReturnType<typeof c
     expectedCommit,
     commitMatch,
     files: rels.length,
-    builder,
+    builder: usedBuilder,
   }
 }
 
 export async function runScriptedArm(o: ScriptedOptions): Promise<RawRun> {
+  const scratchRoot = validateScratchRoot(o.scratchRoot ?? DEFAULT_SCRATCH_ROOT)
+  const runDir = assertInsideScratchRoot(scratchRoot, o.runDir, "run directory")
   const blocked = armBlockedReason(o.arm, o.found)
   if (blocked) return makeUnavailable(o, blocked)
   if (!o.found.opencode) return makeUnavailable(o, "opencode binary not found")
@@ -364,20 +518,20 @@ export async function runScriptedArm(o: ScriptedOptions): Promise<RawRun> {
     proxyPreexisting = busy
   }
 
-  const layout = cleanEnvLayout(o.runDir)
+  const layout = cleanEnvLayout(runDir)
   for (const dir of [layout.home, layout.config, layout.data, layout.state, layout.cache, layout.tmp, layout.work, layout.stateDir, layout.requests, join(layout.config, "opencode")]) {
     mkdirSync(dir, { recursive: true })
   }
   let canonical: CanonicalFixture | null = null
   if (o.task.fixture_path && existsSync(join(o.task.fixture_path, "repo"))) {
     try {
-      canonical = prepareCanonicalFixture(o, layout)
+      canonical = prepareCanonicalFixture(o, layout, scratchRoot)
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       return { ...makeUnavailable(o, `canonical fixture preparation failed: ${msg}`), status: "failed" }
     }
   }
-  const toolPluginDir = join(o.runDir, "tool-plugin")
+  const toolPluginDir = join(layout.root, "tool-plugin")
   mkdirSync(toolPluginDir, { recursive: true })
   writeFileSync(join(toolPluginDir, "index.ts"), toolPluginSource(canonical ? canonical.payloadPath : null))
   const totalToolCalls = Math.max(1, o.task.prompts * o.task.steps_per_prompt)
@@ -388,7 +542,7 @@ export async function runScriptedArm(o: ScriptedOptions): Promise<RawRun> {
 
   let biliWrapperDir: string | null = null
   if (o.arm === "bili" && o.found.bili_plugin) {
-    biliWrapperDir = join(o.runDir, "oc-plugin")
+    biliWrapperDir = join(layout.root, "oc-plugin")
     mkdirSync(biliWrapperDir, { recursive: true })
     const distDir = o.found.bili_plugin
     // If the supplied path is a directory containing index.js, the wrapper can
@@ -417,7 +571,7 @@ export async function runScriptedArm(o: ScriptedOptions): Promise<RawRun> {
     seed: o.seed,
   })
 
-  const folderSettingsFile = o.arm === "folder" ? join(o.runDir, "folder-settings.json") : null
+  const folderSettingsFile = o.arm === "folder" ? join(layout.root, "folder-settings.json") : null
   let effective: ReturnType<typeof effectiveConstantsForTask>
   try {
     effective = effectiveConstantsForTask(o.task, o.config.model)

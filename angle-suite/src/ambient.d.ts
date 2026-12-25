@@ -2,7 +2,7 @@
 // Runtime is Bun/Node; these cover only the node: modules this suite imports.
 
 declare module "node:fs" {
-  export interface Stats { isFile(): boolean; isDirectory(): boolean; size: number }
+  export interface Stats { isFile(): boolean; isDirectory(): boolean; mode: number; size: number }
   export interface Dirent { name: string; isFile(): boolean; isDirectory(): boolean }
   export function readFileSync(path: string, encoding: "utf8"): string
   export function readFileSync(path: string): Uint8Array

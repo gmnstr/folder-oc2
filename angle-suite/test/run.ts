@@ -15,8 +15,10 @@ import { gradeFalseRecall, gradeNeedleFacts, gradeQuality, gradeRemember, buildD
 import { cleanEnvLayout, cleanEnvVars, effectiveConstantsForTask, generateArmConfig, interleavingOrder, armBlockedReason, discoverArms, PINNED_BASELINE_CONSTANTS } from "../src/arms"
 import { computeRunMetrics, buildMetricsDoc, renderReport, ANGLE_PRIMARY, computeDelta } from "../src/metrics"
 import { runSuite, defaultSeed } from "../src/runner"
-import { runScriptedArm } from "../src/scripted"
+import { runScriptedArm, materializeFixtureFromSource } from "../src/scripted"
+import { assertInsideScratchRoot, isStrictlyInside, validateScratchRoot } from "../src/scratch"
 import { simulateReplay, defaultCaseForTask, REPLAY_CASES } from "../src/replay"
+import { spawnSync } from "node:child_process"
 import { ANGLE_IDS, ARMS, type RawRun } from "../src/types"
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -264,15 +266,16 @@ test("interleaving rotates arm order deterministically", () => {
 })
 
 test("dry-run plan writes nothing; replay run writes schema-complete artifacts", async () => {
+  const scratchRoot = tmpdir()
   const out = mkdtempSync(join(tmpdir(), "angle-plan-"))
-  const plan = await runSuite({ suiteDir, workspaceDir, mode: "replay", planOnly: true, outDir: out })
+  const plan = await runSuite({ suiteDir, workspaceDir, mode: "replay", planOnly: true, outDir: out, scratchRoot })
   assert.equal(plan.wrote, false)
   assert.equal(plan.plan.plan, "dry-run")
   assert.equal(existsSync(join(out, "metrics.json")), false)
   assert.equal(plan.plan.arms.length, 3)
   assert.equal(plan.plan.tasks.length, 3)
   const out2 = mkdtempSync(join(tmpdir(), "angle-run-"))
-  const result = await runSuite({ suiteDir, workspaceDir, mode: "replay", outDir: out2, extraCases: false })
+  const result = await runSuite({ suiteDir, workspaceDir, mode: "replay", outDir: out2, scratchRoot, extraCases: false })
   assert.equal(result.wrote, true)
   const doc = JSON.parse(readFileSync(join(out2, "metrics.json"), "utf8"))
   assert.equal(doc.schema_version, "angle-suite.metrics.v1")
@@ -295,10 +298,11 @@ test("dry-run plan writes nothing; replay run writes schema-complete artifacts",
 })
 
 test("deterministic replay rerun produces identical metrics hash and bytes", async () => {
+  const scratchRoot = tmpdir()
   const a = mkdtempSync(join(tmpdir(), "angle-det-a-"))
   const b = mkdtempSync(join(tmpdir(), "angle-det-b-"))
-  const ra = await runSuite({ suiteDir, workspaceDir, mode: "replay", outDir: a, extraCases: false })
-  const rb = await runSuite({ suiteDir, workspaceDir, mode: "replay", outDir: b, extraCases: false })
+  const ra = await runSuite({ suiteDir, workspaceDir, mode: "replay", outDir: a, scratchRoot, extraCases: false })
+  const rb = await runSuite({ suiteDir, workspaceDir, mode: "replay", outDir: b, scratchRoot, extraCases: false })
   assert.equal(ra.metrics?.hash, rb.metrics?.hash)
   assert.equal(readFileSync(join(a, "metrics.json"), "utf8"), readFileSync(join(b, "metrics.json"), "utf8"))
   assert.equal(readFileSync(join(a, "report.md"), "utf8"), readFileSync(join(b, "report.md"), "utf8"))
@@ -311,7 +315,7 @@ test("unavailable arm reports reason and is never faked", async () => {
   const blocked = armBlockedReason("folder", { opencode: "/bin/sh", opencode_candidates: ["/bin/sh"], folder_daemon: null, folder_plugin: null, bili_plugin: null })
   assert.ok(blocked && blocked.includes("folder-oc2d"))
   const raw = await runScriptedArm({
-    arm: "folder", task, config, mode: "scripted", seed: defaultSeed(), runDir: root,
+    arm: "folder", task, config, mode: "scripted", seed: defaultSeed(), runDir: root, scratchRoot: tmpdir(),
     found: { opencode: "/bin/sh", opencode_candidates: ["/bin/sh"], folder_daemon: null, folder_plugin: null, bili_plugin: null },
   })
   assert.equal(raw.status, "unavailable")
@@ -321,6 +325,93 @@ test("unavailable arm reports reason and is never faked", async () => {
   const m = computeRunMetrics(raw, ctx)
   assert.equal(m.status, "unavailable")
   for (const id of ANGLE_IDS) assert.equal(m.angles[id].source, "unavailable", `angle ${id} must be unavailable`)
+})
+
+test("scratch root validation rejects unsafe roots and enforces strict containment", () => {
+  assert.equal(validateScratchRoot("/tmp/work"), "/tmp/work")
+  for (const bad of ["", "  ", "relative/path", "/", "/tmp/..", "/tmp/a\nb"]) {
+    let msg = ""
+    let threw = false
+    try { validateScratchRoot(bad) } catch (error) { threw = true; msg = error instanceof Error ? error.message : String(error) }
+    assert.ok(threw, `unsafe root must be rejected: ${JSON.stringify(bad)}`)
+    if (bad.includes("\n")) assert.equal(msg.includes("\n"), false, "invalid root input must not be echoed")
+  }
+  assert.equal(isStrictlyInside("/tmp/work", "/tmp/work/run"), true)
+  assert.equal(isStrictlyInside("/tmp/work", "/tmp/work"), false)
+  assert.equal(isStrictlyInside("/tmp/work", "/tmp/work2/run"), false)
+  assert.equal(isStrictlyInside("/tmp/work", "/tmp/work/../etc"), false)
+  assert.equal(assertInsideScratchRoot("/tmp/work", "/tmp/work/run", "--out"), "/tmp/work/run")
+  let threw = false
+  try { assertInsideScratchRoot("/tmp/work", "/tmp/work/../etc", "--out") } catch { threw = true }
+  assert.ok(threw, "traversal outside root must be rejected")
+})
+
+test("scratch root defaults to /tmp/work, rejects outside --out, and accepts explicit roots", async () => {
+  // OS tmpdir may itself be /tmp/work (OpenCode sets TMPDIR=/tmp/work); choose a
+  // sibling path under /tmp that is outside the default root, without creating it.
+  const outsideBase = tmpdir() === "/tmp/work" ? "/tmp" : tmpdir()
+  // Default behavior: out dirs outside the default /tmp/work root must be
+  // rejected before any write.
+  const outside = join(outsideBase, `angle-outside-default-root-${Date.now()}`)
+  let threw = false
+  try {
+    await runSuite({ suiteDir, workspaceDir, mode: "replay", outDir: outside, extraCases: false })
+  } catch (error) {
+    threw = true
+    assert.ok(String(error).includes("--out must be beneath the scratch root"))
+  }
+  assert.ok(threw, "out outside default scratch root must be rejected")
+  assert.equal(existsSync(join(outside, "metrics.json")), false)
+  // Dry-run without --out remains unchanged and writes nothing.
+  const noOut = await runSuite({ suiteDir, workspaceDir, mode: "replay", planOnly: true })
+  assert.equal(noOut.wrote, false)
+  assert.equal(noOut.outDir, null)
+  assert.equal(noOut.plan.plan, "dry-run")
+  assert.equal(noOut.plan.scratch_root, "/tmp/work")
+  // Explicit custom scratch root accepts a child --out and keeps default untouched.
+  const customRoot = mkdtempSync(join(tmpdir(), "angle-scratch-custom-"))
+  const customOut = join(customRoot, "run")
+  const plan = await runSuite({ suiteDir, workspaceDir, mode: "replay", outDir: customOut, scratchRoot: customRoot, planOnly: true })
+  assert.equal(plan.plan.scratch_root, customRoot)
+  assert.equal(plan.plan.out_dir, customOut)
+  assert.equal(existsSync(customOut), false, "plan must not create the out dir")
+  // Equal-to-root and parent paths are rejected too.
+  for (const candidate of [customRoot, join(customRoot, "..", "escape")]) {
+    let bad = false
+    try { await runSuite({ suiteDir, workspaceDir, mode: "replay", outDir: candidate, scratchRoot: customRoot, planOnly: true }) } catch { bad = true }
+    assert.ok(bad, `out must stay strictly beneath scratch root: ${candidate}`)
+  }
+  // Fixture temp dirs under the custom root (not /tmp/work) pass the guard.
+  const fixtureTemp = join(customOut, "workspaces", "needle", "folder", "work", "repo")
+  assert.equal(assertInsideScratchRoot(customRoot, fixtureTemp, "fixture temp dir"), fixtureTemp)
+})
+
+test("custom scratch root fixture temp dir materializes the pinned fixture source", () => {
+  const config = loadConfig()
+  const task = taskById(config, "needle")
+  const expected = task.expected_commit ?? config.fixture_expected_commits["needle"]
+  assert.ok(expected, "needle fixture commit pin must be present")
+  const customRoot = mkdtempSync(join(tmpdir(), "angle-scratch-fixture-"))
+  const repoDir = assertInsideScratchRoot(customRoot, join(customRoot, "workspaces", "needle", "folder", "work", "repo"), "fixture temp dir")
+  const materialized = materializeFixtureFromSource(join(suiteDir, "fixtures"), "needle", repoDir)
+  assert.equal(materialized.commit, expected)
+  assert.ok(materialized.repo_files > 0)
+  assert.equal(materialized.materializer, "local-materializer")
+  assert.ok(existsSync(join(repoDir, ".git")))
+})
+
+test("offline CLI documents --scratch-root and rejects unsafe values", () => {
+  const cli = join(suiteDir, "bin", "offline.ts")
+  const decode = (v: string | Uint8Array) => (typeof v === "string" ? v : Buffer.from(v).toString("utf8"))
+  const help = spawnSync("bun", ["run", cli, "--help"], { timeout: 30000 })
+  assert.equal(help.status, 0)
+  assert.ok(decode(help.stdout).includes("--scratch-root"))
+  const bad = spawnSync("bun", ["run", cli, "--dry-run", "--scratch-root", "relative/path"], { timeout: 30000 })
+  assert.notEqual(bad.status, 0)
+  assert.ok(decode(bad.stderr).includes("--scratch-root must be an absolute path"))
+  const good = spawnSync("bun", ["run", cli, "--dry-run", "--scratch-root", tmpdir()], { timeout: 30000 })
+  assert.equal(good.status, 0)
+  assert.ok(decode(good.stdout).includes('"plan": "dry-run"'))
 })
 
 test("report renders delta rows for all angles and tasks", () => {
