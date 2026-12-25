@@ -7336,14 +7336,15 @@ impl Session {
     fn excerpt(&self, host: &DurableHost, plan: &Plan, units: &[Unit], body_budget: u64) -> Result<(Vec<String>, String), Failure> {
         let mut shown = Vec::new();
         let mut body = String::new();
-        // Only an atomic, complete group that `fit_span` could not drop is split
-        // across rows under the prompt cap. Ordinary ungrouped rows keep their old
-        // budget rule: a single row that cannot fit beside the header is not offered.
+        // Only an atomic, complete span of groups that `fit_span` could not drop is
+        // split across rows under the prompt cap. It may be one group or a roamed
+        // span of adjacent whole groups: both are indivisible in the projection and
+        // cannot be shortened to fit. Ordinary ungrouped rows keep their old budget
+        // rule: a single row that cannot fit beside the header is not offered.
         let split_whole_group = match plan {
             Plan::Fold { span } => {
-                let first_group = span.covered.first().and_then(|id| host.history.get(*id)).and_then(|message| message.group);
-                first_group.is_some()
-                    && span.covered.iter().all(|id| host.history.get(*id).and_then(|message| message.group) == first_group)
+                !span.covered.is_empty()
+                    && span.covered.iter().all(|id| host.history.get(*id).and_then(|message| message.group).is_some())
                     && whole_groups(&host.history, &span.covered)
             }
             _ => false,
@@ -8619,6 +8620,47 @@ fn fit_span(
     None
 }
 
+/// While over target, a leading whole group that releases below the pressured
+/// floor is a foldable start, not a refusal. Roam into the adjacent whole groups
+/// that follow it in `original` until the fold clears the floor, without crossing
+/// the protected release cap. The prompt builder splits a grouped span under the
+/// prompt cap, so the row-text budget is not a reason to refuse at this seam.
+fn roam_to_floor(
+    host: &DurableHost,
+    view: &RenderView,
+    base: &[MsgId],
+    original: &[MsgId],
+    min_covered: usize,
+    release_cap: u64,
+    floor: u64,
+    shared: bool,
+) -> Option<Vec<MsgId>> {
+    let grouped = |covered: &[MsgId]| {
+        !covered.is_empty()
+            && covered
+                .iter()
+                .all(|id| host.history.get(*id).and_then(|message| message.group).is_some())
+            && whole_groups(&host.history, covered)
+    };
+    if !grouped(base) || original.len() <= base.len() || !original[..base.len()].eq(base) {
+        return None;
+    }
+    for end in (base.len() + 1)..=original.len() {
+        let candidate = &original[..end];
+        let release = span_release(view, candidate, shared);
+        if release > release_cap {
+            break;
+        }
+        if candidate.len() < min_covered || !grouped(candidate) || !span_foldable_rows(host, candidate) {
+            continue;
+        }
+        if release >= floor {
+            return Some(candidate.to_vec());
+        }
+    }
+    None
+}
+
 fn next_span(
     host: &DurableHost,
     view: &RenderView,
@@ -8672,9 +8714,21 @@ fn next_span(
                 // The policy's own minimum is two rows; a settings file may ask for
                 // more, and a span below the floor is left for a later turn rather
                 // than summarised for nothing.
-                if let Some(covered) = fit_span(host, candidate.covered, prompt_chars, min_covered, row_chars, release_cap) {
+                if let Some(covered) = fit_span(host, candidate.covered.clone(), prompt_chars, min_covered, row_chars, release_cap) {
                     if span_release(view, &covered, shared) >= floor {
                         return Some(Span { covered });
+                    }
+                    if let Some(roamed) = roam_to_floor(
+                        host,
+                        view,
+                        &covered,
+                        &candidate.covered,
+                        min_covered,
+                        release_cap,
+                        floor,
+                        shared,
+                    ) {
+                        return Some(Span { covered: roamed });
                     }
                     under = Some(Span { covered });
                 }
@@ -8976,10 +9030,14 @@ fn run_span(
         // A run longer than the summariser prompt is cut to its oldest rows: a
         // fold that cannot be handed over is not a fold, and a shorter one still
         // releases the head of the conversation.
-        if let Some(covered) = fit_span(host, covered, prompt_chars, min_covered, row_chars, release_cap) {
+        let original = covered;
+        if let Some(covered) = fit_span(host, original.clone(), prompt_chars, min_covered, row_chars, release_cap) {
             let release = span_release(view, &covered, shared);
             if release >= floor {
                 return Some(Span { covered });
+            }
+            if let Some(roamed) = roam_to_floor(host, view, &covered, &original, min_covered, release_cap, floor, shared) {
+                return Some(Span { covered: roamed });
             }
             // Too small to clear the gates' floor: the search goes on, because a
             // larger run further along the history is a fold this turn can still
@@ -22132,4 +22190,142 @@ mod economic_tests {
         assert!(cut.ends_with('…'));
     }
 
+    /// Fault b: while over target, the oldest small whole group released less than
+    /// the pressured floor, and the next whole group was larger than the whole
+    /// prompt cap. Refusing `benefit_below_floor` there left the session unable to
+    /// make any measurable progress; roaming into the adjacent group makes a
+    /// positive release that fits the prompt and window bounds.
+    #[test]
+    fn an_under_floor_old_group_roams_into_the_next_oversized_group_instead_of_refusing() {
+        let small_call = "call_small_old_group";
+        let big_call = "call_oversized_next_group";
+        let mut rows = vec![
+            Row {
+                id: "msg_000".to_string(),
+                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": small_call, "name": "read"}]}),
+            },
+            Row {
+                id: "msg_001".to_string(),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": small_call, "result": {"output": "small old group words ".repeat(70)}}]}),
+            },
+            Row {
+                id: "msg_002".to_string(),
+                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": big_call, "name": "read"}]}),
+            },
+        ];
+        for i in 0..3 {
+            let output = format!("bounded words for the oversized next group {i} ").repeat(1000);
+            rows.push(Row {
+                id: format!("msg_{:03}", i + 3),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": big_call, "result": {"output": output}}]}),
+            });
+        }
+        rows.extend(material(60).into_iter().enumerate().map(|(i, mut row)| {
+            row.id = format!("msg_{:03}", 100 + i);
+            row
+        }));
+
+        let dir = scratch("under-floor-roam");
+        let mut session = plain_session(dir, "ses_under_floor_roam", 40_000);
+        session.move_cap = Some(0);
+        let budget = session.policy().prompt_chars;
+        assert_eq!(budget, 120_000, "the shipped prompt cap is the boundary");
+
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let prompt = reply["fold"]["prompt"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a fold is offered instead of benefit_below_floor: {reply}"));
+        let length = prompt.chars().count() as u64;
+        assert!(length <= budget, "{length} characters is past the {budget}-character budget");
+        for i in 0..6 {
+            assert!(prompt.contains(&format!("### msg_{i:03}")), "both groups are represented: {length} chars");
+        }
+        assert!(prompt.contains('…'), "the oversized next group is split at a safe boundary, not dropped");
+        assert!(!prompt.contains("### msg_100"), "the fold stops after the adjacent group that cleared the floor");
+        let token = reply["fold"]["token"].as_str().expect("the proposal carries a token").to_string();
+        let committed = session.commit("the small old group and oversized next group in order", &token).expect("commit");
+        assert_eq!(committed["accept"], "committed", "the combined whole-group fold commits: {committed}");
+    }
+
+    /// A below-cap adjacent group is folded normally without any split fallback.
+    #[test]
+    fn an_under_floor_old_group_below_the_prompt_cap_folds_without_being_split() {
+        let small_call = "call_small_below_cap";
+        let next_call = "call_next_below_cap";
+        let mut rows = vec![
+            Row {
+                id: "msg_000".to_string(),
+                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": small_call, "name": "read"}]}),
+            },
+            Row {
+                id: "msg_001".to_string(),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": small_call, "result": {"output": "small old group words ".repeat(70)}}]}),
+            },
+            Row {
+                id: "msg_002".to_string(),
+                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": next_call, "name": "read"}]}),
+            },
+            Row {
+                id: "msg_003".to_string(),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": next_call, "result": {"output": "normal next group words ".repeat(120)}}]}),
+            },
+        ];
+        rows.extend(material(110).into_iter().enumerate().map(|(i, mut row)| {
+            row.id = format!("msg_{:03}", 100 + i);
+            row
+        }));
+
+        let dir = scratch("under-floor-below-cap");
+        let mut session = plain_session(dir, "ses_under_floor_below_cap", 40_000);
+        session.move_cap = Some(0);
+        let budget = session.policy().prompt_chars;
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let prompt = reply["fold"]["prompt"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a fold is offered when the adjacent group fits: {reply}"));
+        assert!(prompt.chars().count() as u64 <= budget);
+        for i in 0..4 {
+            assert!(prompt.contains(&format!("### msg_{i:03}")), "the old and adjacent groups are represented");
+        }
+        assert!(!prompt.contains('…'), "nothing needed a split when every row fits under the cap");
+    }
+
+    /// A roam that would cross the protected release cap is still declined: the
+    /// protected tail is not traded away to pay the pressured floor.
+    #[test]
+    fn a_roam_across_the_protected_release_cap_is_still_declined() {
+        let small_call = "call_small_over_cap";
+        let big_call = "call_big_over_cap";
+        let mut rows = vec![
+            Row {
+                id: "msg_000".to_string(),
+                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": small_call, "name": "read"}]}),
+            },
+            Row {
+                id: "msg_001".to_string(),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": small_call, "result": {"output": "small old group words ".repeat(70)}}]}),
+            },
+            Row {
+                id: "msg_002".to_string(),
+                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": big_call, "name": "read"}]}),
+            },
+        ];
+        for i in 0..3 {
+            let output = format!("bounded words for the oversized next group {i} ").repeat(1000);
+            rows.push(Row {
+                id: format!("msg_{:03}", i + 3),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": big_call, "result": {"output": output}}]}),
+            });
+        }
+        rows.extend(material(4).into_iter().enumerate().map(|(i, mut row)| {
+            row.id = format!("msg_{:03}", 100 + i);
+            row
+        }));
+
+        let dir = scratch("roam-protected-cap");
+        let mut session = plain_session(dir, "ses_roam_protected_cap", 40_000);
+        session.move_cap = Some(0);
+        let reply = session.sync(&rows, None, None).expect("sync");
+        assert!(reply["fold"].is_null(), "the protected tail must not be crossed to clear the floor: {reply}");
+    }
 }
