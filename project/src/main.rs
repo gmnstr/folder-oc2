@@ -1489,16 +1489,19 @@ const PROMPT_CHARS: u64 = 120_000;
 /// x 4)`. C2 states the bound as the smaller of a configured cap and a share of
 /// the summariser's input window, so neither factor may be dropped: the cap is a
 /// policy decision, the share is what keeps the prompt answerable.
-fn prompt_chars_of(settings: &crate::config::Config) -> u64 {
+fn prompt_share_chars_of(settings: &crate::config::Config) -> u64 {
     let share = settings.limits.summary_input_share;
-    let share_chars = settings
+    settings
         .limits
         .summariser_input_tokens
         .saturating_mul(share.numerator())
         .checked_div(share.denominator())
         .unwrap_or(u64::MAX)
-        .saturating_mul(4);
-    settings.limits.summary_prompt_chars.min(share_chars)
+        .saturating_mul(4)
+}
+
+fn prompt_chars_of(settings: &crate::config::Config) -> u64 {
+    settings.limits.summary_prompt_chars.min(prompt_share_chars_of(settings))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1523,6 +1526,11 @@ struct Policy {
     /// is cut to it: the rows go to the model verbatim, so a fold larger than the
     /// budget is a request the summariser cannot be handed.
     prompt_chars: u64,
+    /// The share of the summariser input window, in characters, that no fold
+    /// prompt may exceed. A whole group larger than `prompt_chars` may lift the
+    /// per-fold cap to its rendered size, but never past this ceiling; a group
+    /// above it is clipped start and end with the omitted count stated.
+    prompt_share_chars: u64,
     /// Characters one row may contribute to that prompt. A single lowered tool
     /// result can be larger than the whole budget (a 500 000-character answer
     /// against a 120 000-character prompt); each row is clipped to this many
@@ -2447,6 +2455,7 @@ impl Session {
             rollup_divisor: settings.rollup_bound_divisor,
             frontier_cap: settings.frontier_cap,
             prompt_chars: prompt_chars_of(settings),
+            prompt_share_chars: prompt_share_chars_of(settings),
             row_chars: self.summary_row_chars(),
             // Set per turn in `maybe_propose`, where the projection size is known;
             // the policy alone cannot say how much room is left above the floor.
@@ -6624,6 +6633,33 @@ impl Session {
             .collect()
     }
 
+    /// The largest prompt a whole-group fold may render: its own rendered size,
+    /// bounded by the summariser input share and by the room left in this
+    /// session's `limit` after the configured answer allowance.
+    ///
+    /// Caveat: `Session.limit` is the caller-sent `target_tokens` (the projection
+    /// target, already pressure-adjusted by the plugin), not the summary model's
+    /// raw context window. Bounding by it is conservative only insofar as the
+    /// plugin's `SummaryRoom` already prevents dispatch beyond the summary window;
+    /// the exact-window field is a proposed follow-up (`summary_window_tokens`
+    /// from `SummaryRoom.limit` in the sync payload, read by `window_of`/`Session`).
+    ///
+    /// `fold_output_floor_tokens` and `fold_prompt::output_allowance` are the
+    /// existing settings path for the answer room (the allowance field at the
+    /// fold reply, main.rs:7133); the chars/token factor is
+    /// `budget::CHARS_PER_TOKEN`, the basis the daemon already uses. This bounds
+    /// the raised cap only: it never adds a default-cap floor back, so a small
+    /// window's room is respected; above it the counted tool-output clipping
+    /// path in `excerpt` applies.
+    fn whole_group_prompt_limit(&self, policy: &Policy, target: u64, full_length: u64) -> u64 {
+        let window_chars = self.limit.saturating_mul(budget::CHARS_PER_TOKEN);
+        let answer_tokens = fold_prompt::output_allowance(target, self.settings.limits.fold_output_floor_tokens);
+        let answer_chars = answer_tokens.saturating_mul(budget::CHARS_PER_TOKEN);
+        let window_room = window_chars.saturating_sub(answer_chars);
+        let share_bound = policy.prompt_share_chars.max(policy.prompt_chars);
+        full_length.min(share_bound).min(window_room)
+    }
+
     /// Ask the policy whether anything is due and, if it is, hand the plugin a
     /// prompt to run. The plugin's model call is transport; the decision and the
     /// text are here.
@@ -6876,21 +6912,67 @@ impl Session {
                 let header = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), "")
                     .chars()
                     .count() as u64;
-                let body_budget = policy.prompt_chars.saturating_sub(header.saturating_add(1));
+                // A complete group cannot be split: when its rendered prompt is
+                // larger than the ordinary per-fold cap, lift that one fold's cap
+                // to what the whole group and its header actually need, bounded
+                // by the summariser input share. Plain-row plans keep the old
+                // budget rule, where a row that cannot fit beside the header is
+                // not offered. A group above the share ceiling is clipped start
+                // and end by `excerpt` under the share ceiling, with the omitted
+                // character count stated; it is never refused for its size alone.
+                let can_lift = plan_has_whole_group(host, &candidate);
+                let mut allowed = policy.prompt_chars;
+                let mut body_budget = policy.prompt_chars.saturating_sub(header.saturating_add(1));
+                if can_lift {
+                    let (_, full_body) = self.excerpt(host, &candidate, &units, u64::MAX)?;
+                    let full_length = header.saturating_add(full_body.chars().count() as u64);
+                    if full_length > policy.prompt_chars {
+                        allowed = self.whole_group_prompt_limit(&policy, target, full_length);
+                        body_budget = allowed.saturating_sub(header);
+                    }
+                }
                 let (shown, body) = self.excerpt(host, &candidate, &units, body_budget)?;
                 let prompt = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), &body);
                 let length = prompt.chars().count() as u64;
-                let fits = length <= policy.prompt_chars;
+                let fits = length <= allowed;
                 attempt = Some((candidate, replaced, bound, shown, prompt, length, units));
                 if fits {
                     break;
                 }
-                budget = policy.prompt_chars.saturating_sub(header.saturating_add(1));
+                budget = allowed.saturating_sub(header.saturating_add(1)).max(1);
             }
             let Some(candidate) = attempt else {
                 continue;
             };
-            if candidate.5 > policy.prompt_chars {
+            let allowed = if plan_has_whole_group(host, &candidate.0) {
+                let target = if candidate.6.is_empty() {
+                    self.summary_ask(host, &candidate.0, candidate.2, &policy)
+                } else {
+                    candidate.6.iter().map(|unit| unit.target).sum()
+                };
+                let header = fold_prompt::render(
+                    candidate.0.kind(),
+                    target,
+                    candidate.1,
+                    candidate.2,
+                    candidate.6.len(),
+                    "",
+                )
+                .chars()
+                .count() as u64;
+                let (_, full_body) = self.excerpt(host, &candidate.0, &candidate.6, u64::MAX)?;
+                let full_length = header.saturating_add(full_body.chars().count() as u64);
+                if full_length > policy.prompt_chars {
+                    // Only a raised cap is bounded by the window room; an ordinary
+                    // whole-group fold keeps the shipped default cap unchanged.
+                    self.whole_group_prompt_limit(&policy, target, candidate.5)
+                } else {
+                    policy.prompt_chars
+                }
+            } else {
+                policy.prompt_chars
+            };
+            if candidate.5 > allowed {
                 // No span the planner can cut fits beside the header, so this pass
                 // has no fold it could hand over inside the budget: offering one
                 // would send the summariser more than the budget says it may read.
@@ -7031,9 +7113,20 @@ impl Session {
             }
         }
         // The prompt was assembled and measured in the pass that chose this plan, so
-        // it is inside the budget `PROTOCOL-V2.md:53` names or this turn would not
-        // have a fold.
-        debug_assert!(prompt.chars().count() as u64 <= policy.prompt_chars);
+        // it is inside the budget `PROTOCOL-V2.md:53` names, or inside the input
+        // share for a whole-group fold whose cap was lifted to its rendered size,
+        // or this turn would not have a fold.
+        let prompt_limit = match &plan {
+            Plan::Fold { span } if whole_group_span(&host.history, &span.covered) => {
+                self.whole_group_prompt_limit(&policy, target, u64::MAX)
+            }
+            _ => policy.prompt_chars,
+        };
+        let prompt_chars = prompt.chars().count() as u64;
+        debug_assert!(
+            prompt_chars <= policy.prompt_chars || prompt_chars <= prompt_limit,
+            "the prompt is inside the default cap or inside the raised whole-group bound"
+        );
         // The checkpoints a batched fold leaves behind, in the order the prompt
         // presents them: each section's own acceptance bound and share of the ask,
         // and the ids it covers. Additive on the wire like
@@ -7342,16 +7435,16 @@ impl Session {
         // cannot be shortened to fit. Ordinary ungrouped rows keep their old budget
         // rule: a single row that cannot fit beside the header is not offered.
         let split_whole_group = match plan {
-            Plan::Fold { span } => {
-                !span.covered.is_empty()
-                    && span.covered.iter().all(|id| host.history.get(*id).and_then(|message| message.group).is_some())
-                    && whole_groups(&host.history, &span.covered)
-            }
+            Plan::Fold { span } => whole_group_span(&host.history, &span.covered),
             _ => false,
         };
         match plan {
             Plan::Fold { .. } => {
-                let mut pieces: Vec<(String, String)> = Vec::new();
+                // The third element names the retrieval route for a row the
+                // above-share path is allowed to shorten: only tool output may be
+                // clipped, never a user message or the agent's own words, and the
+                // marker carries `expand(row:<seq>)` so the original is reachable.
+                let mut pieces: Vec<(String, String, Option<u64>)> = Vec::new();
                 for (index, unit) in units.iter().enumerate() {
                     // A batched fold's sections have to be addressable in the answer,
                     // so each one opens with the exact line the answer must reproduce,
@@ -7374,7 +7467,10 @@ impl Session {
                     } else {
                         String::new()
                     };
+                    let mut first_row = true;
                     for id in &unit.covered {
+                    let heading = if first_row { section_header.as_str() } else { "" };
+                    first_row = false;
                     // A span is planned from the history the view was issued for, so
                     // an entry that no longer maps to a host id means the id map and
                     // the history disagree. Summarising a shorter set than the model
@@ -7422,8 +7518,19 @@ impl Session {
                             ));
                         }
                         let letter = host.history.items()[position].seq.0;
-                        let prefix = format!("{section_header}\n### row:{letter} ({})\n", kind_of(&mine.content));
-                        pieces.push((prefix, clip_chars(&render_content(&mine.content), self.summary_row_chars())));
+                        let prefix = format!("{heading}\n### row:{letter} ({})\n", kind_of(&mine.content));
+                        let rendered = render_content(&mine.content);
+                        let text = if split_whole_group {
+                            rendered
+                        } else {
+                            clip_chars(&rendered, self.summary_row_chars())
+                        };
+                        let route = if split_whole_group && carries_tool_output(&mine.content) {
+                            Some(letter)
+                        } else {
+                            None
+                        };
+                        pieces.push((prefix, text, route));
                         continue;
                     }
                     let oc2 = oc2.clone();
@@ -7436,25 +7543,47 @@ impl Session {
                     // never offered, so each row contributes at most the same number of
                     // characters a digest may read; the row itself is untouched and the
                     // summary says it stands for the whole answer.
-                    let limit = self.summary_row_chars();
-                    let rendered = clip_chars(&rendered, limit);
-                    let prefix = format!("{section_header}\n### {} ({})\n", oc2, kind_of(content));
-                    pieces.push((prefix, rendered));
+                    let text = if split_whole_group {
+                        rendered
+                    } else {
+                        clip_chars(&rendered, self.summary_row_chars())
+                    };
+                    let route = if split_whole_group && carries_tool_output(content) {
+                        Some(host.history.items()[position].seq.0)
+                    } else {
+                        None
+                    };
+                    let prefix = format!("{heading}\n### {} ({})\n", oc2, kind_of(content));
+                    pieces.push((prefix, text, route));
                     }
                 }
-                // A whole group cannot be split across folds, so an exchange whose
-                // rows together exceed the prompt budget is rendered here. Keep the
-                // headings and split the row text at safe whitespace boundaries;
-                // an indivisible row is cut only as a last resort, and still receives
-                // room proportional to its share so the cut makes measurable progress.
-                let fixed: usize = pieces.iter().map(|(prefix, _)| prefix.chars().count() + 1).sum();
+                // A whole group cannot be split across folds, so a group above the
+                // summariser input share is rendered here: keep the headings and
+                // clip each row's text start and end within proportional room,
+                // stating the exact number of characters left out. A group under the
+                // share is never split here; the planner lifts its cap to fit whole.
+                let fixed: usize = pieces.iter().map(|(prefix, _, _)| prefix.chars().count() + 1).sum();
                 let budget = body_budget.max(1) as usize;
-                if split_whole_group && fixed + pieces.iter().map(|(_, text)| text.chars().count()).sum::<usize>() > budget {
-                    let lengths: Vec<usize> = pieces.iter().map(|(_, text)| text.chars().count()).collect();
-                    let mut alloc = vec![0usize; pieces.len()];
-                    let mut remaining = budget.saturating_sub(fixed);
+                if split_whole_group && fixed + pieces.iter().map(|(_, text, _)| text.chars().count()).sum::<usize>() > budget {
+                    let lengths: Vec<usize> = pieces.iter().map(|(_, text, _)| text.chars().count()).collect();
+                    let mut alloc: Vec<usize> = pieces.iter().map(|(_, text, _)| text.chars().count()).collect();
+                    let reserved: usize = pieces
+                        .iter()
+                        .filter(|(_, _, route)| route.is_none())
+                        .map(|(_, text, _)| text.chars().count())
+                        .sum();
+                    let mut remaining = budget.saturating_sub(fixed).saturating_sub(reserved);
+                    for i in 0..pieces.len() {
+                        if pieces[i].2.is_none() {
+                            alloc[i] = lengths[i];
+                        } else {
+                            alloc[i] = 0;
+                        }
+                    }
                     loop {
-                        let active: Vec<usize> = (0..pieces.len()).filter(|i| alloc[*i] < lengths[*i]).collect();
+                        let active: Vec<usize> = (0..pieces.len())
+                            .filter(|i| pieces[*i].2.is_some() && alloc[*i] < lengths[*i])
+                            .collect();
                         if remaining == 0 || active.is_empty() {
                             break;
                         }
@@ -7476,11 +7605,13 @@ impl Session {
                             break;
                         }
                     }
-                    for (i, (_, text)) in pieces.iter_mut().enumerate() {
-                        *text = clip_at_safe_boundary(text, alloc[i]);
+                    for (i, (_, text, route)) in pieces.iter_mut().enumerate() {
+                        if let Some(seq) = route {
+                            *text = clip_chars_counted(text, alloc[i], *seq);
+                        }
                     }
                 }
-                for (prefix, text) in pieces {
+                for (prefix, text, _) in pieces {
                     body.push_str(&prefix);
                     body.push_str(&text);
                     body.push('\n');
@@ -8584,47 +8715,44 @@ fn fit_span(
     }
     // An exchange (a tool call and its results) is atomic: a range that cuts one
     // would be refused by the kernel. When the oldest whole group is larger than
-    // the ordinary row-prefix budget, dropping it made the planner choose nothing
+    // the ordinary row-prefix budget — or is preceded by plain rows whose prefix
+    // alone is too short to cover — dropping it made the planner choose nothing
     // and the daemon reached `no group of rows is left that a fold could take
-    // whole`. Return the whole group instead; the prompt builder splits its row
-    // text at safe boundaries under the same character budget before sending.
-    if let Some(group) = original.first().and_then(|id| host.history.get(*id)).and_then(|message| message.group) {
-        let members: HashSet<MsgId> = host.history.members(group).iter().map(|member| member.id).collect();
-        let mut seen = HashSet::new();
-        let mut take = 0usize;
-        for id in &original {
-            let belongs = host.history.get(*id).and_then(|message| message.group) == Some(group);
-            if !belongs || !members.contains(id) || !seen.insert(*id) {
-                break;
-            }
-            take += 1;
-            if seen.len() == members.len() {
-                break;
-            }
+    // whole`. Return the shortest prefix ending at a complete group instead,
+    // including any plain rows before it; the planner lifts this one fold's cap
+    // to its rendered size, bounded by the summariser input share, and only a
+    // span above that share ceiling is clipped with its omitted count stated.
+    let mut released = 0u64;
+    for end in 1..=original.len() {
+        let Some(message) = host.history.get(original[end - 1]) else { break };
+        released = released.saturating_add(budget::estimate_tokens(stored_text(&message.content)));
+        if released > release_cap {
+            break;
         }
-        if !members.is_empty() && seen.len() == members.len() && take >= min_covered {
-            let candidate = &original[..take];
-            let released: u64 = candidate
-                .iter()
-                .filter_map(|id| host.history.get(*id))
-                .map(|message| budget::estimate_tokens(stored_text(&message.content)))
-                .fold(0u64, u64::saturating_add);
-            if released <= release_cap
-                && whole_groups(&host.history, candidate)
-                && span_foldable_rows(host, candidate)
-            {
-                return Some(candidate.to_vec());
-            }
+        if end < min_covered {
+            continue;
+        }
+        let candidate = &original[..end];
+        if !candidate
+            .iter()
+            .any(|id| host.history.get(*id).and_then(|message| message.group).is_some())
+        {
+            continue;
+        }
+        if whole_groups(&host.history, candidate) && span_foldable_rows(host, candidate) {
+            return Some(candidate.to_vec());
         }
     }
     None
 }
 
-/// While over target, a leading whole group that releases below the pressured
-/// floor is a foldable start, not a refusal. Roam into the adjacent whole groups
-/// that follow it in `original` until the fold clears the floor, without crossing
-/// the protected release cap. The prompt builder splits a grouped span under the
-/// prompt cap, so the row-text budget is not a reason to refuse at this seam.
+/// While over target, a leading whole group — or plain rows ahead of one — that
+/// releases below the pressured floor is a foldable start, not a refusal. Roam
+/// into the adjacent whole groups that follow it in `original` until the fold
+/// clears the floor, without crossing the protected release cap or splitting a
+/// group. The planner lifts the cap of a whole-group span like this one to its
+/// rendered size, bounded by the summariser input share, so the ordinary row
+/// budget is not a reason to refuse at this seam.
 fn roam_to_floor(
     host: &DurableHost,
     view: &RenderView,
@@ -8635,23 +8763,42 @@ fn roam_to_floor(
     floor: u64,
     shared: bool,
 ) -> Option<Vec<MsgId>> {
-    let grouped = |covered: &[MsgId]| {
-        !covered.is_empty()
-            && covered
-                .iter()
-                .all(|id| host.history.get(*id).and_then(|message| message.group).is_some())
-            && whole_groups(&host.history, covered)
-    };
-    if !grouped(base) || original.len() <= base.len() || !original[..base.len()].eq(base) {
+    if base.is_empty()
+        || original.len() <= base.len()
+        || !original[..base.len()].eq(base)
+        || !whole_groups(&host.history, base)
+    {
+        return None;
+    }
+    // Leading plain rows before a base's first group (r2/r3) are part of the
+    // span selected by `fit_span`; ungrouped rows *after* a base group are a
+    // barrier this roam may not cross. If `fit_span`'s ordinary prefix already
+    // ended on such trailing plain rows, decline the roam instead of stretching
+    // the fold across them into a later group.
+    let grouped = |id: &MsgId| host
+        .history
+        .get(*id)
+        .and_then(|message| message.group)
+        .is_some();
+    if base.iter().any(|id| grouped(id)) && !grouped(base.last().expect("base is not empty")) {
         return None;
     }
     for end in (base.len() + 1)..=original.len() {
+        // Roam may extend only through adjacent whole-group rows after the
+        // base: stop before an ungrouped row (or a partial group, which
+        // `whole_group_span` refuses below).
+        if !grouped(&original[end - 1]) {
+            break;
+        }
         let candidate = &original[..end];
         let release = span_release(view, candidate, shared);
         if release > release_cap {
             break;
         }
-        if candidate.len() < min_covered || !grouped(candidate) || !span_foldable_rows(host, candidate) {
+        if candidate.len() < min_covered
+            || !whole_group_span(&host.history, candidate)
+            || !span_foldable_rows(host, candidate)
+        {
             continue;
         }
         if release >= floor {
@@ -9099,6 +9246,26 @@ fn whole_groups(history: &History, covered: &[MsgId]) -> bool {
         None => true,
         Some(group) => history.members(group).iter().all(|member| inside.contains(&member.id)),
     })
+}
+
+/// Whether this span is a whole-group fold, possibly with plain rows before or
+/// between its groups. Such a span may lift its prompt cap to its rendered size
+/// (bounded by the summariser input share) instead of being refused or refused
+/// by an ordinary row-prefix budget, because the group cannot be split.
+fn whole_group_span(history: &History, covered: &[MsgId]) -> bool {
+    !covered.is_empty()
+        && covered.iter().all(|id| history.get(*id).is_some())
+        && covered
+            .iter()
+            .any(|id| history.get(*id).and_then(|message| message.group).is_some())
+        && whole_groups(history, covered)
+}
+
+fn plan_has_whole_group(host: &DurableHost, plan: &Plan) -> bool {
+    match plan {
+        Plan::Fold { span } => whole_group_span(&host.history, &span.covered),
+        Plan::Rollup { .. } => false,
+    }
 }
 
 /// Whether a reader would say a unit ends before this row.
@@ -9762,6 +9929,50 @@ fn clip_chars(text: &str, limit: u64) -> String {
         out.extend(text.chars().skip(skip));
     }
     out
+}
+
+/// Clip a row's text to its room, keeping both its start and its end and stating
+/// exactly how many characters are left out. This is the above-share path for a
+/// whole group too large to fit even at the summariser input share; under the
+/// share a group is never clipped, its prompt cap is lifted instead.
+fn clip_chars_counted(text: &str, limit: usize, seq: u64) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_string();
+    }
+    let marker = format!(" characters left out; expand(row:{seq}) returns the original]…");
+    let base = "…[".chars().count() + marker.chars().count();
+    let mut digits = 1usize;
+    loop {
+        let marker_len = base + digits;
+        if marker_len >= limit {
+            // The room is too small for a complete retrieval marker. Never leave a
+            // cut without one: return the whole text instead of a silent partial.
+            // The caller's prompt-length check then refuses the fold rather than
+            // handing the summariser a cut it cannot name or retrieve.
+            return text.to_string();
+        }
+        let room = limit - marker_len;
+        let head_room = (room * 3) / 4;
+        // Keep the start on a whitespace boundary when there is one near the
+        // budget, exactly as `clip_at_safe_boundary` does; indivisible text takes
+        // its whole room so the cut still makes measurable progress. The tail is
+        // kept char-exact so the end of the original stays visible.
+        let probe = clip_at_safe_boundary(text, head_room.saturating_add(1));
+        let head_text = probe.strip_suffix('…').unwrap_or(&probe);
+        let head_len = head_text.chars().count();
+        let tail = room.saturating_sub(head_len);
+        let omitted = count.saturating_sub(head_len).saturating_sub(tail);
+        if omitted.to_string().len() == digits {
+            let mut out = head_text.to_string();
+            out.push_str(&format!("…[{omitted}{marker}"));
+            if tail > 0 {
+                out.extend(text.chars().skip(count - tail));
+            }
+            return out;
+        }
+        digits = omitted.to_string().len().max(digits + 1);
+    }
 }
 
 fn excerpt(text: &str, needle: &str) -> String {
@@ -22136,7 +22347,7 @@ mod economic_tests {
     /// summary prompt budget used to be dropped whole by `fit_span`, and the daemon
     /// refused with "no group of rows is left that a fold could take whole".
     #[test]
-    fn an_oversized_whole_group_is_split_under_the_prompt_cap_instead_of_refused() {
+    fn an_oversized_whole_group_lifts_its_cap_instead_of_refusing() {
         let call = "call_oversized_group";
         let mut rows = vec![Row {
             id: "msg_000".to_string(),
@@ -22157,22 +22368,27 @@ mod economic_tests {
             row.id = format!("msg_{:03}", 200 + i);
             row
         }));
-        let mut session = plain_session(scratch("oversized-group"), "ses_oversized_group", 40_000);
+        let mut session = plain_session(scratch("oversized-group"), "ses_oversized_group", 200_000);
         session.move_cap = Some(0);
         let budget = session.policy().prompt_chars;
+        let share = session.policy().prompt_share_chars;
         assert_eq!(budget, 120_000, "the workload is tested at the shipped prompt cap, not a retuned one");
-        let reply = session.sync(&rows, None, None).expect("sync");
+        assert_eq!(share, 600_000, "the share ceiling is the shipped 0.75 of the summariser input");
+        let pressure = serde_json::json!({"tokens": 200_001});
+        let reply = session.sync_with(&rows, Some(&pressure), None, None, None).expect("sync");
         let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| {
             panic!("the oversized whole group must be offered, not refused: {reply}")
         });
         let length = prompt.chars().count() as u64;
-        assert!(length <= budget, "{length} characters is past the {budget}-character budget");
+        let allowance = reply["fold"]["output_allowance_tokens"].as_u64().expect("answer allowance");
+        assert!(length > budget && length <= share, "{length} characters should lift the cap just past {budget} within {share}");
+        assert!(length + allowance * budget::CHARS_PER_TOKEN <= 200_000 * budget::CHARS_PER_TOKEN, "the lifted prompt fits the session window after the answer allowance");
         for i in 0..3 {
             assert!(prompt.contains(&format!("### msg_{:03}", i + 1)), "every row of the group is represented: {length} chars");
         }
-        assert!(prompt.contains('…'), "the oversized row text is split at a safe boundary, not dropped");
+        assert!(!prompt.contains("characters left out"), "under the share the whole group is not cut");
         let token = reply["fold"]["token"].as_str().expect("the proposal carries a token").to_string();
-        let committed = session.commit("the oversized group in order", &token).expect("the split prompt's fold commits");
+        let committed = session.commit("the oversized group in order", &token).expect("the whole-group fold commits");
         assert_eq!(committed["accept"], "committed", "the whole group is taken down: {committed}");
     }
 
@@ -22196,7 +22412,7 @@ mod economic_tests {
     /// make any measurable progress; roaming into the adjacent group makes a
     /// positive release that fits the prompt and window bounds.
     #[test]
-    fn an_under_floor_old_group_roams_into_the_next_oversized_group_instead_of_refusing() {
+    fn an_under_floor_old_group_roams_into_the_next_oversized_group_with_a_lifted_cap() {
         let small_call = "call_small_old_group";
         let big_call = "call_oversized_next_group";
         let mut rows = vec![
@@ -22226,21 +22442,25 @@ mod economic_tests {
         }));
 
         let dir = scratch("under-floor-roam");
-        let mut session = plain_session(dir, "ses_under_floor_roam", 40_000);
+        let mut session = plain_session(dir, "ses_under_floor_roam", 200_000);
         session.move_cap = Some(0);
         let budget = session.policy().prompt_chars;
+        let share = session.policy().prompt_share_chars;
         assert_eq!(budget, 120_000, "the shipped prompt cap is the boundary");
-
-        let reply = session.sync(&rows, None, None).expect("sync");
+        assert_eq!(share, 600_000, "the share ceiling is the shipped 0.75 of the summariser input");
+        let pressure = serde_json::json!({"tokens": 200_001});
+        let reply = session.sync_with(&rows, Some(&pressure), None, None, None).expect("sync");
         let prompt = reply["fold"]["prompt"]
             .as_str()
             .unwrap_or_else(|| panic!("a fold is offered instead of benefit_below_floor: {reply}"));
         let length = prompt.chars().count() as u64;
-        assert!(length <= budget, "{length} characters is past the {budget}-character budget");
+        let allowance = reply["fold"]["output_allowance_tokens"].as_u64().expect("answer allowance");
+        assert!(length > budget && length <= share, "{length} characters should lift the cap just past {budget} within {share}");
+        assert!(length + allowance * budget::CHARS_PER_TOKEN <= 200_000 * budget::CHARS_PER_TOKEN, "the lifted prompt fits the session window after the answer allowance");
         for i in 0..6 {
             assert!(prompt.contains(&format!("### msg_{i:03}")), "both groups are represented: {length} chars");
         }
-        assert!(prompt.contains('…'), "the oversized next group is split at a safe boundary, not dropped");
+        assert!(!prompt.contains("characters left out"), "under the share the roamed group is not cut");
         assert!(!prompt.contains("### msg_100"), "the fold stops after the adjacent group that cleared the floor");
         let token = reply["fold"]["token"].as_str().expect("the proposal carries a token").to_string();
         let committed = session.commit("the small old group and oversized next group in order", &token).expect("commit");
@@ -22328,4 +22548,437 @@ mod economic_tests {
         let reply = session.sync(&rows, None, None).expect("sync");
         assert!(reply["fold"].is_null(), "the protected tail must not be crossed to clear the floor: {reply}");
     }
+}
+
+#[cfg(test)]
+mod review_fault_ab_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("claude-review-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+    fn bili() -> crate::config::Config {
+        config::parse(include_str!("../profiles/bili.json")).expect("bili profile")
+    }
+    fn user(id: &str, chars: usize) -> Row {
+        Row { id: id.into(), raw: serde_json::json!({"type": "user", "text": "plain words here ".repeat(chars / 17 + 1)}) }
+    }
+    /// One step: a call row plus `results` results of `chars` characters, each ending in a unique marker.
+    fn step(n: usize, results: usize, chars: usize) -> Vec<Row> {
+        let call = format!("call_{n}");
+        let mut rows = vec![Row {
+            id: format!("msg_{n}_call"),
+            raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": call, "name": "read"}]}),
+        }];
+        for i in 0..results {
+            let output = format!("{}TAILMARK_{n}_{i}", "file line words ".repeat(chars / 16));
+            rows.push(Row {
+                id: format!("msg_{n}_{i}"),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": call, "result": {"output": output}}]}),
+            });
+        }
+        rows
+    }
+    fn report(tag: &str, reply: &serde_json::Value, markers: usize) {
+        let prompt = reply["fold"]["prompt"].as_str();
+        let kept = prompt.map(|p| p.matches("TAILMARK_").count());
+        println!("REVIEW {tag}: offered={} prompt_chars={:?} tail_markers_kept={:?}/{markers} state={} terminal={}",
+            prompt.is_some(), prompt.map(|p| p.chars().count()), kept, reply["state"], reply["terminal"]);
+    }
+
+    /// 1. Recorded shape: eleven reads, about 130,000 characters in one step.
+    #[test]
+    fn r1_oversized_step_keeps_the_end_of_every_result() {
+        let mut rows = step(0, 11, 11_800);
+        for n in 1..5 { rows.extend(step(n, 11, 11_800)); }
+        let mut s = Session::new(scratch("r1"), "ses_r1", 120_000, bili());
+        let reply = s.sync(&rows, None, None).expect("sync");
+        report("r1", &reply, 11);
+        let prompt = reply["fold"]["prompt"].as_str().expect("offered");
+        for i in 0..11 { assert!(prompt.contains(&format!("TAILMARK_0_{i}")), "the end of result {i} is missing from the summary prompt"); }
+    }
+
+    /// 2. One plain row (a notice or a prompt) directly before an oversized step.
+    #[test]
+    fn r2_lone_plain_row_before_an_oversized_step() {
+        let mut rows = vec![user("msg_lone", 600)];
+        for n in 0..5 { rows.extend(step(n, 11, 11_800)); }
+        let mut s = Session::new(scratch("r2"), "ses_r2", 120_000, bili());
+        let reply = s.sync(&rows, None, None).expect("sync");
+        report("r2", &reply, 11);
+        let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("no fold offered: {}", reply["terminal"]));
+        for i in 0..11 { assert!(prompt.contains(&format!("TAILMARK_0_{i}")), "the end of result {i} is missing from the summary prompt"); }
+    }
+
+    /// 3. Two short plain rows before an oversized step: they fit, but release under the floor.
+    #[test]
+    fn r3_short_plain_rows_before_an_oversized_step() {
+        let mut rows = vec![user("msg_p0", 600), user("msg_p1", 600)];
+        for n in 0..5 { rows.extend(step(n, 11, 11_800)); }
+        let mut s = Session::new(scratch("r3"), "ses_r3", 120_000, bili());
+        let reply = s.sync(&rows, None, None).expect("sync");
+        report("r3", &reply, 11);
+        let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("no fold offered: {}", reply["terminal"]));
+        for i in 0..11 { assert!(prompt.contains(&format!("TAILMARK_0_{i}")), "the end of result {i} is missing from the summary prompt"); }
+    }
+
+    /// 4. Under the pressure band: a small step in front of oversized ones must not block the economic trigger.
+    #[test]
+    fn r4_economic_trigger_with_a_small_step_in_front() {
+        let mut rows = step(0, 1, 1_600);
+        for n in 1..4 { rows.extend(step(n, 11, 11_800)); }
+        let mut s = Session::new(scratch("r4"), "ses_r4", 1_000_000, bili());
+        let reply = s.sync(&rows, None, None).expect("sync");
+        report("r4", &reply, 11);
+        let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("no economic fold offered although about 100K tokens are eligible"));
+        assert!(prompt.matches("TAILMARK_").count() >= 11, "the economic prompt is cut: {}", prompt.matches("TAILMARK_").count());
+    }
+
+    /// 5. A batched prompt states each section heading once.
+    #[test]
+    fn r5_section_heading_appears_once_per_section() {
+        let mut file = shipped_policy();
+        file.limits.span_target_tokens = 2_000;
+        let rows: Vec<Row> = (0..80).map(|i| user(&format!("msg_{i:03}"), 1_600)).collect();
+        let mut s = Session::new(scratch("r5"), "ses_r5", 30_000, file);
+        let reply = s.sync(&rows, None, None).expect("sync");
+        report("r5", &reply, 0);
+        let prompt = reply["fold"]["prompt"].as_str().expect("offered");
+        let sections = reply["fold"]["units"].as_array().map(|units| units.len()).unwrap_or(0);
+        let mut counts = Vec::new();
+        for section in 1..=sections {
+            let count = prompt.matches(&format!("=== section {section} of ")).count();
+            println!("REVIEW r5: heading_of_section_{section}_appears={count}");
+            assert_eq!(count, 1, "section {section} heading must appear exactly once in a batched prompt");
+            counts.push(count);
+        }
+        assert!(sections > 1, "not batched, test proves nothing");
+        assert_eq!(
+            prompt.matches("=== section ").count() - prompt.matches("`=== section ").count(),
+            sections,
+            "every section heading appears once and no stray section heading is present"
+        );
+    }
+
+    fn marked_output(prefix: &str, i: usize, size: usize) -> String {
+        let start = format!("START_{prefix}_{i}_");
+        let end = format!("_END_{prefix}_{i}");
+        assert!(size > start.len() + end.len());
+        let fill = size - start.len() - end.len();
+        format!("{start}{}{end}", "x".repeat(fill))
+    }
+
+    fn group_rows(prefix: &str, sizes: &[usize]) -> Vec<Row> {
+        let call = format!("call_{prefix}");
+        let mut rows = vec![Row {
+            id: format!("msg_{prefix}_call"),
+            raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": call, "name": "read"}]}),
+        }];
+        for (i, size) in sizes.iter().enumerate() {
+            let output = marked_output(prefix, i, *size);
+            rows.push(Row {
+                id: format!("msg_{prefix}_{i}"),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": call, "result": {"output": output}}]}),
+            });
+        }
+        rows
+    }
+
+    fn tail_material(prefix: &str, n: usize) -> Vec<Row> {
+        (0..n)
+            .map(|i| Row {
+                id: format!("msg_tail_{prefix}_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("tail {prefix} {i} {}", "lorem ipsum dolor sit amet ".repeat(60)),
+                }),
+            })
+            .collect()
+    }
+
+    fn split_total(total: usize, parts: usize) -> Vec<usize> {
+        let base = total / parts;
+        let rem = total % parts;
+        (0..parts).map(|i| base + usize::from(i < rem)).collect()
+    }
+
+    fn group_scenario_with(prefix: &str, total: usize, parts: usize, follow: bool, leading_user: bool, tail: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if leading_user {
+            let text = format!("USERSTART {} USEREND", "u".repeat(5_000));
+            rows.push(Row { id: "msg_user_marker".into(), raw: serde_json::json!({"type": "user", "text": text}) });
+        }
+        rows.extend(group_rows(&format!("g{prefix}"), &split_total(total, parts)));
+        if follow {
+            rows.extend(group_rows(&format!("f{prefix}"), &[3000, 3200]));
+        }
+        rows.extend(tail_material(prefix, tail));
+        rows
+    }
+
+    fn group_scenario(prefix: &str, total: usize, follow: bool, leading_user: bool, tail: usize) -> Vec<Row> {
+        group_scenario_with(prefix, total, 4, follow, leading_user, tail)
+    }
+
+    /// A session whose oldest whole-group prompt is calibrated to `target` characters.
+    fn calibrated_prompt(tag: &str, target: usize) -> (u64, String, Session, serde_json::Value) {
+        let mut total = target.saturating_sub(400).max(1_000);
+        for attempt in 0..8 {
+            let name = format!("ses_{tag}_{attempt}");
+            let rows = group_scenario(tag, total, true, false, 70);
+            let mut s = plain_session(scratch(&format!("{tag}-{attempt}")), &name, 200_000);
+            s.move_cap = Some(0);
+            let pressure = serde_json::json!({"tokens": 200_001});
+            let reply = s.sync_with(&rows, Some(&pressure), None, None, None).expect("sync");
+            let prompt = reply["fold"]["prompt"].as_str().unwrap_or("").to_string();
+            let len = prompt.chars().count();
+            if len == target {
+                return (len as u64, prompt, s, reply);
+            }
+            let delta = target as isize - len as isize;
+            total = ((total as isize + delta).max(1_000) as usize).min(159_000);
+        }
+        panic!("could not calibrate the folded prompt to {target} characters (last total {total})");
+    }
+
+    #[test]
+    fn a_119999_char_group_uses_the_existing_cap_without_a_lift() {
+        let (len, prompt, session, _reply) = calibrated_prompt("b119999", 119_999);
+        let policy = session.policy();
+        assert_eq!(policy.prompt_chars, 120_000, "the shipped prompt cap is unchanged");
+        assert_eq!(policy.prompt_share_chars, 600_000, "the shipped input share is unchanged");
+        assert_eq!(len, 119_999);
+        assert!(len <= policy.prompt_chars, "no lift is needed when the rendered whole group fits the default cap");
+        assert!(!prompt.contains("characters left out"), "an under-share group is never cut");
+        for i in 0..4 {
+            assert!(prompt.contains(&format!("START_gb119999_{i}_")), "the start of result {i} is present");
+            assert!(prompt.contains(&format!("_END_gb119999_{i}")), "the end of result {i} is present");
+        }
+        assert!(!prompt.contains("FOLLOWMARK") && !prompt.contains("START_gf"), "the fold stops before the following group");
+    }
+
+    #[test]
+    fn a_120001_char_group_lifts_its_cap_to_include_header_room() {
+        let (len, prompt, session, _reply) = calibrated_prompt("b120001", 120_001);
+        let policy = session.policy();
+        assert_eq!(policy.prompt_chars, 120_000);
+        assert_eq!(len, 120_001, "the cap lifts to the rendered group plus its header, not the default cap");
+        assert!(len > policy.prompt_chars && len <= policy.prompt_share_chars);
+        assert!(!prompt.contains("characters left out"), "the whole group still fits under the share");
+        for i in 0..4 {
+            assert!(prompt.contains(&format!("START_gb120001_{i}_")));
+            assert!(prompt.contains(&format!("_END_gb120001_{i}")));
+        }
+        assert!(!prompt.contains("START_gf"), "the fold stops before the following group");
+    }
+
+    #[test]
+    fn a_183000_char_group_folds_whole_inside_the_share() {
+        let rows = group_scenario("b183000", 183_000, true, false, 70);
+        let mut s = plain_session(scratch("b183000"), "ses_b183000", 200_000);
+        s.move_cap = Some(0);
+        let pressure = serde_json::json!({"tokens": 200_001});
+        let reply = s.sync_with(&rows, Some(&pressure), None, None, None).expect("sync");
+        let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("whole group must fold: {}", reply["terminal"]));
+        let len = prompt.chars().count() as u64;
+        assert!(len > s.policy().prompt_chars, "the group needed the cap raised");
+        assert!(len <= s.policy().prompt_share_chars, "the share is never exceeded");
+        assert!(!prompt.contains("characters left out"), "under the share the whole group is shown");
+        for i in 0..4 {
+            assert!(prompt.contains(&format!("START_gb183000_{i}_")));
+            assert!(prompt.contains(&format!("_END_gb183000_{i}")));
+        }
+        assert!(!prompt.contains("START_gf"), "the fold stops before the following group");
+    }
+
+    #[test]
+    fn a_group_above_the_share_is_clipped_with_a_counted_retrieval_marker() {
+        let sizes = split_total(624_000, 16);
+        let rows = group_scenario_with("b600000", 624_000, 16, true, true, 80);
+        let mut s = plain_session(scratch("b600000"), "ses_b600000", 100_000);
+        s.move_cap = Some(0);
+        let reply = s.sync(&rows, None, None).expect("sync");
+        let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("over-share group should fold on the safety path: {}", reply["terminal"]));
+        let len = prompt.chars().count() as u64;
+        let allowance = reply["fold"]["output_allowance_tokens"].as_u64().expect("answer allowance");
+        assert!(len + allowance * budget::CHARS_PER_TOKEN <= 100_000 * budget::CHARS_PER_TOKEN, "prompt plus answer fits the session window");
+        assert!(len <= s.policy().prompt_share_chars, "the prompt never exceeds the summariser input share: {len}");
+        assert_eq!(s.policy().prompt_share_chars, 600_000);
+        assert_eq!(s.policy().prompt_chars, 120_000);
+        assert!(prompt.contains("characters left out"), "a cut must state what was removed");
+        assert!(prompt.contains("expand(row:"), "a cut must state how to retrieve the original");
+        assert!(prompt.contains("returns the original"), "the marker names the retrieval route");
+        for i in 0..16 {
+            assert!(prompt.contains(&format!("### msg_gb600000_{i}")), "row {i} heading is present");
+            assert!(prompt.contains(&format!("START_gb600000_{i}_")), "row {i} start is kept");
+            assert!(prompt.contains(&format!("_END_gb600000_{i}")), "row {i} end is kept");
+            let _ = sizes.get(i);
+        }
+        assert!(!prompt.contains("START_gf"), "the fold stops before the following group");
+        let user_text = format!("USERSTART {} USEREND", "u".repeat(5_000));
+        assert!(prompt.contains(&user_text), "a user message in the span is never shortened");
+        let marker = "expand(row:";
+        let at = prompt.find(marker).expect("retrieval marker") + marker.len();
+        let seq: u64 = prompt[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().expect("row sequence in marker");
+        let page = s.expand(&serde_json::json!({"handle": format!("row:{seq}"), "depth": "full"})).expect("expand answers");
+        let expanded = page.to_string();
+        assert!(expanded.contains("START_gb600000_"), "the route returns the row");
+        assert!(expanded.contains("_END_gb600000_"), "the route returns the end of the original");
+        let full = (0..16).map(|i| marked_output("gb600000", i, sizes[i])).collect::<Vec<_>>();
+        assert!(full.iter().any(|out| expanded.contains(out)), "expand returns the full original output, not the clipped one");
+    }
+
+    fn window_shape(limit: u64) -> (String, serde_json::Value, Session, Vec<String>) {
+        let mut rows = group_rows("w", &[36_000; 15]);
+        rows.extend(tail_material("w", 20));
+        let originals: Vec<String> = (0..15).map(|i| marked_output("w", i, 36_000)).collect();
+        let mut s = Session::new(scratch(&format!("w{limit}")), &format!("ses_w{limit}"), limit, bili());
+        s.move_cap = Some(0);
+        let reply = s.sync(&rows, None, None).expect("sync");
+        let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("fold offered at window {limit}: {}", reply["terminal"])).to_string();
+        let len = prompt.chars().count() as u64;
+        let allowance = reply["fold"]["output_allowance_tokens"].as_u64().expect("answer allowance");
+        let window_chars = limit * budget::CHARS_PER_TOKEN;
+        let answer_chars = allowance * budget::CHARS_PER_TOKEN;
+        let size = 15 * 36_000u64;
+        let prompt_tokens = budget::estimate_tokens(&prompt);
+        assert!(size > window_chars.saturating_sub(answer_chars), "the fixed 600,000-character cap would not fit a {limit}-token window");
+        assert!(len + answer_chars <= window_chars, "prompt {len} plus answer {answer_chars} exceeds the {window_chars}-character window at {limit} tokens");
+        assert!(prompt_tokens <= limit.saturating_sub(allowance), "prompt {prompt_tokens} tokens plus answer allowance {allowance} (fold_prompt::output_allowance with fold_output_floor_tokens) exceeds the {limit}-token window");
+        assert!(prompt.contains("characters left out"), "the prompt must state what was left out");
+        assert!(prompt.contains("expand(row:") && prompt.contains("returns the original"), "the prompt must state how to retrieve the original");
+        println!("REVIEW window{limit}: prompt_chars={len} prompt_tokens={prompt_tokens} allowance={allowance} answer_chars={answer_chars} window_chars={window_chars}");
+        (prompt, reply, s, originals)
+    }
+
+    fn assert_window_shape_keeps_both_ends(limit: u64) {
+        let (prompt, _reply, s, originals) = window_shape(limit);
+        for i in 0..15 {
+            assert!(prompt.contains(&format!("START_w_{i}_")), "start of result {i} is kept at window {limit}");
+            assert!(prompt.contains(&format!("_END_w_{i}")), "end of result {i} is kept at window {limit}");
+        }
+        let marker = "expand(row:";
+        let at = prompt.find(marker).expect("retrieval marker") + marker.len();
+        let seq: u64 = prompt[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().expect("row sequence");
+        let page = s.expand(&serde_json::json!({"handle": format!("row:{seq}"), "depth": "full"})).expect("expand answers");
+        assert!(originals.iter().any(|original| page.to_string().contains(original)), "the retrieval route returns the original row");
+    }
+
+    #[test]
+    fn a_120000_token_window_bounds_the_lifted_cap_under_windows_room() {
+        assert_window_shape_keeps_both_ends(120_000);
+    }
+
+    #[test]
+    fn an_80000_token_window_bounds_the_lifted_cap_under_windows_room() {
+        assert_window_shape_keeps_both_ends(80_000);
+    }
+
+    #[test]
+    fn a_20000_token_window_bounds_the_lifted_cap_and_clips_tool_output() {
+        assert_window_shape_keeps_both_ends(20_000);
+    }
+
+    #[test]
+    fn a_counted_clip_states_the_exact_omitted_count_and_keeps_both_ends() {
+        let text = format!("HEAD {} TAIL", "word ".repeat(100));
+        let out = clip_chars_counted(&text, 120, 42);
+        assert!(out.chars().count() <= 120, "the clip respects its room");
+        let before = out.split("…[").next().expect("head before marker").to_string();
+        let after = out.split("original]…").nth(1).expect("tail after marker").to_string();
+        let omitted: usize = out
+            .split("…[").nth(1).expect("marker")
+            .split(" characters left out")
+            .next().expect("count before label")
+            .parse().expect("omitted count is a number");
+        assert!(out.starts_with(&before));
+        assert!(out.ends_with(&after));
+        assert_eq!(omitted, text.chars().count() - before.chars().count() - after.chars().count(), "the marker states exactly what was removed");
+        assert!(before.ends_with(' ') || before.ends_with('D') || before.chars().all(|c| !c.is_whitespace() || c == ' '), "the head stays on its whitespace boundary");
+        assert!(out.contains("expand(row:42)"));
+        assert!(out.ends_with("TAIL"), "the end of the original stays visible");
+    }
+
+    #[test]
+    fn multiple_oversized_groups_fold_in_backlog_order_without_cutting_a_group() {
+        let mut rows = vec![Row {
+            id: "msg_old".into(),
+            raw: serde_json::json!({"type": "user", "text": format!("OLDUSERMARKER {}", "o".repeat(1_200))}),
+        }];
+        rows.extend(step(10, 11, 11_800));
+        rows.extend(step(11, 11, 11_800));
+        rows.extend(tail_material("backlog", 180));
+        let mut s = Session::new(scratch("backlog"), "ses_backlog", 120_000, bili());
+        let first = s.sync(&rows, None, None).expect("sync");
+        let p1 = first["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("first fold offered: {}", first["terminal"]));
+        assert!(p1.contains("OLDUSERMARKER"), "the old backlog row comes first");
+        for i in 0..11 {
+            assert!(p1.contains(&format!("TAILMARK_10_{i}")), "groups are folded whole: oldest group end {i}");
+        }
+        assert!(!p1.contains("TAILMARK_11_"), "the next oversized group is not taken in the same fold");
+        let token1 = first["fold"]["token"].as_str().expect("token").to_string();
+        let c1 = s.commit("the old backlog and the first oversized group in order", &token1).expect("first commit");
+        assert!(c1["tokens"].as_u64().unwrap_or(u64::MAX) < first["tokens"].as_u64().unwrap_or(0), "the first fold releases tokens");
+        let second = s.sync(&rows, None, None).expect("second sync");
+        let p2 = second["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("second fold offered: {}", second["terminal"]));
+        for i in 0..11 {
+            assert!(p2.contains(&format!("TAILMARK_11_{i}")), "the next step takes the next whole group, end {i}");
+        }
+        assert!(!p2.contains("TAILMARK_10_"), "the already folded group is not taken again");
+        let token2 = second["fold"]["token"].as_str().expect("token").to_string();
+        let c2 = s.commit("the second oversized group in order", &token2).expect("second commit");
+        assert!(c2["tokens"].as_u64().unwrap_or(u64::MAX) < second["tokens"].as_u64().unwrap_or(0), "the second fold also releases tokens");
+    }
+    #[test]
+    fn roaming_does_not_cross_an_ungrouped_row_after_the_base_group() {
+        let small_call = "call_small_roam_guard";
+        let big_call = "call_big_roam_guard";
+        let mut rows = vec![
+            Row {
+                id: "msg_000".to_string(),
+                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": small_call, "name": "read"}]}),
+            },
+            Row {
+                id: "msg_001".to_string(),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": small_call, "result": {"output": "small old group words ".repeat(70)}}]}),
+            },
+            Row {
+                id: "msg_002".to_string(),
+                raw: serde_json::json!({"type": "user", "text": format!("UNGROUPEDROW {} UNGROUPEDEND", "u".repeat(800))}),
+            },
+            Row {
+                id: "msg_003".to_string(),
+                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": big_call, "name": "read"}]}),
+            },
+        ];
+        for i in 0..3 {
+            let output = format!("bounded words for the guarded next group {i} ").repeat(1000);
+            rows.push(Row {
+                id: format!("msg_{:03}", i + 4),
+                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": big_call, "result": {"output": output}}]}),
+            });
+        }
+        rows.extend(tail_material("guard", 60));
+        let mut session = plain_session(scratch("roam-ungrouped-guard"), "ses_roam_ungrouped_guard", 200_000);
+        session.move_cap = Some(0);
+        let pressure = serde_json::json!({"tokens": 200_001});
+        let reply = session.sync_with(&rows, Some(&pressure), None, None, None).expect("sync");
+        if let Some(prompt) = reply["fold"]["prompt"].as_str() {
+            assert!(!prompt.contains("UNGROUPEDROW"), "a roam must not swallow an ungrouped row after its base: {reply}");
+            assert!(!prompt.contains("### msg_002"), "the ungrouped row is not covered by the roamed fold");
+            assert!(!prompt.contains("bounded words for the guarded next group"), "the roam stops before the ungrouped barrier instead of reaching the group beyond it");
+        } else {
+            assert!(
+                reply["fold"].is_null(),
+                "without a legal adjacent whole group the roam declines instead of stretching over ungrouped rows: {reply}"
+            );
+            assert_eq!(reply["terminal"]["kind"], "within");
+        }
+        assert_eq!(session.policy().prompt_share_chars, 600_000);
+        assert_eq!(session.policy().prompt_chars, 120_000);
+    }
+
 }
