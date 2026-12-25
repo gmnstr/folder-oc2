@@ -8,8 +8,8 @@ import { equal, ok, deepEqual, notEqual } from "node:assert/strict"
 import { buildSchedule, checkInterleaving, parseRepeats, rotatedArms } from "../src/schedule"
 import { loadManifest, loadScoringForTask, loadFactsForTask, loadProbesForTask } from "../src/manifest"
 import { buildCleanEnv } from "../src/config"
-import { computeRequestCost } from "../src/util"
-import { runSuite, isOwnedBiliProxyArgv, waitPortsFree } from "../src/runner"
+import { computeRequestCost, sha256Hex } from "../src/util"
+import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts } from "../src/runner"
 import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } from "../src/grading"
 import { ANGLE_IDS, ARMS, type Arm, type RawLiveRun, type ResolvedCaps } from "../src/types"
 import { loadBaselineConstants } from "../src/config"
@@ -46,6 +46,62 @@ function walkFiles(dir: string): string[] {
     else out.push(p)
   }
   return out
+}
+
+function copyTree(src: string, dest: string): void {
+  mkdirSync(dest, { recursive: true })
+  for (const name of readdirSync(src).sort()) {
+    const s = join(src, name)
+    const d = join(dest, name)
+    if (statSync(s).isDirectory()) copyTree(s, d)
+    else writeFileSync(d, readFileSync(s))
+  }
+}
+
+function provenanceRows(prefix: string): Array<{ path: string; sha: string }> {
+  const rows: Array<{ path: string; sha: string }> = []
+  for (const line of readFileSync(join(suiteDir, "pinned-arm", "PROVENANCE.md"), "utf8").split(/\r?\n/)) {
+    const m = /^\|\s*\d+\s*\|\s*(?:\d+\s*\|\s*)?`([0-9a-f]{64})`\s*\|\s*`([^`]+)`\s*\|\s*$/.exec(line)
+    if (m && m[2]!.startsWith(prefix)) rows.push({ path: m[2]!, sha: m[1]! })
+  }
+  return rows
+}
+
+function expectedFrozenPluginDigests(): { tree: string; index: string; fileCount: number } {
+  const rows = provenanceRows("plugin/").map((r) => ({ rel: r.path.slice("plugin/".length), sha: r.sha }))
+  equal(rows.length, 13, `PROVENANCE plugin rows expected 13, got ${rows.length}`)
+  const index = rows.find((r) => r.rel === "index.ts")
+  ok(index, "PROVENANCE plugin table includes index.ts")
+  rows.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0)
+  return {
+    tree: sha256Hex(rows.map((r) => `${r.rel}:${r.sha}\n`).join("")),
+    index: index!.sha,
+    fileCount: rows.length,
+  }
+}
+
+function expectedFrozenDaemonDigest(): string {
+  const rows = provenanceRows("daemon/")
+  equal(rows.length, 1, `PROVENANCE daemon rows expected 1, got ${rows.length}`)
+  return rows[0]!.sha
+}
+
+function makeStubArtifacts(name: string): { opencodeBin: string; folderPlugin: string; folderDaemon: string; biliPlugin: string; biliDist: string } {
+  const base = join(root, name)
+  const folderPlugin = join(base, "folder-plugin")
+  const biliPlugin = join(base, "bili-plugin")
+  mkdirSync(folderPlugin, { recursive: true })
+  mkdirSync(biliPlugin, { recursive: true })
+  const opencodeBin = join(base, "opencode")
+  const folderDaemon = join(base, "folder-daemon")
+  const biliDist = join(base, "bili-dist.js")
+  writeFileSync(opencodeBin, "fake opencode stub for hash-recording verification\n")
+  writeFileSync(join(folderPlugin, "index.ts"), "// fake folder plugin index for hash-recording verification\n")
+  writeFileSync(join(folderPlugin, "helper.ts"), "// fake folder plugin helper for hash-recording verification\n")
+  writeFileSync(folderDaemon, "fake folder-oc2d stub for hash-recording verification\n")
+  writeFileSync(join(biliPlugin, "index.js"), "// fake bili plugin index for hash-recording verification\n")
+  writeFileSync(biliDist, "// fake bili dist for hash-recording verification\n")
+  return { opencodeBin, folderPlugin, folderDaemon, biliPlugin, biliDist }
 }
 
 function runCli(args: string[]): { code: number; stdout: string; stderr: string } {
@@ -285,10 +341,12 @@ async function main(): Promise<void> {
 
   await check("fake run: full interleaved schedule, raw evidence, 12 angles, token/cost accounting", async () => {
     const out = join(root, "fake-full")
+    const stubs = makeStubArtifacts("fake-full-stubs")
     const res = await runSuite({
       suiteDir, outDir: out, tasks: ["long-coding"], arms: [...ARMS], repeats: 3, seed: "verify",
       caps: highCaps, mode: "fake", credentialSource: "none",
-      folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
+      opencodeBin: stubs.opencodeBin,
+      folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist,
     })
     equal(res.stopReport.completed, 9)
     equal(res.stopReport.capped, false)
@@ -316,6 +374,7 @@ async function main(): Promise<void> {
     let tokenTotal = 0
     let costTotal = 0
     const configPaths = new Set<string>()
+    const perRunHashes: Array<Record<string, string | null>> = []
     for (const rd of runDirs) {
       const raw = JSON.parse(readFileSync(join(out, "runs", rd, "raw.json"), "utf8")) as RawLiveRun
       ok(existsSync(join(out, "runs", rd, "metrics.json")))
@@ -340,13 +399,106 @@ async function main(): Promise<void> {
       configPaths.add(cfgPath as string)
       ok(envEvidence.HOME && envEvidence.HOME.includes(rd), "HOME per run")
       ok(!JSON.stringify(raw).includes("MINIMAX_API_KEY"), "no secret in raw evidence")
+      const runHashes = (raw.configSummary as Record<string, unknown>).runtime_hashes as Record<string, string | null>
+      ok(runHashes && typeof runHashes === "object", "per-run runtime_hashes recorded")
+      perRunHashes.push(runHashes)
     }
     equal(configPaths.size, 9, "each run has a fresh clean config")
-    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { tokensUsed: number; costUsedUsd: number }; arms: unknown }
+    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { tokensUsed: number; costUsedUsd: number }; arms: unknown; runtime_hashes: Record<string, string | null> }
     ok(meta.budget_final.tokensUsed >= tokenTotal, `budget tokens ${meta.budget_final.tokensUsed} vs raw ${tokenTotal}`)
     ok(meta.budget_final.costUsedUsd > 0 && Math.abs(meta.budget_final.costUsedUsd - costTotal) < 1e-6)
+    equal(perRunHashes.length, 9)
+    for (const runHashes of perRunHashes) deepEqual(runHashes, meta.runtime_hashes, "per-run runtime_hashes equal meta.json runtime_hashes")
+    deepEqual(res.meta.runtime_hashes, meta.runtime_hashes, "returned meta runtime_hashes equal meta.json")
+    for (const key of ["opencode", "folderPlugin", "folderPluginTree", "folderDaemon", "biliPlugin", "biliDist"]) {
+      const value = meta.runtime_hashes[key]
+      ok(typeof value === "string" && /^[0-9a-f]{64}$/.test(value), `fake mode runtime_hashes.${key} is a real sha256 (got ${String(value)})`)
+    }
     const metricsDoc = JSON.parse(readFileSync(join(out, "metrics.json"), "utf8")) as Array<{ angles: Record<string, { source: string }>; tokens?: unknown }>
     ok(Array.isArray(metricsDoc) || typeof metricsDoc === "object")
+  })
+
+  await check("fake runtime hash recording: full plugin tree digest, meta/per-run parity, manifest compare compatibility", async () => {
+    const expectedPlugin = expectedFrozenPluginDigests()
+    const expectedDaemon = expectedFrozenDaemonDigest()
+    const frozenPlugin = join(suiteDir, "pinned-arm", "plugin")
+    const frozenDaemon = join(suiteDir, "pinned-arm", "daemon", "folder-oc2d")
+    equal(walkFiles(frozenPlugin).length, expectedPlugin.fileCount, "frozen plugin tree matches PROVENANCE row count")
+
+    const frozenStubs = makeStubArtifacts("hash-frozen-stubs")
+    const outFrozen = join(root, "hash-frozen")
+    await runSuite({
+      suiteDir, outDir: outFrozen, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+      seed: "hash-frozen", caps: highCaps, mode: "fake", credentialSource: "none",
+      opencodeBin: frozenStubs.opencodeBin, folderPlugin: frozenPlugin, folderDaemon: frozenDaemon,
+      biliPlugin: frozenStubs.biliPlugin, biliDist: frozenStubs.biliDist,
+    })
+    const metaFrozen = JSON.parse(readFileSync(join(outFrozen, "meta.json"), "utf8")) as { runtime_hashes: Record<string, string | null> }
+    equal(metaFrozen.runtime_hashes.folderPlugin, expectedPlugin.index, "folderPlugin stays index.ts hash")
+    equal(metaFrozen.runtime_hashes.folderPluginTree, expectedPlugin.tree, "folderPluginTree matches PROVENANCE.md-derived full tree digest")
+    equal(metaFrozen.runtime_hashes.folderDaemon, expectedDaemon, "frozen daemon hash matches PROVENANCE.md")
+    for (const key of ["opencode", "folderPlugin", "folderPluginTree", "folderDaemon", "biliPlugin", "biliDist"]) {
+      const value = metaFrozen.runtime_hashes[key]
+      ok(typeof value === "string" && /^[0-9a-f]{64}$/.test(value), `fake mode hash non-null for ${key} (got ${String(value)})`)
+    }
+    const frozenRunDir = readdirSync(join(outFrozen, "runs"))[0]!
+    const rawFrozen = JSON.parse(readFileSync(join(outFrozen, "runs", frozenRunDir, "raw.json"), "utf8")) as RawLiveRun
+    deepEqual((rawFrozen.configSummary as Record<string, unknown>).runtime_hashes, metaFrozen.runtime_hashes, "meta runtime_hashes equals per-run fake hash values")
+
+    // Legacy manifest entry only: folderPlugin index comparison stays, absent folderPluginTree entry is record-only.
+    const legacy = verifyArtifacts({ folderPlugin: frozenPlugin }, [
+      { role: "folderPlugin", destination: frozenPlugin, sha256: expectedPlugin.index },
+    ], null)
+    equal(legacy.errors.length, 0, legacy.errors.join("; "))
+    equal(legacy.hashes.folderPlugin, expectedPlugin.index)
+    equal(legacy.hashes.folderPluginTree, expectedPlugin.tree)
+    ok(!legacy.notes.some((n) => n.includes("folderPluginTree")), "absent folderPluginTree manifest entry is record-only, not failure")
+
+    // New tree entry sharing the plugin directory destination: both index and tree checks run without collision.
+    const both = verifyArtifacts({ folderPlugin: frozenPlugin }, [
+      { role: "folderPlugin", destination: frozenPlugin, sha256: expectedPlugin.index },
+      { role: "folderPluginTree", destination: frozenPlugin, sha256: expectedPlugin.tree },
+    ], null)
+    equal(both.errors.length, 0, both.errors.join("; "))
+    ok(both.notes.some((n) => n.startsWith("artifact folderPlugin matches")), "folderPlugin index checked with tree entry present")
+    ok(both.notes.some((n) => n.startsWith("artifact folderPluginTree matches")), "folderPluginTree checked when manifest entry exists")
+    const badTree = verifyArtifacts({ folderPlugin: frozenPlugin }, [
+      { role: "folderPlugin", destination: frozenPlugin, sha256: expectedPlugin.index },
+      { role: "folderPluginTree", destination: frozenPlugin, sha256: "0".repeat(64) },
+    ], null)
+    equal(badTree.errors.length, 1, `expected one tree mismatch error, got ${badTree.errors.join("; ")}`)
+    ok(badTree.errors[0]!.includes("folderPluginTree"), "tree mismatch error names folderPluginTree")
+    const badIndex = verifyArtifacts({ folderPlugin: frozenPlugin }, [
+      { role: "folderPlugin", destination: frozenPlugin, sha256: "0".repeat(64) },
+      { role: "folderPluginTree", destination: frozenPlugin, sha256: expectedPlugin.tree },
+    ], null)
+    equal(badIndex.errors.length, 1, `expected one index mismatch error, got ${badIndex.errors.join("; ")}`)
+    ok(badIndex.errors[0]!.includes("artifact hash mismatch for folderPlugin at"), "legacy folderPlugin mismatch check is not weakened")
+
+    // Copy frozen plugin tree, run, alter a non-index file, rerun: index hash stays, tree digest changes.
+    const copyPlugin = join(root, "hash-mutable-plugin")
+    copyTree(frozenPlugin, copyPlugin)
+    const mutableStubs = makeStubArtifacts("hash-mutable-stubs")
+    const runMutable = async (seed: string, outDir: string): Promise<Record<string, string | null>> => {
+      await runSuite({
+        suiteDir, outDir, tasks: ["long-coding"], arms: ["control"], repeats: 1, allowFewerRepeats: true,
+        seed, caps: highCaps, mode: "fake", credentialSource: "none",
+        opencodeBin: mutableStubs.opencodeBin, folderPlugin: copyPlugin, folderDaemon: mutableStubs.folderDaemon,
+        biliPlugin: mutableStubs.biliPlugin, biliDist: mutableStubs.biliDist,
+      })
+      const m = JSON.parse(readFileSync(join(outDir, "meta.json"), "utf8")) as { runtime_hashes: Record<string, string | null> }
+      return m.runtime_hashes
+    }
+    const before = await runMutable("hash-before", join(root, "hash-before"))
+    equal(before.folderPluginTree, expectedPlugin.tree, "copied frozen tree digest matches provenance-derived digest")
+    const target = join(copyPlugin, "notice.ts")
+    ok(existsSync(target), "non-index plugin file notice.ts exists")
+    writeFileSync(target, readFileSync(target, "utf8") + "\n// hash-recording verification mutation\n")
+    const after = await runMutable("hash-after", join(root, "hash-after"))
+    equal(after.folderPlugin, before.folderPlugin, "folderPlugin index digest unchanged when non-index file changes")
+    notEqual(after.folderPluginTree, before.folderPluginTree, "folderPluginTree digest changes when non-index plugin file changes")
+    const afterTree = after.folderPluginTree
+    ok(typeof afterTree === "string" && /^[0-9a-f]{64}$/.test(afterTree), "mutated tree digest is a real sha256")
   })
 
   await check("caps enforcement stops cleanly with stop report and skipped entries", async () => {

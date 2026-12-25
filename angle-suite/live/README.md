@@ -81,7 +81,7 @@ is refused unless `--allow-fewer-repeats` is explicitly passed (warning is print
 | `--bili-plugin PATH` | Bili plugin directory (default `/tmp/work/angle-runtime/bin/bili-plugin`). |
 | `--bili-dist PATH` | Bili native plugin file (alternative to wrapper dir). |
 | `--bili-settings PATH` | Override bili compress settings (baseline assertion then fails unless it matches pinned baseline). |
-| `--runtime-manifest FILE` | JSON listing runtime artifacts `{role, destination, sha256}` expected check (default `/tmp/work/angle-runtime/local-manifest.json` if present). Live mode fails closed if a listed artifact is missing/hash-mismatched. |
+| `--runtime-manifest FILE` | JSON listing runtime artifacts `{role, destination, sha256}` expected check (default `/tmp/work/angle-runtime/local-manifest.json` if present). Live mode fails closed if a listed artifact is missing/hash-mismatched. Matching is by resolved destination; an optional entry with `role: "folderPluginTree"` at the folder-plugin directory compares the full-tree digest (`folderPluginTree`) without changing `folderPlugin` (index-file) matching. Absence of a `folderPluginTree` entry is record-only, not failure. |
 | `--credential-source db\|env\|none` | Default `db` reads the local `opencode.db` minimax credential into child env only; `env` uses `MINIMAX_API_KEY`; `none` disables. Never written to artifacts. |
 | `--task-timeout-ms N` / `--startup-timeout-ms N` | Per-task / server startup timeouts. |
 | `--grader-max-requests N` / `--grader-max-tokens N` | Separate caps for `grade judge`. |
@@ -141,6 +141,19 @@ Per-run evidence under `<out>/runs/<run_id>/`:
 interleaved order), `meta.json` (pins, model route, caps, runtime artifact hashes,
 effective baseline constants, status), `stop-report.json` (completed/capped/skipped/
 cap_hit), `ledger.jsonl`, `angles.json`, `metrics.json`, `report.md`.
+
+Both `meta.json` and each run's `raw.json.configSummary.runtime_hashes` record
+SHA-256 hashes for the configured `opencode`, `folderPlugin`, `folderDaemon`,
+`biliPlugin`, and `biliDist` paths in live and fake modes. A missing configured path
+is recorded as `null`; live mode still fails closed on missing or mismatched
+artifacts, while fake mode records real hashes of whatever exists (stubs included)
+without fabricating values. `folderPlugin` remains the `index.js`/`index.ts` digest
+used for existing manifest and baseline comparability. `folderPluginTree` is the
+full folder-plugin-directory digest: SHA-256 over sorted UTF-8 lines
+`<relative-posix-path>:<per-file-sha256>\n` for every file under the directory
+(`null` when the path is not a non-empty directory). A runtime-manifest entry with
+`role: "folderPluginTree"` and resolved `destination` equal to the folder-plugin
+directory is compared when present; absence is record-only, not failure.
 
 Bili runs a detached proxy on port `18787` (or `18431`/`18432` fallback) that
 self-stops shortly after its parent OpenCode process exits. After each live bili

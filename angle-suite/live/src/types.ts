@@ -426,6 +426,7 @@ export interface MetaDoc {
   manifest: { path: string | null; source: string; schema_version: string | null; arms: ManifestDoc["arms"]; fixture_expected_commit: string | null }
   model: { route: string; provider: string; id: string; canonical_route: string | null; context_window: number; output_limit: number; price_sheet: string; prices: PriceSheet }
   opencode: { binary: string | null; version: string | null; output_token_max: number; expected_version: string | null }
+  runtime_hashes: Record<string, string | null>
   arms_used: Arm[]
   tasks_used: string[]
   repeats: number

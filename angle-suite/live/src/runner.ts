@@ -1,7 +1,7 @@
 // Safety: orchestrates live (paid) or fake (no-network) suite runs only when invoked with --apply.
 // Reads manifest/prompts/scoring/fixtures as frozen inputs; writes only under --out.
 
-import { existsSync, readFileSync, statSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { Budget, validateCaps } from "./budget"
 import { assertLivePreconditions, buildCleanEnv, effectiveBiliCompress, loadBaselineConstants, type CleanEnvPlan } from "./config"
@@ -72,7 +72,7 @@ export function resolveDefaults(suiteDir: string, workspaceDir: string): { folde
   return { folderPlugin, folderDaemon, biliPlugin, opencode }
 }
 
-interface RuntimeArtifact { role: string; destination: string; sha256: string }
+export interface RuntimeArtifact { role: string; destination: string; sha256: string }
 
 function loadRuntimeArtifacts(manifestPath: string | null): { artifacts: RuntimeArtifact[]; errors: string[]; path: string | null } {
   if (!manifestPath || !existsSync(manifestPath)) return { artifacts: [], errors: [], path: manifestPath }
@@ -93,11 +93,35 @@ function loadRuntimeArtifacts(manifestPath: string | null): { artifacts: Runtime
   }
 }
 
-function verifyArtifacts(paths: Record<string, string | null>, artifacts: RuntimeArtifact[], manifestPath: string | null): { hashes: Record<string, string | null>; errors: string[]; notes: string[] } {
+export function hashDirectoryTree(rootDir: string): string | null {
+  if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return null
+  const files: string[] = []
+  const visit = (absDir: string, relPrefix: string): void => {
+    for (const name of readdirSync(absDir).sort()) {
+      const abs = join(absDir, name)
+      const rel = relPrefix ? `${relPrefix}/${name}` : name
+      const st = statSync(abs)
+      if (st.isDirectory()) visit(abs, rel)
+      else if (st.isFile()) files.push(rel)
+    }
+  }
+  visit(rootDir, "")
+  if (files.length === 0) return null
+  files.sort()
+  const manifest = files
+    .map((rel) => `${rel}:${sha256Hex(readFileSync(join(rootDir, ...rel.split("/"))))}\n`)
+    .join("")
+  return sha256Hex(manifest)
+}
+
+export function verifyArtifacts(paths: Record<string, string | null>, artifacts: RuntimeArtifact[], manifestPath: string | null): { hashes: Record<string, string | null>; errors: string[]; notes: string[] } {
   const hashes: Record<string, string | null> = {}
   const errors: string[] = []
   const notes: string[] = []
-  const byDest = new Map(artifacts.map((a) => [resolve(a.destination), a]))
+  // `folderPluginTree` shares the plugin directory destination with `folderPlugin`; keep
+  // legacy destination matching for the index-file digest and compare the tree by role.
+  const byDest = new Map(artifacts.filter((a) => a.role !== "folderPluginTree").map((a) => [resolve(a.destination), a]))
+  const treeArtifacts = artifacts.filter((a) => a.role === "folderPluginTree")
   for (const [name, p] of Object.entries(paths)) {
     if (!p) { hashes[name] = null; continue }
     const resolved = resolve(p)
@@ -122,6 +146,23 @@ function verifyArtifacts(paths: Record<string, string | null>, artifacts: Runtim
       errors.push(`artifact hash mismatch for ${name} at ${resolved}: expected ${expected.sha256}, got ${digest ?? "(directory/unreadable)"}`)
     } else if (expected && digest === expected.sha256) {
       notes.push(`artifact ${name} matches runtime manifest sha256 ${expected.sha256}`)
+    }
+  }
+  const folderPluginPath = paths.folderPlugin
+  const folderPluginResolved = folderPluginPath ? resolve(folderPluginPath) : null
+  const folderPluginExists = folderPluginResolved ? existsSync(folderPluginResolved) : false
+  const treeDigest = folderPluginResolved && folderPluginExists && statSync(folderPluginResolved).isDirectory()
+    ? hashDirectoryTree(folderPluginResolved)
+    : null
+  hashes.folderPluginTree = treeDigest
+  if (folderPluginResolved && folderPluginExists) {
+    const expectedTree = treeArtifacts.find((a) => resolve(a.destination) === folderPluginResolved)
+    if (expectedTree) {
+      if (treeDigest !== expectedTree.sha256) {
+        errors.push(`artifact hash mismatch for folderPluginTree at ${folderPluginResolved}: expected ${expectedTree.sha256}, got ${treeDigest ?? "(directory/unreadable)"}`)
+      } else {
+        notes.push(`artifact folderPluginTree matches runtime manifest sha256 ${expectedTree.sha256}`)
+      }
     }
   }
   void manifestPath
@@ -450,7 +491,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       cleanConfigPath: plan?.configPath ?? null,
       credential: plan?.credential ?? null,
       baseline_assertion: "phase1-pinned-baseline",
-      runtime_hashes: options.mode === "live" ? verifyArtifacts(artifacts, runtime.artifacts, runtimeManifestPath).hashes : null,
+      runtime_hashes: verifyArtifacts(artifacts, runtime.artifacts, runtimeManifestPath).hashes,
     }
     writeJsonSync(join(runDir, "raw.json"), raw)
     writeJsonSync(join(runDir, "transcript.json"), raw.transcript)
@@ -522,6 +563,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       output_token_max: manifest.model.output_limit,
       expected_version: manifest.opencode_version,
     },
+    runtime_hashes: verifyArtifacts(artifacts, runtime.artifacts, runtimeManifestPath).hashes,
     arms_used: arms,
     tasks_used: tasks.map((t) => t.id),
     repeats: repeatsInfo.repeats,
