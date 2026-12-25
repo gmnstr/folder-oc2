@@ -8097,9 +8097,11 @@ impl Session {
     /// remove, and at the host's 50 KiB truncation one ordinary tool call is enough
     /// to make a conversation irreducible. A digest costs no model call and loses
     /// nothing: the kernel keeps the row, and `expand(row:<seq>)` still returns it.
-    /// The oldest such row comes first, so the head of the conversation is what
-    /// gets released. The last user message is never taken, and neither is recent text: a request
-    /// that does not fit because of them is over its window, and the caller is told so.
+    /// Only a large tool result is digested, oldest first: never a user message,
+    /// never an agent's own text, and an assistant row that carries text or
+    /// reasoning beside a tool part is not a pure tool result (a whole-row digest
+    /// would shorten the agent's words too). A request that is over its window
+    /// because of user or agent text is left over and the caller is told so.
     fn digest_oversized(&mut self, skip: &BTreeSet<MsgId>) -> Result<Option<serde_json::Value>, Failure> {
         let cap = self.summary_row_chars();
         let candidates = {
@@ -8129,6 +8131,20 @@ impl Session {
                 if !row.foldable() {
                     continue;
                 }
+                // D2: shortening is allowed only on large tool results. User rows,
+                // agent text, and an assistant row mixing own text/reasoning with a
+                // tool part are never taken.
+                if !row.is_tool_output() {
+                    continue;
+                }
+                if row.kind == rows::Kind::Assistant
+                    && row
+                        .segments
+                        .iter()
+                        .any(|segment| matches!(segment, rows::Segment::Text(_) | rows::Segment::Reasoning(_)))
+                {
+                    continue;
+                }
                 if render_content(&message.content).chars().count() as u64 <= cap {
                     continue;
                 }
@@ -8154,44 +8170,14 @@ impl Session {
                 if splits {
                     continue;
                 }
-                candidates.push((at, row.is_tool_output()));
+                candidates.push(at);
             }
             candidates
         };
-        // A digest reaches the model as history, with its middle left out. What was asked last, and
-        // the recent turns around it, are not history yet. Their tool output is material, whatever
-        // its place. Asked only when it decides something, because it costs a view.
-        let recent = match candidates.first() {
-            Some((_, false)) => self.recent_from()?,
-            _ => 0,
-        };
-        match candidates.into_iter().find(|(at, output)| *output || *at < recent) {
-            Some((at, _)) => self.digest_row(at).map(Some),
+        match candidates.into_iter().next() {
+            Some(at) => self.digest_row(at).map(Some),
             None => Ok(None),
         }
-    }
-
-    /// The history index the recent rows start at: the tail a fold keeps, or the oldest user message
-    /// no assistant row has followed when that comes first.
-    fn recent_from(&mut self) -> Result<usize, Failure> {
-        let policy = self.policy();
-        let view = self.view()?;
-        let host = self.host.as_ref().ok_or_else(|| Failure::new("closed", "session is not open"))?;
-        let items = host.history.items();
-        let kept = fit_keep(&view, policy.ceiling, policy.keep_recent, policy.shared).max(2);
-        let tail = view.slots[view.slots.len().saturating_sub(kept)..].iter().find_map(|slot| match slot {
-            RenderSlot::Message { msg } => host.history.position(msg.id),
-            RenderSlot::Summary { .. } => None,
-        });
-        let mut asked = None;
-        for (at, message) in items.iter().enumerate().rev() {
-            match parse_raw(stored_text(&message.content)).map(|raw| rows::classify(&raw).kind) {
-                Some(rows::Kind::User) => asked = Some(at),
-                Some(rows::Kind::Assistant) if asked.is_some() => break,
-                _ => {}
-            }
-        }
-        Ok(tail.unwrap_or(items.len()).min(asked.unwrap_or(items.len())))
     }
 
     /// The row size past which a run is digested rather than offered to a model.
@@ -14922,15 +14908,9 @@ mod digest_leaf_tests {
         // and the excerpt no longer refuses it either. The planner digests it, and
         // the conversation stops being blocked by the one row.
         let mut rows = material(11);
-        rows.insert(
-            0,
-            Row {
-                id: "msg_big".into(),
-                raw: serde_json::json!({"type": "user", "text": "x".repeat(200_000)}),
-            },
-        );
-        // Answered: a request nothing has followed yet is never digested.
-        rows.insert(1, tool_row(100, 10));
+        // D2: the oversized row that may be shortened is a tool result; a user row
+        // of the same size is never digested (the next test pins that).
+        rows.insert(0, tool_row(100, 200_000));
         let mut session = plain_session(scratch("cap"), "ses_cap", 40_000);
         let reply = session.sync(&rows, None, None).expect("sync");
         let structural = reply["structural"].to_string();
@@ -14962,10 +14942,11 @@ mod digest_leaf_tests {
         assert!(rendered < 40_000, "the projection is a digest, not the row: {rendered} characters");
     }
 
-    /// A digest is history with its middle left out, so what is asked now never becomes one. The
-    /// request stays over its window instead, and the reply says so. Tool output has no such place.
+    /// D2: a user message is never shortened, whether it is the current request or
+    /// history the conversation has moved past. A large tool output has no such
+    /// immunity, including the newest one.
     #[test]
-    fn the_current_request_is_never_digested() {
+    fn a_user_request_is_never_digested() {
         let user = |id: &str, chars: usize| Row {
             id: id.into(),
             raw: serde_json::json!({"type": "user", "text": format!("START {} END", "x".repeat(chars))}),
@@ -14990,10 +14971,11 @@ mod digest_leaf_tests {
             let kept = reply["keep"].to_string();
             assert!(kept.contains("msg_ask"), "{case}: {kept}");
         }
-        // The control: the same row once it has been answered and the conversation went on.
+        // The control: the same large user row stays untouched once it is history.
         let mut rows = vec![user("msg_ask", 200_000), tool_row(40, 10)];
         rows.extend(ordinary());
-        assert_eq!(digested(&rows, "asked-before").0, 1, "an answered request is history");
+        assert_eq!(digested(&rows, "asked-before").0, 0, "an answered user message is still never digested");
+        // A large tool result is the material a digest may take, even the newest one.
         let mut rows = ordinary();
         rows.push(tool_row(40, 200_000));
         assert_eq!(digested(&rows, "asked-output").0, 1, "the newest tool output is material");

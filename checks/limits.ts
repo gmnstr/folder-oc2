@@ -508,7 +508,22 @@ const shownIds = (reply: any) =>
   const session = "ses_limits_digest"
   const huge = "y".repeat(45_000) // past the shipped summary_row_chars (40,000)
   const incoming = [
-    { id: "msg_ex_0", type: "user", raw: { type: "user", text: huge } },
+    // D2: shortening is allowed only on large tool results, never user text;
+    // the oversized row is therefore a completed tool output of the same size.
+    {
+      id: "msg_ex_0",
+      type: "assistant",
+      raw: {
+        type: "assistant",
+        content: [
+          {
+            type: "tool",
+            name: "bash",
+            state: { status: "completed", input: { command: "cat huge.log" }, content: [{ type: "text", text: huge }] },
+          },
+        ],
+      },
+    },
     // Answered, so it is history: a request still waiting for its answer is never digested.
     { id: "msg_ex_a", type: "assistant", raw: { type: "assistant", content: [{ type: "text", text: "Read." }] } },
     ...rows(3).map((entry: any) => ({ ...entry, id: entry.id.replace("msg_", "msg_ex_") })),
