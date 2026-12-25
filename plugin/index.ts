@@ -4187,6 +4187,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
   /** Whether a floor-ladder reply this attempt offered a non-fold (shortening)
    * move. Refusals then report that step as offered/followed, never as untried. */
   let shorteningOffered = false
+  /** Whether a further offered fold could not run because max_folds_per_turn was
+   * reached. Kept separately from folds tried so a refusal can say the fold step
+   * was skipped due to the limit rather than merely tried and insufficient. */
+  let foldLimitSkipped = false
   /** Spans the summariser already spent a move on this attempt, how many sections
    * the proposal that spent each one asked its answer for, and whether that attempt
    * failed: a failure is not a retry licence, so the same span is not proposed to it
@@ -5101,6 +5105,11 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
           deficit = Math.max(deficit, need)
           previousSignature = ""
           continue
+        } else {
+          // A fold this hook could otherwise take was offered after the attempt
+          // reached max_folds_per_turn: it is skipped, not tried, and the refusal
+          // below states the limit so the model is not told it was insufficient.
+          foldLimitSkipped = true
         }
       }
       // Nothing this hook may take that the floor is waiting for. One model-free move
@@ -5111,10 +5120,17 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         previousSignature = ""
         continue
       }
+      const foldLimitText = foldLimitSkipped
+        ? `a further offered fold was skipped because the ${folds}-fold limit ` +
+          `(max_folds_per_turn=${settings.max_folds_per_turn}) was reached, so that fold could not run`
+        : ""
       const foldStepText =
         folds > 0 || commits > 0 || tried.size > 0
-          ? `the fold step was tried (${folds} fold(s) started, ${commits} committed) and did not bring the answer to its floor`
-          : "no fold was offered (fold not offered and cannot be tried)"
+          ? `the fold step was tried (${folds} fold(s) started, ${commits} committed) and did not bring the answer to its floor` +
+            (foldLimitText ? `; ${foldLimitText}` : "")
+          : foldLimitText
+            ? `the fold step was skipped: ${foldLimitText}`
+            : "no fold was offered (fold not offered and cannot be tried)"
       const shorteningStepText =
         shorteningOffered || digests.length > 0
           ? `the shortening move was offered by the daemon` +
@@ -5138,7 +5154,18 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
           `tokens under its ${settings.output_floor_tokens}-token floor (${limit} − ${verdict.est} − ` +
           `${settings.admission_margin} = ${answer.room} tokens of room); steps tried: ${foldStepText}; ` +
           `${shorteningStepText}; the turn is refused here instead of dispatching an answer that would be cut`,
-        { ...shortOf, offered: offer, folds, commits, progress: { commits, folds, moves }, digests, shortening_offered: shorteningOffered, tried: [...tried.keys()] },
+        {
+          ...shortOf,
+          offered: offer,
+          folds,
+          commits,
+          progress: { commits, folds, moves },
+          digests,
+          shortening_offered: shorteningOffered,
+          fold_limit_skipped: foldLimitSkipped,
+          max_folds_per_turn: settings.max_folds_per_turn,
+          tried: [...tried.keys()],
+        },
       )
       log(refusal.message)
       throw refusal
@@ -5152,17 +5179,34 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         // C5 (a): the turn must not quietly retry a span the summariser already
         // failed on. Retrying it would produce the same failure and spend the turn;
         // the daemon's own batch-to-single fallback is the one repeat `mayTake`
-        // admits, and only once per key.
-        const refusal = new Refusal(
-          "over_budget",
-          `the daemon re-proposed the span (${spanKey}) this attempt already spent a move on; a repeated span ` +
-            `is not a new move, so no further run is bought while the request is ${verdict.deficit} tokens over target`,
-          { span, folds, commits, deficit: verdict.deficit, last_failure: lastFailure?.class ?? null, digests },
-        )
-        log(refusal.message)
-        throw refusal
-      }
-      if (folds >= settings.max_folds_per_turn) {
+        // admits, and only once per key. A shortening/digest move the same offer
+        // carries is still room-making, so refuse only when none is offered;
+        // otherwise fall through to the sync below, which applies the shortening.
+        const shorteningOffer = offer.some((move) => typeof move?.kind === "string" && move.kind !== "fold")
+        if (!shorteningOffer) {
+          const refusal = new Refusal(
+            "over_budget",
+            `the daemon re-proposed the span (${spanKey}) this attempt already spent a move on: the fold step was ` +
+              `tried (${folds} fold(s) started, ${commits} committed) and it was not enough, and no shortening ` +
+              `(digest) move was offered, so a repeated span is not a new move and no further run is bought while ` +
+              `the request remains ${verdict.deficit} tokens over target`,
+            {
+              span,
+              folds,
+              commits,
+              deficit: verdict.deficit,
+              last_failure: lastFailure?.class ?? null,
+              digests,
+              shortening_offered: false,
+              offered: offer,
+              tried: [...tried.keys()],
+            },
+          )
+          log(refusal.message)
+          throw refusal
+        }
+        shorteningOffered = true
+      } else if (folds >= settings.max_folds_per_turn) {
         // C5: the fold limit is not a terminal state — it switches the loop to
         // model-free moves. v2's `sync` has no field to ask for those, so the only
         // honest reading of what is left is the daemon's own `moves` list; when it

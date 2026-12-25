@@ -526,11 +526,26 @@ try {
   {
     resetClock()
     const { messages, model, settings, contextLimit } = floorFixture()
+    // The applied digest's model-visible marker: the final admitted request must
+    // carry this text and its retrieval route, not merely a generic projection
+    // string, so admission alone cannot satisfy the success proof.
+    const digestMarker =
+      "digest — original retained\nrow: 1\nretrieve: expand(row:1)\nkind: user\nchars: 3000\nsha256: " +
+      "a".repeat(64)
+    const digestStructural = {
+      kind: "digest",
+      row: 0,
+      seq: 1,
+      chars: digestMarker.length,
+      accept: "committed",
+    }
     const projection = [
-      { kind: "summary", block: 1, at: "msg_a", covers: ["msg_a", "msg_b"], text: "Condensed summary." },
+      { kind: "summary", block: 1, at: "msg_a", covers: ["msg_a"], text: digestMarker },
+      { kind: "message", id: "msg_b" },
     ]
     let sawFoldOffer = false
     let sawShorteningOffer = false
+    let sawAppliedDigest = false
     const world: World = {
       settings: { ...settings, turn_work_budget_ms: 90_000 },
       model,
@@ -563,6 +578,14 @@ try {
             fold: { token: "f_spent", sources: ["msg_a", "msg_b"], span: ["msg_a", "msg_b"], prompt: "Condense both rows." },
           }
         }
+        // The next sync applies the digest daemon-side: the reply carries the
+        // applied digest descriptor and a projection whose marker states what was
+        // removed and how to get row 1 back.
+        sawAppliedDigest =
+          digestStructural.kind === "digest" &&
+          digestStructural.accept === "committed" &&
+          digestMarker.includes("retrieve: expand(row:1)") &&
+          digestMarker.includes("digest — original retained")
         return {
           version: 2,
           ok: true,
@@ -570,7 +593,8 @@ try {
           state: "within",
           tokens: 40,
           target_tokens: Number(contextLimit * 0.75),
-          moves: [],
+          moves: [digestStructural],
+          structural: digestStructural,
           projection,
           terminal: { kind: "within" },
         }
@@ -581,19 +605,27 @@ try {
     const refusalText = JSON.stringify(run.refusal?.evidence ?? {})
     const foldWasAttempted = sawFoldOffer && run.commitRequests.length === 1
     const shorteningWasAttempted = sawShorteningOffer && run.syncRequests.length >= 3
+    const admittedText = JSON.stringify(run.event.messages)
+    const appliedDigestReachedAdmission =
+      run.ok &&
+      sawAppliedDigest &&
+      run.syncRequests.length === 3 &&
+      run.commitRequests.length === 1 &&
+      admittedText.includes("digest — original retained") &&
+      admittedText.includes("expand(row:1)")
     check(
       "T4/F2: a spent fold offer does not refuse while a shortening move is still offered",
       run.ok || run.syncRequests.length >= 3,
       run.ok ? `${run.syncRequests.length} sync(s)` : `refused ${run.refusal?.code} after ${run.syncRequests.length} sync(s): ${errorText.slice(0, 160)}`,
     )
     check(
-      "T4/F2: the ladder tried the fold then followed the offered shortening to its outcome",
+      "T4/F2: the ladder tried the fold then followed the offered shortening to its applied digest marker, then admitted",
       foldWasAttempted &&
         shorteningWasAttempted &&
         (run.ok
-          ? JSON.stringify(run.event.messages).includes("Condensed summary.")
+          ? appliedDigestReachedAdmission
           : /(digest|shorten)/i.test(errorText) && /expedience/.test(errorText) && /(tried|spent|offered)/i.test(errorText)),
-      `commits=${run.commitRequests.length} syncs=${run.syncRequests.length} ok=${String(run.ok)}`,
+      `commits=${run.commitRequests.length} syncs=${run.syncRequests.length} applied=${sawAppliedDigest} markerInAdmission=${admittedText.includes("expand(row:1)")} ok=${String(run.ok)}`,
     )
     check(
       "T4/F2: after exhausting the offered shortening, refusal (if any) names both steps and why",
@@ -672,6 +704,252 @@ try {
     )
     check(
       "T4/F2b: the refusal leaves the host array untouched",
+      JSON.stringify(run.event.messages) === JSON.stringify(messages),
+      `${run.event.messages.length} message(s)`,
+    )
+  }
+
+  // --- T4/F3: a fold offered after max_folds_per_turn is reached is skipped; the
+  // refusal names the fold limit as why that step could not run, not merely that a
+  // fold was tried and was insufficient.
+  {
+    resetClock()
+    const { messages, model, settings, contextLimit } = floorFixture()
+    const world: World = {
+      settings: { ...settings, turn_work_budget_ms: 90_000, max_folds_per_turn: 1 },
+      model,
+      messages,
+      syncFn: (_request, index) => {
+        if (index === 0) {
+          return {
+            version: 2,
+            ok: true,
+            verb: "sync",
+            state: "over",
+            tokens: contextLimit,
+            moves: [{ kind: "fold", span: ["msg_a", "msg_b"] }],
+            fold: { token: "f_limit_first", sources: ["msg_a", "msg_b"], span: ["msg_a", "msg_b"], prompt: "Condense both rows." },
+          }
+        }
+        if (index === 1) {
+          return {
+            version: 2,
+            ok: true,
+            verb: "sync",
+            state: "over",
+            tokens: contextLimit,
+            moves: [
+              { kind: "digest", row: "msg_a", why: "expedience" },
+              { kind: "fold", span: ["msg_b"] },
+            ],
+            fold: { token: "f_limit_second", sources: ["msg_b"], span: ["msg_b"], prompt: "Condense the second row." },
+          }
+        }
+        return {
+          version: 2,
+          ok: true,
+          verb: "sync",
+          state: "over",
+          tokens: contextLimit,
+          moves: [{ kind: "fold", span: ["msg_b"] }],
+          fold: { token: "f_limit_third", sources: ["msg_b"], span: ["msg_b"], prompt: "Condense the second row." },
+        }
+      },
+    }
+    const run = await attempt(world, "ses_d_fold_limit")
+    const errorText = String(run.error ?? "")
+    const refusalText = JSON.stringify(run.refusal?.evidence ?? {})
+    check(
+      "T4/F3: a fold offered after max_folds_per_turn is reached is not taken; the exhausted turn refuses",
+      !run.ok && run.refusal?.code === "over_budget" && run.syncRequests.length === 3 && run.commitRequests.length === 1,
+      run.ok ? `admitted after ${run.syncRequests.length} sync(s)` : `${run.refusal?.code} after ${run.syncRequests.length} sync(s) commits=${run.commitRequests.length}`,
+    )
+    check(
+      "T4/F3: the refusal names the fold limit and the count/setting as why the further fold could not run",
+      /fold/i.test(errorText) &&
+        /max_folds_per_turn/i.test(errorText) &&
+        /\b1\b/.test(errorText) &&
+        /(limit|reached|cap)/i.test(errorText) &&
+        /(skipped|could not run|not run|not taken)/i.test(errorText) &&
+        /(digest|shorten)/i.test(errorText) &&
+        /expedience/.test(errorText) &&
+        /(floor)/i.test(errorText),
+      `message=${errorText.slice(0, 320)}`,
+    )
+    check(
+      "T4/F3: the refusal evidence records the fold limit skip separately from folds tried",
+      /"fold_limit_skipped":true/.test(refusalText) && /"max_folds_per_turn":1/.test(refusalText),
+      `evidence=${refusalText.slice(0, 200)}`,
+    )
+    check(
+      "T4/F3: the refusal leaves the host array untouched",
+      JSON.stringify(run.event.messages) === JSON.stringify(messages),
+      `${run.event.messages.length} message(s)`,
+    )
+  }
+
+  // --- T4/F4a: the over-budget repeated-span arm must not refuse while the same
+  // offer carries a digest/shortening move — it follows the shortening (applied
+  // digest evidence + marker) and admits; this mirrors the floor-arm spent fold
+  // handling (refuse only when no shortening is offered).
+  {
+    resetClock()
+    const { model, settings, contextLimit } = floorFixture()
+    // Over-budget, not floor-shortfall: the input itself exceeds the window, so the
+    // repeated-span arm at the over-budget branch is the one that decides this turn.
+    const messages = [user("msg_a", "x".repeat(16_000)), assistant("msg_b", "y".repeat(1_000))]
+    const est = estOf(messages)
+    const digestMarker =
+      "digest — original retained\nrow: 1\nretrieve: expand(row:1)\nkind: user\nchars: 3000\nsha256: " +
+      "b".repeat(64)
+    const digestStructural = {
+      kind: "digest",
+      row: 0,
+      seq: 1,
+      chars: digestMarker.length,
+      accept: "committed",
+    }
+    const projection = [
+      { kind: "summary", block: 1, at: "msg_a", covers: ["msg_a"], text: digestMarker },
+      { kind: "message", id: "msg_b" },
+    ]
+    let sawRepeatedSpan = false
+    let sawShorteningOffer = false
+    let sawAppliedDigest = false
+    const world: World = {
+      settings: { ...settings, turn_work_budget_ms: 90_000 },
+      model,
+      messages,
+      generateFn: async () => ({ text: "condensed record" }),
+      syncFn: (_request, index) => {
+        if (index === 0) {
+          return {
+            version: 2,
+            ok: true,
+            verb: "sync",
+            state: "over",
+            tokens: contextLimit,
+            moves: [{ kind: "fold", span: ["msg_a"] }],
+            fold: { token: "f_repeat", sources: ["msg_a"], span: ["msg_a"], prompt: "Condense msg_a." },
+          }
+        }
+        if (index === 1) {
+          sawRepeatedSpan = true
+          sawShorteningOffer = true
+          return {
+            version: 2,
+            ok: true,
+            verb: "sync",
+            state: "over",
+            tokens: contextLimit,
+            moves: [
+              { kind: "digest", row: "msg_a", why: "expedience" },
+              { kind: "fold", span: ["msg_a"] },
+            ],
+            // The same span already spent by the committed fold: mayTake is false,
+            // and the offer also carries a shortening move this arm must follow.
+            fold: { token: "f_repeat", sources: ["msg_a"], span: ["msg_a"], prompt: "Condense msg_a." },
+          }
+        }
+        sawAppliedDigest =
+          digestStructural.kind === "digest" &&
+          digestStructural.accept === "committed" &&
+          digestMarker.includes("retrieve: expand(row:1)")
+        return {
+          version: 2,
+          ok: true,
+          verb: "sync",
+          state: "within",
+          tokens: 40,
+          target_tokens: Number(contextLimit * 0.75),
+          moves: [digestStructural],
+          structural: digestStructural,
+          projection,
+          terminal: { kind: "within" },
+        }
+      },
+    }
+    const run = await attempt(world, "ses_d_repeat_shorten")
+    const errorText = String(run.error ?? "")
+    const admittedText = JSON.stringify(run.event.messages)
+    const appliedDigestReachedAdmission =
+      run.ok &&
+      sawAppliedDigest &&
+      run.syncRequests.length === 3 &&
+      run.commitRequests.length === 1 &&
+      admittedText.includes("digest — original retained") &&
+      admittedText.includes("expand(row:1)")
+    check(
+      "T4/F4a: a repeated spent-span fold offer with a shortening move does not refuse; it follows the shortening and admits",
+      est > contextLimit && sawRepeatedSpan && sawShorteningOffer && appliedDigestReachedAdmission,
+      `est=${est} budget=${contextLimit} ok=${String(run.ok)} code=${run.refusal?.code} syncs=${run.syncRequests.length} commits=${run.commitRequests.length} applied=${sawAppliedDigest} markerInAdmission=${admittedText.includes("expand(row:1)")} error=${errorText.slice(0, 180)}`,
+    )
+  }
+
+  // --- T4/F4b: the complementary arm — repeated span with NO shortening offered
+  // refuses, enumerates the tried/spent fold and the absent shortening with why
+  // insufficient, keeps its evidence intact, and leaves the host array untouched.
+  {
+    resetClock()
+    const { model, settings, contextLimit } = floorFixture()
+    const messages = [user("msg_a", "x".repeat(16_000)), assistant("msg_b", "y".repeat(1_000))]
+    const est = estOf(messages)
+    const world: World = {
+      settings: { ...settings, turn_work_budget_ms: 90_000 },
+      model,
+      messages,
+      generateFn: async () => ({ text: "condensed record" }),
+      syncFn: (_request, index) => {
+        if (index === 0) {
+          return {
+            version: 2,
+            ok: true,
+            verb: "sync",
+            state: "over",
+            tokens: contextLimit,
+            moves: [{ kind: "fold", span: ["msg_a"] }],
+            fold: { token: "f_repeat_only", sources: ["msg_a"], span: ["msg_a"], prompt: "Condense msg_a." },
+          }
+        }
+        return {
+          version: 2,
+          ok: true,
+          verb: "sync",
+          state: "over",
+          tokens: contextLimit,
+          moves: [{ kind: "fold", span: ["msg_a"] }],
+          fold: { token: "f_repeat_only", sources: ["msg_a"], span: ["msg_a"], prompt: "Condense msg_a." },
+        }
+      },
+    }
+    const run = await attempt(world, "ses_d_repeat_no_shorten")
+    const errorText = String(run.error ?? "")
+    const refusalText = JSON.stringify(run.refusal?.evidence ?? {})
+    check(
+      "T4/F4b: repeated span with no shortening offered refuses without re-buying the fold",
+      est > contextLimit && !run.ok && run.refusal?.code === "over_budget" && run.syncRequests.length === 2 && run.commitRequests.length === 1,
+      `est=${est} budget=${contextLimit} ${run.ok ? `admitted after ${run.syncRequests.length} sync(s)` : `${run.refusal?.code} after ${run.syncRequests.length} sync(s) commits=${run.commitRequests.length}`}`,
+    )
+    check(
+      "T4/F4b: refusal enumerates the spent fold, the absent shortening, and why it is insufficient",
+      /fold/i.test(errorText) &&
+        /span/i.test(errorText) &&
+        /(spent|tried|already)/i.test(errorText) &&
+        /(no shortening|shortening.*not offered|no digest|digest.*not offered)/i.test(errorText) &&
+        /(deficit|over target|still|remain)/i.test(errorText),
+      `message=${errorText.slice(0, 260)}`,
+    )
+    check(
+      "T4/F4b: refusal evidence is intact (span, folds, commits, digests, shortening_offered false, offered)",
+      /"span":\["msg_a"\]/.test(refusalText) &&
+        /"folds":1/.test(refusalText) &&
+        /"commits":1/.test(refusalText) &&
+        /"shortening_offered":false/.test(refusalText) &&
+        /"offered":\[/.test(refusalText),
+      `evidence=${refusalText.slice(0, 220)}`,
+    )
+    check(
+      "T4/F4b: the refusal leaves the host array untouched",
       JSON.stringify(run.event.messages) === JSON.stringify(messages),
       `${run.event.messages.length} message(s)`,
     )
