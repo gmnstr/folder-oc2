@@ -439,6 +439,116 @@ try {
     const admitted = run.events.filter((entry) => entry.kind === "admission")
     check("B7: admission evidence reports the 40 s worker wait", admitted.length === 1 && admitted[0]?.detail?.blocked_ms === 40_000, JSON.stringify(admitted.map((entry) => entry.detail?.blocked_ms)))
   }
+
+  // -------------------------------------------------------------------------
+  // B8 — the probe shape: three committed summaries spend 120 s of worker
+  // time on a loose budget, the daemon keeps answering over target with no
+  // move, and the repeat guard ends the turn `over_budget`. The refusal must
+  // still report the blocked time the admission accumulated.
+  // -------------------------------------------------------------------------
+  {
+    resetClock()
+    const messages = [user("u1", "x".repeat(12_000)), user("u2", "y".repeat(12_000)), user("u3", "z".repeat(12_000)), assistant("a1", "noted")]
+    const world: World = {
+      settings: policy({ ...SMALL_OVERRIDES, turn_work_budget_ms: 1_000_000 }),
+      model: SMALL_MODEL,
+      messages,
+      syncFn: (request, index) => {
+        const target = Number(request.target_tokens)
+        if (index < 3) {
+          const id = ["u1", "u2", "u3"][index]
+          return {
+            version: 2,
+            ok: true,
+            verb: "sync",
+            state: "over",
+            tokens: target + 5_000,
+            moves: [{ kind: "fold", span: [id] }],
+            fold: { token: `f${index + 1}`, sources: [id], span: [id], prompt: "Condense one row." },
+          }
+        }
+        // The same over-target answer twice: the repeat guard ends the turn.
+        return { version: 2, ok: true, verb: "sync", state: "over", tokens: target + 5_000, moves: [], projection: [] }
+      },
+      generateFn: async () => {
+        now += 40_000
+        return { text: "condensed record" }
+      },
+    }
+    const run = await attempt(world, "ses_wb_over_budget")
+    check("B8: three summaries were committed before the refusal", run.commitRequests.length === 3, `${run.commitRequests.length} commit(s)`)
+    check("B8: the repeated over-target reply refuses over_budget", !run.ok && run.refusal?.code === "over_budget", String(run.refusal?.code ?? "admitted"))
+    check(
+      "B8: the over_budget refusal reports the accumulated worker wait",
+      run.refusal?.evidence?.blocked_ms === 120_000,
+      JSON.stringify(run.refusal?.evidence?.blocked_ms ?? null),
+    )
+    const refused = run.events.filter((entry) => entry.kind === "refusal")
+    check(
+      "B8: the refusal event reports the accumulated worker wait",
+      refused.length === 1 && refused[0]?.detail?.blocked_ms === 120_000,
+      JSON.stringify(refused.map((entry) => entry.detail?.blocked_ms)),
+    )
+    check(
+      "B8: the refusal keeps the progress evidence it already carried",
+      run.refusal?.evidence?.progress?.commits === 3 && Array.isArray(run.refusal?.evidence?.offered),
+      JSON.stringify({ progress: run.refusal?.evidence?.progress ?? null, offered: Array.isArray(run.refusal?.evidence?.offered) }),
+    )
+  }
+
+  // -------------------------------------------------------------------------
+  // B9 — a commit asked after a 40 s worker wait ends unresolved: the
+  // commit_unresolved refusal must carry the blocked time too, not null.
+  // -------------------------------------------------------------------------
+  {
+    resetClock()
+    const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
+    const world: World = {
+      settings: policy({ ...SMALL_OVERRIDES, turn_work_budget_ms: 90_000 }),
+      model: SMALL_MODEL,
+      messages,
+      syncFn: (request, index) => {
+        if (index === 0) {
+          return {
+            version: 2,
+            ok: true,
+            verb: "sync",
+            state: "over",
+            tokens: Number(request.target_tokens) + 5_000,
+            moves: [{ kind: "fold", span: ["u1"] }],
+            fold: { token: "f1", sources: ["u1"], span: ["u1"], prompt: "Condense one row." },
+          }
+        }
+        throw new Error("unexpected additional sync")
+      },
+      generateFn: async () => {
+        now += 40_000
+        return { text: "condensed record" }
+      },
+      commitFn: () => {
+        throw new Error("the backend did not answer within 120000ms")
+      },
+    }
+    const run = await attempt(world, "ses_wb_commit_unresolved")
+    check("B9: the fold's worker was waited on once", run.generateCalls === 1, `${run.generateCalls} generate call(s)`)
+    check("B9: the lost commit refuses commit_unresolved", !run.ok && run.refusal?.code === "commit_unresolved", String(run.refusal?.code ?? "admitted"))
+    check(
+      "B9: the commit_unresolved refusal reports the worker wait",
+      run.refusal?.evidence?.blocked_ms === 40_000,
+      JSON.stringify(run.refusal?.evidence?.blocked_ms ?? null),
+    )
+    const refused = run.events.filter((entry) => entry.kind === "refusal")
+    check(
+      "B9: the refusal event reports the worker wait",
+      refused.length === 1 && refused[0]?.detail?.blocked_ms === 40_000,
+      JSON.stringify(refused.map((entry) => entry.detail?.blocked_ms)),
+    )
+    check(
+      "B9: the refusal keeps the fold evidence it already carried",
+      run.refusal?.evidence?.fold_token === "f1" && run.refusal?.evidence?.code === "no_reply",
+      JSON.stringify({ fold_token: run.refusal?.evidence?.fold_token ?? null, code: run.refusal?.evidence?.code ?? null }),
+    )
+  }
 } finally {
   Date.now = realNow
 }

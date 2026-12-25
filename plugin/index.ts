@@ -3565,19 +3565,28 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
     show: (text) => deps.notify?.show(text, sessionOf(event)),
     shown: deps.notify != null,
   })
+  /** Elapsed time this turn spent waiting on summary workers it awaited, in ms.
+   * Held out here so the refusal seam below stamps it on every refusal — sendSync,
+   * terminalRefusal, foldCoverage and the loop arms alike — instead of depending on
+   * each throw site remembering to carry it. */
+  const blocked = { ms: 0 }
   try {
-    await runContext(deps, event, notice)
+    await runContext(deps, event, notice, blocked)
   } catch (error) {
     if (error instanceof Refusal) {
       const evidence = (error.evidence ?? {}) as Record<string, unknown>
+      const blocked_ms = typeof evidence.blocked_ms === "number" ? evidence.blocked_ms : blocked.ms
       deps.events?.append("refusal", sessionOf(event), {
         code: error.code,
         deficit: typeof evidence.deficit === "number" ? evidence.deficit : null,
         rules: rulesOf(evidence),
         budget: typeof evidence.budget === "number" ? evidence.budget : null,
         messages: typeof evidence.messages === "number" ? evidence.messages : null,
-        blocked_ms: typeof evidence.blocked_ms === "number" ? evidence.blocked_ms : null,
+        blocked_ms,
       })
+      if (typeof evidence.blocked_ms !== "number") {
+        throw new Refusal(error.code, error.message, { ...evidence, blocked_ms })
+      }
     }
     throw error
   } finally {
@@ -3586,15 +3595,11 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
   }
 }
 
-async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Promise<void> {
+async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, blocked: { ms: number }): Promise<void> {
   const { options, windows, settings } = deps
   if (deps.enabled === false) return
   const sessionID = String(event?.sessionID ?? "")
   if (!sessionID) return
-  /** Elapsed time this turn spent waiting on summary workers it awaited, in ms.
-   * Carried on every admission line (and the deadline refusal evidence) through the
-   * existing event log, so the suite can read blocked turn time without new telemetry. */
-  let blockedMs = 0
   const model = event?.model ?? {}
   const key = modelKey(model)
   const messages = messagesOf(event?.messages)
@@ -3696,7 +3701,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       messages: messages.length,
       dispatch: "host",
       reason: "no context window known",
-      blocked_ms: blockedMs,
+      blocked_ms: blocked.ms,
     })
     log(`no context window known for ${key}; the request is left untouched`)
     return
@@ -4076,7 +4081,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           removed: Math.max(0, messages.length - remembered.length),
           dispatch: "replay",
           replay: true,
-          blocked_ms: blockedMs,
+          blocked_ms: blocked.ms,
         })
         info(
           `replayed the decision for an identical request: ${replay.tier} tier, ` +
@@ -4153,7 +4158,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       removed: 0,
       dispatch: "host",
       reason: "no rows to fold",
-      blocked_ms: blockedMs,
+      blocked_ms: blocked.ms,
     })
     return
   }
@@ -4223,7 +4228,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     } finally {
       const waited = Date.now() - started
       deadline += waited
-      blockedMs += waited
+      blocked.ms += waited
     }
   }
   /** The closest wire deficit seen so far, and how many commits have been observed here.
@@ -4339,7 +4344,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         `the turn's ${settings.turn_work_budget_ms}ms work budget was spent between moves while the request ` +
           `is still ${deficit} tokens over target; ${commits} move(s) were committed this attempt, the committed ` +
           `state is durable and the next attempt resumes from it`,
-        { progress: { commits, folds, moves }, remaining: { deficit }, offered: offer, digests, blocked_ms: blockedMs },
+        { progress: { commits, folds, moves }, remaining: { deficit }, offered: offer, digests, blocked_ms: blocked.ms },
       )
       log(refusal.message)
       throw refusal
@@ -4680,7 +4685,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           model: key,
           messages: messages.length,
           dispatch: "host",
-          blocked_ms: blockedMs,
+          blocked_ms: blocked.ms,
         })
         record(messages)
         info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
@@ -4737,7 +4742,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         model: key,
         messages: messages.length,
         dispatch: "host",
-        blocked_ms: blockedMs,
+        blocked_ms: blocked.ms,
       })
       record(messages)
       info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
@@ -4923,7 +4928,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           messages: final.length,
           removed: messages.length - final.length,
           dispatch: dispatched,
-          blocked_ms: blockedMs,
+          blocked_ms: blocked.ms,
         })
         const owed = dispatched === "projection" ? takeOwedNotice(deps, sessionID, handoffOf(deps)?.last.get(sessionID)?.entries ?? entries) : undefined
         if ((commits > 0 || owed !== undefined) && dispatched === "projection") {
