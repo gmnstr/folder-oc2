@@ -4184,6 +4184,9 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
    * taken — both reported as they arrived, neither interpreted here. */
   let offer: ReadonlyArray<Record<string, unknown>> = []
   let digests: string[] = []
+  /** Whether a floor-ladder reply this attempt offered a non-fold (shortening)
+   * move. Refusals then report that step as offered/followed, never as untried. */
+  let shorteningOffered = false
   /** Spans the summariser already spent a move on this attempt, how many sections
    * the proposal that spent each one asked its answer for, and whether that attempt
    * failed: a failure is not a retry licence, so the same span is not proposed to it
@@ -4327,7 +4330,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
   for (;;) {
     const closer = moves > 0 && closestDeficit !== undefined && deficit < closestDeficit
     const committedNow = commits > seenCommits
-    const modelFreeOffered = offer.some((move) => typeof move?.kind === "string" && move.kind !== "fold")
+    const offeredReduction = offer.some((move) => typeof move?.kind === "string" && move.kind.length > 0)
     if (moves > 0 && (closestDeficit === undefined || deficit < closestDeficit)) closestDeficit = deficit
     seenCommits = commits
     if (
@@ -4337,13 +4340,19 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
       deficit > 0 &&
       !closer &&
       !committedNow &&
-      !modelFreeOffered
+      !offeredReduction
     ) {
+      const shorteningStep =
+        shorteningOffered || digests.length > 0
+          ? `shortening offered (${digests.join(", ") || "no reason given"}) and followed but still not enough`
+          : "shortening not offered"
       const refusal = new Refusal(
         "not_converged",
         `the turn's ${settings.turn_work_budget_ms}ms work budget was spent between moves while the request ` +
           `is still ${deficit} tokens over target; ${commits} move(s) were committed this attempt, the committed ` +
-          `state is durable and the next attempt resumes from it`,
+          `state is durable and the next attempt resumes from it; steps tried: folds started ${folds}, ` +
+          `committed ${commits}; ${shorteningStep}; the daemon offers no further fold or shortening move for ` +
+          `the remaining ${deficit} tokens, so another move would not be enough`,
         { progress: { commits, folds, moves }, remaining: { deficit }, offered: offer, digests, blocked_ms: blocked.ms },
       )
       log(refusal.message)
@@ -5060,24 +5069,29 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         margin: settings.admission_margin,
         messages: messages.length,
       }
+      const shorteningOffer = offer.some((move) => typeof move?.kind === "string" && move.kind !== "fold")
+      if (shorteningOffer) shorteningOffered = true
       if (reply.fold !== null && reply.fold !== undefined) {
         const coverage = foldCoverage(reply.fold)
         if (!mayTake(coverage.key, foldSections(reply.fold))) {
           // C5 (a): the same span, bought and spent once already. Taking it again
           // would produce the same failure and buy nothing. The one repeat that is
           // not a retry — the daemon's batch-to-single fallback — is what `mayTake`
-          // admits, and it is admitted once.
-          const refusal = new Refusal(
-            "over_budget",
-            `the answer is ${need} tokens short of its ${settings.output_floor_tokens}-token floor and the only fold the ` +
-              `daemon offers covers the span (${coverage.key}) this attempt has already spent a move on; the input fits ` +
-              `at ${verdict.est} tokens, so no further run is bought and this turn is refused here`,
-            { ...shortOf, span: coverage.sources, folds, commits, digests },
-          )
-          log(refusal.message)
-          throw refusal
-        }
-        if (folds < settings.max_folds_per_turn) {
+          // admits, and it is admitted once. A shortening move the daemon still
+          // offers is processed below before this refusal can end the turn.
+          if (!shorteningOffer) {
+            const refusal = new Refusal(
+              "over_budget",
+              `the answer is ${need} tokens short of its ${settings.output_floor_tokens}-token floor and the only fold the ` +
+                `daemon offers covers the span (${coverage.key}) this attempt already tried (${folds} fold(s) started, ` +
+                `${commits} committed) and it was not enough; the input fits at ${verdict.est} tokens and no shortening ` +
+                `(digest) move was offered, so no further run is bought and this turn is refused here`,
+              { ...shortOf, span: coverage.sources, folds, commits, digests, offered: offer, tried: [...tried.keys()] },
+            )
+            log(refusal.message)
+            throw refusal
+          }
+        } else if (folds < settings.max_folds_per_turn) {
           await takeFold(
             reply.fold,
             `a commit of fold ${reply.fold.token} was sent and its outcome was not confirmed, so ` +
@@ -5092,11 +5106,22 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
       // Nothing this hook may take that the floor is waiting for. One model-free move
       // may still lower the measured input, so the daemon gets the sync it would get
       // anyway; a daemon with nothing new to say is refused by the signature check.
-      if (offer.some((move) => typeof move?.kind === "string" && move.kind !== "fold")) {
+      if (shorteningOffer) {
         deficit = Math.max(deficit, need)
         previousSignature = ""
         continue
       }
+      const foldStepText =
+        folds > 0 || commits > 0 || tried.size > 0
+          ? `the fold step was tried (${folds} fold(s) started, ${commits} committed) and did not bring the answer to its floor`
+          : "no fold was offered (fold not offered and cannot be tried)"
+      const shorteningStepText =
+        shorteningOffered || digests.length > 0
+          ? `the shortening move was offered by the daemon` +
+            `${digests.length > 0 ? ` (digest: ${digests.join(", ")})` : ""}` +
+            ` and followed, but the input still leaves the answer ${need} tokens short of its ` +
+            `${settings.output_floor_tokens}-token floor`
+          : "no shortening (digest) move was offered"
       if (stop !== undefined) {
         // F2: this arm is reached only with no fold and no model-free move left, which
         // is exactly the state the terminal describes — so it is the cause, and the
@@ -5104,16 +5129,16 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         refuseTerminal(
           `The array fits the message budget at ${verdict.est} tokens but the answer is left ${need} tokens under ` +
             `its ${settings.output_floor_tokens}-token floor (${limit} − ${verdict.est} − ${settings.admission_margin} ` +
-            `= ${answer.room} tokens of room), and no fold or model-free move can lower the input further.`,
+            `= ${answer.room} tokens of room); steps tried: ${foldStepText}; ${shorteningStepText}.`,
         )
       }
       const refusal = new Refusal(
         "over_budget",
         `the request fits the ${budget}-token message budget at ${verdict.est} tokens, but the answer is left ${need} ` +
           `tokens under its ${settings.output_floor_tokens}-token floor (${limit} − ${verdict.est} − ` +
-          `${settings.admission_margin} = ${answer.room} tokens of room) and the daemon offers no fold or model-free ` +
-          `move that could lower the input; the turn is refused here instead of dispatching an answer that would be cut`,
-        { ...shortOf, offered: offer, folds, commits, progress: { commits, folds, moves }, digests },
+          `${settings.admission_margin} = ${answer.room} tokens of room); steps tried: ${foldStepText}; ` +
+          `${shorteningStepText}; the turn is refused here instead of dispatching an answer that would be cut`,
+        { ...shortOf, offered: offer, folds, commits, progress: { commits, folds, moves }, digests, shortening_offered: shorteningOffered, tried: [...tried.keys()] },
       )
       log(refusal.message)
       throw refusal
