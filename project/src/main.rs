@@ -8748,11 +8748,12 @@ fn fit_span(
 
 /// While over target, a leading whole group — or plain rows ahead of one — that
 /// releases below the pressured floor is a foldable start, not a refusal. Roam
-/// into the adjacent whole groups that follow it in `original` until the fold
-/// clears the floor, without crossing the protected release cap or splitting a
-/// group. The planner lifts the cap of a whole-group span like this one to its
-/// rendered size, bounded by the summariser input share, so the ordinary row
-/// budget is not a reason to refuse at this seam.
+/// forward through the rows that follow it in `original` — carrying plain rows
+/// whole, never cutting them — into adjacent whole groups until the fold clears
+/// the floor, without crossing the protected release cap or splitting a group.
+/// The planner lifts the cap of a whole-group span like this one to its rendered
+/// size, bounded by the summariser input share, so the ordinary row budget is
+/// not a reason to refuse at this seam.
 fn roam_to_floor(
     host: &DurableHost,
     view: &RenderView,
@@ -8770,26 +8771,7 @@ fn roam_to_floor(
     {
         return None;
     }
-    // Leading plain rows before a base's first group (r2/r3) are part of the
-    // span selected by `fit_span`; ungrouped rows *after* a base group are a
-    // barrier this roam may not cross. If `fit_span`'s ordinary prefix already
-    // ended on such trailing plain rows, decline the roam instead of stretching
-    // the fold across them into a later group.
-    let grouped = |id: &MsgId| host
-        .history
-        .get(*id)
-        .and_then(|message| message.group)
-        .is_some();
-    if base.iter().any(|id| grouped(id)) && !grouped(base.last().expect("base is not empty")) {
-        return None;
-    }
     for end in (base.len() + 1)..=original.len() {
-        // Roam may extend only through adjacent whole-group rows after the
-        // base: stop before an ungrouped row (or a partial group, which
-        // `whole_group_span` refuses below).
-        if !grouped(&original[end - 1]) {
-            break;
-        }
         let candidate = &original[..end];
         let release = span_release(view, candidate, shared);
         if release > release_cap {
@@ -22932,53 +22914,98 @@ mod review_fault_ab_tests {
         let c2 = s.commit("the second oversized group in order", &token2).expect("second commit");
         assert!(c2["tokens"].as_u64().unwrap_or(u64::MAX) < second["tokens"].as_u64().unwrap_or(0), "the second fold also releases tokens");
     }
-    #[test]
-    fn roaming_does_not_cross_an_ungrouped_row_after_the_base_group() {
-        let small_call = "call_small_roam_guard";
-        let big_call = "call_big_roam_guard";
-        let mut rows = vec![
-            Row {
-                id: "msg_000".to_string(),
-                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": small_call, "name": "read"}]}),
-            },
-            Row {
-                id: "msg_001".to_string(),
-                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": small_call, "result": {"output": "small old group words ".repeat(70)}}]}),
-            },
-            Row {
-                id: "msg_002".to_string(),
-                raw: serde_json::json!({"type": "user", "text": format!("UNGROUPEDROW {} UNGROUPEDEND", "u".repeat(800))}),
-            },
-            Row {
-                id: "msg_003".to_string(),
-                raw: serde_json::json!({"type": "assistant", "content": [{"type": "tool-call", "id": big_call, "name": "read"}]}),
-            },
-        ];
-        for i in 0..3 {
-            let output = format!("bounded words for the guarded next group {i} ").repeat(1000);
-            rows.push(Row {
-                id: format!("msg_{:03}", i + 4),
-                raw: serde_json::json!({"type": "tool", "content": [{"type": "tool-result", "id": big_call, "result": {"output": output}}]}),
-            });
+    fn r7_shape(small: usize, users: usize) -> (Vec<Row>, Vec<String>) {
+        let mut rows = step(0, 1, small);
+        let mut texts = Vec::new();
+        for u in 0..users {
+            let row = user(&format!("msg_u{u}"), 600);
+            if let Some(text) = row.raw.get("text").and_then(|value| value.as_str()) {
+                texts.push(text.to_string());
+            }
+            rows.push(row);
         }
-        rows.extend(tail_material("guard", 60));
-        let mut session = plain_session(scratch("roam-ungrouped-guard"), "ses_roam_ungrouped_guard", 200_000);
-        session.move_cap = Some(0);
-        let pressure = serde_json::json!({"tokens": 200_001});
-        let reply = session.sync_with(&rows, Some(&pressure), None, None, None).expect("sync");
-        if let Some(prompt) = reply["fold"]["prompt"].as_str() {
-            assert!(!prompt.contains("UNGROUPEDROW"), "a roam must not swallow an ungrouped row after its base: {reply}");
-            assert!(!prompt.contains("### msg_002"), "the ungrouped row is not covered by the roamed fold");
-            assert!(!prompt.contains("bounded words for the guarded next group"), "the roam stops before the ungrouped barrier instead of reaching the group beyond it");
-        } else {
+        for n in 1..6 {
+            rows.extend(step(n, 11, 11_800));
+        }
+        (rows, texts)
+    }
+
+    fn assert_r7_variant(label: &str, small: usize, users: usize, window: u64, range: Option<(usize, usize)>) {
+        let (rows, user_texts) = r7_shape(small, users);
+        let mut session = Session::new(
+            scratch(&format!("r7-{label}")),
+            &format!("ses_r7_{}", label.replace([' ', '+'], "_")),
+            window,
+            bili(),
+        );
+        let reply = session.sync(&rows, None, None).expect("sync");
+        println!(
+            "REVIEW r7 {label}: offered={} state={} chars={:?} terminal={}",
+            reply["fold"]["prompt"].is_string(),
+            reply["state"],
+            reply["fold"]["prompt"].as_str().map(|p| p.chars().count()),
+            reply["terminal"],
+        );
+        let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| {
+            panic!(
+                "r7 {label}: a user message between steps must not stop the fold; state={} terminal={}",
+                reply["state"], reply["terminal"]
+            )
+        });
+        assert_eq!(reply["state"], "over", "r7 {label} must run while over target: {reply}");
+        assert!(reply["terminal"].is_null(), "r7 {label}: an open fold is not a terminal failure: {}", reply["terminal"]);
+        let chars = prompt.chars().count();
+        if let Some((low, high)) = range {
             assert!(
-                reply["fold"].is_null(),
-                "without a legal adjacent whole group the roam declines instead of stretching over ungrouped rows: {reply}"
+                (low..=high).contains(&chars),
+                "r7 {label}: prompt {chars} chars is outside the recorded predecessor range {low}..={high}"
             );
-            assert_eq!(reply["terminal"]["kind"], "within");
         }
-        assert_eq!(session.policy().prompt_share_chars, 600_000);
-        assert_eq!(session.policy().prompt_chars, 120_000);
+        for text in &user_texts {
+            assert!(
+                prompt.contains(text.as_str()),
+                "r7 {label}: the user message must be carried verbatim, not cut or dropped"
+            );
+            assert!(
+                !prompt.contains("characters left out"),
+                "r7 {label}: a fold under the window does not shorten any row"
+            );
+        }
+        for i in 0..11 {
+            assert!(
+                prompt.contains(&format!("TAILMARK_1_{i}")),
+                "r7 {label}: the first oversized group is folded whole (end {i} missing)"
+            );
+        }
+        assert!(
+            !prompt.contains("TAILMARK_2_"),
+            "r7 {label}: the fold stops after the first whole group rather than cutting it"
+        );
+    }
+
+    #[test]
+    fn r7_one_user_message_between_a_small_step_and_a_large_one() {
+        assert_r7_variant("small+1user", 1_200, 1, 120_000, Some((134_582, 136_014)));
+    }
+
+    #[test]
+    fn r7_two_user_messages_between_a_small_step_and_a_large_one() {
+        assert_r7_variant("small+2user", 1_200, 2, 120_000, None);
+    }
+
+    #[test]
+    fn r7_two_small_steps_before_a_user_message_and_a_large_one() {
+        assert_r7_variant("2x small", 400, 1, 120_000, None);
+    }
+
+    #[test]
+    fn r7_one_user_message_between_steps_at_an_80000_token_window() {
+        assert_r7_variant("win80k", 1_200, 1, 80_000, None);
+    }
+
+    #[test]
+    fn r7_control_without_a_user_message_between_steps() {
+        assert_r7_variant("control no user", 1_200, 0, 120_000, None);
     }
 
 }
