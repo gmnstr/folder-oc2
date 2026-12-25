@@ -9,7 +9,7 @@ import { buildSchedule, checkInterleaving, parseRepeats, rotatedArms } from "../
 import { loadManifest, loadScoringForTask, loadFactsForTask, loadProbesForTask } from "../src/manifest"
 import { buildCleanEnv } from "../src/config"
 import { computeRequestCost, sha256Hex } from "../src/util"
-import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts } from "../src/runner"
+import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts, hashFolderPackage, verifyPinnedDaemonProvenance } from "../src/runner"
 import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } from "../src/grading"
 import { ANGLE_IDS, ARMS, type Arm, type RawLiveRun, type ResolvedCaps } from "../src/types"
 import { loadBaselineConstants } from "../src/config"
@@ -84,6 +84,36 @@ function expectedFrozenDaemonDigest(): string {
   const rows = provenanceRows("daemon/")
   equal(rows.length, 1, `PROVENANCE daemon rows expected 1, got ${rows.length}`)
   return rows[0]!.sha
+}
+
+function expectedFrozenPackageDigest(): string {
+  const text = readFileSync(join(suiteDir, "pinned-arm", "PROVENANCE.md"), "utf8")
+  const m = /Expected pinned package digest \(folderPackageTree\): `([0-9a-f]{64})`/.exec(text)
+  ok(m, "PROVENANCE.md records Expected pinned package digest (folderPackageTree)")
+  return m![1]!
+}
+
+function expectedPackageDigestFromPaths(pluginPath: string): string {
+  const packageRoot = dirname(resolve(pluginPath))
+  const entries: Array<[string, string]> = []
+  const addFile = (abs: string, rel: string): void => {
+    entries.push([rel, sha256Hex(readFileSync(abs))])
+  }
+  const addTree = (dir: string, prefix: string): void => {
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) return
+    for (const abs of walkFiles(dir)) {
+      const rel = abs.slice(dir.length + 1).split("\\").join("/")
+      addFile(abs, `${prefix}${rel}`)
+    }
+  }
+  addTree(pluginPath, "plugin/")
+  addTree(join(packageRoot, "tools"), "tools/")
+  const settingsFile = join(packageRoot, "project", "settings-v3.json")
+  if (existsSync(settingsFile)) addFile(settingsFile, "project/settings-v3.json")
+  addTree(join(packageRoot, "project", "profiles"), "project/profiles/")
+  addTree(join(packageRoot, "protocol"), "protocol/")
+  entries.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+  return sha256Hex(entries.map(([rel, sha]) => `${rel}:${sha}\n`).join(""))
 }
 
 function makeStubArtifacts(name: string): { opencodeBin: string; folderPlugin: string; folderDaemon: string; biliPlugin: string; biliDist: string } {
@@ -410,7 +440,7 @@ async function main(): Promise<void> {
     equal(perRunHashes.length, 9)
     for (const runHashes of perRunHashes) deepEqual(runHashes, meta.runtime_hashes, "per-run runtime_hashes equal meta.json runtime_hashes")
     deepEqual(res.meta.runtime_hashes, meta.runtime_hashes, "returned meta runtime_hashes equal meta.json")
-    for (const key of ["opencode", "folderPlugin", "folderPluginTree", "folderDaemon", "biliPlugin", "biliDist"]) {
+    for (const key of ["opencode", "folderPlugin", "folderPluginTree", "folderPackageTree", "folderDaemon", "biliPlugin", "biliDist"]) {
       const value = meta.runtime_hashes[key]
       ok(typeof value === "string" && /^[0-9a-f]{64}$/.test(value), `fake mode runtime_hashes.${key} is a real sha256 (got ${String(value)})`)
     }
@@ -421,9 +451,12 @@ async function main(): Promise<void> {
   await check("fake runtime hash recording: full plugin tree digest, meta/per-run parity, manifest compare compatibility", async () => {
     const expectedPlugin = expectedFrozenPluginDigests()
     const expectedDaemon = expectedFrozenDaemonDigest()
+    const expectedPackage = expectedFrozenPackageDigest()
     const frozenPlugin = join(suiteDir, "pinned-arm", "plugin")
     const frozenDaemon = join(suiteDir, "pinned-arm", "daemon", "folder-oc2d")
     equal(walkFiles(frozenPlugin).length, expectedPlugin.fileCount, "frozen plugin tree matches PROVENANCE row count")
+    equal(expectedPackageDigestFromPaths(frozenPlugin), expectedPackage, "PROVENANCE package digest matches independent include-set walk")
+    equal(hashFolderPackage(frozenPlugin), expectedPackage, "hashFolderPackage matches PROVENANCE package digest")
 
     const frozenStubs = makeStubArtifacts("hash-frozen-stubs")
     const outFrozen = join(root, "hash-frozen")
@@ -436,8 +469,9 @@ async function main(): Promise<void> {
     const metaFrozen = JSON.parse(readFileSync(join(outFrozen, "meta.json"), "utf8")) as { runtime_hashes: Record<string, string | null> }
     equal(metaFrozen.runtime_hashes.folderPlugin, expectedPlugin.index, "folderPlugin stays index.ts hash")
     equal(metaFrozen.runtime_hashes.folderPluginTree, expectedPlugin.tree, "folderPluginTree matches PROVENANCE.md-derived full tree digest")
+    equal(metaFrozen.runtime_hashes.folderPackageTree, expectedPackage, "folderPackageTree matches PROVENANCE.md-derived package digest")
     equal(metaFrozen.runtime_hashes.folderDaemon, expectedDaemon, "frozen daemon hash matches PROVENANCE.md")
-    for (const key of ["opencode", "folderPlugin", "folderPluginTree", "folderDaemon", "biliPlugin", "biliDist"]) {
+    for (const key of ["opencode", "folderPlugin", "folderPluginTree", "folderPackageTree", "folderDaemon", "biliPlugin", "biliDist"]) {
       const value = metaFrozen.runtime_hashes[key]
       ok(typeof value === "string" && /^[0-9a-f]{64}$/.test(value), `fake mode hash non-null for ${key} (got ${String(value)})`)
     }
@@ -445,32 +479,45 @@ async function main(): Promise<void> {
     const rawFrozen = JSON.parse(readFileSync(join(outFrozen, "runs", frozenRunDir, "raw.json"), "utf8")) as RawLiveRun
     deepEqual((rawFrozen.configSummary as Record<string, unknown>).runtime_hashes, metaFrozen.runtime_hashes, "meta runtime_hashes equals per-run fake hash values")
 
-    // Legacy manifest entry only: folderPlugin index comparison stays, absent folderPluginTree entry is record-only.
+    // Legacy manifest entry only: folderPlugin index comparison stays, absent tree/package entries are record-only.
     const legacy = verifyArtifacts({ folderPlugin: frozenPlugin }, [
       { role: "folderPlugin", destination: frozenPlugin, sha256: expectedPlugin.index },
     ], null)
     equal(legacy.errors.length, 0, legacy.errors.join("; "))
     equal(legacy.hashes.folderPlugin, expectedPlugin.index)
     equal(legacy.hashes.folderPluginTree, expectedPlugin.tree)
+    equal(legacy.hashes.folderPackageTree, expectedPackage)
     ok(!legacy.notes.some((n) => n.includes("folderPluginTree")), "absent folderPluginTree manifest entry is record-only, not failure")
+    ok(!legacy.notes.some((n) => n.includes("folderPackageTree")), "absent folderPackageTree manifest entry is record-only, not failure")
 
-    // New tree entry sharing the plugin directory destination: both index and tree checks run without collision.
+    // New tree/package entries sharing the plugin directory destination: index, tree and package checks run without collision.
     const both = verifyArtifacts({ folderPlugin: frozenPlugin }, [
       { role: "folderPlugin", destination: frozenPlugin, sha256: expectedPlugin.index },
       { role: "folderPluginTree", destination: frozenPlugin, sha256: expectedPlugin.tree },
+      { role: "folderPackageTree", destination: frozenPlugin, sha256: expectedPackage },
     ], null)
     equal(both.errors.length, 0, both.errors.join("; "))
-    ok(both.notes.some((n) => n.startsWith("artifact folderPlugin matches")), "folderPlugin index checked with tree entry present")
+    ok(both.notes.some((n) => n.startsWith("artifact folderPlugin matches")), "folderPlugin index checked with tree/package entry present")
     ok(both.notes.some((n) => n.startsWith("artifact folderPluginTree matches")), "folderPluginTree checked when manifest entry exists")
+    ok(both.notes.some((n) => n.startsWith("artifact folderPackageTree matches")), "folderPackageTree checked when manifest entry exists")
     const badTree = verifyArtifacts({ folderPlugin: frozenPlugin }, [
       { role: "folderPlugin", destination: frozenPlugin, sha256: expectedPlugin.index },
       { role: "folderPluginTree", destination: frozenPlugin, sha256: "0".repeat(64) },
+      { role: "folderPackageTree", destination: frozenPlugin, sha256: expectedPackage },
     ], null)
     equal(badTree.errors.length, 1, `expected one tree mismatch error, got ${badTree.errors.join("; ")}`)
     ok(badTree.errors[0]!.includes("folderPluginTree"), "tree mismatch error names folderPluginTree")
+    const badPackage = verifyArtifacts({ folderPlugin: frozenPlugin }, [
+      { role: "folderPlugin", destination: frozenPlugin, sha256: expectedPlugin.index },
+      { role: "folderPluginTree", destination: frozenPlugin, sha256: expectedPlugin.tree },
+      { role: "folderPackageTree", destination: frozenPlugin, sha256: "0".repeat(64) },
+    ], null)
+    equal(badPackage.errors.length, 1, `expected one package mismatch error, got ${badPackage.errors.join("; ")}`)
+    ok(badPackage.errors[0]!.includes("folderPackageTree"), "package mismatch error names folderPackageTree")
     const badIndex = verifyArtifacts({ folderPlugin: frozenPlugin }, [
       { role: "folderPlugin", destination: frozenPlugin, sha256: "0".repeat(64) },
       { role: "folderPluginTree", destination: frozenPlugin, sha256: expectedPlugin.tree },
+      { role: "folderPackageTree", destination: frozenPlugin, sha256: expectedPackage },
     ], null)
     equal(badIndex.errors.length, 1, `expected one index mismatch error, got ${badIndex.errors.join("; ")}`)
     ok(badIndex.errors[0]!.includes("artifact hash mismatch for folderPlugin at"), "legacy folderPlugin mismatch check is not weakened")
@@ -499,6 +546,208 @@ async function main(): Promise<void> {
     notEqual(after.folderPluginTree, before.folderPluginTree, "folderPluginTree digest changes when non-index plugin file changes")
     const afterTree = after.folderPluginTree
     ok(typeof afterTree === "string" && /^[0-9a-f]{64}$/.test(afterTree), "mutated tree digest is a real sha256")
+  })
+
+  await check("folderPackageTree: both arms fake+live recording, tools/settings/profile mutations, fail-closed manifest", async () => {
+    const expectedPackage = expectedFrozenPackageDigest()
+    const frozenPlugin = join(suiteDir, "pinned-arm", "plugin")
+    const frozenDaemon = join(suiteDir, "pinned-arm", "daemon", "folder-oc2d")
+    const worktreePlugin = resolve(suiteDir, "..", "plugin")
+    ok(existsSync(join(worktreePlugin, "index.ts")), "worktree folder plugin exists for fixed-arm package digest")
+
+    // Fixed-worktree arm: same logical include set, recorded non-null in meta and per-run raw.
+    const worktreeExpected = expectedPackageDigestFromPaths(worktreePlugin)
+    equal(hashFolderPackage(worktreePlugin), worktreeExpected, "worktree folderPackageTree matches independent include-set walk")
+    ok(/^[0-9a-f]{64}$/.test(worktreeExpected), "worktree package digest is a real sha256")
+    const worktreeStubs = makeStubArtifacts("package-worktree-stubs")
+    const worktreeOut = join(root, "package-worktree")
+    await runSuite({
+      suiteDir, outDir: worktreeOut, tasks: ["long-coding"], arms: ["folder"], repeats: 1, allowFewerRepeats: true,
+      seed: "package-worktree", caps: highCaps, mode: "fake", credentialSource: "none",
+      opencodeBin: worktreeStubs.opencodeBin, folderPlugin: worktreePlugin, folderDaemon: worktreeStubs.folderDaemon,
+      biliPlugin: worktreeStubs.biliPlugin, biliDist: worktreeStubs.biliDist, runtimeManifestPath: null,
+    })
+    const metaWorktree = JSON.parse(readFileSync(join(worktreeOut, "meta.json"), "utf8")) as { runtime_hashes: Record<string, string | null> }
+    equal(metaWorktree.runtime_hashes.folderPackageTree, worktreeExpected, "worktree arm meta.json records folderPackageTree")
+    const worktreeRunDir = readdirSync(join(worktreeOut, "runs"))[0]!
+    const rawWorktree = JSON.parse(readFileSync(join(worktreeOut, "runs", worktreeRunDir, "raw.json"), "utf8")) as RawLiveRun
+    const worktreeRunHashes = (rawWorktree.configSummary as Record<string, unknown>).runtime_hashes as Record<string, string | null>
+    equal(worktreeRunHashes.folderPackageTree, worktreeExpected, "worktree arm per-run raw records folderPackageTree")
+
+    // Mutating a tools/ file changes folderPackageTree while plugin/tree hashes stay.
+    const mutableRoot = join(root, "package-mutable", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), mutableRoot)
+    const mutablePlugin = join(mutableRoot, "plugin")
+    const mutableStubs = makeStubArtifacts("package-mutable-stubs")
+    const runMutablePackage = async (seed: string, outDir: string): Promise<Record<string, string | null>> => {
+      await runSuite({
+        suiteDir, outDir, tasks: ["long-coding"], arms: ["folder"], repeats: 1, allowFewerRepeats: true,
+        seed, caps: highCaps, mode: "fake", credentialSource: "none",
+        opencodeBin: mutableStubs.opencodeBin, folderPlugin: mutablePlugin, folderDaemon: mutableStubs.folderDaemon,
+        biliPlugin: mutableStubs.biliPlugin, biliDist: mutableStubs.biliDist, runtimeManifestPath: null,
+      })
+      return (JSON.parse(readFileSync(join(outDir, "meta.json"), "utf8")) as { runtime_hashes: Record<string, string | null> }).runtime_hashes
+    }
+    const before = await runMutablePackage("package-before", join(root, "package-before"))
+    equal(before.folderPackageTree, expectedPackage, "copied package digest matches pinned PROVENANCE package digest")
+
+    const toolsTarget = join(mutableRoot, "tools", "checkpoint-signal.ts")
+    ok(existsSync(toolsTarget), "copied tools/checkpoint-signal.ts exists")
+    writeFileSync(toolsTarget, readFileSync(toolsTarget, "utf8") + "\n// package digest mutation\n")
+    const afterTools = await runMutablePackage("package-tools-mut", join(root, "package-tools-mut"))
+    notEqual(afterTools.folderPackageTree, before.folderPackageTree, "folderPackageTree changes when a tools/ file changes")
+    equal(afterTools.folderPlugin, before.folderPlugin, "folderPlugin unchanged by tools mutation")
+    equal(afterTools.folderPluginTree, before.folderPluginTree, "folderPluginTree unchanged by tools mutation")
+    writeFileSync(toolsTarget, readFileSync(join(suiteDir, "pinned-arm", "tools", "checkpoint-signal.ts")))
+
+    const settingsTarget = join(mutableRoot, "project", "settings-v3.json")
+    ok(existsSync(settingsTarget), "copied project/settings-v3.json exists")
+    writeFileSync(settingsTarget, readFileSync(settingsTarget, "utf8") + "\n")
+    const afterSettings = await runMutablePackage("package-settings-mut", join(root, "package-settings-mut"))
+    notEqual(afterSettings.folderPackageTree, before.folderPackageTree, "folderPackageTree changes when project/settings-v3.json changes")
+    equal(afterSettings.folderPlugin, before.folderPlugin, "folderPlugin unchanged by settings mutation")
+    writeFileSync(settingsTarget, readFileSync(join(suiteDir, "pinned-arm", "project", "settings-v3.json")))
+
+    const profileTarget = join(mutableRoot, "project", "profiles", "bili.json")
+    ok(existsSync(profileTarget), "copied project/profiles/bili.json exists")
+    writeFileSync(profileTarget, readFileSync(profileTarget, "utf8") + "\n")
+    const afterProfile = await runMutablePackage("package-profile-mut", join(root, "package-profile-mut"))
+    notEqual(afterProfile.folderPackageTree, before.folderPackageTree, "folderPackageTree changes when project/profiles/bili.json changes")
+    equal(afterProfile.folderPlugin, before.folderPlugin, "folderPlugin unchanged by profile mutation")
+
+    // Live mode path with local fake-opencode stub (credentialSource none, zero provider/network calls):
+    // live artifact verification runs and runtime_hashes.folderPackageTree is recorded non-null.
+    const liveWrapper = join(root, "package-live-opencode")
+    writeFileSync(liveWrapper, `#!/bin/sh\nexec bun ${JSON.stringify(join(liveDir, "test/fake-opencode.ts"))} "$@"\n`)
+    chmodSync(liveWrapper, 0o755)
+    const liveStubs = makeStubArtifacts("package-live-stubs")
+    const liveOut = join(root, "package-live")
+    await runSuite({
+      suiteDir, outDir: liveOut, tasks: ["needle"], arms: ["folder"], repeats: 1, allowFewerRepeats: true,
+      seed: "package-live", caps: highCaps, mode: "live", credentialSource: "none",
+      opencodeBin: liveWrapper, folderPlugin: frozenPlugin, folderDaemon: frozenDaemon,
+      biliPlugin: liveStubs.biliPlugin, biliDist: liveStubs.biliDist, runtimeManifestPath: null,
+      taskTimeoutMs: 5000, startupTimeoutMs: 5000,
+    })
+    const metaLive = JSON.parse(readFileSync(join(liveOut, "meta.json"), "utf8")) as { mode: string; runtime_hashes: Record<string, string | null> }
+    equal(metaLive.mode, "live")
+    equal(metaLive.runtime_hashes.folderPackageTree, expectedPackage, "live mode meta.json records folderPackageTree")
+    const liveRunDir = readdirSync(join(liveOut, "runs"))[0]!
+    const rawLive = JSON.parse(readFileSync(join(liveOut, "runs", liveRunDir, "raw.json"), "utf8")) as RawLiveRun
+    equal(rawLive.mode, "live")
+    const liveRunHashes = (rawLive.configSummary as Record<string, unknown>).runtime_hashes as Record<string, string | null>
+    equal(liveRunHashes.folderPackageTree, expectedPackage, "live mode per-run raw records folderPackageTree")
+    equal(rawLive.requests.length, 0, "fake-opencode live-mode stub makes zero provider requests")
+
+    // Fixed-worktree arm live mode: same logical include set recorded in meta and per-run raw.
+    const liveWorktreeOut = join(root, "package-live-worktree")
+    await runSuite({
+      suiteDir, outDir: liveWorktreeOut, tasks: ["needle"], arms: ["folder"], repeats: 1, allowFewerRepeats: true,
+      seed: "package-live-worktree", caps: highCaps, mode: "live", credentialSource: "none",
+      opencodeBin: liveWrapper, folderPlugin: worktreePlugin, folderDaemon: liveStubs.folderDaemon,
+      biliPlugin: liveStubs.biliPlugin, biliDist: liveStubs.biliDist, runtimeManifestPath: null,
+      taskTimeoutMs: 5000, startupTimeoutMs: 5000,
+    })
+    const metaLiveWorktree = JSON.parse(readFileSync(join(liveWorktreeOut, "meta.json"), "utf8")) as { mode: string; runtime_hashes: Record<string, string | null> }
+    equal(metaLiveWorktree.mode, "live")
+    equal(metaLiveWorktree.runtime_hashes.folderPackageTree, worktreeExpected, "live worktree arm meta.json records folderPackageTree")
+    const liveWorktreeRunDir = readdirSync(join(liveWorktreeOut, "runs"))[0]!
+    const rawLiveWorktree = JSON.parse(readFileSync(join(liveWorktreeOut, "runs", liveWorktreeRunDir, "raw.json"), "utf8")) as RawLiveRun
+    const liveWorktreeHashes = (rawLiveWorktree.configSummary as Record<string, unknown>).runtime_hashes as Record<string, string | null>
+    equal(liveWorktreeHashes.folderPackageTree, worktreeExpected, "live worktree arm per-run raw records folderPackageTree")
+    equal(rawLiveWorktree.requests.length, 0, "fake-opencode live-mode worktree stub makes zero provider requests")
+  })
+
+  await check("pinned daemon provenance gate: real passes; corrupted/missing/malformed PROVENANCE refuses fake+live before launch", async () => {
+    const frozenPlugin = join(suiteDir, "pinned-arm", "plugin")
+    const frozenDaemon = join(suiteDir, "pinned-arm", "daemon", "folder-oc2d")
+    const stubs = makeStubArtifacts("provenance-stubs")
+    equal(verifyPinnedDaemonProvenance(frozenDaemon).length, 0, "real frozen daemon passes provenance gate")
+
+    const validRoot = join(root, "provenance-valid", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), validRoot)
+    const validDaemon = join(validRoot, "daemon", "folder-oc2d")
+    equal(verifyPinnedDaemonProvenance(validDaemon).length, 0, "clean copied real daemon passes provenance gate")
+    const validOut = join(root, "provenance-valid-run")
+    await runSuite({
+      suiteDir, outDir: validOut, tasks: ["long-coding"], arms: ["folder"], repeats: 1, allowFewerRepeats: true,
+      seed: "provenance-valid", caps: highCaps, mode: "fake", credentialSource: "none",
+      opencodeBin: stubs.opencodeBin, folderPlugin: frozenPlugin, folderDaemon: validDaemon,
+      biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+    })
+    const validMeta = JSON.parse(readFileSync(join(validOut, "meta.json"), "utf8")) as { runtime_hashes: Record<string, string | null> }
+    equal(validMeta.runtime_hashes.folderDaemon, expectedFrozenDaemonDigest(), "valid copied daemon hash recorded with runtimeManifestPath null")
+
+    const corruptRoot = join(root, "provenance-corrupt", "pinned-arm")
+    copyTree(join(suiteDir, "pinned-arm"), corruptRoot)
+    const corruptDaemon = join(corruptRoot, "daemon", "folder-oc2d")
+    writeFileSync(corruptDaemon, readFileSync(corruptDaemon) + "corrupt")
+    const corruptErrors = verifyPinnedDaemonProvenance(corruptDaemon)
+    equal(corruptErrors.length, 1, `corrupted daemon should produce one provenance error: ${corruptErrors.join("; ")}`)
+    ok(corruptErrors[0]!.includes("hash mismatch for daemon/folder-oc2d"), "corrupted daemon error names hash mismatch")
+    for (const mode of ["fake", "live"] as const) {
+      const out = join(root, `provenance-refuse-${mode}`)
+      let message = ""
+      try {
+        await runSuite({
+          suiteDir, outDir: out, tasks: ["long-coding"], arms: ["folder"], repeats: 1, allowFewerRepeats: true,
+          seed: `provenance-refuse-${mode}`, caps: highCaps, mode, credentialSource: "none",
+          opencodeBin: stubs.opencodeBin, folderPlugin: frozenPlugin, folderDaemon: corruptDaemon,
+          biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+          taskTimeoutMs: 1000, startupTimeoutMs: 1000,
+        })
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error)
+      }
+      ok(message.includes("pinned daemon provenance check failed"), `${mode} mode must refuse corrupted daemon (got: ${message || "(no error)"})`)
+      ok(message.includes("hash mismatch for daemon/folder-oc2d"), `${mode} refusal names corrupted daemon hash mismatch`)
+      ok(!existsSync(join(out, "runs")) || readdirSync(join(out, "runs")).length === 0, `${mode} corrupted daemon refused before any run started`)
+    }
+
+    const missingRoot = join(root, "provenance-missing", "pinned-arm")
+    mkdirSync(join(missingRoot, "daemon"), { recursive: true })
+    copyTree(frozenPlugin, join(missingRoot, "plugin"))
+    const missingDaemon = join(missingRoot, "daemon", "folder-oc2d")
+    writeFileSync(missingDaemon, readFileSync(frozenDaemon))
+    const missingErrors = verifyPinnedDaemonProvenance(missingDaemon)
+    equal(missingErrors.length, 1, `missing PROVENANCE should refuse: ${missingErrors.join("; ")}`)
+    ok(missingErrors[0]!.includes("PROVENANCE.md missing"), "missing PROVENANCE error names missing file")
+    const missingOut = join(root, "provenance-missing-run")
+    let missingMessage = ""
+    try {
+      await runSuite({
+        suiteDir, outDir: missingOut, tasks: ["long-coding"], arms: ["folder"], repeats: 1, allowFewerRepeats: true,
+        seed: "provenance-missing", caps: highCaps, mode: "fake", credentialSource: "none",
+        opencodeBin: stubs.opencodeBin, folderPlugin: frozenPlugin, folderDaemon: missingDaemon,
+        biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+      })
+    } catch (error) {
+      missingMessage = error instanceof Error ? error.message : String(error)
+    }
+    ok(missingMessage.includes("pinned daemon provenance check failed") && missingMessage.includes("PROVENANCE.md missing"), "missing PROVENANCE refuses before launch")
+
+    const malformedRoot = join(root, "provenance-malformed", "pinned-arm")
+    mkdirSync(join(malformedRoot, "daemon"), { recursive: true })
+    copyTree(frozenPlugin, join(malformedRoot, "plugin"))
+    const malformedDaemon = join(malformedRoot, "daemon", "folder-oc2d")
+    writeFileSync(malformedDaemon, readFileSync(frozenDaemon))
+    writeFileSync(join(malformedRoot, "PROVENANCE.md"), "# malformed provenance table\n| 1 | `deadbeef` | `daemon/folder-oc2d` |\n")
+    const malformedErrors = verifyPinnedDaemonProvenance(malformedDaemon)
+    equal(malformedErrors.length, 1, `malformed PROVENANCE entry should refuse: ${malformedErrors.join("; ")}`)
+    ok(malformedErrors[0]!.includes("no entry for daemon/folder-oc2d"), "malformed/missing PROVENANCE row error names absent/damaged row")
+    const malformedOut = join(root, "provenance-malformed-run")
+    let malformedMessage = ""
+    try {
+      await runSuite({
+        suiteDir, outDir: malformedOut, tasks: ["long-coding"], arms: ["folder"], repeats: 1, allowFewerRepeats: true,
+        seed: "provenance-malformed", caps: highCaps, mode: "fake", credentialSource: "none",
+        opencodeBin: stubs.opencodeBin, folderPlugin: frozenPlugin, folderDaemon: malformedDaemon,
+        biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist, runtimeManifestPath: null,
+      })
+    } catch (error) {
+      malformedMessage = error instanceof Error ? error.message : String(error)
+    }
+    ok(malformedMessage.includes("pinned daemon provenance check failed") && malformedMessage.includes("no entry for daemon/folder-oc2d"), "malformed/unparseable PROVENANCE refuses before launch")
   })
 
   await check("caps enforcement stops cleanly with stop report and skipped entries", async () => {

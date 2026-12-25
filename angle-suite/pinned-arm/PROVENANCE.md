@@ -65,6 +65,88 @@ Pinned commit objects were fetched via HTTPS; no refs, tags, or branches were mo
 
 An existing daemon binary at `/home/gemini/angle-runtime-20261225T154613Z/src/folder-oc2/project/target/release/folder-oc2d` has sha256 `8fd5f717a8d07506b80fa7633a12063fa036edccefd0986e6c3106ded08edda1` and size 2647368. It is not byte-identical to the fresh build (fresh sha256 `8d307e52...`, size 2647512; 144-byte size difference; cause not investigated, likely build-root path embedded). The fresh build was used; the prior artifact was not copied.
 
+## Added package files (`tools/`, `project/`, `protocol/`)
+
+The frozen `plugin/` directory imports `../tools/{checkpoint-signal,auto-compress,ledger-store,ledger-adapter,ledger-replacement}`
+at runtime and `plugin/settings.ts` resolves the shipped profile through
+`new URL("../", import.meta.url)` to `project/profiles/bili.json` (and
+`project/settings-v3.json` for the `pressure` profile). The whole `tools/**` tree,
+both project settings/profile files and `protocol/**` were copied at the same
+relative paths as the plugin (package root `angle-suite/pinned-arm/`) from clean
+commit `3a5414cf6333a7b14f849cd6aac43aa80479bd13` (`git show <pin>:<path>`).
+
+- Verification: all 32 package files (13 `plugin/**` above + these 19) match
+  `git show 3a5414cf6333a7b14f849cd6aac43aa80479bd13:<path>` byte-for-byte,
+  mismatches=0, symlinks=0 (log: `/tmp/work/frozen-package-proof-20261225T224013Z/byte-identity.log`).
+- `daemon/` and this `PROVENANCE.md` are not part of the package digest set.
+
+| Bytes | SHA-256 | Path |
+| ---: | --- | --- |
+| 15792 | `83bf48f04a175e5b401a6c4bbdec671a3504c8cad1954355303ad2f31bdb2664` | `tools/auto-compress.ts` |
+| 13323 | `c0bd9d77a878ede7556227fd3880bc0c1b6ad721cc5bfd972afb58780542e607` | `tools/bench/live-adherence.ts` |
+| 3935 | `c113414db5aa2b33e09677dba28cad3f33decac75dc17f1498a58981b01ab945` | `tools/bench/sync-p95.ts` |
+| 10957 | `8ba4ecb92501d58b446e0e844094f70476f3c5b0d7677174666fb966398c6116` | `tools/checkpoint-signal.ts` |
+| 37333 | `038d6d8a7c2f1e3cea5db9f57413129382a15d76ffc3f46f6fc1fc7d5197e25b` | `tools/e2e/run.ts` |
+| 3980 | `3445ce3bdf643862e54514846b75f50a2227160581245c30df2758240e61d358` | `tools/envelope-text.ts` |
+| 22054 | `91ba8abcc3e0859ee575d1b5c68eba9a59502d252a3c7e3ae4fb5af70440eb96` | `tools/ledger-adapter.ts` |
+| 8056 | `d970c53f312a514dbf0157a752c11decf36fa6365bd0a335fd8000dba28b1fdf` | `tools/ledger-replacement.ts` |
+| 8978 | `be07ce82ab42c69088779e6a5bb7413d0bce2284e44c9a0b2f3cdc512f924316` | `tools/ledger-store.ts` |
+| 2806 | `ae5448e27cf522a18adc66ab051927ba125956f48bb11dfb0a63936c6cf958d6` | `tools/wire-capture/bytes.ts` |
+| 1350 | `7e2018e3de29f1fa3f722f4dd05ce3581579e9bb2c8a916a11c9161a0f100b2b` | `tools/wire-capture/clock.ts` |
+| 13743 | `0e009711d6ca95a783a2955a3b7cf68667ab6bc4140a0008e1288fb5425e4d89` | `tools/wire-capture/live-probe.ts` |
+| 22095 | `20a39e8f77ef999236479007686c3d7b4d0b59e347e60bebbf6b1ede652493c5` | `tools/wire-capture/probes.ts` |
+| 11109 | `901982322a2fc6cb49eff69dfc416a5eb32370c9bf3a6067bed181e6e62267a2` | `tools/wire-capture/proxy.ts` |
+| 14258 | `ce49d83836a90e3855fe67f706533c9eba714cad68b72748cb033b581fea824c` | `tools/wire-capture/stub-upstream.ts` |
+| 8606 | `a64384b20667b062579fb14a18ae8993958a59cbbe406e35454c09e1f239ec1b` | `tools/wire-capture/usage.ts` |
+| 1878 | `434bd08d8e38010ad1efe45b34cd1db12efca2f2dd4e1579bc7128fb583366ab` | `project/profiles/bili.json` |
+| 1865 | `45187b9ab89f9f0aa3ecedd195acd9a2ccd9d42f9cfabc69e25b0330c1781fd6` | `project/settings-v3.json` |
+| 682 | `5876cf1488c87ad1954f38a089cbe8ffa126d65b882687c4fc4d789697abf517` | `protocol/checkpoint-envelope.txt` |
+
+## Whole-package digest (`folderPackageTree`)
+
+Definition (also implemented in `angle-suite/live/src/runner.ts` `hashFolderPackage`):
+for the folder arm's plugin path, take the package root = parent directory of the
+plugin directory (here `angle-suite/pinned-arm/`) and hash every regular file under
+it with sorted UTF-8 manifest lines `<relative-posix-path>:<file-sha256>\n`,
+then SHA-256 the manifest. The include set is the same logical relative set for
+the pinned arm and the fixed worktree arm: `plugin/**` (the configured plugin
+directory, named `plugin/` in both arms), `tools/**`, `project/settings-v3.json`,
+`project/profiles/**`, and `protocol/**` if present. `daemon/**`, `PROVENANCE.md`,
+`project/target/**` and build output are excluded (daemon digest is recorded
+separately in the table above).
+
+Expected pinned package digest (folderPackageTree): `452255757f29956e1c2a816ee5a5e4e0a8f061382c3e65b52e2ea066b28aa52d`
+
+## Clean-location proof (no worktree present)
+
+- Proof root: `/tmp/work/frozen-package-proof-20261225T224013Z/`
+  (`import-profile.log`, `standin-folder.log`, `standin-folder.raw.json`,
+  `standin-folder.plugin-events.jsonl`, `standin-folder.server.log`,
+  `standin-folder.report.md`, `byte-identity.log`, `package-digest.log`).
+- Isolated copy: `/tmp/work/frozen-clean-20261225T224013Z/package` (copy of
+  `pinned-arm/`; no `plugin/`, `tools/`, `project/` or worktree sibling beside it).
+- Import: `bun import_profile.ts .../package` using only the host `@opencode/plugin`
+  stub from the test harness imported `package/plugin/index.ts` successfully,
+  export count 35 (`IMPORT_OK`, exit 0).
+- Shipped profile: `profileFile("bili")` resolved to
+  `/tmp/work/frozen-clean-20261225T224013Z/package/project/profiles/bili.json`
+  (inside package), `readSettings` returned version 3 with
+  `fold_range_tokens=20000`, `fold_keep_tail_tokens=8000`,
+  `fold_target_tokens=2000`, `fold_output_floor_tokens=12000`,
+  `protected_recent_tokens=20000`, `nudge_growth_tokens=8000`,
+  `min_growth_floor=8000`, `min_growth_ratio=0.45`, `tier_mass_share=0.35`,
+  `summary_max_tokens=4000`, `summariser_input_tokens=200000`,
+  `max_folds_per_turn=8`, `detached_folds=1`, `auto_compression=0`,
+  `turn_work_budget_ms=90000`, `summariser_timeout_ms=120000`,
+  `daemon_request_timeout_ms=120000`.
+- Stand-in folder turn: `angle-suite/bin/offline.ts --mode scripted` with the
+  frozen clean `package/plugin` and `package/daemon/folder-oc2d`, local loopback
+  stub provider (zero paid requests), task `needle`, folder arm only. Ports
+  18787/18431/18432 were free at preflight; no leftover daemon process after the
+  run. Terminal result: `status="ok"`, `source="measured"`, `reason=null`,
+  `requests=17`, `folds=4`, `toolCalls=10`, `managerEvents=36`, `errors=[]`
+  (`standin-folder.raw.json`). Log: `/tmp/work/frozen-package-proof-20261225T224013Z/standin-folder.log`.
+
 ## Live-runner wiring for this frozen copy
 
 Use the live runner flags to select the frozen pair (do not change defaults):
@@ -72,4 +154,24 @@ Use the live runner flags to select the frozen pair (do not change defaults):
 - `--folder-plugin /mnt/vault/workspaces/folder-oc2-angle/angle-suite/pinned-arm/plugin`
 - `--folder-daemon /mnt/vault/workspaces/folder-oc2-angle/angle-suite/pinned-arm/daemon/folder-oc2d`
 
-The runner records hashes per live run in `runs/<run_id>/raw.json` under `configSummary.runtime_hashes` (`opencode`, `folderPlugin`, `folderDaemon`, `biliPlugin`, `biliDist`). The folder-plugin directory digest is `plugin/index.ts` only. The top-level `meta.json` does not currently include a `runtime_hashes` field (README gap), and fake-mode runs set `configSummary.runtime_hashes` to `null`; see the task report for the precise follow-up gap.
+Runtime hashes are recorded per run in `runs/<run_id>/raw.json` under
+`configSummary.runtime_hashes` and at the top level in `meta.json` under
+`runtime_hashes`, in both fake and live modes, as real non-null sha256 values for
+the configured paths (`opencode`, `folderPlugin`, `folderPluginTree`,
+`folderPackageTree`, `folderDaemon`, `biliPlugin`, `biliDist`). `folderPlugin`
+remains the plugin `index.ts`/`index.js` digest; `folderPluginTree` is the full
+plugin-directory digest; `folderPackageTree` is the whole-package digest defined
+above. The stale statements that top-level `meta.json` lacked `runtime_hashes`
+and fake runs recorded `null` described the gap fixed by commit `aaa6ebfb`;
+`folderPackageTree` is added by this slice. A runtime-manifest entry with
+`role: "folderPackageTree"` at the folder-plugin destination is compared
+fail-closed on mismatch; absence of a matching entry is record-only.
+
+Daemon provenance gate: when the configured folder daemon path lies under a
+`pinned-arm/daemon/` directory (including a scratch copy of `pinned-arm/`), the
+runner refuses to start in both fake and live modes unless the daemon file's
+sha256 equals the daemon row in that pinned-arm's `PROVENANCE.md` (expected for
+this frozen copy: `8d307e52c332218d743286750b395d8d015f22db5d3cbc57059d1ecae866c3c5`).
+A missing sha-matching row, missing/unparseable `PROVENANCE.md`, or missing
+daemon file also refuses before any run starts; no runtime-manifest entry is
+required for this check.

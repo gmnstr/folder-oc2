@@ -114,14 +114,124 @@ export function hashDirectoryTree(rootDir: string): string | null {
   return sha256Hex(manifest)
 }
 
+/**
+ * Whole arm-package digest for the folder plugin: package root is the plugin
+ * directory's parent; includes plugin/<file> (the configured plugin directory,
+ * whatever its basename), tools/**, project/settings-v3.json,
+ * project/profiles/**, and protocol/** if present. Same include set for the
+ * pinned-arm and fixed-worktree arms; excludes daemon binaries and build output.
+ */
+export function hashFolderPackage(pluginPath: string | null): string | null {
+  if (!pluginPath) return null
+  const pluginAbs = resolve(pluginPath)
+  const packageRoot = dirname(pluginAbs)
+  const pluginBase = basename(pluginAbs)
+  const entries = new Map<string, string>()
+  const addFile = (abs: string, rel: string): void => {
+    entries.set(rel, sha256Hex(readFileSync(abs)))
+  }
+  const addTree = (rootDir: string, prefix: string): void => {
+    if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) return
+    const visit = (absDir: string, relPrefix: string): void => {
+      for (const name of readdirSync(absDir).sort()) {
+        const abs = join(absDir, name)
+        const rel = relPrefix ? `${relPrefix}/${name}` : name
+        const st = statSync(abs)
+        if (st.isDirectory()) visit(abs, rel)
+        else if (st.isFile()) addFile(abs, `${prefix}${rel}`)
+      }
+    }
+    visit(rootDir, "")
+  }
+  if (existsSync(pluginAbs)) {
+    const st = statSync(pluginAbs)
+    if (st.isDirectory()) addTree(pluginAbs, `${pluginBase}/`)
+    else if (st.isFile()) addFile(pluginAbs, pluginBase)
+  }
+  addTree(join(packageRoot, "tools"), "tools/")
+  const settingsFile = join(packageRoot, "project", "settings-v3.json")
+  if (existsSync(settingsFile) && statSync(settingsFile).isFile()) addFile(settingsFile, "project/settings-v3.json")
+  addTree(join(packageRoot, "project", "profiles"), "project/profiles/")
+  addTree(join(packageRoot, "protocol"), "protocol/")
+  if (entries.size === 0) return null
+  const lines = [...entries.keys()]
+    .sort()
+    .map((rel) => `${rel}:${entries.get(rel)!}\n`)
+    .join("")
+  return sha256Hex(lines)
+}
+
+/** Parse one PROVENANCE.md per-file hash table row: `| bytes | [mode |] sha | path |`. */
+export function parseProvenanceRows(text: string): Array<{ path: string; sha: string }> {
+  const rows: Array<{ path: string; sha: string }> = []
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\|\s*\d+\s*\|\s*(?:\d+\s*\|\s*)?`([0-9a-f]{64})`\s*\|\s*`([^`]+)`\s*\|\s*$/.exec(line)
+    if (m) rows.push({ sha: m[1]!, path: m[2]! })
+  }
+  return rows
+}
+
+/**
+ * Fail-closed provenance gate for a pinned-arm daemon: when the daemon path lies
+ * at <any-root>/pinned-arm/daemon/<file>, its SHA-256 must equal the row in
+ * <any-root>/pinned-arm/PROVENANCE.md. Missing/unparseable PROVENANCE or a
+ * missing daemon row also refuses. Non-pinned paths are not gated here.
+ */
+export function verifyPinnedDaemonProvenance(folderDaemon: string | null): string[] {
+  if (!folderDaemon) return []
+  const abs = resolve(folderDaemon)
+  const marker = "/pinned-arm/daemon/"
+  const markerIndex = abs.lastIndexOf(marker)
+  if (markerIndex < 0) return []
+  const root = abs.slice(0, markerIndex + 1 + "pinned-arm".length)
+  const rel = abs.slice(root.length + 1).split("/").join("/")
+  const errors: string[] = []
+  if (!existsSync(abs) || !statSync(abs).isFile()) {
+    errors.push(`pinned daemon missing or not a file: ${abs}`)
+    return errors
+  }
+  const provenancePath = join(root, "PROVENANCE.md")
+  if (!existsSync(provenancePath)) {
+    errors.push(`pinned daemon PROVENANCE.md missing: ${provenancePath}`)
+    return errors
+  }
+  let text: string
+  try {
+    text = readFileSync(provenancePath, "utf8")
+  } catch (error) {
+    errors.push(`pinned daemon PROVENANCE.md unreadable: ${provenancePath}: ${error instanceof Error ? error.message : String(error)}`)
+    return errors
+  }
+  let rows: Array<{ path: string; sha: string }>
+  try {
+    rows = parseProvenanceRows(text)
+  } catch (error) {
+    errors.push(`pinned daemon PROVENANCE.md unparseable: ${provenancePath}: ${error instanceof Error ? error.message : String(error)}`)
+    return errors
+  }
+  const rowsForDaemon = rows.filter((r) => r.path === rel)
+  if (rowsForDaemon.length == 0) {
+    errors.push(`pinned daemon PROVENANCE.md has no entry for ${rel}: ${provenancePath}`)
+    return errors
+  }
+  const expected = rowsForDaemon[0]!.sha
+  const actual = sha256Hex(readFileSync(abs))
+  if (actual !== expected) {
+    errors.push(`pinned daemon hash mismatch for ${rel} at ${abs}: expected ${expected}, got ${actual}`)
+  }
+  return errors
+}
+
 export function verifyArtifacts(paths: Record<string, string | null>, artifacts: RuntimeArtifact[], manifestPath: string | null): { hashes: Record<string, string | null>; errors: string[]; notes: string[] } {
   const hashes: Record<string, string | null> = {}
   const errors: string[] = []
   const notes: string[] = []
-  // `folderPluginTree` shares the plugin directory destination with `folderPlugin`; keep
-  // legacy destination matching for the index-file digest and compare the tree by role.
-  const byDest = new Map(artifacts.filter((a) => a.role !== "folderPluginTree").map((a) => [resolve(a.destination), a]))
+  // `folderPluginTree` and `folderPackageTree` share the plugin directory destination with
+  // `folderPlugin`; keep legacy destination matching for the index-file digest and compare
+  // tree/package digests by role.
+  const byDest = new Map(artifacts.filter((a) => a.role !== "folderPluginTree" && a.role !== "folderPackageTree").map((a) => [resolve(a.destination), a]))
   const treeArtifacts = artifacts.filter((a) => a.role === "folderPluginTree")
+  const packageArtifacts = artifacts.filter((a) => a.role === "folderPackageTree")
   for (const [name, p] of Object.entries(paths)) {
     if (!p) { hashes[name] = null; continue }
     const resolved = resolve(p)
@@ -162,6 +272,18 @@ export function verifyArtifacts(paths: Record<string, string | null>, artifacts:
         errors.push(`artifact hash mismatch for folderPluginTree at ${folderPluginResolved}: expected ${expectedTree.sha256}, got ${treeDigest ?? "(directory/unreadable)"}`)
       } else {
         notes.push(`artifact folderPluginTree matches runtime manifest sha256 ${expectedTree.sha256}`)
+      }
+    }
+  }
+  const packageDigest = hashFolderPackage(folderPluginPath)
+  hashes.folderPackageTree = packageDigest
+  if (folderPluginResolved && folderPluginExists) {
+    const expectedPackage = packageArtifacts.find((a) => resolve(a.destination) === resolve(folderPluginPath!))
+    if (expectedPackage) {
+      if (packageDigest !== expectedPackage.sha256) {
+        errors.push(`artifact hash mismatch for folderPackageTree at ${folderPluginResolved}: expected ${expectedPackage.sha256}, got ${packageDigest ?? "(directory/unreadable)"}`)
+      } else {
+        notes.push(`artifact folderPackageTree matches runtime manifest sha256 ${expectedPackage.sha256}`)
       }
     }
   }
@@ -278,6 +400,11 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
   const runtimeManifestPath = options.runtimeManifestPath ?? (existsSync(DEFAULT_RUNTIME_MANIFEST) ? DEFAULT_RUNTIME_MANIFEST : null)
   const runtime = loadRuntimeArtifacts(runtimeManifestPath)
   if (runtime.errors.length > 0 && options.mode === "live") throw new Error(runtime.errors.join("; "))
+
+  const daemonProvenanceErrors = verifyPinnedDaemonProvenance(folderDaemon)
+  if (daemonProvenanceErrors.length > 0) {
+    throw new Error(`pinned daemon provenance check failed: ${daemonProvenanceErrors.join("; ")}`)
+  }
 
   const artifacts = { opencode: opencodeBin, folderPlugin, folderDaemon, biliPlugin, biliDist }
   if (options.mode === "live") {
