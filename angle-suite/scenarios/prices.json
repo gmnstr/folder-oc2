@@ -1,0 +1,13 @@
+{
+  "schema_version": "angle-suite.prices.v1",
+  "name": "default-offline-proxy-prices",
+  "currency": "USD",
+  "note": "Proxy price sheet for offline cost comparisons only; NOT a live or billed rate. Override with --prices <json>.",
+  "per_million": {
+    "input_uncached": 1.0,
+    "input_cached": 0.1,
+    "output": 4.0,
+    "summariser_input": 1.0,
+    "summariser_output": 4.0
+  }
+}

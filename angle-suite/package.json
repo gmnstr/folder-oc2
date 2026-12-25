@@ -1,0 +1,10 @@
+{
+  "name": "angle-suite-offline",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "offline": "bun bin/offline.ts",
+    "test": "bun test/run.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  }
+}

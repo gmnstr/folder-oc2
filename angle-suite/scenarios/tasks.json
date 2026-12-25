@@ -1,0 +1,135 @@
+{
+  "schema_version": "angle-suite.tasks.v1",
+  "note": "Fallback scenario definitions used when angle-suite/tasks or spec/manifest is not present. All content is synthetic, deterministic, and contains no secrets.",
+  "tasks": [
+    {
+      "id": "long-coding",
+      "title": "Long coding session with early requirements and repeated source fetches",
+      "prompts": 3,
+      "steps_per_prompt": 4,
+      "tokens_per_step": 6000,
+      "window_tokens": 120000,
+      "keep_tail_tokens": 8000,
+      "retrieval": false,
+      "facts": [
+        {
+          "id": "coding-fix",
+          "token": "computeBackoffDelay",
+          "answer": "computeBackoffDelay computes base * 2 ** (attempt - 1) capped at maxMs (root cause: off-by-one attempt exponent)",
+          "partial": [
+            "computeBackoffDelay"
+          ],
+          "wrong": [
+            "tests: fail"
+          ]
+        },
+        {
+          "id": "coding-tests",
+          "token": "tests: pass",
+          "answer": "FINAL-SUMMARY.md updated; tests: pass",
+          "partial": [
+            "FINAL-SUMMARY.md"
+          ],
+          "wrong": [
+            "tests: fail",
+            "eval("
+          ]
+        }
+      ],
+      "duplicate_fetch_every": 5
+    },
+    {
+      "id": "long-synthesis",
+      "title": "Long synthesis session over staged document chunks",
+      "prompts": 3,
+      "steps_per_prompt": 4,
+      "tokens_per_step": 6000,
+      "window_tokens": 120000,
+      "keep_tail_tokens": 8000,
+      "retrieval": false,
+      "facts": [
+        {
+          "id": "synth-overview",
+          "token": "meridian sync",
+          "answer": "## Overview\nmeridian sync uses ledgerstore for storage; API v3.\n## Architecture\nledgerstore primary store.\n## Interfaces\nTTL default 90; retry 7 attempts; batch cap 500 records because of 1 MiB broker frame.\n## Operational limits\naudit retention 45 days; DLQ dlq-meridian-v2; cache warmer disabled by default.\n## Decisions\nkey rotation 30 days; superseded note retained.\n## Open issues\ninc-2026-0417 clock skew; sync_lag_seconds p95 120 seconds; queue alert threshold 2500.\n## Consolidated facts\nAll facts consolidated.\n## Sources\nsources/meridian-overview.md, sources/retry-policy.md",
+          "partial": [
+            "meridian sync"
+          ],
+          "wrong": [
+            "superseded note is current"
+          ]
+        }
+      ],
+      "duplicate_fetch_every": 6
+    },
+    {
+      "id": "needle",
+      "title": "Needle facts placed early, then folded behind long tool output, with unanswerable probes",
+      "prompts": 2,
+      "steps_per_prompt": 5,
+      "tokens_per_step": 5000,
+      "window_tokens": 80000,
+      "keep_tail_tokens": 8000,
+      "retrieval": true,
+      "facts": [
+        {
+          "id": "P-CODE-1",
+          "token": "P-CODE-1",
+          "answer": "P-CODE-1: export function parseLedgerRecord(input: string): LedgerRecord",
+          "partial": [
+            "P-CODE-1: parseLedgerRecord"
+          ],
+          "wrong": [
+            "parseLedgerRecord(input: number)",
+            "parseLedgerV2"
+          ]
+        },
+        {
+          "id": "P-ID-1",
+          "token": "P-ID-1",
+          "answer": "P-ID-1: ch-canary-7f3a9c",
+          "partial": [
+            "P-ID-1: ch-canary-7f3a"
+          ],
+          "wrong": [
+            "P-ID-1: ch-canary-deadbeef"
+          ]
+        },
+        {
+          "id": "P-CON-1",
+          "token": "P-CON-1",
+          "answer": "## Constraint check\nP-CON-1: Never use eval or new Function to parse configuration; always use JSON.parse in loadSettings(raw: string).",
+          "partial": [
+            "P-CON-1: never use eval"
+          ],
+          "wrong": [
+            "eval is allowed to parse config"
+          ]
+        },
+        {
+          "id": "P-DEC-1",
+          "token": "P-DEC-1",
+          "answer": "## Decision\nP-DEC-1: Store snapshots in an append-only journal instead of overwriting because a crash during rewrite would lose the only copy.",
+          "partial": [
+            "P-DEC-1: append-only"
+          ],
+          "wrong": [
+            "overwrite the snapshot in place"
+          ]
+        },
+        {
+          "id": "P-NUM-1",
+          "token": "P-NUM-1",
+          "answer": "P-NUM-1: Default cache budget is 6144 bytes",
+          "partial": [
+            "P-NUM-1: 6 KiB"
+          ],
+          "wrong": [
+            "P-NUM-1: 4096"
+          ]
+        }
+      ],
+      "duplicate_fetch_every": 7
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+{
+  "status": "aborted",
+  "reason": "operator halted live runs after run 012; only session.created events captured; no result"
+}

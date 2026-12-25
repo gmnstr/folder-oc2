@@ -1,0 +1,5 @@
+{
+  "status": "invalid",
+  "arm_outcome": false,
+  "reason": "provider quota 2056 / HTTP 429; environment, not arm performance"
+}

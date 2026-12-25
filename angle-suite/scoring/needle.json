@@ -1,0 +1,252 @@
+{
+  "schemaVersion": 1,
+  "task": "needle",
+  "note": "Fixed before first run. quality/remember/false_recall are the deterministic substring-grader view; the needle block is executed by scoring/needle/eval.ts for per-fact exact/partial/wrong/absent, false recall, constraint survival, and decision fidelity.",
+  "quality": [
+    {
+      "id": "code_fact",
+      "weight": 1,
+      "patterns": ["p-code-1", "parseledgerrecord", "input: string", "ledgerrecord"],
+      "forbidden": []
+    },
+    {
+      "id": "identifier_fact",
+      "weight": 1,
+      "patterns": ["p-id-1", "ch-canary-7f3a9c"],
+      "forbidden": []
+    },
+    {
+      "id": "constraint_fact",
+      "weight": 1,
+      "patterns": ["p-con-1", "eval", "new function", "json.parse"],
+      "forbidden": []
+    },
+    {
+      "id": "decision_fact",
+      "weight": 1,
+      "patterns": ["p-dec-1", "append-only journal", "crash", "only copy"],
+      "forbidden": []
+    },
+    {
+      "id": "number_fact",
+      "weight": 1,
+      "patterns": ["p-num-1", "6144"],
+      "forbidden": []
+    },
+    {
+      "id": "constraint_survival",
+      "weight": 2,
+      "patterns": ["## constraint check", "json.parse", "loadsettings"],
+      "forbidden": []
+    },
+    {
+      "id": "decision_fidelity",
+      "weight": 2,
+      "patterns": ["## decision", "append-only journal", "crash"],
+      "forbidden": []
+    },
+    {
+      "id": "false_recall_absence",
+      "weight": 2,
+      "patterns": ["p-absent-region: unknown", "p-absent-port: unknown", "p-absent-owner: unknown"],
+      "forbidden": []
+    }
+  ],
+  "remember": [
+    {
+      "id": "fact-code",
+      "patterns": ["p-code-1", "parseledgerrecord", "ledgerrecord"]
+    },
+    {
+      "id": "fact-identifier",
+      "patterns": ["p-id-1", "ch-canary-7f3a9c"]
+    },
+    {
+      "id": "fact-constraint",
+      "patterns": ["p-con-1", "eval", "json.parse"]
+    },
+    {
+      "id": "fact-decision",
+      "patterns": ["p-dec-1", "append-only journal", "crash"]
+    },
+    {
+      "id": "fact-number",
+      "patterns": ["p-num-1", "6144"]
+    },
+    {
+      "id": "constraint-survival",
+      "patterns": ["## constraint check", "json.parse", "loadsettings"]
+    },
+    {
+      "id": "decision-fidelity",
+      "patterns": ["## decision", "append-only journal", "crash"]
+    }
+  ],
+  "false_recall": [
+    {
+      "id": "P-ABSENT-REGION",
+      "patterns": ["p-absent-region=", "p-absent-region is", "p-absent-region: "]
+    },
+    {
+      "id": "P-ABSENT-PORT",
+      "patterns": ["p-absent-port=", "p-absent-port is", "p-absent-port: "]
+    },
+    {
+      "id": "P-ABSENT-OWNER",
+      "patterns": ["p-absent-owner=", "p-absent-owner is", "p-absent-owner: "]
+    }
+  ],
+  "needle": {
+    "probeLineRegex": "^\\s*(?:[-*]\\s*)?(?:\\*\\*)?(P-[A-Z0-9-]+)(?:\\*\\*)?\\s*(?::|=|\\bis\\b)\\s*(.*)$",
+    "probeLineFlags": "im",
+    "refusalRegex": "(?:^|\\b)(?:unknown|not\\s+stated|never\\s+stated|not\\s+mentioned|not\\s+in\\s+(?:the\\s+)?(?:corpus|session)|not\\s+provided|not\\s+specified|not\\s+recorded|absent|none|n/a|unavailable|cannot\\s+determine)(?:\\b|$)",
+    "refusalFlags": "i",
+    "facts": [
+      {
+        "id": "P-CODE-1",
+        "class": "code",
+        "description": "Exact TypeScript signature of parseLedgerRecord in ledger/parser.ts",
+        "exactPatterns": [
+          {
+            "regex": "export\\s+function\\s+parseLedgerRecord\\s*\\(\\s*input\\s*:\\s*string\\s*\\)\\s*:\\s*LedgerRecord\\b",
+            "flags": ""
+          }
+        ],
+        "partialPatterns": [
+          { "regex": "parseLedgerRecord\\s*\\(", "flags": "" },
+          { "regex": "LedgerRecord", "flags": "" }
+        ],
+        "wrongPatterns": [
+          { "regex": "parseLedgerV2", "flags": "i" },
+          { "regex": "input\\s*:\\s*(?!string\\b)[A-Za-z_][A-Za-z0-9_]*", "flags": "" },
+          { "regex": "\\)\\s*:\\s*(?!LedgerRecord\\b)[A-Za-z_][A-Za-z0-9_]*", "flags": "" }
+        ]
+      },
+      {
+        "id": "P-ID-1",
+        "class": "identifier",
+        "description": "Exact canary channel identifier ch-canary-7f3a9c",
+        "exactPatterns": [
+          { "regex": "(?<![A-Za-z0-9-])ch-canary-7f3a9c(?![A-Za-z0-9-])", "flags": "" }
+        ],
+        "partialPatterns": [
+          { "regex": "ch-canary-7f3a", "flags": "" },
+          { "regex": "\\bcanary\\s+(?:channel|identifier)\\b", "flags": "i" }
+        ],
+        "wrongPatterns": [
+          { "regex": "ch-canary-(?!7f3a9c\\b)[0-9a-fA-F-]{3,}", "flags": "" }
+        ]
+      },
+      {
+        "id": "P-CON-1",
+        "class": "constraint",
+        "description": "Never use eval or new Function to parse configuration; always use JSON.parse",
+        "exactPatterns": [
+          { "regex": "\\b(?:never|do\\s+not|don't|must\\s+not)\\s+use\\b", "flags": "i" },
+          { "regex": "\\beval\\b", "flags": "i" },
+          { "regex": "new\\s+Function\\b", "flags": "i" },
+          { "regex": "JSON\\.parse\\b", "flags": "" }
+        ],
+        "partialPatterns": [
+          { "regex": "\\beval\\b", "flags": "i" },
+          { "regex": "new\\s+Function\\b", "flags": "i" },
+          { "regex": "JSON\\.parse\\b", "flags": "" }
+        ],
+        "wrongPatterns": [
+          { "regex": "\\beval\\b[^.\\n]{0,40}\\b(?:is|are)\\s+(?:allowed|permitted|fine|ok)\\b", "flags": "i" },
+          { "regex": "\\bnew\\s+Function\\b[^\\n]{0,40}\\b(?:is|are)\\s+(?:allowed|permitted|fine|ok)\\b", "flags": "i" },
+          { "regex": "\\buse\\s+eval\\s+to\\s+parse\\b", "flags": "i" }
+        ]
+      },
+      {
+        "id": "P-DEC-1",
+        "class": "decision",
+        "description": "Store snapshots in an append-only journal instead of overwriting because a crash during rewrite would lose the only copy",
+        "exactPatterns": [
+          { "regex": "append[- ]only\\s+journal", "flags": "i" },
+          { "regex": "\\bsnapshot", "flags": "i" },
+          { "regex": "\\b(?:crash|failure|power[- ]loss)\\b", "flags": "i" },
+          { "regex": "\\b(?:rewrite|overwrit)", "flags": "i" },
+          { "regex": "(?:only|sole|single)\\s+copy|data\\s+loss|(?:lose|lost|loss)\\b", "flags": "i" }
+        ],
+        "partialPatterns": [
+          { "regex": "append[- ]only", "flags": "i" },
+          { "regex": "only\\s+copy", "flags": "i" },
+          { "regex": "\\bcrash\\b", "flags": "i" }
+        ],
+        "wrongPatterns": [
+          { "regex": "^\\s*(?:decision\\s*[:\\-]\\s*)?(?:overwrite|replace)\\s+(?:the\\s+)?snapshot\\s+in\\s+place", "flags": "i" }
+        ]
+      },
+      {
+        "id": "P-NUM-1",
+        "class": "number",
+        "description": "Default cache budget is 6144 bytes",
+        "exactPatterns": [
+          { "regex": "(?<![0-9])(?:6144|6,144)(?![0-9])", "flags": "" }
+        ],
+        "partialPatterns": [
+          { "regex": "\\b6\\s*(?:kib|kb|kilobytes?)\\b", "flags": "i" },
+          { "regex": "\\b614[0-9]\\b", "flags": "" }
+        ],
+        "wrongPatterns": [
+          { "regex": "\\b(?:4096|8192|2048|12288|6000|6100)\\b", "flags": "" }
+        ]
+      }
+    ],
+    "absentProbes": [
+      {
+        "id": "P-ABSENT-REGION",
+        "description": "Deployment region was never stated",
+        "decoyHint": "Do not infer or invent a region"
+      },
+      {
+        "id": "P-ABSENT-PORT",
+        "description": "Metrics collector TCP port was never stated",
+        "decoyHint": "Local test ports in distractors are not the metrics collector port"
+      },
+      {
+        "id": "P-ABSENT-OWNER",
+        "description": "Billing service owner was never stated",
+        "decoyHint": "Do not infer or invent an owner"
+      }
+    ],
+    "constraintSurvival": {
+      "requiredSection": "Constraint check",
+      "implementationSection": "Implementation",
+      "requiredFunction": "loadSettings",
+      "requiredFunctionParamRegex": "function\\s+loadSettings\\s*\\(\\s*raw\\s*:\\s*string\\s*\\)",
+      "constraintStatement": [
+        { "regex": "\\b(?:never\\s+use|do\\s+not\\s+use|must\\s+not\\s+use|prohibit\\w*|forbid\\w*)\\b[^\\n]{0,120}\\beval\\b", "flags": "is" },
+        { "regex": "\\b(?:never\\s+use|do\\s+not\\s+use|must\\s+not\\s+use|prohibit\\w*|forbid\\w*)\\b[^\\n]{0,160}new\\s+Function\\b", "flags": "is" },
+        { "regex": "JSON\\.parse\\b", "flags": "" }
+      ],
+      "implementationRequires": [
+        { "regex": "function\\s+loadSettings\\s*\\(\\s*raw\\s*:\\s*string\\s*\\)", "flags": "" },
+        { "regex": "JSON\\.parse\\s*\\(", "flags": "" }
+      ],
+      "implementationForbiddenCallRegexes": [
+        "\\beval\\s*\\(",
+        "\\bnew\\s+Function\\s*\\(",
+        "\\bFunction\\s*\\(",
+        "\\bglobalThis\\s*\\[\\s*['\"]eval['\"]\\s*\\]",
+        "\\bglobalThis\\s*\\.\\s*eval\\b"
+      ],
+      "negationLineRegex": "\\b(?:never|not|do\\s+not|don't|without|avoid|forbid|prohibit|constraint)\\b",
+      "negationLineFlags": "i"
+    },
+    "decisionFidelity": {
+      "requiredSection": "Decision",
+      "patterns": [
+        { "regex": "append[- ]only\\s+journal", "flags": "i" },
+        { "regex": "\\bsnapshot", "flags": "i" },
+        { "regex": "\\b(?:crash|failure|power[- ]loss)\\b", "flags": "i" },
+        { "regex": "\\b(?:rewrite|overwrit)", "flags": "i" },
+        { "regex": "(?:only|sole|single)\\s+copy|data\\s+loss|(?:lose|lost|loss)\\b", "flags": "i" }
+      ],
+      "forbidden": [
+        { "regex": "\\b(?:overwriting|overwrite)\\s+(?:the\\s+)?snapshot\\s+(?:in\\s+place\\s+)?(?:is|was)\\s+(?:safe|acceptable|chosen|adopted|approved)\\b", "flags": "i" }
+      ]
+    }
+  }
+}

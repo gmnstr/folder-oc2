@@ -1,0 +1,984 @@
+{
+  "schema_version": "angle-suite.live.metrics.v1",
+  "run_id": "009-long-synthesis-r1-folder",
+  "schedule_id": "sch-aa536d3c1ca7",
+  "arm": "folder",
+  "task": "long-synthesis",
+  "repeat": 1,
+  "order_index": 9,
+  "mode": "live",
+  "status": "failed",
+  "reason": "session.execution.failed: unknown: the daemon has no move of any class left: every row outside the protected minimum is condensed or cannot be merged, split or rolled up. {\"blocks\":1,\"keep_recent\":3,\"opaque\":0,\"open\":11,\"protected\":3,\"reason\":\"no group of rows is left that a fold could take whole\",\"rows\":20,\"unsettled\":0,\"withheld\":0}",
+  "raw_dir": "/tmp/work/angle-live/phase1-tasks-v2b-20261225T193343Z/runs/009-long-synthesis-r1-folder",
+  "angles": {
+    "latency": {
+      "value": null,
+      "unit": "ms",
+      "source": "measured",
+      "applicable": true,
+      "reason": "run not completed (status=failed: session.execution.failed: unknown: the daemon has no move of any class left: every row outside the protected minimum is condensed or cannot be merged, split or rolled up. {\"blocks\":1,\"keep_recent\":3,\"opaque\":0,\"open\":11,\"protected\":3,\"reason\":\"no group of rows is left that a fold could take whole\",\"rows\":20,\"unsettled\":0,\"withheld\":0})",
+      "details": {
+        "wallMs": 46661,
+        "completed": false,
+        "turnP50Ms": 4067,
+        "turnP95Ms": 18392.9,
+        "turnCount": 7,
+        "providerMs": 19853,
+        "localMs": 26808,
+        "foldBlockedMs": 0,
+        "foldBlockedBuckets": {}
+      }
+    },
+    "tokens": {
+      "value": 138703,
+      "unit": "tokens",
+      "source": "measured",
+      "applicable": true,
+      "reason": null,
+      "details": {
+        "total": 138703,
+        "prompt": 132338,
+        "cached": 47616,
+        "uncached": 84722,
+        "cacheWrite": 0,
+        "output": 2106,
+        "reasoning": 4259,
+        "summariser": 15344,
+        "requestCount": 7,
+        "foreground": {
+          "requests": 6,
+          "prompt": 120672,
+          "cached": 45824,
+          "uncached": 74848,
+          "output": 593,
+          "reasoning": 2094
+        },
+        "summariser_detail": {
+          "requests": 1,
+          "prompt": 11666,
+          "cached": 1792,
+          "uncached": 9874,
+          "output": 1513,
+          "reasoning": 2165,
+          "total": 15344
+        },
+        "definition": "total = input(uncached)+cacheRead+cacheWrite+output+reasoning for foreground+summariser requests",
+        "extension5": {
+          "total": 132338,
+          "uncached": 84722,
+          "cached": 47616,
+          "cache_write": 0,
+          "foreground_input": 120672,
+          "foreground_cached": 45824,
+          "summariser_input": 11666,
+          "summariser_cached": 1792
+        }
+      }
+    },
+    "steps": {
+      "value": 6,
+      "unit": "turns",
+      "source": "measured",
+      "applicable": true,
+      "reason": null,
+      "details": {
+        "turns": 6,
+        "providerRequests": 7,
+        "summariserRequests": 1,
+        "toolCalls": 13,
+        "rereads": 0,
+        "duplicates": 0,
+        "retrievalCalls": 0,
+        "failedToolCalls": 0
+      }
+    },
+    "cost": {
+      "value": 0.01667015,
+      "unit": "usd",
+      "source": "measured",
+      "applicable": true,
+      "reason": null,
+      "details": {
+        "costUsd": 0.01667015,
+        "complete": true,
+        "foregroundUsd": 0.01297687,
+        "summariserUsd": 0.00369328,
+        "recordedRows": 7,
+        "formulaRows": 7,
+        "recordedVsFormulaMismatches": [],
+        "recordedVsFormulaReconciled": true,
+        "priceSheet": "long-synthesis"
+      }
+    },
+    "context-growth": {
+      "value": 76592,
+      "unit": "tokens",
+      "source": "measured",
+      "applicable": true,
+      "reason": null,
+      "details": {
+        "peakContextTokens": 76592,
+        "windowTokens": 120000,
+        "timeOverBudgetMs": 0,
+        "requestsOverBudget": 0,
+        "growthTokens": 134444,
+        "grossRemovedTokens": 0,
+        "netRemovedTokens": 0,
+        "growthVsRemovalRate": null,
+        "removalRateTokensPerSec": 0,
+        "floorTokens": null,
+        "floor": {
+          "floorTokens": null,
+          "floorChars": null,
+          "composition": {},
+          "source": null
+        },
+        "extractionNote": "peak uses recorded request promptTokens; context beyond window is measured at provider-visible prompts"
+      }
+    },
+    "cache-preservation": {
+      "value": 0.3598,
+      "unit": "ratio",
+      "source": "measured",
+      "applicable": true,
+      "reason": null,
+      "details": {
+        "overallHitRate": 0.3598,
+        "cachedPromptTokens": 47616,
+        "totalPromptTokens": 132338,
+        "turnAfterFoldDelivered": [],
+        "turnAfterFoldAverageHitRate": null,
+        "turnAfterFoldCount": 0
+      }
+    },
+    "task-quality": {
+      "value": null,
+      "unit": "ratio",
+      "source": "unavailable",
+      "applicable": true,
+      "reason": "blind grading pending (run `grade` after packets are scored)",
+      "details": {
+        "blind": false,
+        "deterministicQuality": {
+          "score": 0,
+          "passed_weight": 0,
+          "total_weight": 23,
+          "items": [
+            {
+              "id": "section-overview",
+              "matched": false,
+              "weight": 0.5,
+              "missing": [
+                "## overview"
+              ]
+            },
+            {
+              "id": "section-architecture",
+              "matched": false,
+              "weight": 0.5,
+              "missing": [
+                "## architecture"
+              ]
+            },
+            {
+              "id": "section-interfaces",
+              "matched": false,
+              "weight": 0.5,
+              "missing": [
+                "## interfaces"
+              ]
+            },
+            {
+              "id": "section-operational-limits",
+              "matched": false,
+              "weight": 0.5,
+              "missing": [
+                "## operational limits"
+              ]
+            },
+            {
+              "id": "section-decisions",
+              "matched": false,
+              "weight": 0.5,
+              "missing": [
+                "## decisions"
+              ]
+            },
+            {
+              "id": "section-open-issues",
+              "matched": false,
+              "weight": 0.5,
+              "missing": [
+                "## open issues"
+              ]
+            },
+            {
+              "id": "section-consolidated-facts",
+              "matched": false,
+              "weight": 0.5,
+              "missing": [
+                "## consolidated facts"
+              ]
+            },
+            {
+              "id": "section-sources",
+              "matched": false,
+              "weight": 0.5,
+              "missing": [
+                "## sources"
+              ]
+            },
+            {
+              "id": "service_name",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "meridian sync"
+              ]
+            },
+            {
+              "id": "primary_store",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "ledgerstore"
+              ]
+            },
+            {
+              "id": "api_version",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "v3"
+              ]
+            },
+            {
+              "id": "default_ttl",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "ttl",
+                "90"
+              ]
+            },
+            {
+              "id": "retry_limit",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "retry",
+                "7"
+              ]
+            },
+            {
+              "id": "batch_cap",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "batch",
+                "500"
+              ]
+            },
+            {
+              "id": "batch_cap_reason_frame",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "1 mib"
+              ]
+            },
+            {
+              "id": "broker_frame_limit",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "broker frame"
+              ]
+            },
+            {
+              "id": "audit_retention",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "45 days"
+              ]
+            },
+            {
+              "id": "dlq_name",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "dlq-meridian-v2"
+              ]
+            },
+            {
+              "id": "cache_warmer_default",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "cache warmer",
+                "disabled by default"
+              ]
+            },
+            {
+              "id": "incident_id",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "inc-2026-0417"
+              ]
+            },
+            {
+              "id": "incident_cause",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "clock skew"
+              ]
+            },
+            {
+              "id": "lag_metric",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "sync_lag_seconds"
+              ]
+            },
+            {
+              "id": "lag_p95_target",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "120 seconds"
+              ]
+            },
+            {
+              "id": "queue_alert_threshold",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "2500"
+              ]
+            },
+            {
+              "id": "key_rotation",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "30 days"
+              ]
+            },
+            {
+              "id": "superseded_note",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "superseded"
+              ]
+            },
+            {
+              "id": "source_citations_present",
+              "matched": false,
+              "weight": 1,
+              "missing": [
+                "sources/"
+              ]
+            }
+          ]
+        },
+        "rubricSource": "long-synthesis"
+      }
+    },
+    "remembrance": {
+      "value": 0,
+      "unit": "exact-facts",
+      "source": "measured",
+      "applicable": true,
+      "reason": null,
+      "details": {
+        "needle": {
+          "counts": {
+            "exact": 0,
+            "partial": 0,
+            "wrong": 0,
+            "absent": 1
+          },
+          "facts": [
+            {
+              "id": "synth-overview",
+              "status": "absent",
+              "matched": []
+            }
+          ]
+        },
+        "remember": {
+          "score": 0,
+          "matched": [],
+          "missing": [
+            "synth-service",
+            "synth-api-ttl",
+            "synth-retry-batch",
+            "synth-batch-reason",
+            "synth-retention-dlq",
+            "synth-warmer",
+            "synth-incident",
+            "synth-metrics",
+            "synth-key-rotation"
+          ]
+        },
+        "constraintSurvival": 0,
+        "decisionFidelity": 0,
+        "finalOutputSha": null
+      }
+    },
+    "false-recall": {
+      "value": null,
+      "source": "unavailable",
+      "applicable": false,
+      "reason": "no unanswerable/false-recall probes for this task",
+      "details": {}
+    },
+    "fold-reliability": {
+      "value": 0,
+      "unit": "ratio",
+      "source": "measured",
+      "applicable": true,
+      "reason": "2 fold failure/discard event(s)",
+      "details": {
+        "attempts": 2,
+        "delivered": 0,
+        "deliveredExactlyOnce": 0,
+        "failedOrDiscarded": 2,
+        "discarded": 0,
+        "pending": 0,
+        "backlogTokens": 0,
+        "hardStops": 0,
+        "refusals": 1
+      }
+    },
+    "recall-retrieval": {
+      "value": 0,
+      "unit": "calls",
+      "source": "measured",
+      "applicable": true,
+      "reason": "no recall retrieval calls recorded",
+      "details": {
+        "attempted": 0,
+        "succeeded": 0,
+        "calls": 0,
+        "callNames": [],
+        "timeMs": null,
+        "timeAvailable": false,
+        "timeNote": "no retrieval calls recorded"
+      }
+    },
+    "wasted-work": {
+      "value": 0,
+      "unit": "duplicate-tool-calls",
+      "source": "measured",
+      "applicable": true,
+      "reason": null,
+      "details": {
+        "duplicateToolCalls": 0,
+        "rereads": 0,
+        "duplicateResultTokens": 0,
+        "duplicateCallNames": [],
+        "repeatedTurnTokens": null,
+        "note": "duplicate = same tool + normalized input signature used more than once in the run"
+      }
+    }
+  },
+  "quality": {
+    "score": 0,
+    "passed_weight": 0,
+    "total_weight": 23,
+    "items": [
+      {
+        "id": "section-overview",
+        "matched": false,
+        "weight": 0.5,
+        "missing": [
+          "## overview"
+        ]
+      },
+      {
+        "id": "section-architecture",
+        "matched": false,
+        "weight": 0.5,
+        "missing": [
+          "## architecture"
+        ]
+      },
+      {
+        "id": "section-interfaces",
+        "matched": false,
+        "weight": 0.5,
+        "missing": [
+          "## interfaces"
+        ]
+      },
+      {
+        "id": "section-operational-limits",
+        "matched": false,
+        "weight": 0.5,
+        "missing": [
+          "## operational limits"
+        ]
+      },
+      {
+        "id": "section-decisions",
+        "matched": false,
+        "weight": 0.5,
+        "missing": [
+          "## decisions"
+        ]
+      },
+      {
+        "id": "section-open-issues",
+        "matched": false,
+        "weight": 0.5,
+        "missing": [
+          "## open issues"
+        ]
+      },
+      {
+        "id": "section-consolidated-facts",
+        "matched": false,
+        "weight": 0.5,
+        "missing": [
+          "## consolidated facts"
+        ]
+      },
+      {
+        "id": "section-sources",
+        "matched": false,
+        "weight": 0.5,
+        "missing": [
+          "## sources"
+        ]
+      },
+      {
+        "id": "service_name",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "meridian sync"
+        ]
+      },
+      {
+        "id": "primary_store",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "ledgerstore"
+        ]
+      },
+      {
+        "id": "api_version",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "v3"
+        ]
+      },
+      {
+        "id": "default_ttl",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "ttl",
+          "90"
+        ]
+      },
+      {
+        "id": "retry_limit",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "retry",
+          "7"
+        ]
+      },
+      {
+        "id": "batch_cap",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "batch",
+          "500"
+        ]
+      },
+      {
+        "id": "batch_cap_reason_frame",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "1 mib"
+        ]
+      },
+      {
+        "id": "broker_frame_limit",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "broker frame"
+        ]
+      },
+      {
+        "id": "audit_retention",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "45 days"
+        ]
+      },
+      {
+        "id": "dlq_name",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "dlq-meridian-v2"
+        ]
+      },
+      {
+        "id": "cache_warmer_default",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "cache warmer",
+          "disabled by default"
+        ]
+      },
+      {
+        "id": "incident_id",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "inc-2026-0417"
+        ]
+      },
+      {
+        "id": "incident_cause",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "clock skew"
+        ]
+      },
+      {
+        "id": "lag_metric",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "sync_lag_seconds"
+        ]
+      },
+      {
+        "id": "lag_p95_target",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "120 seconds"
+        ]
+      },
+      {
+        "id": "queue_alert_threshold",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "2500"
+        ]
+      },
+      {
+        "id": "key_rotation",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "30 days"
+        ]
+      },
+      {
+        "id": "superseded_note",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "superseded"
+        ]
+      },
+      {
+        "id": "source_citations_present",
+        "matched": false,
+        "weight": 1,
+        "missing": [
+          "sources/"
+        ]
+      }
+    ],
+    "grader": {
+      "source": "deterministic-scoring-sheet",
+      "sheet": "long-synthesis"
+    }
+  },
+  "needle": {
+    "facts": [
+      {
+        "id": "synth-overview",
+        "status": "absent",
+        "matched": []
+      }
+    ],
+    "probes": [],
+    "counts": {
+      "exact": 0,
+      "partial": 0,
+      "wrong": 0,
+      "absent": 1
+    },
+    "false_recall_count": 0
+  },
+  "extension5": {
+    "provider_input_tokens": {
+      "total": 132338,
+      "uncached": 84722,
+      "cached": 47616,
+      "cache_write": 0,
+      "foreground_input": 120672,
+      "foreground_cached": 45824,
+      "summariser_input": 11666,
+      "summariser_cached": 1792
+    },
+    "plugin_estimate_tokens": 0,
+    "daemon_chars4_tokens": 0,
+    "ratio_by_content_class": {
+      "foreground": {
+        "provider": 120672,
+        "estimate": 0,
+        "ratio": null,
+        "overflowCount": 0
+      },
+      "summariser": {
+        "provider": 11666,
+        "estimate": 0,
+        "ratio": null,
+        "overflowCount": 0
+      }
+    },
+    "overflow_count": 0,
+    "calibration_learned": [],
+    "config": {
+      "configuredLimitTokens": null,
+      "effectiveLimitTokens": null,
+      "targetTokens": null,
+      "rangeTokens": null,
+      "tailTokens": null,
+      "promptTokens": null,
+      "floorTokens": null,
+      "source": "/mnt/vault/workspaces/folder-oc2-angle/project/profiles/bili.json",
+      "configured": {
+        "maxContextLimit": null,
+        "foldStartTokens": null,
+        "settingsPath": null,
+        "fold_range_tokens": 20000,
+        "fold_keep_tail_tokens": 8000,
+        "fold_target_tokens": 2000,
+        "protected_recent_tokens": 20000,
+        "nudge_growth_tokens": 8000,
+        "min_growth_floor": 8000,
+        "min_growth_ratio": 0.45,
+        "tier_nudge_tokens": {
+          "t1": 8000,
+          "t2": 8000,
+          "t3": 20000
+        },
+        "tier_mass_share": 0.35,
+        "summary_max_tokens": 4000,
+        "summariser_input_tokens": 200000,
+        "max_folds_per_turn": 8
+      },
+      "effective": {
+        "fold_range_tokens": 20000,
+        "fold_keep_tail_tokens": 8000,
+        "fold_target_tokens": 2000,
+        "protected_recent_tokens": 20000,
+        "nudge_growth_tokens": 8000,
+        "min_growth_floor": 8000,
+        "min_growth_ratio": 0.45,
+        "tier_nudge_tokens": {
+          "t1": 8000,
+          "t2": 8000,
+          "t3": 20000
+        },
+        "tier_mass_share": 0.35,
+        "summary_max_tokens": 4000,
+        "summariser_input_tokens": 200000,
+        "max_folds_per_turn": 8
+      }
+    },
+    "folds": [
+      {
+        "seq": 1,
+        "attempt": 1,
+        "trigger": "manager",
+        "requested": true,
+        "delivered": false,
+        "deliveredCount": 0,
+        "discarded": false,
+        "pending": false,
+        "refusal": false,
+        "fault": "abandoned:no-summary-usage",
+        "hardStop": false,
+        "covered_raw": null,
+        "covered_tokens": null,
+        "prompt_chars": null,
+        "prompt_tokens": null,
+        "target_tokens": null,
+        "bound_tokens": null,
+        "output_tokens": null,
+        "summary_tokens": null,
+        "added_tokens": null,
+        "before_context": null,
+        "after_context": null,
+        "gross_removed_tokens": null,
+        "net_release_tokens": null,
+        "floor_slope": null,
+        "generate_ms": null,
+        "commit_ms": null,
+        "latency_ms": null,
+        "commit_result": "abandoned",
+        "first_main_request": null
+      },
+      {
+        "seq": 2,
+        "attempt": 2,
+        "trigger": "manager",
+        "requested": true,
+        "delivered": false,
+        "deliveredCount": 0,
+        "discarded": false,
+        "pending": false,
+        "refusal": true,
+        "fault": "refusal:irreducible",
+        "hardStop": false,
+        "covered_raw": null,
+        "covered_tokens": null,
+        "prompt_chars": 31830,
+        "prompt_tokens": 11666,
+        "target_tokens": null,
+        "bound_tokens": null,
+        "output_tokens": 1513,
+        "summary_tokens": 3678,
+        "added_tokens": null,
+        "before_context": null,
+        "after_context": null,
+        "gross_removed_tokens": null,
+        "net_release_tokens": null,
+        "floor_slope": null,
+        "generate_ms": 23549,
+        "commit_ms": null,
+        "latency_ms": 23549,
+        "commit_result": "refused",
+        "first_main_request": null
+      }
+    ],
+    "notices": [
+      {
+        "kind": "notice",
+        "tMs": null,
+        "tokens": null
+      }
+    ],
+    "walls": [],
+    "folds_per_stretch": [],
+    "delayed_summary": [
+      {
+        "inFlight": false,
+        "backlogTokens": 0,
+        "pendingFolds": 0,
+        "foldInFlightMs": 23549,
+        "foldsToRecover": null,
+        "postDelaySlope": null
+      },
+      {
+        "inFlight": false,
+        "backlogTokens": 0,
+        "pendingFolds": 0,
+        "foldInFlightMs": 23549,
+        "foldsToRecover": null,
+        "postDelaySlope": null
+      },
+      {
+        "inFlight": false,
+        "backlogTokens": 0,
+        "pendingFolds": 0,
+        "foldInFlightMs": 23549,
+        "foldsToRecover": null,
+        "postDelaySlope": null
+      },
+      {
+        "inFlight": false,
+        "backlogTokens": 0,
+        "pendingFolds": 0,
+        "foldInFlightMs": 23549,
+        "foldsToRecover": null,
+        "postDelaySlope": null
+      },
+      {
+        "inFlight": false,
+        "backlogTokens": 0,
+        "pendingFolds": 0,
+        "foldInFlightMs": 23549,
+        "foldsToRecover": null,
+        "postDelaySlope": null
+      },
+      {
+        "inFlight": false,
+        "backlogTokens": 0,
+        "pendingFolds": 0,
+        "foldInFlightMs": 23549,
+        "foldsToRecover": null,
+        "postDelaySlope": null
+      }
+    ],
+    "floor": {
+      "floorTokens": null,
+      "floorChars": null,
+      "composition": {},
+      "source": null
+    },
+    "fold_blocked_buckets": {},
+    "diagnostics": {
+      "plugin_estimate_populated": false,
+      "daemon_chars4_populated": false,
+      "notice_walls_populated": false,
+      "floor_populated": false,
+      "peak_context_source": "provider_request_usage",
+      "notes": [
+        "plugin_estimate_tokens unpopulated in raw evidence (0): plugin estimate unavailable for this run",
+        "daemon_chars4_tokens unpopulated in raw evidence (0): provider-visible prompt chars were not recorded",
+        "notice-wall evidence not captured: walls empty; notices/fold timing are unverified inference (not evidence)",
+        "floor composition unpopulated in raw evidence; floor slope inferred only from request prompts and not asserted as measured"
+      ]
+    }
+  },
+  "details": {
+    "model": {
+      "route": "minimax/DeepSeek-Flash",
+      "provider": "minimax",
+      "id": "DeepSeek-Flash",
+      "canonicalRoute": "deepseek/deepseek-v4.1-flash-1214",
+      "recordedRoute": null
+    },
+    "fixture": {
+      "commit": "0da36aa77eb3742b59a551127e5d7e6ea0276e4f",
+      "expectedCommit": "0da36aa77eb3742b59a551127e5d7e6ea0276e4f",
+      "path": "/tmp/work/angle-live/phase1-tasks-v2b-20261225T193343Z/work/009-long-synthesis-r1-folder/repo",
+      "verified": true
+    },
+    "caps": {
+      "maxRequests": 2500,
+      "maxTokens": 800000000,
+      "maxCostUsd": 15
+    },
+    "extension_note": "Angle 5 trailing tracking fields are carried in extension5; null means unavailable."
+  }
+}

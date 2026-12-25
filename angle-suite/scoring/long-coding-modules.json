@@ -1,0 +1,4193 @@
+{
+  "schemaVersion": 1,
+  "task": "long-coding",
+  "note": "Frozen per-module review evidence expectations for REVIEW-LEDGER.md; generated from the fixed fixture adapters before first run.",
+  "source": "fixtures/long-coding/staged/src/adapters",
+  "count": 250,
+  "modules": [
+    {
+      "id": "adapter-001",
+      "file": "src/adapters/adapter-001.ts",
+      "entity": "invoice",
+      "field": "customerId",
+      "ruleKind": "normalize",
+      "entityPattern": "invoice",
+      "fieldPattern": "customerid|customer\\s*id",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        197
+      ]
+    },
+    {
+      "id": "adapter-002",
+      "file": "src/adapters/adapter-002.ts",
+      "entity": "shipment",
+      "field": "shipmentReference",
+      "ruleKind": "normalize",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentreference|shipment\\s*reference",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-003",
+      "file": "src/adapters/adapter-003.ts",
+      "entity": "telemetry",
+      "field": "telemetryCorrelationId",
+      "ruleKind": "normalize",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetrycorrelationid|telemetry\\s*correlation\\s*id",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-004",
+      "file": "src/adapters/adapter-004.ts",
+      "entity": "appointment",
+      "field": "patientRef",
+      "ruleKind": "normalize",
+      "entityPattern": "appointment",
+      "fieldPattern": "patientref|patient\\s*ref",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        201
+      ]
+    },
+    {
+      "id": "adapter-005",
+      "file": "src/adapters/adapter-005.ts",
+      "entity": "payroll",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "payroll",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|:",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-006",
+      "file": "src/adapters/adapter-006.ts",
+      "entity": "ticket",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "ticket",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|/",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-007",
+      "file": "src/adapters/adapter-007.ts",
+      "entity": "access",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "access",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|#",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-008",
+      "file": "src/adapters/adapter-008.ts",
+      "entity": "inventory",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "inventory",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-009",
+      "file": "src/adapters/adapter-009.ts",
+      "entity": "subscription",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "subscription",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|/",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-010",
+      "file": "src/adapters/adapter-010.ts",
+      "entity": "meter",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "meter",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|#",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        213
+      ]
+    },
+    {
+      "id": "adapter-011",
+      "file": "src/adapters/adapter-011.ts",
+      "entity": "notification",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "notification",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-012",
+      "file": "src/adapters/adapter-012.ts",
+      "entity": "workflow",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "workflow",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|/",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        214
+      ]
+    },
+    {
+      "id": "adapter-013",
+      "file": "src/adapters/adapter-013.ts",
+      "entity": "invoice",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "invoice",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|:",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        217
+      ]
+    },
+    {
+      "id": "adapter-014",
+      "file": "src/adapters/adapter-014.ts",
+      "entity": "shipment",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "shipment",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        214
+      ]
+    },
+    {
+      "id": "adapter-015",
+      "file": "src/adapters/adapter-015.ts",
+      "entity": "telemetry",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "telemetry",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|/",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-016",
+      "file": "src/adapters/adapter-016.ts",
+      "entity": "appointment",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "appointment",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|:",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-017",
+      "file": "src/adapters/adapter-017.ts",
+      "entity": "payroll",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "payroll",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-018",
+      "file": "src/adapters/adapter-018.ts",
+      "entity": "ticket",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "ticket",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|#",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-019",
+      "file": "src/adapters/adapter-019.ts",
+      "entity": "access",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "access",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|:",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-020",
+      "file": "src/adapters/adapter-020.ts",
+      "entity": "inventory",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "inventory",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-021",
+      "file": "src/adapters/adapter-021.ts",
+      "entity": "subscription",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "subscription",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|#",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-022",
+      "file": "src/adapters/adapter-022.ts",
+      "entity": "meter",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "meter",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|:",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        213
+      ]
+    },
+    {
+      "id": "adapter-023",
+      "file": "src/adapters/adapter-023.ts",
+      "entity": "notification",
+      "field": "notificationCorrelationId",
+      "ruleKind": "allow",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationcorrelationid|notification\\s*correlation\\s*id",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:sms|email|webhook|push|inbox)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-024",
+      "file": "src/adapters/adapter-024.ts",
+      "entity": "workflow",
+      "field": "workflowKey",
+      "ruleKind": "allow",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowkey|workflow\\s*key",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:review|draft|approved|published|archived)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-025",
+      "file": "src/adapters/adapter-025.ts",
+      "entity": "invoice",
+      "field": "invoiceNote",
+      "ruleKind": "allow",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoicenote|invoice\\s*note",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:GBP|DKK|SEK|EUR|PLN)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-026",
+      "file": "src/adapters/adapter-026.ts",
+      "entity": "shipment",
+      "field": "shipmentBatchKey",
+      "ruleKind": "allow",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentbatchkey|shipment\\s*batch\\s*key",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:FR|DE|CA|US|FI)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-027",
+      "file": "src/adapters/adapter-027.ts",
+      "entity": "telemetry",
+      "field": "unit",
+      "ruleKind": "allow",
+      "entityPattern": "telemetry",
+      "fieldPattern": "unit",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:hz|pascal|kelvin|ampere|celsius)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-028",
+      "file": "src/adapters/adapter-028.ts",
+      "entity": "appointment",
+      "field": "appointmentNote",
+      "ruleKind": "allow",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentnote|appointment\\s*note",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:urgent-care|telehealth|lab|home-visit|clinic)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-029",
+      "file": "src/adapters/adapter-029.ts",
+      "entity": "payroll",
+      "field": "payrollRegionCode",
+      "ruleKind": "allow",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollregioncode|payroll\\s*region\\s*code",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:biweekly|monthly|weekly|semimonthly)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        194,
+        195
+      ]
+    },
+    {
+      "id": "adapter-030",
+      "file": "src/adapters/adapter-030.ts",
+      "entity": "ticket",
+      "field": "queueName",
+      "ruleKind": "allow",
+      "entityPattern": "ticket",
+      "fieldPattern": "queuename|queue\\s*name",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:sev1|sev4|sev2|sev3)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        194,
+        195
+      ]
+    },
+    {
+      "id": "adapter-031",
+      "file": "src/adapters/adapter-031.ts",
+      "entity": "access",
+      "field": "accessNote",
+      "ruleKind": "allow",
+      "entityPattern": "access",
+      "fieldPattern": "accessnote|access\\s*note",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:approve|read|deploy|write|rotate)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        197,
+        198
+      ]
+    },
+    {
+      "id": "adapter-032",
+      "file": "src/adapters/adapter-032.ts",
+      "entity": "inventory",
+      "field": "inventoryRegionCode",
+      "ruleKind": "allow",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventoryregioncode|inventory\\s*region\\s*code",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:D4|A1|cold|B2|C3)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-033",
+      "file": "src/adapters/adapter-033.ts",
+      "entity": "subscription",
+      "field": "currency",
+      "ruleKind": "allow",
+      "entityPattern": "subscription",
+      "fieldPattern": "currency",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:starter|enterprise|team|business)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-034",
+      "file": "src/adapters/adapter-034.ts",
+      "entity": "meter",
+      "field": "meterOwnerTeam",
+      "ruleKind": "allow",
+      "entityPattern": "meter",
+      "fieldPattern": "meterownerteam|meter\\s*owner\\s*team",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:peak|night|offpeak|flat|industrial)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-035",
+      "file": "src/adapters/adapter-035.ts",
+      "entity": "notification",
+      "field": "recipient",
+      "ruleKind": "allow",
+      "entityPattern": "notification",
+      "fieldPattern": "recipient",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:webhook|inbox|sms|email|push)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        194,
+        195
+      ]
+    },
+    {
+      "id": "adapter-036",
+      "file": "src/adapters/adapter-036.ts",
+      "entity": "workflow",
+      "field": "checksumHex",
+      "ruleKind": "allow",
+      "entityPattern": "workflow",
+      "fieldPattern": "checksumhex|checksum\\s*hex",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:archived|review|draft|approved|published)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-037",
+      "file": "src/adapters/adapter-037.ts",
+      "entity": "invoice",
+      "field": "invoiceCorrelationId",
+      "ruleKind": "allow",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoicecorrelationid|invoice\\s*correlation\\s*id",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:GBP|NOK|DKK|EUR|USD)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-038",
+      "file": "src/adapters/adapter-038.ts",
+      "entity": "shipment",
+      "field": "trackingCode",
+      "ruleKind": "allow",
+      "entityPattern": "shipment",
+      "fieldPattern": "trackingcode|tracking\\s*code",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:NL|US|FR|NO|SE)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-039",
+      "file": "src/adapters/adapter-039.ts",
+      "entity": "telemetry",
+      "field": "telemetryReference",
+      "ruleKind": "allow",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetryreference|telemetry\\s*reference",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:kelvin|pascal|celsius|hz|volt)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        194,
+        195
+      ]
+    },
+    {
+      "id": "adapter-040",
+      "file": "src/adapters/adapter-040.ts",
+      "entity": "appointment",
+      "field": "appointmentCorrelationId",
+      "ruleKind": "allow",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentcorrelationid|appointment\\s*correlation\\s*id",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:home-visit|clinic|lab|telehealth|urgent-care)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-041",
+      "file": "src/adapters/adapter-041.ts",
+      "entity": "payroll",
+      "field": "approvedAt",
+      "ruleKind": "window",
+      "entityPattern": "payroll",
+      "fieldPattern": "approvedat|approved\\s*at|periodend|period\\s*end",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-042",
+      "file": "src/adapters/adapter-042.ts",
+      "entity": "ticket",
+      "field": "ticketUpdatedAt",
+      "ruleKind": "window",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketupdatedat|ticket\\s*updated\\s*at|openedat|opened\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b60\\b",
+      "ruleLines": [
+        123,
+        195,
+        197,
+        198
+      ]
+    },
+    {
+      "id": "adapter-043",
+      "file": "src/adapters/adapter-043.ts",
+      "entity": "access",
+      "field": "accessClosedAt",
+      "ruleKind": "window",
+      "entityPattern": "access",
+      "fieldPattern": "accessclosedat|access\\s*closed\\s*at|grantedat|granted\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b45\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-044",
+      "file": "src/adapters/adapter-044.ts",
+      "entity": "inventory",
+      "field": "expiresOn",
+      "ruleKind": "window",
+      "entityPattern": "inventory",
+      "fieldPattern": "expireson|expires\\s*on|stockedon|stocked\\s*on",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b45\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-045",
+      "file": "src/adapters/adapter-045.ts",
+      "entity": "subscription",
+      "field": "subscriptionUpdatedAt",
+      "ruleKind": "window",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionupdatedat|subscription\\s*updated\\s*at|startsat|starts\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b30\\b",
+      "ruleLines": [
+        123,
+        195,
+        197,
+        198
+      ]
+    },
+    {
+      "id": "adapter-046",
+      "file": "src/adapters/adapter-046.ts",
+      "entity": "meter",
+      "field": "meterClosedAt",
+      "ruleKind": "window",
+      "entityPattern": "meter",
+      "fieldPattern": "meterclosedat|meter\\s*closed\\s*at|recordedat|recorded\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b21\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-047",
+      "file": "src/adapters/adapter-047.ts",
+      "entity": "notification",
+      "field": "expiresAt",
+      "ruleKind": "window",
+      "entityPattern": "notification",
+      "fieldPattern": "expiresat|expires\\s*at|scheduledat|scheduled\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b21\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-048",
+      "file": "src/adapters/adapter-048.ts",
+      "entity": "workflow",
+      "field": "workflowCreatedAt",
+      "ruleKind": "window",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowcreatedat|workflow\\s*created\\s*at|submittedat|submitted\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b14\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-049",
+      "file": "src/adapters/adapter-049.ts",
+      "entity": "invoice",
+      "field": "invoiceClosedAt",
+      "ruleKind": "window",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoiceclosedat|invoice\\s*closed\\s*at|issuedat|issued\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b7\\b",
+      "ruleLines": [
+        123,
+        194,
+        196,
+        197
+      ]
+    },
+    {
+      "id": "adapter-050",
+      "file": "src/adapters/adapter-050.ts",
+      "entity": "shipment",
+      "field": "deliveredBy",
+      "ruleKind": "window",
+      "entityPattern": "shipment",
+      "fieldPattern": "deliveredby|delivered\\s*by|shippedat|shipped\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b7\\b",
+      "ruleLines": [
+        123,
+        195,
+        197,
+        198
+      ]
+    },
+    {
+      "id": "adapter-051",
+      "file": "src/adapters/adapter-051.ts",
+      "entity": "telemetry",
+      "field": "telemetryCreatedAt",
+      "ruleKind": "window",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetrycreatedat|telemetry\\s*created\\s*at|capturedat|captured\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-052",
+      "file": "src/adapters/adapter-052.ts",
+      "entity": "appointment",
+      "field": "startsAt",
+      "ruleKind": "window",
+      "entityPattern": "appointment",
+      "fieldPattern": "startsat|starts\\s*at|endsat|ends\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        123,
+        194,
+        196,
+        197
+      ]
+    },
+    {
+      "id": "adapter-053",
+      "file": "src/adapters/adapter-053.ts",
+      "entity": "payroll",
+      "field": "periodEnd",
+      "ruleKind": "window",
+      "entityPattern": "payroll",
+      "fieldPattern": "periodend|period\\s*end|approvedat|approved\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b60\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-054",
+      "file": "src/adapters/adapter-054.ts",
+      "entity": "ticket",
+      "field": "ticketCreatedAt",
+      "ruleKind": "window",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketcreatedat|ticket\\s*created\\s*at|openedat|opened\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b45\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-055",
+      "file": "src/adapters/adapter-055.ts",
+      "entity": "access",
+      "field": "grantedAt",
+      "ruleKind": "window",
+      "entityPattern": "access",
+      "fieldPattern": "grantedat|granted\\s*at|expiresat|expires\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b45\\b",
+      "ruleLines": [
+        123,
+        198,
+        200,
+        201
+      ]
+    },
+    {
+      "id": "adapter-056",
+      "file": "src/adapters/adapter-056.ts",
+      "entity": "inventory",
+      "field": "inventoryUpdatedAt",
+      "ruleKind": "window",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventoryupdatedat|inventory\\s*updated\\s*at|stockedon|stocked\\s*on",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b30\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-057",
+      "file": "src/adapters/adapter-057.ts",
+      "entity": "subscription",
+      "field": "subscriptionCreatedAt",
+      "ruleKind": "window",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptioncreatedat|subscription\\s*created\\s*at|startsat|starts\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b21\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-058",
+      "file": "src/adapters/adapter-058.ts",
+      "entity": "meter",
+      "field": "recordedAt",
+      "ruleKind": "window",
+      "entityPattern": "meter",
+      "fieldPattern": "recordedat|recorded\\s*at|ingestedat|ingested\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b21\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-059",
+      "file": "src/adapters/adapter-059.ts",
+      "entity": "notification",
+      "field": "notificationUpdatedAt",
+      "ruleKind": "window",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationupdatedat|notification\\s*updated\\s*at|scheduledat|scheduled\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b14\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-060",
+      "file": "src/adapters/adapter-060.ts",
+      "entity": "workflow",
+      "field": "workflowAttemptBudget",
+      "ruleKind": "limit",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowattemptbudget|workflow\\s*attempt\\s*budget",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b1\\b",
+      "ruleLines": [
+        193,
+        196
+      ]
+    },
+    {
+      "id": "adapter-061",
+      "file": "src/adapters/adapter-061.ts",
+      "entity": "invoice",
+      "field": "discountBasisPoints",
+      "ruleKind": "limit",
+      "entityPattern": "invoice",
+      "fieldPattern": "discountbasispoints|discount\\s*basis\\s*points",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b25000\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-062",
+      "file": "src/adapters/adapter-062.ts",
+      "entity": "shipment",
+      "field": "shipmentWindowDays",
+      "ruleKind": "limit",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentwindowdays|shipment\\s*window\\s*days",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b95000\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-063",
+      "file": "src/adapters/adapter-063.ts",
+      "entity": "telemetry",
+      "field": "telemetryChecksumSeed",
+      "ruleKind": "limit",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetrychecksumseed|telemetry\\s*checksum\\s*seed",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b9000\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-064",
+      "file": "src/adapters/adapter-064.ts",
+      "entity": "appointment",
+      "field": "appointmentSequence",
+      "ruleKind": "limit",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentsequence|appointment\\s*sequence",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-065",
+      "file": "src/adapters/adapter-065.ts",
+      "entity": "payroll",
+      "field": "payrollPriority",
+      "ruleKind": "limit",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollpriority|payroll\\s*priority",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b400\\b",
+      "ruleLines": [
+        193,
+        196
+      ]
+    },
+    {
+      "id": "adapter-066",
+      "file": "src/adapters/adapter-066.ts",
+      "entity": "ticket",
+      "field": "ticketChecksumSeed",
+      "ruleKind": "limit",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketchecksumseed|ticket\\s*checksum\\s*seed",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b4\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-067",
+      "file": "src/adapters/adapter-067.ts",
+      "entity": "access",
+      "field": "accessWindowDays",
+      "ruleKind": "limit",
+      "entityPattern": "access",
+      "fieldPattern": "accesswindowdays|access\\s*window\\s*days",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b3\\b",
+      "ruleLines": [
+        192,
+        195
+      ]
+    },
+    {
+      "id": "adapter-068",
+      "file": "src/adapters/adapter-068.ts",
+      "entity": "inventory",
+      "field": "inventoryRevision",
+      "ruleKind": "limit",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventoryrevision|inventory\\s*revision",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b48\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-069",
+      "file": "src/adapters/adapter-069.ts",
+      "entity": "subscription",
+      "field": "seats",
+      "ruleKind": "limit",
+      "entityPattern": "subscription",
+      "fieldPattern": "seats",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b10\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-070",
+      "file": "src/adapters/adapter-070.ts",
+      "entity": "meter",
+      "field": "meterSequence",
+      "ruleKind": "limit",
+      "entityPattern": "meter",
+      "fieldPattern": "metersequence|meter\\s*sequence",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b30\\b",
+      "ruleLines": [
+        196,
+        199
+      ]
+    },
+    {
+      "id": "adapter-071",
+      "file": "src/adapters/adapter-071.ts",
+      "entity": "notification",
+      "field": "notificationAttemptBudget",
+      "ruleKind": "limit",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationattemptbudget|notification\\s*attempt\\s*budget",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b1\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-072",
+      "file": "src/adapters/adapter-072.ts",
+      "entity": "workflow",
+      "field": "version",
+      "ruleKind": "limit",
+      "entityPattern": "workflow",
+      "fieldPattern": "version",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b1\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-073",
+      "file": "src/adapters/adapter-073.ts",
+      "entity": "invoice",
+      "field": "invoiceWindowDays",
+      "ruleKind": "limit",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoicewindowdays|invoice\\s*window\\s*days",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b310000\\b",
+      "ruleLines": [
+        196,
+        199
+      ]
+    },
+    {
+      "id": "adapter-074",
+      "file": "src/adapters/adapter-074.ts",
+      "entity": "shipment",
+      "field": "shipmentAttemptBudget",
+      "ruleKind": "limit",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentattemptbudget|shipment\\s*attempt\\s*budget",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b95000\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-075",
+      "file": "src/adapters/adapter-075.ts",
+      "entity": "telemetry",
+      "field": "sequence",
+      "ruleKind": "limit",
+      "entityPattern": "telemetry",
+      "fieldPattern": "sequence",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b7500\\b",
+      "ruleLines": [
+        193,
+        196
+      ]
+    },
+    {
+      "id": "adapter-076",
+      "file": "src/adapters/adapter-076.ts",
+      "entity": "appointment",
+      "field": "appointmentPriority",
+      "ruleKind": "limit",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentpriority|appointment\\s*priority",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-077",
+      "file": "src/adapters/adapter-077.ts",
+      "entity": "payroll",
+      "field": "payrollAttemptBudget",
+      "ruleKind": "limit",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollattemptbudget|payroll\\s*attempt\\s*budget",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b320\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-078",
+      "file": "src/adapters/adapter-078.ts",
+      "entity": "ticket",
+      "field": "queueName",
+      "ruleKind": "checksum",
+      "entityPattern": "ticket",
+      "fieldPattern": "queuename|queue\\s*name",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        206
+      ]
+    },
+    {
+      "id": "adapter-079",
+      "file": "src/adapters/adapter-079.ts",
+      "entity": "access",
+      "field": "accessNote",
+      "ruleKind": "checksum",
+      "entityPattern": "access",
+      "fieldPattern": "accessnote|access\\s*note",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*97\\b|\\b97\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        206
+      ]
+    },
+    {
+      "id": "adapter-080",
+      "file": "src/adapters/adapter-080.ts",
+      "entity": "inventory",
+      "field": "inventoryRegionCode",
+      "ruleKind": "checksum",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventoryregioncode|inventory\\s*region\\s*code",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*97\\b|\\b97\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-081",
+      "file": "src/adapters/adapter-081.ts",
+      "entity": "subscription",
+      "field": "billingPeriod",
+      "ruleKind": "checksum",
+      "entityPattern": "subscription",
+      "fieldPattern": "billingperiod|billing\\s*period",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-082",
+      "file": "src/adapters/adapter-082.ts",
+      "entity": "meter",
+      "field": "meterOwnerTeam",
+      "ruleKind": "checksum",
+      "entityPattern": "meter",
+      "fieldPattern": "meterownerteam|meter\\s*owner\\s*team",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        206
+      ]
+    },
+    {
+      "id": "adapter-083",
+      "file": "src/adapters/adapter-083.ts",
+      "entity": "notification",
+      "field": "notificationRegionCode",
+      "ruleKind": "checksum",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationregioncode|notification\\s*region\\s*code",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-084",
+      "file": "src/adapters/adapter-084.ts",
+      "entity": "workflow",
+      "field": "approverRole",
+      "ruleKind": "checksum",
+      "entityPattern": "workflow",
+      "fieldPattern": "approverrole|approver\\s*role",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*103\\b|\\b103\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-085",
+      "file": "src/adapters/adapter-085.ts",
+      "entity": "invoice",
+      "field": "invoiceOwnerTeam",
+      "ruleKind": "checksum",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoiceownerteam|invoice\\s*owner\\s*team",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*103\\b|\\b103\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        209
+      ]
+    },
+    {
+      "id": "adapter-086",
+      "file": "src/adapters/adapter-086.ts",
+      "entity": "shipment",
+      "field": "trackingCode",
+      "ruleKind": "checksum",
+      "entityPattern": "shipment",
+      "fieldPattern": "trackingcode|tracking\\s*code",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*103\\b|\\b103\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-087",
+      "file": "src/adapters/adapter-087.ts",
+      "entity": "telemetry",
+      "field": "firmware",
+      "ruleKind": "checksum",
+      "entityPattern": "telemetry",
+      "fieldPattern": "firmware",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-088",
+      "file": "src/adapters/adapter-088.ts",
+      "entity": "appointment",
+      "field": "appointmentCorrelationId",
+      "ruleKind": "checksum",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentcorrelationid|appointment\\s*correlation\\s*id",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        209
+      ]
+    },
+    {
+      "id": "adapter-089",
+      "file": "src/adapters/adapter-089.ts",
+      "entity": "payroll",
+      "field": "employeeId",
+      "ruleKind": "checksum",
+      "entityPattern": "payroll",
+      "fieldPattern": "employeeid|employee\\s*id",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-090",
+      "file": "src/adapters/adapter-090.ts",
+      "entity": "ticket",
+      "field": "channel",
+      "ruleKind": "checksum",
+      "entityPattern": "ticket",
+      "fieldPattern": "channel",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*97\\b|\\b97\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-091",
+      "file": "src/adapters/adapter-091.ts",
+      "entity": "access",
+      "field": "accessCorrelationId",
+      "ruleKind": "checksum",
+      "entityPattern": "access",
+      "fieldPattern": "accesscorrelationid|access\\s*correlation\\s*id",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*97\\b|\\b97\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        209
+      ]
+    },
+    {
+      "id": "adapter-092",
+      "file": "src/adapters/adapter-092.ts",
+      "entity": "inventory",
+      "field": "warehouse",
+      "ruleKind": "checksum",
+      "entityPattern": "inventory",
+      "fieldPattern": "warehouse",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-093",
+      "file": "src/adapters/adapter-093.ts",
+      "entity": "subscription",
+      "field": "subscriptionReference",
+      "ruleKind": "checksum",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionreference|subscription\\s*reference",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-094",
+      "file": "src/adapters/adapter-094.ts",
+      "entity": "meter",
+      "field": "meterBatchKey",
+      "ruleKind": "checksum",
+      "entityPattern": "meter",
+      "fieldPattern": "meterbatchkey|meter\\s*batch\\s*key",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        213
+      ]
+    },
+    {
+      "id": "adapter-095",
+      "file": "src/adapters/adapter-095.ts",
+      "entity": "notification",
+      "field": "channel",
+      "ruleKind": "checksum",
+      "entityPattern": "notification",
+      "fieldPattern": "channel",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*103\\b|\\b103\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-096",
+      "file": "src/adapters/adapter-096.ts",
+      "entity": "workflow",
+      "field": "workflowPriority",
+      "ruleKind": "round",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowpriority|workflow\\s*priority",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-097",
+      "file": "src/adapters/adapter-097.ts",
+      "entity": "invoice",
+      "field": "invoiceChecksumSeed",
+      "ruleKind": "round",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoicechecksumseed|invoice\\s*checksum\\s*seed",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-098",
+      "file": "src/adapters/adapter-098.ts",
+      "entity": "shipment",
+      "field": "declaredValueCents",
+      "ruleKind": "round",
+      "entityPattern": "shipment",
+      "fieldPattern": "declaredvaluecents|declared\\s*value\\s*cents",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-099",
+      "file": "src/adapters/adapter-099.ts",
+      "entity": "telemetry",
+      "field": "telemetryPriority",
+      "ruleKind": "round",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetrypriority|telemetry\\s*priority",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-100",
+      "file": "src/adapters/adapter-100.ts",
+      "entity": "appointment",
+      "field": "appointmentChecksumSeed",
+      "ruleKind": "round",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentchecksumseed|appointment\\s*checksum\\s*seed",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        197
+      ]
+    },
+    {
+      "id": "adapter-101",
+      "file": "src/adapters/adapter-101.ts",
+      "entity": "payroll",
+      "field": "overtimeHours",
+      "ruleKind": "round",
+      "entityPattern": "payroll",
+      "fieldPattern": "overtimehours|overtime\\s*hours",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-102",
+      "file": "src/adapters/adapter-102.ts",
+      "entity": "ticket",
+      "field": "ticketRevision",
+      "ruleKind": "round",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketrevision|ticket\\s*revision",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-103",
+      "file": "src/adapters/adapter-103.ts",
+      "entity": "access",
+      "field": "mfaLevel",
+      "ruleKind": "round",
+      "entityPattern": "access",
+      "fieldPattern": "mfalevel|mfa\\s*level",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        201
+      ]
+    },
+    {
+      "id": "adapter-104",
+      "file": "src/adapters/adapter-104.ts",
+      "entity": "inventory",
+      "field": "inventorySequence",
+      "ruleKind": "round",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventorysequence|inventory\\s*sequence",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-105",
+      "file": "src/adapters/adapter-105.ts",
+      "entity": "subscription",
+      "field": "subscriptionRevision",
+      "ruleKind": "round",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionrevision|subscription\\s*revision",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-106",
+      "file": "src/adapters/adapter-106.ts",
+      "entity": "meter",
+      "field": "readingKwh",
+      "ruleKind": "round",
+      "entityPattern": "meter",
+      "fieldPattern": "readingkwh|reading\\s*kwh",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        201
+      ]
+    },
+    {
+      "id": "adapter-107",
+      "file": "src/adapters/adapter-107.ts",
+      "entity": "notification",
+      "field": "notificationWindowDays",
+      "ruleKind": "round",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationwindowdays|notification\\s*window\\s*days",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-108",
+      "file": "src/adapters/adapter-108.ts",
+      "entity": "workflow",
+      "field": "workflowAttemptBudget",
+      "ruleKind": "round",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowattemptbudget|workflow\\s*attempt\\s*budget",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-109",
+      "file": "src/adapters/adapter-109.ts",
+      "entity": "invoice",
+      "field": "discountBasisPoints",
+      "ruleKind": "round",
+      "entityPattern": "invoice",
+      "fieldPattern": "discountbasispoints|discount\\s*basis\\s*points",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-110",
+      "file": "src/adapters/adapter-110.ts",
+      "entity": "shipment",
+      "field": "shipmentWindowDays",
+      "ruleKind": "round",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentwindowdays|shipment\\s*window\\s*days",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-111",
+      "file": "src/adapters/adapter-111.ts",
+      "entity": "telemetry",
+      "field": "telemetryAttemptBudget",
+      "ruleKind": "round",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetryattemptbudget|telemetry\\s*attempt\\s*budget",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-112",
+      "file": "src/adapters/adapter-112.ts",
+      "entity": "appointment",
+      "field": "appointmentSequence",
+      "ruleKind": "round",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentsequence|appointment\\s*sequence",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-113",
+      "file": "src/adapters/adapter-113.ts",
+      "entity": "payroll",
+      "field": "payrollWindowDays",
+      "ruleKind": "round",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollwindowdays|payroll\\s*window\\s*days",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-114",
+      "file": "src/adapters/adapter-114.ts",
+      "entity": "ticket",
+      "field": "ticketChecksumSeed",
+      "ruleKind": "round",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketchecksumseed|ticket\\s*checksum\\s*seed",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-115",
+      "file": "src/adapters/adapter-115.ts",
+      "entity": "access",
+      "field": "action",
+      "ruleKind": "normalize",
+      "entityPattern": "access",
+      "fieldPattern": "action",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        197
+      ]
+    },
+    {
+      "id": "adapter-116",
+      "file": "src/adapters/adapter-116.ts",
+      "entity": "inventory",
+      "field": "inventoryOwnerTeam",
+      "ruleKind": "normalize",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventoryownerteam|inventory\\s*owner\\s*team",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-117",
+      "file": "src/adapters/adapter-117.ts",
+      "entity": "subscription",
+      "field": "subscriptionRegionCode",
+      "ruleKind": "normalize",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionregioncode|subscription\\s*region\\s*code",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-118",
+      "file": "src/adapters/adapter-118.ts",
+      "entity": "meter",
+      "field": "region",
+      "ruleKind": "normalize",
+      "entityPattern": "meter",
+      "fieldPattern": "region",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        197
+      ]
+    },
+    {
+      "id": "adapter-119",
+      "file": "src/adapters/adapter-119.ts",
+      "entity": "notification",
+      "field": "notificationOwnerTeam",
+      "ruleKind": "normalize",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationownerteam|notification\\s*owner\\s*team",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-120",
+      "file": "src/adapters/adapter-120.ts",
+      "entity": "workflow",
+      "field": "documentId",
+      "ruleKind": "normalize",
+      "entityPattern": "workflow",
+      "fieldPattern": "documentid|document\\s*id",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-121",
+      "file": "src/adapters/adapter-121.ts",
+      "entity": "invoice",
+      "field": "invoiceNumber",
+      "ruleKind": "normalize",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoicenumber|invoice\\s*number",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        201
+      ]
+    },
+    {
+      "id": "adapter-122",
+      "file": "src/adapters/adapter-122.ts",
+      "entity": "shipment",
+      "field": "shipmentCorrelationId",
+      "ruleKind": "normalize",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentcorrelationid|shipment\\s*correlation\\s*id",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-123",
+      "file": "src/adapters/adapter-123.ts",
+      "entity": "telemetry",
+      "field": "deviceId",
+      "ruleKind": "normalize",
+      "entityPattern": "telemetry",
+      "fieldPattern": "deviceid|device\\s*id",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-124",
+      "file": "src/adapters/adapter-124.ts",
+      "entity": "appointment",
+      "field": "appointmentReference",
+      "ruleKind": "normalize",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentreference|appointment\\s*reference",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-125",
+      "file": "src/adapters/adapter-125.ts",
+      "entity": "payroll",
+      "field": "payrollCorrelationId",
+      "ruleKind": "normalize",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollcorrelationid|payroll\\s*correlation\\s*id",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-126",
+      "file": "src/adapters/adapter-126.ts",
+      "entity": "ticket",
+      "field": "priority",
+      "ruleKind": "normalize",
+      "entityPattern": "ticket",
+      "fieldPattern": "priority",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-127",
+      "file": "src/adapters/adapter-127.ts",
+      "entity": "access",
+      "field": "accessReference",
+      "ruleKind": "normalize",
+      "entityPattern": "access",
+      "fieldPattern": "accessreference|access\\s*reference",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-128",
+      "file": "src/adapters/adapter-128.ts",
+      "entity": "inventory",
+      "field": "inventoryBatchKey",
+      "ruleKind": "normalize",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventorybatchkey|inventory\\s*batch\\s*key",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-129",
+      "file": "src/adapters/adapter-129.ts",
+      "entity": "subscription",
+      "field": "planCode",
+      "ruleKind": "normalize",
+      "entityPattern": "subscription",
+      "fieldPattern": "plancode|plan\\s*code",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-130",
+      "file": "src/adapters/adapter-130.ts",
+      "entity": "meter",
+      "field": "meterNote",
+      "ruleKind": "normalize",
+      "entityPattern": "meter",
+      "fieldPattern": "meternote|meter\\s*note",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-131",
+      "file": "src/adapters/adapter-131.ts",
+      "entity": "notification",
+      "field": "notificationBatchKey",
+      "ruleKind": "normalize",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationbatchkey|notification\\s*batch\\s*key",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-132",
+      "file": "src/adapters/adapter-132.ts",
+      "entity": "workflow",
+      "field": "submittedBy",
+      "ruleKind": "normalize",
+      "entityPattern": "workflow",
+      "fieldPattern": "submittedby|submitted\\s*by",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-133",
+      "file": "src/adapters/adapter-133.ts",
+      "entity": "invoice",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "invoice",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        213
+      ]
+    },
+    {
+      "id": "adapter-134",
+      "file": "src/adapters/adapter-134.ts",
+      "entity": "shipment",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "shipment",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|/",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        214
+      ]
+    },
+    {
+      "id": "adapter-135",
+      "file": "src/adapters/adapter-135.ts",
+      "entity": "telemetry",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "telemetry",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|:",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        214
+      ]
+    },
+    {
+      "id": "adapter-136",
+      "file": "src/adapters/adapter-136.ts",
+      "entity": "appointment",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "appointment",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-137",
+      "file": "src/adapters/adapter-137.ts",
+      "entity": "payroll",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "payroll",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|#",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-138",
+      "file": "src/adapters/adapter-138.ts",
+      "entity": "ticket",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "ticket",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|:",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-139",
+      "file": "src/adapters/adapter-139.ts",
+      "entity": "access",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "access",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-140",
+      "file": "src/adapters/adapter-140.ts",
+      "entity": "inventory",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "inventory",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|#",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-141",
+      "file": "src/adapters/adapter-141.ts",
+      "entity": "subscription",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "subscription",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|:",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-142",
+      "file": "src/adapters/adapter-142.ts",
+      "entity": "meter",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "meter",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|/",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        213
+      ]
+    },
+    {
+      "id": "adapter-143",
+      "file": "src/adapters/adapter-143.ts",
+      "entity": "notification",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "notification",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|#",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-144",
+      "file": "src/adapters/adapter-144.ts",
+      "entity": "workflow",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "workflow",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|:",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-145",
+      "file": "src/adapters/adapter-145.ts",
+      "entity": "invoice",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "invoice",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|/",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        217
+      ]
+    },
+    {
+      "id": "adapter-146",
+      "file": "src/adapters/adapter-146.ts",
+      "entity": "shipment",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "shipment",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|#",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        214
+      ]
+    },
+    {
+      "id": "adapter-147",
+      "file": "src/adapters/adapter-147.ts",
+      "entity": "telemetry",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "telemetry",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-148",
+      "file": "src/adapters/adapter-148.ts",
+      "entity": "appointment",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "appointment",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|/",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-149",
+      "file": "src/adapters/adapter-149.ts",
+      "entity": "payroll",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "payroll",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|#",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-150",
+      "file": "src/adapters/adapter-150.ts",
+      "entity": "ticket",
+      "field": "idempotencyKey",
+      "ruleKind": "dedupe",
+      "entityPattern": "ticket",
+      "fieldPattern": "idempotency[\\s_]*key|idempotencykey",
+      "rulePattern": "idempoten|dedup|duplicate|replay",
+      "detailPattern": "\\b(?:8|64)\\b|\\|",
+      "ruleLines": [
+        125,
+        127,
+        128,
+        138,
+        207
+      ]
+    },
+    {
+      "id": "adapter-151",
+      "file": "src/adapters/adapter-151.ts",
+      "entity": "access",
+      "field": "accessRegionCode",
+      "ruleKind": "allow",
+      "entityPattern": "access",
+      "fieldPattern": "accessregioncode|access\\s*region\\s*code",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:read|write|approve|deploy|rotate)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-152",
+      "file": "src/adapters/adapter-152.ts",
+      "entity": "inventory",
+      "field": "lotCode",
+      "ruleKind": "allow",
+      "entityPattern": "inventory",
+      "fieldPattern": "lotcode|lot\\s*code",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:D4|A1|B2|C3|cold)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-153",
+      "file": "src/adapters/adapter-153.ts",
+      "entity": "subscription",
+      "field": "subscriptionOwnerTeam",
+      "ruleKind": "allow",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionownerteam|subscription\\s*owner\\s*team",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:starter|business|enterprise|team)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-154",
+      "file": "src/adapters/adapter-154.ts",
+      "entity": "meter",
+      "field": "meterRegionCode",
+      "ruleKind": "allow",
+      "entityPattern": "meter",
+      "fieldPattern": "meterregioncode|meter\\s*region\\s*code",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:flat|industrial|night|peak|offpeak)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-155",
+      "file": "src/adapters/adapter-155.ts",
+      "entity": "notification",
+      "field": "priorityTier",
+      "ruleKind": "allow",
+      "entityPattern": "notification",
+      "fieldPattern": "prioritytier|priority\\s*tier",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:webhook|email|sms|inbox|push)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        194,
+        195
+      ]
+    },
+    {
+      "id": "adapter-156",
+      "file": "src/adapters/adapter-156.ts",
+      "entity": "workflow",
+      "field": "workflowOwnerTeam",
+      "ruleKind": "allow",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowownerteam|workflow\\s*owner\\s*team",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:review|archived|approved|draft|published)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-157",
+      "file": "src/adapters/adapter-157.ts",
+      "entity": "invoice",
+      "field": "customerId",
+      "ruleKind": "allow",
+      "entityPattern": "invoice",
+      "fieldPattern": "customerid|customer\\s*id",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:PLN|EUR|SEK|DKK|USD)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-158",
+      "file": "src/adapters/adapter-158.ts",
+      "entity": "shipment",
+      "field": "shipmentReference",
+      "ruleKind": "allow",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentreference|shipment\\s*reference",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:SE|FR|FI|DE|NO)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-159",
+      "file": "src/adapters/adapter-159.ts",
+      "entity": "telemetry",
+      "field": "telemetryCorrelationId",
+      "ruleKind": "allow",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetrycorrelationid|telemetry\\s*correlation\\s*id",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:hz|ampere|volt|kelvin|celsius)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-160",
+      "file": "src/adapters/adapter-160.ts",
+      "entity": "appointment",
+      "field": "clinicianId",
+      "ruleKind": "allow",
+      "entityPattern": "appointment",
+      "fieldPattern": "clinicianid|clinician\\s*id",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:telehealth|lab|clinic|home-visit|urgent-care)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-161",
+      "file": "src/adapters/adapter-161.ts",
+      "entity": "payroll",
+      "field": "payrollNote",
+      "ruleKind": "allow",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollnote|payroll\\s*note",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:biweekly|monthly|semimonthly|weekly)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-162",
+      "file": "src/adapters/adapter-162.ts",
+      "entity": "ticket",
+      "field": "ticketBatchKey",
+      "ruleKind": "allow",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketbatchkey|ticket\\s*batch\\s*key",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:sev4|sev3|sev1|sev2)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-163",
+      "file": "src/adapters/adapter-163.ts",
+      "entity": "access",
+      "field": "resource",
+      "ruleKind": "allow",
+      "entityPattern": "access",
+      "fieldPattern": "resource",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:rotate|read|write|deploy|approve)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        197,
+        198
+      ]
+    },
+    {
+      "id": "adapter-164",
+      "file": "src/adapters/adapter-164.ts",
+      "entity": "inventory",
+      "field": "inventoryNote",
+      "ruleKind": "allow",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventorynote|inventory\\s*note",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:D4|A1|B2|cold|C3)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        194,
+        195
+      ]
+    },
+    {
+      "id": "adapter-165",
+      "file": "src/adapters/adapter-165.ts",
+      "entity": "subscription",
+      "field": "subscriptionBatchKey",
+      "ruleKind": "allow",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionbatchkey|subscription\\s*batch\\s*key",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:business|enterprise|starter|team)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        194,
+        195
+      ]
+    },
+    {
+      "id": "adapter-166",
+      "file": "src/adapters/adapter-166.ts",
+      "entity": "meter",
+      "field": "qualityFlag",
+      "ruleKind": "allow",
+      "entityPattern": "meter",
+      "fieldPattern": "qualityflag|quality\\s*flag",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:flat|peak|offpeak|industrial|night)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        197,
+        198
+      ]
+    },
+    {
+      "id": "adapter-167",
+      "file": "src/adapters/adapter-167.ts",
+      "entity": "notification",
+      "field": "notificationNote",
+      "ruleKind": "allow",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationnote|notification\\s*note",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:push|sms|inbox|email|webhook)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        194,
+        195
+      ]
+    },
+    {
+      "id": "adapter-168",
+      "file": "src/adapters/adapter-168.ts",
+      "entity": "workflow",
+      "field": "workflowRegionCode",
+      "ruleKind": "allow",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowregioncode|workflow\\s*region\\s*code",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:published|review|approved|draft|archived)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        187,
+        188
+      ]
+    },
+    {
+      "id": "adapter-169",
+      "file": "src/adapters/adapter-169.ts",
+      "entity": "invoice",
+      "field": "taxRegion",
+      "ruleKind": "allow",
+      "entityPattern": "invoice",
+      "fieldPattern": "taxregion|tax\\s*region",
+      "rulePattern": "allowlist|allow(ed)?|whitelist|supported|permi(t|tted)|enum",
+      "detailPattern": "\\b(?:PLN|EUR|SEK|USD|GBP)\\b",
+      "ruleLines": [
+        122,
+        123,
+        124,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-170",
+      "file": "src/adapters/adapter-170.ts",
+      "entity": "shipment",
+      "field": "shipmentCreatedAt",
+      "ruleKind": "window",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentcreatedat|shipment\\s*created\\s*at|shippedat|shipped\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b7\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-171",
+      "file": "src/adapters/adapter-171.ts",
+      "entity": "telemetry",
+      "field": "telemetryClosedAt",
+      "ruleKind": "window",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetryclosedat|telemetry\\s*closed\\s*at|capturedat|captured\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b7\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-172",
+      "file": "src/adapters/adapter-172.ts",
+      "entity": "appointment",
+      "field": "bookedAt",
+      "ruleKind": "window",
+      "entityPattern": "appointment",
+      "fieldPattern": "bookedat|booked\\s*at|startsat|starts\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        123,
+        198,
+        200,
+        201
+      ]
+    },
+    {
+      "id": "adapter-173",
+      "file": "src/adapters/adapter-173.ts",
+      "entity": "payroll",
+      "field": "payrollCreatedAt",
+      "ruleKind": "window",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollcreatedat|payroll\\s*created\\s*at|approvedat|approved\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-174",
+      "file": "src/adapters/adapter-174.ts",
+      "entity": "ticket",
+      "field": "openedAt",
+      "ruleKind": "window",
+      "entityPattern": "ticket",
+      "fieldPattern": "openedat|opened\\s*at|dueat|due\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b60\\b",
+      "ruleLines": [
+        123,
+        195,
+        197,
+        198
+      ]
+    },
+    {
+      "id": "adapter-175",
+      "file": "src/adapters/adapter-175.ts",
+      "entity": "access",
+      "field": "accessUpdatedAt",
+      "ruleKind": "window",
+      "entityPattern": "access",
+      "fieldPattern": "accessupdatedat|access\\s*updated\\s*at|grantedat|granted\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b45\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-176",
+      "file": "src/adapters/adapter-176.ts",
+      "entity": "inventory",
+      "field": "inventoryCreatedAt",
+      "ruleKind": "window",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventorycreatedat|inventory\\s*created\\s*at|stockedon|stocked\\s*on",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b45\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-177",
+      "file": "src/adapters/adapter-177.ts",
+      "entity": "subscription",
+      "field": "startsAt",
+      "ruleKind": "window",
+      "entityPattern": "subscription",
+      "fieldPattern": "startsat|starts\\s*at|renewsat|renews\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b30\\b",
+      "ruleLines": [
+        123,
+        195,
+        197,
+        198
+      ]
+    },
+    {
+      "id": "adapter-178",
+      "file": "src/adapters/adapter-178.ts",
+      "entity": "meter",
+      "field": "meterUpdatedAt",
+      "ruleKind": "window",
+      "entityPattern": "meter",
+      "fieldPattern": "meterupdatedat|meter\\s*updated\\s*at|recordedat|recorded\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b21\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-179",
+      "file": "src/adapters/adapter-179.ts",
+      "entity": "notification",
+      "field": "notificationClosedAt",
+      "ruleKind": "window",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationclosedat|notification\\s*closed\\s*at|scheduledat|scheduled\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b21\\b",
+      "ruleLines": [
+        123,
+        191,
+        193,
+        194
+      ]
+    },
+    {
+      "id": "adapter-180",
+      "file": "src/adapters/adapter-180.ts",
+      "entity": "workflow",
+      "field": "submittedAt",
+      "ruleKind": "window",
+      "entityPattern": "workflow",
+      "fieldPattern": "submittedat|submitted\\s*at|reviewedat|reviewed\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b14\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-181",
+      "file": "src/adapters/adapter-181.ts",
+      "entity": "invoice",
+      "field": "invoiceUpdatedAt",
+      "ruleKind": "window",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoiceupdatedat|invoice\\s*updated\\s*at|issuedat|issued\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b7\\b",
+      "ruleLines": [
+        123,
+        194,
+        196,
+        197
+      ]
+    },
+    {
+      "id": "adapter-182",
+      "file": "src/adapters/adapter-182.ts",
+      "entity": "shipment",
+      "field": "shipmentClosedAt",
+      "ruleKind": "window",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentclosedat|shipment\\s*closed\\s*at|shippedat|shipped\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b7\\b",
+      "ruleLines": [
+        123,
+        195,
+        197,
+        198
+      ]
+    },
+    {
+      "id": "adapter-183",
+      "file": "src/adapters/adapter-183.ts",
+      "entity": "telemetry",
+      "field": "ingestedAt",
+      "ruleKind": "window",
+      "entityPattern": "telemetry",
+      "fieldPattern": "ingestedat|ingested\\s*at|capturedat|captured\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-184",
+      "file": "src/adapters/adapter-184.ts",
+      "entity": "appointment",
+      "field": "appointmentUpdatedAt",
+      "ruleKind": "window",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentupdatedat|appointment\\s*updated\\s*at|startsat|starts\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        123,
+        194,
+        196,
+        197
+      ]
+    },
+    {
+      "id": "adapter-185",
+      "file": "src/adapters/adapter-185.ts",
+      "entity": "payroll",
+      "field": "payrollClosedAt",
+      "ruleKind": "window",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollclosedat|payroll\\s*closed\\s*at|approvedat|approved\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b60\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-186",
+      "file": "src/adapters/adapter-186.ts",
+      "entity": "ticket",
+      "field": "dueAt",
+      "ruleKind": "window",
+      "entityPattern": "ticket",
+      "fieldPattern": "dueat|due\\s*at|openedat|opened\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b45\\b",
+      "ruleLines": [
+        123,
+        188,
+        190,
+        191
+      ]
+    },
+    {
+      "id": "adapter-187",
+      "file": "src/adapters/adapter-187.ts",
+      "entity": "access",
+      "field": "accessCreatedAt",
+      "ruleKind": "window",
+      "entityPattern": "access",
+      "fieldPattern": "accesscreatedat|access\\s*created\\s*at|grantedat|granted\\s*at",
+      "rulePattern": "window|expir|deadline|cutoff|lead\\s*time|ttl|\\b\\d+\\s*days?\\b",
+      "detailPattern": "\\b45\\b",
+      "ruleLines": [
+        123,
+        198,
+        200,
+        201
+      ]
+    },
+    {
+      "id": "adapter-188",
+      "file": "src/adapters/adapter-188.ts",
+      "entity": "inventory",
+      "field": "inventoryChecksumSeed",
+      "ruleKind": "limit",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventorychecksumseed|inventory\\s*checksum\\s*seed",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b72\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-189",
+      "file": "src/adapters/adapter-189.ts",
+      "entity": "subscription",
+      "field": "subscriptionSequence",
+      "ruleKind": "limit",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionsequence|subscription\\s*sequence",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b20\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-190",
+      "file": "src/adapters/adapter-190.ts",
+      "entity": "meter",
+      "field": "meterRevision",
+      "ruleKind": "limit",
+      "entityPattern": "meter",
+      "fieldPattern": "meterrevision|meter\\s*revision",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b30\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-191",
+      "file": "src/adapters/adapter-191.ts",
+      "entity": "notification",
+      "field": "attemptBudget",
+      "ruleKind": "limit",
+      "entityPattern": "notification",
+      "fieldPattern": "attemptbudget|attempt\\s*budget",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b2\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-192",
+      "file": "src/adapters/adapter-192.ts",
+      "entity": "workflow",
+      "field": "workflowWindowDays",
+      "ruleKind": "limit",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowwindowdays|workflow\\s*window\\s*days",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b1\\b",
+      "ruleLines": [
+        193,
+        196
+      ]
+    },
+    {
+      "id": "adapter-193",
+      "file": "src/adapters/adapter-193.ts",
+      "entity": "invoice",
+      "field": "invoiceAttemptBudget",
+      "ruleKind": "limit",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoiceattemptbudget|invoice\\s*attempt\\s*budget",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b25000\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-194",
+      "file": "src/adapters/adapter-194.ts",
+      "entity": "shipment",
+      "field": "weightGrams",
+      "ruleKind": "limit",
+      "entityPattern": "shipment",
+      "fieldPattern": "weightgrams|weight\\s*grams",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b95000\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-195",
+      "file": "src/adapters/adapter-195.ts",
+      "entity": "telemetry",
+      "field": "telemetryWindowDays",
+      "ruleKind": "limit",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetrywindowdays|telemetry\\s*window\\s*days",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b9000\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-196",
+      "file": "src/adapters/adapter-196.ts",
+      "entity": "appointment",
+      "field": "appointmentAttemptBudget",
+      "ruleKind": "limit",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentattemptbudget|appointment\\s*attempt\\s*budget",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b90\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-197",
+      "file": "src/adapters/adapter-197.ts",
+      "entity": "payroll",
+      "field": "hourlyRateCents",
+      "ruleKind": "limit",
+      "entityPattern": "payroll",
+      "fieldPattern": "hourlyratecents|hourly\\s*rate\\s*cents",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b400\\b",
+      "ruleLines": [
+        193,
+        196
+      ]
+    },
+    {
+      "id": "adapter-198",
+      "file": "src/adapters/adapter-198.ts",
+      "entity": "ticket",
+      "field": "ticketPriority",
+      "ruleKind": "limit",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketpriority|ticket\\s*priority",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b4\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-199",
+      "file": "src/adapters/adapter-199.ts",
+      "entity": "access",
+      "field": "accessChecksumSeed",
+      "ruleKind": "limit",
+      "entityPattern": "access",
+      "fieldPattern": "accesschecksumseed|access\\s*checksum\\s*seed",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b3\\b",
+      "ruleLines": [
+        192,
+        195
+      ]
+    },
+    {
+      "id": "adapter-200",
+      "file": "src/adapters/adapter-200.ts",
+      "entity": "inventory",
+      "field": "unitCostCents",
+      "ruleKind": "limit",
+      "entityPattern": "inventory",
+      "fieldPattern": "unitcostcents|unit\\s*cost\\s*cents",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b48\\b",
+      "ruleLines": [
+        193,
+        196
+      ]
+    },
+    {
+      "id": "adapter-201",
+      "file": "src/adapters/adapter-201.ts",
+      "entity": "subscription",
+      "field": "subscriptionPriority",
+      "ruleKind": "limit",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionpriority|subscription\\s*priority",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b10\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-202",
+      "file": "src/adapters/adapter-202.ts",
+      "entity": "meter",
+      "field": "meterChecksumSeed",
+      "ruleKind": "limit",
+      "entityPattern": "meter",
+      "fieldPattern": "meterchecksumseed|meter\\s*checksum\\s*seed",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b30\\b",
+      "ruleLines": [
+        196,
+        199
+      ]
+    },
+    {
+      "id": "adapter-203",
+      "file": "src/adapters/adapter-203.ts",
+      "entity": "notification",
+      "field": "notificationSequence",
+      "ruleKind": "limit",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationsequence|notification\\s*sequence",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b1\\b",
+      "ruleLines": [
+        186,
+        189
+      ]
+    },
+    {
+      "id": "adapter-204",
+      "file": "src/adapters/adapter-204.ts",
+      "entity": "workflow",
+      "field": "workflowRevision",
+      "ruleKind": "limit",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowrevision|workflow\\s*revision",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed",
+      "detailPattern": "\\b1\\b",
+      "ruleLines": [
+        189,
+        192
+      ]
+    },
+    {
+      "id": "adapter-205",
+      "file": "src/adapters/adapter-205.ts",
+      "entity": "invoice",
+      "field": "invoiceChecksumSeed",
+      "ruleKind": "limit",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoicechecksumseed|invoice\\s*checksum\\s*seed",
+      "rulePattern": "limit|cap|max(imum)?|ceiling|threshold|exceed|floor|minimum",
+      "detailPattern": "\\b310000\\b",
+      "ruleLines": [
+        196,
+        199
+      ]
+    },
+    {
+      "id": "adapter-206",
+      "file": "src/adapters/adapter-206.ts",
+      "entity": "shipment",
+      "field": "shipmentReference",
+      "ruleKind": "checksum",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentreference|shipment\\s*reference",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*103\\b|\\b103\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-207",
+      "file": "src/adapters/adapter-207.ts",
+      "entity": "telemetry",
+      "field": "telemetryOwnerTeam",
+      "ruleKind": "checksum",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetryownerteam|telemetry\\s*owner\\s*team",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*103\\b|\\b103\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-208",
+      "file": "src/adapters/adapter-208.ts",
+      "entity": "appointment",
+      "field": "patientRef",
+      "ruleKind": "checksum",
+      "entityPattern": "appointment",
+      "fieldPattern": "patientref|patient\\s*ref",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        209
+      ]
+    },
+    {
+      "id": "adapter-209",
+      "file": "src/adapters/adapter-209.ts",
+      "entity": "payroll",
+      "field": "payrollReference",
+      "ruleKind": "checksum",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollreference|payroll\\s*reference",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-210",
+      "file": "src/adapters/adapter-210.ts",
+      "entity": "ticket",
+      "field": "ticketCorrelationId",
+      "ruleKind": "checksum",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketcorrelationid|ticket\\s*correlation\\s*id",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-211",
+      "file": "src/adapters/adapter-211.ts",
+      "entity": "access",
+      "field": "resource",
+      "ruleKind": "checksum",
+      "entityPattern": "access",
+      "fieldPattern": "resource",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*97\\b|\\b97\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        213
+      ]
+    },
+    {
+      "id": "adapter-212",
+      "file": "src/adapters/adapter-212.ts",
+      "entity": "inventory",
+      "field": "inventoryNote",
+      "ruleKind": "checksum",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventorynote|inventory\\s*note",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*97\\b|\\b97\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-213",
+      "file": "src/adapters/adapter-213.ts",
+      "entity": "subscription",
+      "field": "subscriptionBatchKey",
+      "ruleKind": "checksum",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionbatchkey|subscription\\s*batch\\s*key",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-214",
+      "file": "src/adapters/adapter-214.ts",
+      "entity": "meter",
+      "field": "tariff",
+      "ruleKind": "checksum",
+      "entityPattern": "meter",
+      "fieldPattern": "tariff",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        213
+      ]
+    },
+    {
+      "id": "adapter-215",
+      "file": "src/adapters/adapter-215.ts",
+      "entity": "notification",
+      "field": "notificationReference",
+      "ruleKind": "checksum",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationreference|notification\\s*reference",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        206
+      ]
+    },
+    {
+      "id": "adapter-216",
+      "file": "src/adapters/adapter-216.ts",
+      "entity": "workflow",
+      "field": "workflowBatchKey",
+      "ruleKind": "checksum",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowbatchkey|workflow\\s*batch\\s*key",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*103\\b|\\b103\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-217",
+      "file": "src/adapters/adapter-217.ts",
+      "entity": "invoice",
+      "field": "taxRegion",
+      "ruleKind": "checksum",
+      "entityPattern": "invoice",
+      "fieldPattern": "taxregion|tax\\s*region",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*103\\b|\\b103\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        213
+      ]
+    },
+    {
+      "id": "adapter-218",
+      "file": "src/adapters/adapter-218.ts",
+      "entity": "shipment",
+      "field": "shipmentOwnerTeam",
+      "ruleKind": "checksum",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentownerteam|shipment\\s*owner\\s*team",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*103\\b|\\b103\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        206
+      ]
+    },
+    {
+      "id": "adapter-219",
+      "file": "src/adapters/adapter-219.ts",
+      "entity": "telemetry",
+      "field": "telemetryRegionCode",
+      "ruleKind": "checksum",
+      "entityPattern": "telemetry",
+      "fieldPattern": "telemetryregioncode|telemetry\\s*region\\s*code",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-220",
+      "file": "src/adapters/adapter-220.ts",
+      "entity": "appointment",
+      "field": "locationCode",
+      "ruleKind": "checksum",
+      "entityPattern": "appointment",
+      "fieldPattern": "locationcode|location\\s*code",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        206
+      ]
+    },
+    {
+      "id": "adapter-221",
+      "file": "src/adapters/adapter-221.ts",
+      "entity": "payroll",
+      "field": "payrollOwnerTeam",
+      "ruleKind": "checksum",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollownerteam|payroll\\s*owner\\s*team",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*101\\b|\\b101\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        206
+      ]
+    },
+    {
+      "id": "adapter-222",
+      "file": "src/adapters/adapter-222.ts",
+      "entity": "ticket",
+      "field": "ticketRegionCode",
+      "ruleKind": "checksum",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketregioncode|ticket\\s*region\\s*code",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*97\\b|\\b97\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        203
+      ]
+    },
+    {
+      "id": "adapter-223",
+      "file": "src/adapters/adapter-223.ts",
+      "entity": "access",
+      "field": "role",
+      "ruleKind": "checksum",
+      "entityPattern": "access",
+      "fieldPattern": "role",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*97\\b|\\b97\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        206
+      ]
+    },
+    {
+      "id": "adapter-224",
+      "file": "src/adapters/adapter-224.ts",
+      "entity": "inventory",
+      "field": "inventoryCorrelationId",
+      "ruleKind": "checksum",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventorycorrelationid|inventory\\s*correlation\\s*id",
+      "rulePattern": "checksum|check\\s*digit|weighted\\s*sum",
+      "detailPattern": "(?:mod(?:ulus)?|%)\\s*89\\b|\\b89\\b",
+      "ruleLines": [
+        134,
+        137,
+        138,
+        210
+      ]
+    },
+    {
+      "id": "adapter-225",
+      "file": "src/adapters/adapter-225.ts",
+      "entity": "subscription",
+      "field": "seats",
+      "ruleKind": "round",
+      "entityPattern": "subscription",
+      "fieldPattern": "seats",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-226",
+      "file": "src/adapters/adapter-226.ts",
+      "entity": "meter",
+      "field": "meterWindowDays",
+      "ruleKind": "round",
+      "entityPattern": "meter",
+      "fieldPattern": "meterwindowdays|meter\\s*window\\s*days",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-227",
+      "file": "src/adapters/adapter-227.ts",
+      "entity": "notification",
+      "field": "notificationAttemptBudget",
+      "ruleKind": "round",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationattemptbudget|notification\\s*attempt\\s*budget",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-228",
+      "file": "src/adapters/adapter-228.ts",
+      "entity": "workflow",
+      "field": "version",
+      "ruleKind": "round",
+      "entityPattern": "workflow",
+      "fieldPattern": "version",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-229",
+      "file": "src/adapters/adapter-229.ts",
+      "entity": "invoice",
+      "field": "invoiceWindowDays",
+      "ruleKind": "round",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoicewindowdays|invoice\\s*window\\s*days",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-230",
+      "file": "src/adapters/adapter-230.ts",
+      "entity": "shipment",
+      "field": "shipmentAttemptBudget",
+      "ruleKind": "round",
+      "entityPattern": "shipment",
+      "fieldPattern": "shipmentattemptbudget|shipment\\s*attempt\\s*budget",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-231",
+      "file": "src/adapters/adapter-231.ts",
+      "entity": "telemetry",
+      "field": "sequence",
+      "ruleKind": "round",
+      "entityPattern": "telemetry",
+      "fieldPattern": "sequence",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-232",
+      "file": "src/adapters/adapter-232.ts",
+      "entity": "appointment",
+      "field": "appointmentPriority",
+      "ruleKind": "round",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentpriority|appointment\\s*priority",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        197
+      ]
+    },
+    {
+      "id": "adapter-233",
+      "file": "src/adapters/adapter-233.ts",
+      "entity": "payroll",
+      "field": "payrollAttemptBudget",
+      "ruleKind": "round",
+      "entityPattern": "payroll",
+      "fieldPattern": "payrollattemptbudget|payroll\\s*attempt\\s*budget",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-234",
+      "file": "src/adapters/adapter-234.ts",
+      "entity": "ticket",
+      "field": "ticketSequence",
+      "ruleKind": "round",
+      "entityPattern": "ticket",
+      "fieldPattern": "ticketsequence|ticket\\s*sequence",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-235",
+      "file": "src/adapters/adapter-235.ts",
+      "entity": "access",
+      "field": "accessPriority",
+      "ruleKind": "round",
+      "entityPattern": "access",
+      "fieldPattern": "accesspriority|access\\s*priority",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        201
+      ]
+    },
+    {
+      "id": "adapter-236",
+      "file": "src/adapters/adapter-236.ts",
+      "entity": "inventory",
+      "field": "inventoryChecksumSeed",
+      "ruleKind": "round",
+      "entityPattern": "inventory",
+      "fieldPattern": "inventorychecksumseed|inventory\\s*checksum\\s*seed",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-237",
+      "file": "src/adapters/adapter-237.ts",
+      "entity": "subscription",
+      "field": "subscriptionSequence",
+      "ruleKind": "round",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionsequence|subscription\\s*sequence",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*10|nearest\\s*10|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-238",
+      "file": "src/adapters/adapter-238.ts",
+      "entity": "meter",
+      "field": "meterRevision",
+      "ruleKind": "round",
+      "entityPattern": "meter",
+      "fieldPattern": "meterrevision|meter\\s*revision",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        201
+      ]
+    },
+    {
+      "id": "adapter-239",
+      "file": "src/adapters/adapter-239.ts",
+      "entity": "notification",
+      "field": "notificationChecksumSeed",
+      "ruleKind": "round",
+      "entityPattern": "notification",
+      "fieldPattern": "notificationchecksumseed|notification\\s*checksum\\s*seed",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-240",
+      "file": "src/adapters/adapter-240.ts",
+      "entity": "workflow",
+      "field": "workflowWindowDays",
+      "ruleKind": "round",
+      "entityPattern": "workflow",
+      "fieldPattern": "workflowwindowdays|workflow\\s*window\\s*days",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|half[- ]up|mode\\s*half-up)",
+      "ruleLines": [
+        124,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-241",
+      "file": "src/adapters/adapter-241.ts",
+      "entity": "invoice",
+      "field": "invoiceRevision",
+      "ruleKind": "round",
+      "entityPattern": "invoice",
+      "fieldPattern": "invoicerevision|invoice\\s*revision",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*1000|nearest\\s*1000|floor|mode\\s*floor)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-242",
+      "file": "src/adapters/adapter-242.ts",
+      "entity": "shipment",
+      "field": "weightGrams",
+      "ruleKind": "round",
+      "entityPattern": "shipment",
+      "fieldPattern": "weightgrams|weight\\s*grams",
+      "rulePattern": "round|nearest|half[- ]even|half[- ]up|precision|scale",
+      "detailPattern": "(?:scale\\s*100|nearest\\s*100|half[- ]even|mode\\s*half-even)",
+      "ruleLines": [
+        124,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-243",
+      "file": "src/adapters/adapter-243.ts",
+      "entity": "telemetry",
+      "field": "firmware",
+      "ruleKind": "normalize",
+      "entityPattern": "telemetry",
+      "fieldPattern": "firmware",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-244",
+      "file": "src/adapters/adapter-244.ts",
+      "entity": "appointment",
+      "field": "appointmentCorrelationId",
+      "ruleKind": "normalize",
+      "entityPattern": "appointment",
+      "fieldPattern": "appointmentcorrelationid|appointment\\s*correlation\\s*id",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-245",
+      "file": "src/adapters/adapter-245.ts",
+      "entity": "payroll",
+      "field": "employeeId",
+      "ruleKind": "normalize",
+      "entityPattern": "payroll",
+      "fieldPattern": "employeeid|employee\\s*id",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        194
+      ]
+    },
+    {
+      "id": "adapter-246",
+      "file": "src/adapters/adapter-246.ts",
+      "entity": "ticket",
+      "field": "channel",
+      "ruleKind": "normalize",
+      "entityPattern": "ticket",
+      "fieldPattern": "channel",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-247",
+      "file": "src/adapters/adapter-247.ts",
+      "entity": "access",
+      "field": "accessCorrelationId",
+      "ruleKind": "normalize",
+      "entityPattern": "access",
+      "fieldPattern": "accesscorrelationid|access\\s*correlation\\s*id",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        197
+      ]
+    },
+    {
+      "id": "adapter-248",
+      "file": "src/adapters/adapter-248.ts",
+      "entity": "inventory",
+      "field": "warehouse",
+      "ruleKind": "normalize",
+      "entityPattern": "inventory",
+      "fieldPattern": "warehouse",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        198
+      ]
+    },
+    {
+      "id": "adapter-249",
+      "file": "src/adapters/adapter-249.ts",
+      "entity": "subscription",
+      "field": "subscriptionNote",
+      "ruleKind": "normalize",
+      "entityPattern": "subscription",
+      "fieldPattern": "subscriptionnote|subscription\\s*note",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        191
+      ]
+    },
+    {
+      "id": "adapter-250",
+      "file": "src/adapters/adapter-250.ts",
+      "entity": "meter",
+      "field": "meterBatchKey",
+      "ruleKind": "normalize",
+      "entityPattern": "meter",
+      "fieldPattern": "meterbatchkey|meter\\s*batch\\s*key",
+      "rulePattern": "normaliz|canonical|trim|upper|lower|title\\s*case",
+      "detailPattern": "upper|lower|title|trim|whitespace|collapse",
+      "ruleLines": [
+        125,
+        127,
+        197
+      ]
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "plan": "execute",
+  "mode": "scripted",
+  "suite_dir": "/mnt/vault/workspaces/folder-oc2-angle/angle-suite",
+  "workspace_dir": "/mnt/vault/workspaces/folder-oc2-angle",
+  "manifest_source": "manifest",
+  "manifest_path": "spec/manifest.json",
+  "arms": [
+    "folder",
+    "bili",
+    "control"
+  ],
+  "tasks": [
+    "long-coding",
+    "long-synthesis",
+    "needle"
+  ],
+  "interleaving": [
+    {
+      "task": "long-coding",
+      "order": [
+        "folder",
+        "bili",
+        "control"
+      ]
+    },
+    {
+      "task": "long-synthesis",
+      "order": [
+        "bili",
+        "control",
+        "folder"
+      ]
+    },
+    {
+      "task": "needle",
+      "order": [
+        "control",
+        "folder",
+        "bili"
+      ]
+    }
+  ],
+  "readiness": {
+    "folder": {
+      "ready": true,
+      "reason": null
+    },
+    "bili": {
+      "ready": true,
+      "reason": null
+    },
+    "control": {
+      "ready": true,
+      "reason": null
+    }
+  },
+  "discovery": {
+    "opencode": "/app/dist/opencode-linux-x64/bin/opencode",
+    "opencode_candidates": [
+      "/app/dist/opencode-linux-x64/bin/opencode"
+    ],
+    "folder_daemon": "/tmp/work/angle-runtime/bin/folder-oc2d",
+    "folder_plugin": "/mnt/vault/workspaces/folder-oc2-angle/plugin",
+    "bili_plugin": "/tmp/work/angle-runtime/bin/bili-plugin/index.js"
+  },
+  "clean_env_layout_keys": [
+    "root",
+    "home",
+    "config",
+    "data",
+    "state",
+    "cache",
+    "tmp",
+    "work",
+    "stateDir",
+    "requests",
+    "log"
+  ],
+  "out_dir": "/tmp/work/angle-offline/phase1-v2-1798225302/scripted",
+  "replay_cases": {
+    "long-coding": "fast-growth-backlog-drain",
+    "long-synthesis": "notice-interleaved",
+    "needle": "slow-summary-recovery"
+  },
+  "config_errors": [],
+  "config_warnings": []
+}

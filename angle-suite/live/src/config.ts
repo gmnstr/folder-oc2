@@ -1,0 +1,479 @@
+// Safety: builds clean per-run OpenCode environments and configs. No network.
+// Secrets are read at runtime only into process env, never written to config or evidence.
+
+import { Database } from "bun:sqlite"
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import type { Arm, ManifestDoc, PriceSheet, TaskDef } from "./types"
+import { asRecord, asString, ensureDir, redactEnv, writeJsonSync, writeTextSync } from "./util"
+
+export const MANAGER_TOOL_NAMES = [
+  "fold_expand",
+  "fold_search",
+  "fold_ledger",
+  "fold_list",
+  "fold_get",
+  "compress",
+  "compress_search",
+  "compress_expand",
+  "compress_ledger",
+  "compress_status",
+  "bili_search",
+  "bili_expand",
+  "bili_ledger",
+  "context_search",
+  "context_expand",
+  "context_status",
+]
+
+export interface EnvDirs {
+  root: string
+  home: string
+  config: string
+  data: string
+  state: string
+  cache: string
+  tmp: string
+  work: string
+  stateDir: string
+  pluginDir: string
+  evidence: string
+}
+
+export interface CleanEnvPlan {
+  dirs: EnvDirs
+  configPath: string
+  config: Record<string, unknown>
+  env: Record<string, string>
+  secretEnv: Record<string, string>
+  providerEnvKeys: string[]
+  armConfig: Record<string, unknown>
+  plugins: unknown[]
+  credential: { source: string; used: boolean; note: string }
+  route: { route: string; provider: string; model: string; context_limit: number; output_limit: number }
+}
+
+export interface CredentialOptions {
+  source: "db" | "env" | "none"
+  dbPath: string
+  parentEnv?: Record<string, string | undefined>
+}
+
+export function resolveProviderCredential(options: CredentialOptions): { env: Record<string, string>; source: string; used: boolean; note: string } {
+  const parent = options.parentEnv ?? process.env
+  if (options.source === "none") return { env: {}, source: "none", used: false, note: "credential source disabled" }
+  if (options.source === "env") {
+    const key = parent.MINIMAX_API_KEY
+    if (!key) return { env: {}, source: "env", used: false, note: "MINIMAX_API_KEY not present in parent environment" }
+    return { env: { MINIMAX_API_KEY: key }, source: "env", used: true, note: "injected from parent environment" }
+  }
+  if (parent.MINIMAX_API_KEY) {
+    return { env: { MINIMAX_API_KEY: parent.MINIMAX_API_KEY }, source: "env", used: true, note: "injected from parent environment; DB not read" }
+  }
+  if (!existsSync(options.dbPath)) {
+    return { env: {}, source: "db", used: false, note: `credential DB not found at ${options.dbPath}` }
+  }
+  try {
+    const db = new Database(options.dbPath, { readonly: true })
+    try {
+      const row = db.query("select value from credential where integration_id = ? and active = 1 limit 1").get("minimax") as { value?: string } | null
+      if (!row || typeof row.value !== "string") {
+        return { env: {}, source: "db", used: false, note: "no active minimax credential row" }
+      }
+      let key: string | null = null
+      try {
+        const parsed = JSON.parse(row.value) as unknown
+        const rec = asRecord(parsed)
+        key = asString(rec.key) ?? asString(rec.api_key) ?? asString(rec.access_token)
+      } catch {
+        key = row.value
+      }
+      if (!key) return { env: {}, source: "db", used: false, note: "minimax credential value had no recognized key field" }
+      return { env: { MINIMAX_API_KEY: key }, source: "db", used: true, note: "injected at runtime from local opencode credential store for integration_id=minimax; value never written to artifacts" }
+    } finally {
+      db.close()
+    }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    // Never include row values; message only reports path/operation failure.
+    return { env: {}, source: "db", used: false, note: `credential DB read failed: ${msg.slice(0, 200)}` }
+  }
+}
+
+export function makeEnvDirs(workRoot: string, runId: string): EnvDirs {
+  const root = join(resolve(workRoot), "env", runId)
+  const dirs: EnvDirs = {
+    root,
+    home: join(root, "home"),
+    config: join(root, "config"),
+    data: join(root, "data"),
+    state: join(root, "state"),
+    cache: join(root, "cache"),
+    tmp: join(root, "tmp"),
+    work: join(root, "work"),
+    stateDir: join(root, "manager-state"),
+    pluginDir: join(root, "plugin"),
+    evidence: join(root, "evidence"),
+  }
+  for (const d of Object.values(dirs)) ensureDir(d)
+  ensureDir(join(dirs.config, "opencode"))
+  ensureDir(join(dirs.config, "billion-context"))
+  ensureDir(join(dirs.data, "opencode"))
+  ensureDir(join(dirs.state, "opencode"))
+  return { ...dirs }
+}
+
+export function permissionRules(_arm: Arm, task: Pick<TaskDef, "tool_profile">): Array<Record<string, string>> {
+  // OpenCode v2 permission actions are tool/permission action names (not `tool.use`):
+  // defaults are last-match-wins; deny everything, then allow only what the task needs.
+  const rules: Array<Record<string, string>> = [
+    { action: "*", resource: "*", effect: "deny" },
+    // Both arm plugins register their tools with `options.permission: "allow"`; OpenCode filters
+    // tools on that action name, so a wildcard deny without this rule hides every plugin tool.
+    { action: "allow", resource: "*", effect: "allow" },
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "glob", resource: "*", effect: "allow" },
+    { action: "grep", resource: "*", effect: "allow" },
+    { action: "todowrite", resource: "*", effect: "allow" },
+  ]
+  if (task.tool_profile === "coding") {
+    // `edit` covers edit/write/patch in OpenCode 2.5.1.
+    for (const tool of ["edit", "shell"]) rules.push({ action: tool, resource: "*", effect: "allow" })
+  }
+  for (const tool of MANAGER_TOOL_NAMES) {
+    rules.push({ action: tool, resource: "*", effect: "allow" })
+  }
+  // Only the configured arm plugin is present; never grant MCP or test-setup tools.
+  return rules
+}
+
+export function providerConfig(route: string, prices: PriceSheet, contextLimit: number, outputLimit: number): { providerId: string; modelId: string; provider: Record<string, unknown> } {
+  const slash = route.indexOf("/")
+  const providerId = slash > 0 ? route.slice(0, slash) : prices.provider
+  const modelId = slash > 0 ? route.slice(slash + 1) : prices.model
+  if (!Number.isFinite(contextLimit) || contextLimit <= 0) throw new Error(`invalid model context limit: ${String(contextLimit)}`)
+  if (!Number.isFinite(outputLimit) || outputLimit <= 0) throw new Error(`invalid model output limit: ${String(outputLimit)}`)
+  const modelEntry: Record<string, unknown> = {
+    name: modelId,
+    limit: { context: contextLimit, output: outputLimit },
+    // OpenCode 2.5.1 legacy `provider` definitions use the V1 flat cache cost keys.
+    cost: {
+      input: prices.per_million.input_uncached,
+      output: prices.per_million.output,
+      cache_read: prices.per_million.input_cached,
+      ...(prices.per_million.cache_write !== null ? { cache_write: prices.per_million.cache_write } : {}),
+    },
+  }
+  return {
+    providerId,
+    modelId,
+    provider: {
+      [providerId]: {
+        name: providerId,
+        models: {
+          [modelId]: modelEntry,
+        },
+      },
+    },
+  }
+}
+
+export interface BuildEnvOptions {
+  arm: Arm
+  task: TaskDef
+  manifest: ManifestDoc
+  runId: string
+  workRoot: string
+  modelRoute: string
+  credential: CredentialOptions
+  opencodeBin?: string | null
+  folderPlugin?: string | null
+  folderDaemon?: string | null
+  biliPlugin?: string | null
+  biliSettingsPath?: string | null
+  folderSettingsPath?: string | null
+  contextLimit?: number | null
+  serverPassword: string
+  baselineAssert?: boolean
+}
+
+export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
+  const contextLimit = options.task.window_tokens
+  if (options.contextLimit !== undefined && options.contextLimit !== null && options.contextLimit !== contextLimit) {
+    throw new Error(`route assertion failed: context limit override ${options.contextLimit} differs from task window ${contextLimit}`)
+  }
+  const outputLimit = options.manifest.model.output_limit
+  if (!Number.isFinite(outputLimit) || outputLimit <= 0) throw new Error(`route assertion failed: manifest model.output_limit invalid (${String(outputLimit)})`)
+  const dirs = makeEnvDirs(options.workRoot, options.runId)
+  const provider = providerConfig(options.modelRoute, options.manifest.prices, contextLimit, outputLimit)
+  const cred = resolveProviderCredential(options.credential)
+  const plugins: unknown[] = []
+  const armConfig: Record<string, unknown> = {}
+
+  const baseline = loadBaselineConstants()
+  if (options.arm === "folder") {
+    const folderPlugin = options.folderPlugin ?? resolveArmPath(options.manifest, "folder", "plugin_path") ?? join(dirname(options.manifest.path ?? ""), "plugin")
+    const daemon = options.folderDaemon ?? resolveArmPath(options.manifest, "folder", "daemon_path")
+    // Phase 1 baseline guard: never pass a settingsFile override. The shipped profile
+    // "bili" is the single authority for fold range/tail/target constants.
+    if (options.folderSettingsPath) {
+      throw new Error(`baseline assertion failed: folder settingsFile override is forbidden in Phase 1 (${options.folderSettingsPath}); use shipped profile "bili"`)
+    }
+    const folderOptions: Record<string, unknown> = {
+      ...(daemon ? { backend: daemon } : {}),
+      stateDir: dirs.stateDir,
+      contextLimit,
+      nativeCompaction: "off",
+      handoff: "off",
+      profile: "bili",
+    }
+    const shippedProfile = readShippedFolderProfile(folderPlugin, baseline.folder.expected)
+    plugins.push({ package: folderPlugin, options: folderOptions })
+    armConfig.folder = {
+      plugin: folderPlugin,
+      options: folderOptions,
+      profile: "bili",
+      settingsFile: null,
+      effectiveConstants: shippedProfile.constants,
+      effectiveConstantsSource: shippedProfile.source,
+    }
+  } else if (options.arm === "bili") {
+    const biliSource = options.biliPlugin ?? resolveArmPath(options.manifest, "bili", "plugin_path")
+    let biliPluginPath: string | null = biliSource
+    if (biliSource && existsSync(biliSource) && statSync(biliSource).isFile()) {
+      // OpenCode 2.x requires a plugin directory; write a tiny re-export wrapper inside clean plugin dir.
+      const wrapperDir = join(dirs.pluginDir, "bili")
+      ensureDir(wrapperDir)
+      writeTextSync(join(wrapperDir, "index.js"), `export { default } from ${JSON.stringify(biliSource)};\n`)
+      biliPluginPath = wrapperDir
+    }
+    if (biliPluginPath) plugins.push(biliPluginPath)
+    const settingsPath = options.biliSettingsPath ?? options.manifest.arms.bili.settings_path
+    const effective = effectiveBiliCompress(options.task)
+    let compress: Record<string, unknown> = { ...effective }
+    let constantsSource = "pinned-baseline-per-task"
+    let settingsAdjusted = false
+    if (settingsPath && existsSync(resolve(settingsPath))) {
+      const raw = asRecord(JSON.parse(readFileSync(resolve(settingsPath), "utf8")))
+      const fromFile = asRecord(raw.compress ?? raw)
+      const fileWithoutFoldStart: Record<string, unknown> = { ...fromFile }
+      delete fileWithoutFoldStart.foldStartTokens
+      const expectedWithoutFoldStart: Record<string, unknown> = { ...effective }
+      delete expectedWithoutFoldStart.foldStartTokens
+      if (canonical(fileWithoutFoldStart) !== canonical(expectedWithoutFoldStart)) {
+        throw new Error(`baseline assertion failed: bili settings file ${resolve(settingsPath)} differs from pinned Phase 1 baseline constants`)
+      }
+      settingsAdjusted = fromFile.foldStartTokens !== effective.foldStartTokens
+      constantsSource = settingsAdjusted ? `${resolve(settingsPath)} (foldStartTokens adjusted to window-proportional baseline)` : resolve(settingsPath)
+    }
+    const biliConfig = { compress }
+    writeJsonSync(join(dirs.config, "billion-context", "billion-context.json"), biliConfig)
+    armConfig.bili = {
+      plugin: biliPluginPath,
+      configPath: join(dirs.config, "billion-context", "billion-context.json"),
+      settingsPath: settingsPath ?? null,
+      settingsFoldStartAdjusted: settingsAdjusted,
+      effectiveConstants: compress,
+      effectiveConstantsSource: constantsSource,
+    }
+  } else {
+    armConfig.control = { plugins: [], effectiveConstants: {} }
+  }
+
+  const config: Record<string, unknown> = {
+    $schema: "https://opencode.ai/config.json",
+    model: options.modelRoute,
+    small_model: options.modelRoute,
+    compaction: { auto: false },
+    mcp: {},
+    permissions: permissionRules(options.arm, options.task),
+    provider: provider.provider,
+    plugins,
+  }
+  writeJsonSync(join(dirs.config, "opencode", "opencode.json"), config)
+  writeJsonSync(join(dirs.evidence, "config.redacted.json"), config)
+
+  const env: Record<string, string> = {
+    PATH: "/mnt/vault/workspaces/.toolchains/node-v22.23.1-linux-x64/bin:/usr/local/bin:/usr/bin:/bin",
+    HOME: dirs.home,
+    TMPDIR: dirs.tmp,
+    XDG_CONFIG_HOME: dirs.config,
+    XDG_DATA_HOME: dirs.data,
+    XDG_STATE_HOME: dirs.state,
+    XDG_CACHE_HOME: dirs.cache,
+    OPENCODE_SERVER_PASSWORD: options.serverPassword,
+    OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: String(outputLimit),
+  }
+  const secretEnv = { ...cred.env }
+  const merged = { ...env, ...secretEnv };
+  // Persist only redacted environment evidence, never secret values.
+  writeJsonSync(join(dirs.evidence, "env.redacted.json"), redactEnv(merged))
+
+  const planForCheck: CleanEnvPlan = {
+    dirs,
+    configPath: join(dirs.config, "opencode", "opencode.json"),
+    config,
+    env,
+    secretEnv,
+    providerEnvKeys: Object.keys(secretEnv),
+    armConfig,
+    plugins,
+    credential: { source: cred.source, used: cred.used, note: cred.note },
+    route: { route: options.modelRoute, provider: provider.providerId, model: provider.modelId, context_limit: contextLimit, output_limit: outputLimit },
+  }
+  const routeErrors = assertRouteConfig(planForCheck, options)
+  if (routeErrors.length > 0) throw new Error(`route assertion failed: ${routeErrors.join("; ")}`)
+  if (options.baselineAssert !== false) {
+    const errors = assertBaselineConfig(planForCheck, options.arm, options.task)
+    if (errors.length > 0) throw new Error(`baseline assertion failed: ${errors.join("; ")}`)
+  }
+  return planForCheck
+}
+
+export interface BaselineConstants {
+  schema_version: string
+  phase: string
+  folder: { profile: string; settingsFile: null; expected: Record<string, unknown> }
+  bili: {
+    foldStartRatio: number
+    compress: Record<string, unknown>
+    per_task: Record<string, { window_tokens: number; compress: Record<string, unknown> }>
+  }
+  control: Record<string, never>
+}
+
+let baselineCache: BaselineConstants | null = null
+
+export function loadBaselineConstants(): BaselineConstants {
+  if (baselineCache) return baselineCache
+  const path = resolve(dirname(new URL(import.meta.url).pathname), "../baseline.json")
+  baselineCache = JSON.parse(readFileSync(path, "utf8")) as BaselineConstants
+  return baselineCache
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`
+  if (value !== null && typeof value === "object") {
+    const rec = value as Record<string, unknown>
+    return `{${Object.keys(rec).sort().map((k) => `${JSON.stringify(k)}:${canonical(rec[k])}`).join(",")}}`
+  }
+  return JSON.stringify(value)
+}
+
+function readShippedFolderProfile(pluginPath: string, expected: Record<string, unknown>): { constants: Record<string, unknown>; source: string } {
+  const pluginRoot = dirname(resolve(pluginPath))
+  const candidates = [
+    join(pluginRoot, "project/profiles/bili.json"),
+    join(pluginRoot, "../project/profiles/bili.json"),
+    join(process.cwd(), "project/profiles/bili.json"),
+  ]
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue
+    try {
+      const parsed = asRecord(JSON.parse(readFileSync(candidate, "utf8")))
+      const constants: Record<string, unknown> = {}
+      for (const key of Object.keys(expected)) constants[key] = parsed[key]
+      return { constants, source: candidate }
+    } catch {
+      // try next candidate
+    }
+  }
+  return { constants: { ...expected }, source: "baseline-expected (shipped profile file not located)" }
+}
+
+export function effectiveBiliCompress(task: Pick<TaskDef, "id" | "window_tokens">): Record<string, unknown> {
+  const baseline = loadBaselineConstants()
+  const entry = baseline.bili.per_task?.[task.id]
+  if (!entry) throw new Error(`baseline assertion failed: bili per_task baseline missing task ${task.id}`)
+  if (entry.window_tokens !== task.window_tokens) {
+    throw new Error(`baseline assertion failed: task ${task.id} window_tokens ${task.window_tokens} differs from baseline entry ${entry.window_tokens}`)
+  }
+  const expectedStart = Math.round(task.window_tokens * baseline.bili.foldStartRatio)
+  const actualStart = entry.compress.foldStartTokens
+  if (actualStart !== expectedStart) {
+    throw new Error(`baseline assertion failed: bili foldStartTokens ${String(actualStart)} for ${task.id} differs from window-proportional ${expectedStart}`)
+  }
+  return { ...entry.compress }
+}
+
+function assertRouteConfig(plan: CleanEnvPlan, options: BuildEnvOptions): string[] {
+  const errors: string[] = []
+  const cfg = asRecord(plan.config)
+  if (cfg.model !== options.modelRoute) errors.push(`config.model ${String(cfg.model)} != route ${options.modelRoute}`)
+  if (cfg.providers !== undefined) errors.push("config must use singular legacy provider definitions for OC 2.5.1, not providers")
+  const providerMap = asRecord(cfg.provider)
+  const entry = asRecord(providerMap[plan.route.provider])
+  const modelEntry = asRecord(asRecord(entry.models)[plan.route.model])
+  if (Object.keys(modelEntry).length === 0) errors.push(`provider.${plan.route.provider}.models.${plan.route.model} missing`)
+  const limit = asRecord(modelEntry.limit)
+  if (limit.context !== options.task.window_tokens) errors.push(`provider model context limit ${String(limit.context)} != task window_tokens ${options.task.window_tokens}`)
+  if (limit.output !== options.manifest.model.output_limit) errors.push(`provider model output limit ${String(limit.output)} != manifest model.output_limit ${options.manifest.model.output_limit}`)
+  if (plan.env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX !== String(options.manifest.model.output_limit)) errors.push(`OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX ${String(plan.env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX)} != manifest output_limit ${options.manifest.model.output_limit}`)
+  if (plan.route.context_limit !== options.task.window_tokens) errors.push(`route context_limit ${plan.route.context_limit} != ${options.task.window_tokens}`)
+  if (plan.route.output_limit !== options.manifest.model.output_limit) errors.push(`route output_limit ${plan.route.output_limit} != ${options.manifest.model.output_limit}`)
+  return errors
+}
+
+export function assertBaselineConfig(plan: CleanEnvPlan, arm: Arm, task?: Pick<TaskDef, "id" | "window_tokens">): string[] {
+  const baseline = loadBaselineConstants()
+  const errors: string[] = []
+  if (arm === "folder") {
+    const cfg = asRecord(plan.armConfig.folder)
+    if (cfg.profile !== baseline.folder.profile) errors.push(`folder profile is ${String(cfg.profile)}, expected ${baseline.folder.profile}`)
+    if (cfg.settingsFile !== null) errors.push(`folder settingsFile must be null in Phase 1 baseline, got ${String(cfg.settingsFile)}`)
+    const actual = canonical(asRecord(cfg.effectiveConstants))
+    const expected = canonical(baseline.folder.expected)
+    if (actual !== expected) errors.push(`folder effective constants differ from pinned Phase 1 baseline: expected ${expected}, got ${actual}`)
+  } else if (arm === "bili") {
+    const cfg = asRecord(plan.armConfig.bili)
+    const actual = canonical(asRecord(cfg.effectiveConstants))
+    if (!task) {
+      errors.push("bili baseline assertion requires task to select per-task effective constants")
+    } else {
+      let expectedObj: Record<string, unknown> | null = null
+      try { expectedObj = effectiveBiliCompress(task) } catch (e) { errors.push(e instanceof Error ? e.message : String(e)) }
+      if (expectedObj) {
+        const expected = canonical(expectedObj)
+        if (actual !== expected) errors.push(`bili compress settings differ from pinned Phase 1 per-task baseline: expected ${expected}, got ${actual}`)
+      }
+    }
+  }
+  return errors
+}
+
+function resolveArmPath(manifest: ManifestDoc, arm: Arm, field: "plugin_path" | "daemon_path"): string | null {
+  const raw = manifest.arms[arm][field]
+  if (!raw) return null
+  const bases = [
+    dirname(manifest.path ?? ""),
+    resolve(dirname(manifest.path ?? ""), ".."),
+    resolve(dirname(manifest.path ?? ""), "../.."),
+  ]
+  for (const b of bases) {
+    const p = resolve(b, raw)
+    if (existsSync(p)) return p
+  }
+  return resolve(bases[2]!, raw)
+}
+
+export function assertLivePreconditions(plan: CleanEnvPlan, options: {
+  arm: Arm
+  opencodeBin: string | null
+  biliPlugin: string | null
+  folderPlugin: string | null
+  folderDaemon: string | null
+}): string[] {
+  const errors: string[] = []
+  if (!options.opencodeBin || !existsSync(options.opencodeBin)) errors.push(`opencode binary not found: ${options.opencodeBin ?? "(unset)"}`)
+  if (plan.credential.source !== "none" && !plan.credential.used) {
+    errors.push(`live provider credential unavailable (${plan.credential.note}); refusing to start paid live run`)
+  }
+  if (options.arm === "folder") {
+    if (!options.folderPlugin || !existsSync(options.folderPlugin)) errors.push(`folder plugin not found: ${options.folderPlugin ?? "(unset)"}`)
+    if (!options.folderDaemon || !existsSync(options.folderDaemon)) errors.push(`folder daemon not found: ${options.folderDaemon ?? "(unset)"}`)
+  }
+  if (options.arm === "bili") {
+    if (!options.biliPlugin || !existsSync(options.biliPlugin)) errors.push(`bili plugin not found: ${options.biliPlugin ?? "(unset)"}`)
+  }
+  return errors
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": "angle-suite.live.pricing.v1",
+  "name": "minimax-DeepSeek-Flash-active-route-snapshot-2026-12-25T15:47:33Z",
+  "currency": "USD",
+  "snapshot": "2026-12-25T15:47:33Z",
+  "source": "Vault models.dev snapshot 2026-12-25T15:47:33Z plus uninstrumented live rows; minimax row absent from snapshot so prices were supplied from models.dev deepseek/deepseek-v4.1-flash-1214 and validated against recorded session costs at the active route.",
+  "route": "minimax/DeepSeek-Flash",
+  "canonical_route": "deepseek/deepseek-v4.1-flash-1214",
+  "provider": "minimax",
+  "model": "DeepSeek-Flash",
+  "limits": {
+    "context": 1000000,
+    "output": 393216
+  },
+  "per_million": {
+    "input_uncached": 0.15,
+    "input_cached": 0.003,
+    "cache_write": null,
+    "output": 0.6,
+    "reasoning": 0.6,
+    "summariser_input": 0.15,
+    "summariser_output": 0.6
+  },
+  "cache_write_price_status": "absent-in-snapshot; observed 0 in recorded rows; if cache_write tokens > 0 live cost is flagged incomplete rather than priced at 0",
+  "notes": [
+    "input_uncached = request_prompt_tokens - cached_request_tokens",
+    "foreground requests: cost = (uncached*input_uncached + (output+reasoning)*output + cache_read*input_cached)/1e6; cache_write is an additional term only when its price is known",
+    "summariser requests: cost = (uncached*summariser_input + (output+reasoning)*summariser_output + cache_read*input_cached)/1e6",
+    "recorded response/DB cost is preferred when present and reconciled against the token formula"
+  ]
+}

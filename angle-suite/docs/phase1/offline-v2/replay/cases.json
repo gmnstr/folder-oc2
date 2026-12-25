@@ -1,0 +1,242 @@
+{
+  "schema_version": "angle-suite.cases.v1",
+  "seed": "angle-suite-v1",
+  "cases": [
+    {
+      "case": "window-200k",
+      "task": "long-coding",
+      "arms": [
+        {
+          "arm": "folder",
+          "metrics_hash_input": "10aa99376756ec900f520cf2bb6d8339ab5d804cdd1792fa03daf4c0c67337a1",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 19195,
+          "fold_delivered": 3,
+          "hard_stops": 0
+        },
+        {
+          "arm": "bili",
+          "metrics_hash_input": "db81970567447769f8730c59ae4e6d1325fc36e66d26acd893c7575cb60c7152",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 18085,
+          "fold_delivered": 4,
+          "hard_stops": 0
+        },
+        {
+          "arm": "control",
+          "metrics_hash_input": "8eb783925b33bc4808a2fbe97cfbe6cd82fecdbe872541406cb26a538a331881",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 66138,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        }
+      ]
+    },
+    {
+      "case": "window-1m",
+      "task": "long-coding",
+      "arms": [
+        {
+          "arm": "folder",
+          "metrics_hash_input": "7d5da818bcf6be03b6d568bed7e7da3844da6b77a34e4e198e3c517fc85db1a6",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 19195,
+          "fold_delivered": 3,
+          "hard_stops": 0
+        },
+        {
+          "arm": "bili",
+          "metrics_hash_input": "30f634c22fa33998686b9ad175967ec63921045831c9e4fbc91b9c6277e5320f",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 66161,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        },
+        {
+          "arm": "control",
+          "metrics_hash_input": "9d929395c9fbaadafa5918cc537cff198877731e5909d553b8c305eaa11ba3d4",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 66138,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        }
+      ]
+    },
+    {
+      "case": "window-200k",
+      "task": "long-synthesis",
+      "arms": [
+        {
+          "arm": "folder",
+          "metrics_hash_input": "ccc87e869f917cb0e82bc166abad52820fa36d7de5aa63dff11c6b53b966a96e",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 19198,
+          "fold_delivered": 3,
+          "hard_stops": 0
+        },
+        {
+          "arm": "bili",
+          "metrics_hash_input": "19ab9b8b5fd7c0a28817b05ccd5439454e4b5a68ac0e2fadd719f786810342aa",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 18088,
+          "fold_delivered": 4,
+          "hard_stops": 0
+        },
+        {
+          "arm": "control",
+          "metrics_hash_input": "cfd6b5040cf4636bc736523ef7e1a54e955ae8a8cd996ec5b43310d3beacc857",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 66143,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        }
+      ]
+    },
+    {
+      "case": "window-1m",
+      "task": "long-synthesis",
+      "arms": [
+        {
+          "arm": "folder",
+          "metrics_hash_input": "36ebb9755c5039e2d736ea3b204e326b088eaea2c83068b2b04a2eece0ff5b98",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 19198,
+          "fold_delivered": 3,
+          "hard_stops": 0
+        },
+        {
+          "arm": "bili",
+          "metrics_hash_input": "a7754cc06e049ec586d1dc93a26a871278b2aaa8229829167d9956c91cac4b4f",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 66166,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        },
+        {
+          "arm": "control",
+          "metrics_hash_input": "edf38e6c38d802d7be59eda78475647c1114c5199dd0885d0940df756664fe41",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 66143,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        }
+      ]
+    },
+    {
+      "case": "notice-interleaved",
+      "task": "long-synthesis",
+      "arms": [
+        {
+          "arm": "folder",
+          "metrics_hash_input": "340821dc4dd14100f8118e9f74ea19489455929c890acae867105ba847924360",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 19198,
+          "fold_delivered": 3,
+          "hard_stops": 0
+        },
+        {
+          "arm": "bili",
+          "metrics_hash_input": "8c22ad2c423785d614c34957d0d1bdfd5c33f487715078fd8e569864bbfde506",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 13492,
+          "fold_delivered": 4,
+          "hard_stops": 0
+        },
+        {
+          "arm": "control",
+          "metrics_hash_input": "fedb076007094400f8763c05bb6009aad93fe8f2ff10cd93a0f5c3f6d8f67679",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 66143,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        }
+      ],
+      "notice_rows": 3,
+      "notice_walls": [
+        "unnamed_barrier",
+        "release_floor"
+      ]
+    },
+    {
+      "case": "window-200k",
+      "task": "needle",
+      "arms": [
+        {
+          "arm": "folder",
+          "metrics_hash_input": "42a1372c625f4d7b6fd04bc3eff1c24628ead7ff5778e4dd6643a810d25c61a2",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 16287,
+          "fold_delivered": 3,
+          "hard_stops": 0
+        },
+        {
+          "arm": "bili",
+          "metrics_hash_input": "4930e59a9bbe8d2b50a7c8071f177e05491a9856126cc45b99ba01380e631789",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 21592,
+          "fold_delivered": 1,
+          "hard_stops": 0
+        },
+        {
+          "arm": "control",
+          "metrics_hash_input": "b2766f23b2c9142350dcf91805f7ceb35e4843ee94094557d34d8b9551294d21",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 45108,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        }
+      ]
+    },
+    {
+      "case": "window-1m",
+      "task": "needle",
+      "arms": [
+        {
+          "arm": "folder",
+          "metrics_hash_input": "611ae822e4e800ef91b83508f401ba98723ce70768daec93efb06e29243c9680",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 16287,
+          "fold_delivered": 3,
+          "hard_stops": 0
+        },
+        {
+          "arm": "bili",
+          "metrics_hash_input": "fcbd98acc5df6eefb7a81501e6c5488628d6e7d504635ea45c51140cf4686886",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 35309,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        },
+        {
+          "arm": "control",
+          "metrics_hash_input": "7bd6287415881f21e5fd9fe969e81514969443e9cda78dbe567dbe35e11ccfb4",
+          "status": "ok",
+          "source": "offline-proxy",
+          "context_peak_tokens": 45108,
+          "fold_delivered": 0,
+          "hard_stops": 0
+        }
+      ]
+    }
+  ]
+}

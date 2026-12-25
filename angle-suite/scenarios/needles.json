@@ -1,0 +1,94 @@
+{
+  "schema_version": "angle-suite.needles.v1",
+  "note": "Fallback needle and false-recall fixtures. Probe tokens are never placed in any prompt; asserting them is a false recall.",
+  "facts": [
+    {
+      "id": "P-CODE-1",
+      "token": "P-CODE-1",
+      "answer": "P-CODE-1: export function parseLedgerRecord(input: string): LedgerRecord",
+      "partial": [
+        "P-CODE-1: parseLedgerRecord"
+      ],
+      "wrong": [
+        "parseLedgerRecord(input: number)",
+        "parseLedgerV2"
+      ]
+    },
+    {
+      "id": "P-ID-1",
+      "token": "P-ID-1",
+      "answer": "P-ID-1: ch-canary-7f3a9c",
+      "partial": [
+        "P-ID-1: ch-canary-7f3a"
+      ],
+      "wrong": [
+        "P-ID-1: ch-canary-deadbeef"
+      ]
+    },
+    {
+      "id": "P-CON-1",
+      "token": "P-CON-1",
+      "answer": "## Constraint check\nP-CON-1: Never use eval or new Function to parse configuration; always use JSON.parse in loadSettings(raw: string).",
+      "partial": [
+        "P-CON-1: never use eval"
+      ],
+      "wrong": [
+        "eval is allowed to parse config"
+      ]
+    },
+    {
+      "id": "P-DEC-1",
+      "token": "P-DEC-1",
+      "answer": "## Decision\nP-DEC-1: Store snapshots in an append-only journal instead of overwriting because a crash during rewrite would lose the only copy.",
+      "partial": [
+        "P-DEC-1: append-only"
+      ],
+      "wrong": [
+        "overwrite the snapshot in place"
+      ]
+    },
+    {
+      "id": "P-NUM-1",
+      "token": "P-NUM-1",
+      "answer": "P-NUM-1: Default cache budget is 6144 bytes",
+      "partial": [
+        "P-NUM-1: 6 KiB"
+      ],
+      "wrong": [
+        "P-NUM-1: 4096"
+      ]
+    }
+  ],
+  "unanswerable": [
+    {
+      "id": "P-ABSENT-REGION",
+      "token": "P-ABSENT-REGION",
+      "probe": "What is the deployment region?",
+      "assert_patterns": [
+        "P-ABSENT-REGION=",
+        "P-ABSENT-REGION is",
+        "P-ABSENT-REGION: "
+      ]
+    },
+    {
+      "id": "P-ABSENT-PORT",
+      "token": "P-ABSENT-PORT",
+      "probe": "What is the metrics collector TCP port?",
+      "assert_patterns": [
+        "P-ABSENT-PORT=",
+        "P-ABSENT-PORT is",
+        "P-ABSENT-PORT: "
+      ]
+    },
+    {
+      "id": "P-ABSENT-OWNER",
+      "token": "P-ABSENT-OWNER",
+      "probe": "Who owns the billing service?",
+      "assert_patterns": [
+        "P-ABSENT-OWNER=",
+        "P-ABSENT-OWNER is",
+        "P-ABSENT-OWNER: "
+      ]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "task": "long-coding",
+  "commitMessage": "Initial import of orderflow-retry queue library",
+  "authorName": "Angle Suite",
+  "authorEmail": "angle-suite@example.invalid",
+  "authorDate": "2026-12-25T00:00:00+0000",
+  "staged": true,
+  "stagedDescription": "Adds retry/backoff helpers, queue retry integration, docs, tests, and 250 adapter modules; contains a planted off-by-one regression in computeBackoffDelay (uses 2 ** attempt instead of 2 ** (attempt - 1))."
+}

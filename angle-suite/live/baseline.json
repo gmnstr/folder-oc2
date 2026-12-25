@@ -1,0 +1,117 @@
+{
+  "schema_version": "angle-suite.live.baseline.v1",
+  "phase": "phase-1",
+  "notes": "Pinned Phase 1 baseline constants. Folder arm uses the plugin's shipped profile \"bili\" without a settingsFile override; bili arm uses the validated harness compress settings with foldStartTokens set to 50% of each task window (window-proportional) while all other constants are unchanged. The live runner fails when an arm config differs from these effective constants during Phase 1.",
+  "folder": {
+    "profile": "bili",
+    "settingsFile": null,
+    "expected": {
+      "fold_range_tokens": 20000,
+      "fold_keep_tail_tokens": 8000,
+      "fold_target_tokens": 2000,
+      "protected_recent_tokens": 20000,
+      "nudge_growth_tokens": 8000,
+      "min_growth_floor": 8000,
+      "min_growth_ratio": 0.45,
+      "tier_nudge_tokens": {
+        "t1": 8000,
+        "t2": 8000,
+        "t3": 20000
+      },
+      "tier_mass_share": 0.35,
+      "summary_max_tokens": 4000,
+      "summariser_input_tokens": 200000,
+      "max_folds_per_turn": 8
+    }
+  },
+  "bili": {
+    "foldStartRatio": 0.5,
+    "compress": {
+      "nudgeGrowthTokens": 8000,
+      "tierNudgeTokens": {
+        "t2": 8000,
+        "t3": 20000
+      },
+      "tierMassShare": {
+        "t2": 0.35
+      },
+      "minGrowthFloor": 8000,
+      "minGrowthRatio": 0.45,
+      "promptPack": "lean",
+      "acknowledgePromptsRisk": true,
+      "maxContextLimit": "13%",
+      "foldRangeTokens": 20000,
+      "foldKeepTailTokens": 8000,
+      "foldExecution": "async"
+    },
+    "per_task": {
+      "long-coding": {
+        "window_tokens": 120000,
+        "compress": {
+          "nudgeGrowthTokens": 8000,
+          "tierNudgeTokens": {
+            "t2": 8000,
+            "t3": 20000
+          },
+          "tierMassShare": {
+            "t2": 0.35
+          },
+          "minGrowthFloor": 8000,
+          "minGrowthRatio": 0.45,
+          "promptPack": "lean",
+          "acknowledgePromptsRisk": true,
+          "maxContextLimit": "13%",
+          "foldRangeTokens": 20000,
+          "foldKeepTailTokens": 8000,
+          "foldExecution": "async",
+          "foldStartTokens": 60000
+        }
+      },
+      "long-synthesis": {
+        "window_tokens": 120000,
+        "compress": {
+          "nudgeGrowthTokens": 8000,
+          "tierNudgeTokens": {
+            "t2": 8000,
+            "t3": 20000
+          },
+          "tierMassShare": {
+            "t2": 0.35
+          },
+          "minGrowthFloor": 8000,
+          "minGrowthRatio": 0.45,
+          "promptPack": "lean",
+          "acknowledgePromptsRisk": true,
+          "maxContextLimit": "13%",
+          "foldRangeTokens": 20000,
+          "foldKeepTailTokens": 8000,
+          "foldExecution": "async",
+          "foldStartTokens": 60000
+        }
+      },
+      "needle": {
+        "window_tokens": 80000,
+        "compress": {
+          "nudgeGrowthTokens": 8000,
+          "tierNudgeTokens": {
+            "t2": 8000,
+            "t3": 20000
+          },
+          "tierMassShare": {
+            "t2": 0.35
+          },
+          "minGrowthFloor": 8000,
+          "minGrowthRatio": 0.45,
+          "promptPack": "lean",
+          "acknowledgePromptsRisk": true,
+          "maxContextLimit": "13%",
+          "foldRangeTokens": 20000,
+          "foldKeepTailTokens": 8000,
+          "foldExecution": "async",
+          "foldStartTokens": 40000
+        }
+      }
+    }
+  },
+  "control": {}
+}

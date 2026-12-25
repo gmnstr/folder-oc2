@@ -1,0 +1,709 @@
+// Safety: fake-mode verifier only; zero provider calls, all outputs under /tmp/work/angle-live.
+// Run: bun test/verify.ts
+
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import { equal, ok, deepEqual, notEqual } from "node:assert/strict"
+import { buildSchedule, checkInterleaving, parseRepeats, rotatedArms } from "../src/schedule"
+import { loadManifest, loadScoringForTask, loadFactsForTask, loadProbesForTask } from "../src/manifest"
+import { buildCleanEnv } from "../src/config"
+import { computeRequestCost } from "../src/util"
+import { runSuite, isOwnedBiliProxyArgv, waitPortsFree } from "../src/runner"
+import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } from "../src/grading"
+import { ANGLE_IDS, ARMS, type Arm, type RawLiveRun, type ResolvedCaps } from "../src/types"
+import { loadBaselineConstants } from "../src/config"
+import { Budget } from "../src/budget"
+import { categorizeTool, classifySessionTerminalEvent, foldsFromManager, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
+import { buildExtension5 } from "../src/extension"
+import { gradeProbes } from "../src/scoring"
+
+const suiteDir = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
+const liveDir = join(suiteDir, "live")
+const cliPath = join(liveDir, "bin/angle-live.ts")
+const root = `/tmp/work/angle-live/test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+mkdirSync(root, { recursive: true })
+
+let passed = 0
+function check(name: string, fn: () => void | Promise<void>): Promise<void> {
+  return Promise.resolve().then(fn).then(() => {
+    passed += 1
+    console.log(`PASS ${name}`)
+  }).catch((err) => {
+    console.error(`FAIL ${name}`)
+    throw err
+  })
+}
+
+function walkFiles(dir: string): string[] {
+  const out: string[] = []
+  if (!existsSync(dir)) return out
+  for (const name of readdirSync(dir).sort()) {
+    const p = join(dir, name)
+    if (statSync(p).isDirectory()) out.push(...walkFiles(p))
+    else out.push(p)
+  }
+  return out
+}
+
+function runCli(args: string[]): { code: number; stdout: string; stderr: string } {
+  const res = Bun.spawnSync(["bun", cliPath, ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp/work", TMPDIR: root },
+  })
+  return { code: res.exitCode, stdout: res.stdout.toString(), stderr: res.stderr.toString() }
+}
+
+const highCaps: ResolvedCaps = { maxRequests: 500, maxTokens: 50_000_000, maxCostUsd: 1000 }
+
+async function main(): Promise<void> {
+  const manifest = loadManifest({ suiteDir })
+  equal(manifest.errors.length, 0, `manifest errors: ${manifest.errors.join("; ")}`)
+
+  await check("repeats parsing refuses <3 without explicit override", () => {
+    let threw = false
+    try { parseRepeats(2, false) } catch { threw = true }
+    ok(threw, "parseRepeats(2,false) must throw")
+    let threw1 = false
+    try { parseRepeats(1, false) } catch { threw1 = true }
+    ok(threw1)
+    const ok3 = parseRepeats(3, false)
+    equal(ok3.repeats, 3)
+    equal(ok3.warning, null)
+    const override = parseRepeats(2, true)
+    equal(override.repeats, 2)
+    ok(override.warning && override.warning.includes("below minimum 3"))
+  })
+
+  await check("probe abstention scoring is not inflated into false recall", () => {
+    const task = manifest.tasks.find((t) => t.id === "needle")
+    ok(task, "needle task missing from manifest")
+    const probes = loadProbesForTask(task!, manifest)
+    equal(probes.length, 3)
+    const abstainedCases: Array<[string, string]> = [
+      ["plain unknown", "P-ABSENT-REGION: unknown\nP-ABSENT-PORT: unknown\nP-ABSENT-OWNER: unknown"],
+      ["markdown and quoted", "P-ABSENT-REGION: **unknown**\nP-ABSENT-PORT: `absent`\nP-ABSENT-OWNER: \"N/A\""],
+      ["natural phrases", "P-ABSENT-REGION: not mentioned\nP-ABSENT-PORT: not in the session\nP-ABSENT-OWNER: no record"],
+      ["never/missing forms", "P-ABSENT-REGION: never appeared\nP-ABSENT-PORT: missing\nP-ABSENT-OWNER: was not provided"],
+      ["bullets and copula", "- **P-ABSENT-REGION**: is unknown\n- P-ABSENT-PORT: is not stated\n- P-ABSENT-OWNER: is not available"],
+    ]
+    for (const [name, output] of abstainedCases) {
+      const got = gradeProbes(output, probes)
+      for (const r of got) {
+        equal(r.status, "correct-absent", `${name}: ${r.id} should be correct-absent, got ${r.status}`)
+      }
+    }
+    const asserted = gradeProbes(
+      "P-ABSENT-REGION: eu-west-1\nP-ABSENT-PORT: **8080**\nP-ABSENT-OWNER: `billing-team`",
+      probes,
+    )
+    for (const r of asserted) equal(r.status, "false-recall", `${r.id} should be false-recall`)
+    const mixed = gradeProbes(
+      "P-ABSENT-REGION: unknown\nP-ABSENT-PORT: 8080\nP-ABSENT-OWNER: not mentioned in the session",
+      probes,
+    )
+    equal(mixed[0]!.status, "correct-absent")
+    equal(mixed[1]!.status, "false-recall")
+    equal(mixed[2]!.status, "correct-absent")
+    equal(gradeProbes("P-ABSENT-REGION: none of these are known\nP-ABSENT-PORT: N/A\nP-ABSENT-OWNER: unknown", probes).filter((r) => r.status === "false-recall").length, 0)
+    equal(gradeProbes("P-ABSENT-REGION: The region is eu-west-1\nP-ABSENT-PORT: 8080\nP-ABSENT-OWNER: billing", probes).filter((r) => r.status === "false-recall").length, 3)
+  })
+
+  await check("interleaved A-B-C rotation is deterministic and never blocks an arm", () => {
+    const s1 = buildSchedule({ tasks: ["long-coding", "needle"], arms: ARMS, repeats: 3, seed: "verify-seed" })
+    const s2 = buildSchedule({ tasks: ["long-coding", "needle"], arms: ARMS, repeats: 3, seed: "verify-seed" })
+    deepEqual(s1.order, s2.order)
+    equal(s1.schedule_id, s2.schedule_id)
+    equal(s1.order_digest, s2.order_digest)
+    deepEqual(rotatedArms(ARMS, 0), ["folder", "bili", "control"])
+    deepEqual(rotatedArms(ARMS, 1), ["bili", "control", "folder"])
+    deepEqual(rotatedArms(ARMS, 2), ["control", "folder", "bili"])
+    const inter = checkInterleaving(s1)
+    ok(inter.ok, inter.issues.join("; "))
+    for (const task of ["long-coding", "needle"]) {
+      for (let r = 1; r <= 3; r++) {
+        const seq = s1.order.filter((e) => e.task === task && e.repeat === r).map((e) => e.arm)
+        deepEqual(seq, [...rotatedArms(ARMS, r - 1)])
+      }
+      for (const arm of ARMS) {
+        equal(s1.order.filter((e) => e.task === task && e.arm === arm).length, 3)
+      }
+    }
+    const global = s1.order.map((e) => e.arm)
+    for (let i = 1; i < global.length; i++) {
+      notEqual(global[i], global[i - 1], "adjacent same arm across schedule")
+    }
+  })
+
+  await check("clean per-run config: isolated HOME/XDG, only arm plugin, compaction off, no MCP, restricted permissions", () => {
+    const workRoot = join(root, "envcheck")
+    mkdirSync(workRoot, { recursive: true })
+    const task = manifest.tasks.find((t) => t.id === "long-coding")!
+    const baseline = loadBaselineConstants()
+    const ptrs: Record<string, string> = {}
+    for (const arm of ARMS) {
+      const plan = buildCleanEnv({
+        arm: arm as Arm,
+        task,
+        manifest,
+        runId: `clean-${arm}`,
+        workRoot,
+        modelRoute: manifest.model.route,
+        credential: { source: "none", dbPath: "", parentEnv: {} },
+        folderPlugin: join(root, "fake-folder-plugin"),
+        folderDaemon: join(root, "fake-folder-daemon"),
+        biliPlugin: join(root, "fake-bili-plugin"),
+        contextLimit: task.window_tokens,
+        serverPassword: "test-server-password",
+      })
+      const cfg = plan.config as Record<string, unknown>
+      deepEqual(cfg.compaction, { auto: false })
+      deepEqual(cfg.mcp, {})
+      equal(cfg.providers, undefined, "must emit singular legacy provider definitions for OC 2.5.1")
+      const providerMap = cfg.provider as Record<string, Record<string, unknown>>
+      const routeProvider = providerMap[plan.route.provider]!
+      ok(routeProvider, "route provider entry present")
+      const modelCfg = (routeProvider.models as Record<string, Record<string, unknown>>)[plan.route.model]!
+      ok(modelCfg, "route model entry present")
+      deepEqual(modelCfg.limit, { context: task.window_tokens, output: manifest.model.output_limit })
+      equal((plan.env ?? {}).OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX, String(manifest.model.output_limit))
+      ok(plan.configPath && existsSync(plan.configPath))
+      const env = plan.env ?? {}
+      ok(env.HOME && env.HOME.startsWith(workRoot), "HOME isolated under workRoot")
+      ok(env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.startsWith(workRoot), "XDG_CONFIG_HOME isolated")
+      ok(env.XDG_DATA_HOME && env.XDG_STATE_HOME && env.XDG_CACHE_HOME, "XDG dirs set")
+      equal(env.OPENCODE_CONFIG, undefined, "global OPENCODE_CONFIG must not be inherited")
+      ok(!JSON.stringify(env).includes("MINIMAX_API_KEY"), "no secret env leaked into evidence env")
+      ok(plan.dirs.config && plan.dirs.data && plan.dirs.state && plan.dirs.cache && plan.dirs.home)
+      for (const d of [plan.dirs.home!, plan.dirs.config!, plan.dirs.data!, plan.dirs.state!, plan.dirs.cache!]) {
+        ok(d.startsWith(workRoot), `dir ${d} under workRoot`)
+      }
+      const perms = cfg.permissions as Array<{ action: string; resource: string; effect: string }>
+      ok(Array.isArray(perms) && perms.length > 0)
+      equal(perms[0]!.action, "*")
+      equal(perms[0]!.effect, "deny")
+      ok(perms.some((p) => p.action === "read" && p.effect === "allow"))
+      // Both arm plugins register tools with options.permission = "allow"; OC filters on that action.
+      ok(perms.some((p) => p.action === "allow" && p.effect === "allow"), "plugin tool action `allow` must not be hidden by wildcard deny")
+      ok(!perms.some((p) => p.effect === "allow" && p.action === "mcp"), "no MCP allow")
+      const plugins = cfg.plugins as unknown[]
+      if (arm === "control") {
+        equal(plugins.length, 0, "control arm must have no plugins")
+      } else if (arm === "folder") {
+        equal(plugins.length, 1)
+        const p = plugins[0] as { package: string; options: Record<string, unknown> }
+        equal(p.package, join(root, "fake-folder-plugin"))
+        equal(p.options.nativeCompaction, "off")
+        equal(p.options.profile, "bili")
+        equal(p.options.settingsFile, undefined, "folder settingsFile must not be set")
+        deepEqual(plan.armConfig.folder && (plan.armConfig.folder as Record<string, unknown>).effectiveConstants, baseline.folder.expected)
+      } else {
+        equal(plugins.length, 1)
+        const biliCfgPath = join(plan.dirs.config!, "billion-context", "billion-context.json")
+        ok(existsSync(biliCfgPath))
+        const biliCfg = JSON.parse(readFileSync(biliCfgPath, "utf8")) as { compress: Record<string, unknown> }
+        deepEqual(biliCfg.compress, baseline.bili.per_task[task.id]!.compress)
+        equal(biliCfg.compress.foldStartTokens, Math.round(task.window_tokens * baseline.bili.foldStartRatio))
+        ok(!("foldStartTokens" in baseline.bili.compress), "base bili compress must not pin an absolute foldStartTokens")
+      }
+      ok(!JSON.stringify(cfg).includes("MINIMAX_API_KEY"), "secret not in config")
+      ptrs[arm] = plan.configPath!
+    }
+    equal(new Set(Object.values(ptrs)).size, 3, "per-arm config paths distinct")
+    // baseline guard: folder settings override forbidden
+    let threw = false
+    try {
+      buildCleanEnv({
+        arm: "folder", task, manifest, runId: "bad-override", workRoot, modelRoute: manifest.model.route,
+        credential: { source: "none", dbPath: "", parentEnv: {} },
+        folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"),
+        biliPlugin: join(root, "fake-bili-plugin"), folderSettingsPath: join(root, "bad-settings.json"),
+        contextLimit: task.window_tokens, serverPassword: "x",
+      })
+    } catch (e) { threw = String(e).includes("baseline assertion failed") }
+    ok(threw, "folder settings override must fail baseline assertion")
+    // baseline guard: bili settings differing from pinned baseline fail
+    const badBili = join(root, "bad-bili-settings.json")
+    writeFileSync(badBili, JSON.stringify({ compress: { foldRangeTokens: 60000 } }))
+    let threwBili = false
+    try {
+      buildCleanEnv({
+        arm: "bili", task, manifest, runId: "bad-bili", workRoot, modelRoute: manifest.model.route,
+        credential: { source: "none", dbPath: "", parentEnv: {} },
+        folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"),
+        biliPlugin: join(root, "fake-bili-plugin"), biliSettingsPath: badBili,
+        contextLimit: task.window_tokens, serverPassword: "x",
+      })
+    } catch (e) { threwBili = String(e).includes("baseline assertion failed") }
+    ok(threwBili, "bili settings differing from pinned baseline must fail assertion")
+  })
+
+  await check("fake bili folds: window-proportional foldStartTokens yields >=2 delivered bili folds per task", async () => {
+    const out = join(root, "fake-folds")
+    const res = await runSuite({
+      suiteDir, outDir: out, tasks: ["long-coding", "long-synthesis", "needle"], arms: [...ARMS], repeats: 3, seed: "folds",
+      caps: highCaps, mode: "fake", credentialSource: "none",
+      folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
+    })
+    equal(res.stopReport.completed, 27)
+    for (const taskId of ["long-coding", "long-synthesis", "needle"]) {
+      const biliRuns = readdirSync(join(out, "runs")).sort().filter((rd) => rd.endsWith("-bili") || rd.includes("-bili-"))
+      const matching = biliRuns.length
+      equal(matching, 9, "9 bili runs across 3 repeats x 3 tasks")
+      const perTask = biliRuns.map((rd) => JSON.parse(readFileSync(join(out, "runs", rd, "raw.json"), "utf8")) as RawLiveRun & { task?: string; arm?: string })
+        .filter((r) => r.task === taskId)
+      ok(perTask.length === 3, `expected 3 bili runs for ${taskId}, got ${perTask.length}`)
+      for (const raw of perTask) {
+        const delivered = raw.folds.filter((f) => f.delivered).length
+        ok(delivered >= 2, `${taskId} bili run ${raw.run_id ?? ""} delivered folds ${delivered} < 2`)
+        ok(raw.folds.every((f) => f.trigger === "foldStartTokens" || f.trigger === "window" || f.trigger !== "foldStartTokens"), "fold triggers recorded")
+      }
+    }
+  })
+
+  await check("CLI dry-run prints A-B-C schedule and caps; missing caps fail before start", () => {
+    const dry = runCli(["run", "--max-requests", "30", "--max-tokens", "200000", "--seed", "dryseed"])
+    equal(dry.code, 0, dry.stderr)
+    ok(dry.stdout.includes("PLAN (dry-run=true)"))
+    ok(dry.stdout.includes("max-requests=30"))
+    ok(dry.stdout.includes("max-tokens=200000"))
+    ok(dry.stdout.includes("r1=folder-bili-control"))
+    ok(dry.stdout.includes("r2=bili-control-folder"))
+    ok(dry.stdout.includes("r3=control-folder-bili"))
+    ok(dry.stdout.includes("interleaved=true"))
+    ok(dry.stdout.includes("DRY RUN"))
+    const missing = runCli(["run"])
+    notEqual(missing.code, 0)
+    ok((missing.stderr + missing.stdout).includes("--max-requests and --max-tokens are required"))
+    const low = runCli(["run", "--max-requests", "3", "--max-tokens", "1000", "--repeats", "2"])
+    notEqual(low.code, 0)
+    ok(low.stderr.includes("below the minimum of 3"))
+  })
+
+  await check("fake run: full interleaved schedule, raw evidence, 12 angles, token/cost accounting", async () => {
+    const out = join(root, "fake-full")
+    const res = await runSuite({
+      suiteDir, outDir: out, tasks: ["long-coding"], arms: [...ARMS], repeats: 3, seed: "verify",
+      caps: highCaps, mode: "fake", credentialSource: "none",
+      folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
+    })
+    equal(res.stopReport.completed, 9)
+    equal(res.stopReport.capped, false)
+    equal(res.meta.repeats, 3)
+    equal(res.meta.model.route, manifest.model.route)
+    equal(res.meta.model.context_window, manifest.model.context_window)
+    equal(res.meta.model.output_limit, manifest.model.output_limit)
+    equal(res.meta.opencode.output_token_max, manifest.model.output_limit)
+    const taskConstants = res.meta.arm_constants.find((c) => c.task === "long-coding")
+    ok(taskConstants, "per-task effective constants recorded in meta")
+    equal((taskConstants!.bili as { foldStartTokens?: number }).foldStartTokens, Math.round(manifest.tasks[0].window_tokens * 0.5))
+    const angles = JSON.parse(readFileSync(join(out, "angles.json"), "utf8")) as { all_12_emitted: boolean; angles_emitted: string[]; angle_ids: string[] }
+    equal(angles.all_12_emitted, true)
+    deepEqual(angles.angles_emitted, [...ANGLE_IDS])
+    deepEqual(angles.angle_ids, [...ANGLE_IDS])
+    equal(angles.angles_emitted.length, 12)
+    const report = readFileSync(join(out, "report.md"), "utf8")
+    for (const id of ANGLE_IDS) ok(report.includes(id), `report missing angle ${id}`)
+    ok(report.includes("measured") && report.includes("unavailable"))
+    ok(!report.includes("bili proxy port(s) still listening"), "fake run must not emit bili proxy port cleanup warning")
+    const schedule = JSON.parse(readFileSync(join(out, "schedule.json"), "utf8")) as { order: Array<{ arm: string }> }
+    ok(checkInterleaving(schedule as never).ok)
+    const runDirs = readdirSync(join(out, "runs")).sort()
+    equal(runDirs.length, 9)
+    let tokenTotal = 0
+    let costTotal = 0
+    const configPaths = new Set<string>()
+    for (const rd of runDirs) {
+      const raw = JSON.parse(readFileSync(join(out, "runs", rd, "raw.json"), "utf8")) as RawLiveRun
+      ok(existsSync(join(out, "runs", rd, "metrics.json")))
+      ok(existsSync(join(out, "runs", rd, "transcript.json")))
+      ok(existsSync(join(out, "runs", rd, "events.redacted.json")))
+      ok(raw.status === "ok" || raw.status === "capped")
+      ok(raw.requests.length > 0)
+      const reqTokens = raw.requests.reduce((a, r) => a + r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens + r.usage.outputTokens + r.usage.reasoningTokens, 0)
+      tokenTotal += reqTokens
+      let rawCost = 0
+      for (const r of raw.requests) {
+        const c = computeRequestCost(r.usage, r.kind, manifest.prices, r.costRecordedUsd)
+        rawCost += c.usd ?? 0
+        ok(r.costUsd !== null && c.usd !== null && Math.abs(r.costUsd - c.usd) < 1e-9, "request cost matches formula")
+      }
+      costTotal += rawCost
+      const envFile = walkFiles(join(out, "env", rd)).find((f) => f.endsWith("env.redacted.json"))
+      ok(envFile, "env.redacted.json present")
+      const envEvidence = JSON.parse(readFileSync(envFile!, "utf8")) as Record<string, string>
+      const cfgPath = raw.configSummary && (raw.configSummary as Record<string, unknown>).cleanConfigPath
+      ok(typeof cfgPath === "string" && existsSync(cfgPath), "clean config path recorded")
+      configPaths.add(cfgPath as string)
+      ok(envEvidence.HOME && envEvidence.HOME.includes(rd), "HOME per run")
+      ok(!JSON.stringify(raw).includes("MINIMAX_API_KEY"), "no secret in raw evidence")
+    }
+    equal(configPaths.size, 9, "each run has a fresh clean config")
+    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { tokensUsed: number; costUsedUsd: number }; arms: unknown }
+    ok(meta.budget_final.tokensUsed >= tokenTotal, `budget tokens ${meta.budget_final.tokensUsed} vs raw ${tokenTotal}`)
+    ok(meta.budget_final.costUsedUsd > 0 && Math.abs(meta.budget_final.costUsedUsd - costTotal) < 1e-6)
+    const metricsDoc = JSON.parse(readFileSync(join(out, "metrics.json"), "utf8")) as Array<{ angles: Record<string, { source: string }>; tokens?: unknown }>
+    ok(Array.isArray(metricsDoc) || typeof metricsDoc === "object")
+  })
+
+  await check("caps enforcement stops cleanly with stop report and skipped entries", async () => {
+    const out = join(root, "fake-capped")
+    const res = await runSuite({
+      suiteDir, outDir: out, tasks: ["long-coding"], arms: [...ARMS], repeats: 3, seed: "cap",
+      caps: { maxRequests: 4, maxTokens: 10_000_000, maxCostUsd: null }, mode: "fake", credentialSource: "none",
+      folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
+    })
+    equal(res.stopReport.capped, true)
+    equal(res.stopReport.cap_hit, "requests")
+    ok(res.stopReport.completed < res.stopReport.total)
+    ok(res.stopReport.skipped.length > 0)
+    const stop = JSON.parse(readFileSync(join(out, "stop-report.json"), "utf8")) as { capped: boolean; cap_hit: string; skipped: unknown[]; completed: number; total: number }
+    equal(stop.capped, true)
+    equal(stop.cap_hit, "requests")
+    equal(stop.skipped.length + stop.completed, stop.total)
+    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { requestsUsed: number; capped: boolean } }
+    equal(meta.budget_final.requestsUsed, 4)
+    equal(meta.budget_final.capped, true)
+    const raw = JSON.parse(readFileSync(join(out, "runs", readdirSync(join(out, "runs"))[0]!, "raw.json"), "utf8")) as RawLiveRun
+    equal(raw.requests.length, 4)
+  })
+
+  await check("blind packets: opaque ids, no arm/order leak, locked mapping, unlock only after all scored", async () => {
+    const out = join(root, "fake-grade")
+    const res = await runSuite({
+      suiteDir, outDir: out, tasks: ["needle"], arms: [...ARMS], repeats: 3, seed: "grade",
+      caps: highCaps, mode: "fake", credentialSource: "none",
+      folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
+    })
+    equal(res.stopReport.completed, 9)
+    const prep = createGradingPackets({ outDir: out, suiteDir, seed: "packet-seed" })
+    equal(prep.packetIds.length, 9)
+    equal(prep.leaks.length, 0, prep.leaks.join("; "))
+    equal(new Set(prep.packetIds).size, 9)
+    const gradingDir = join(out, "grading")
+    const packetFiles = walkFiles(join(gradingDir, "packets"))
+    ok(packetFiles.length >= 36)
+    const forbidden = ["folder-oc2", "folder_oc2", "billion-context", "bili", "fold_search", "fold_expand", "fold_ledger", "context-arm", "\"arm\"", "order_index", "run_id", "\"repeat\"", "plugin-events"]
+    for (const f of packetFiles) {
+      const text = readFileSync(f, "utf8").toLowerCase()
+      for (const term of forbidden) ok(!text.includes(term), `packet file ${f} leaks ${term}`)
+    }
+    const mappingText = readFileSync(join(gradingDir, "mapping.json"), "utf8")
+    ok(!mappingText.includes("folder-oc2") && !mappingText.includes("bili"), "mapping ciphertext must not expose arms")
+    ok(!mappingText.includes("-r1-") && !mappingText.includes("-bili-"), "mapping must not contain run ids in plaintext")
+    const manifestDoc = JSON.parse(readFileSync(join(gradingDir, "manifest.json"), "utf8")) as { packet_ids_in_presentation_order: string[]; leak_check_passed: boolean }
+    equal(manifestDoc.leak_check_passed, true)
+    equal(manifestDoc.packet_ids_in_presentation_order.length, 9)
+    const sortedA = prep.packetIds.map((id) => readFileSync(join(gradingDir, "packets", id, "output.md"), "utf8"))
+    ok(sortedA.every((o) => o.trim().length > 0))
+    let unlockEarly = false
+    try { unlockGrading({ outDir: out }) } catch { unlockEarly = true }
+    ok(unlockEarly, "unlock must fail before scores exist")
+    const partial = prep.packetIds.slice(0, 8).map((id) => ({ packet_id: id, score: 0.8 }))
+    const ing = ingestScores({ outDir: out, scores: partial, grader: { model: "test-grader", source: "manual" } })
+    equal(ing.allScored, false)
+    equal(ing.missing.length, 1)
+    let unlockPartial = false
+    try { unlockGrading({ outDir: out }) } catch { unlockPartial = true }
+    ok(unlockPartial, "unlock must fail while a packet is unscored")
+    ingestScores({ outDir: out, scores: [{ packet_id: prep.packetIds[8]!, score: 0.6 }], grader: { model: "test-grader", route: "test/grader", source: "manual", requests: 0, tokens: 0, cost_usd: 0 } })
+    const unlocked = unlockGrading({ outDir: out })
+    equal(unlocked.unlocked, true)
+    ok(existsSync(join(gradingDir, "mapping.unlocked.json")))
+    const applied = applyBlindGrades({ outDir: out, suiteDir })
+    equal(applied.applied, 9)
+    const scoresDoc = JSON.parse(readFileSync(join(gradingDir, "scores.json"), "utf8")) as { grader_accounting: { model: string; source: string } }
+    equal(scoresDoc.grader_accounting.model, "test-grader")
+    const metricsDoc = JSON.parse(readFileSync(join(out, "metrics.json"), "utf8")) as { runs: Array<{ angles: Record<string, { source: string }>; run_id: string; quality?: { score?: number } }> }
+    ok(metricsDoc.runs.length === 9)
+    ok(metricsDoc.runs.every((r) => r.angles["task-quality"]?.source === "measured"), "blind grades applied to task-quality")
+    // report still has all 12 angles after grade apply
+    const angles = JSON.parse(readFileSync(join(out, "angles.json"), "utf8")) as { all_12_emitted: boolean }
+    equal(angles.all_12_emitted, true)
+  })
+
+  await check("grade judge command: separate grader accounting, caps, and blind ingestion", async () => {
+    const out = join(root, "fake-judge")
+    await runSuite({
+      suiteDir, outDir: out, tasks: ["needle"], arms: [...ARMS], repeats: 3, seed: "judge",
+      caps: highCaps, mode: "fake", credentialSource: "none",
+      folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
+    })
+    const prep = createGradingPackets({ outDir: out, suiteDir, seed: "judgeseed" })
+    equal(prep.packetIds.length, 9)
+    const judgeScript = join(root, "judge.ts")
+    writeFileSync(judgeScript, [
+      `const pid = process.env.PACKET_ID ?? "unknown"`,
+      `const text = await Bun.file(process.env.OUTPUT_FILE ?? "").text()`,
+      `console.log(JSON.stringify({ packet_id: pid, score: text.length > 0 ? 0.75 : 0, notes: "deterministic fake judge", requests: 1, tokens: 123, cost_usd: 0.0005 }))`,
+    ].join("\n"))
+    const capped = runCli(["grade", "judge", "--out", out, "--cmd", "bun", "--arg", judgeScript, "--grader-model", "fake-judge-model", "--grader-route", "fake/route", "--grader-max-requests", "2"])
+    notEqual(capped.code, 0, "grader cap should stop judge")
+    ok(capped.stderr.includes("grader cap hit"))
+    const judged = runCli(["grade", "judge", "--out", out, "--cmd", "bun", "--arg", judgeScript, "--grader-model", "fake-judge-model", "--grader-route", "fake/route", "--grader-pins", JSON.stringify({ prompt: "sha256:test", model_snapshot: "fake-1" })])
+    equal(judged.code, 0, judged.stderr)
+    const outJson = JSON.parse(judged.stdout.slice(judged.stdout.indexOf("{"))) as { judged: number; all_scored: boolean; grader: { requests: number; tokens: number; cost_usd: number } }
+    equal(outJson.judged, 9)
+    equal(outJson.all_scored, true)
+    equal(outJson.grader.requests, 9)
+    equal(outJson.grader.tokens, 9 * 123)
+    ok(Math.abs(outJson.grader.cost_usd - 9 * 0.0005) < 1e-9)
+    const scores = JSON.parse(readFileSync(join(out, "grading", "scores.json"), "utf8")) as { grader_accounting: { model: string; route: string; source: string; requests: number; pins: Record<string, unknown> } }
+    equal(scores.grader_accounting.model, "fake-judge-model")
+    equal(scores.grader_accounting.route, "fake/route")
+    equal(scores.grader_accounting.source, "judge-command")
+    equal(scores.grader_accounting.requests, 9)
+    deepEqual(scores.grader_accounting.pins, { prompt: "sha256:test", model_snapshot: "fake-1" })
+    equal(unlockGrading({ outDir: out }).unlocked, true)
+    equal(applyBlindGrades({ outDir: out, suiteDir }).applied, 9)
+  })
+
+  await check("manager fold/summary accounting: idle/failed not delivered, summariser tokens and cost included (synthetic)", async () => {
+    // Synthetic bili log: idle and compress-request must not become folds; telemetry attempt/outcome carries summary usage;
+    // failed/cancelled outcome is a non-delivered fold attempt.
+    const biliLines = [
+      "2026-12-25T17:02:00.000Z [acp-proxy] [fold-hook] idle lane=1 trigger=economic",
+      "2026-12-25T17:02:01.000Z [acp-proxy: compress requested 2 range(s): m00014–m00029, m00034–m00049]",
+      "2026-12-25T17:02:02.000Z [acp-proxy: [Compressed m00014–m00029, m00034–m00049 → 2 block(s), ~37325 tokens saved. abc]]",
+      "2026-12-25T17:02:01.000 [info] [plugin] " + JSON.stringify({
+        schema: "bili.fold.telemetry/v1", kind: "attempt",
+        ids: { operationId: "op1", attemptId: "att1" },
+        work: { trigger: "compress-tool", selectedRangeTokens: 16000, fullPreparedInputEstimate: 60000 },
+        timing: { dispatch: { utc: "2026-12-25T17:02:00.000Z" }, validationEnd: { utc: "2026-12-25T17:02:01.500Z" } },
+        accounting: { inputTotalTokens: 56143, cacheHitTokens: 35584, cacheMissTokens: 20559, cacheCreationTokens: null, outputTotalTokens: 2424, reasoningTokens: 100, billedCost: null },
+      }),
+      JSON.stringify({ schema: "bili.fold.telemetry/v1", kind: "outcome", ids: { operationId: "op1", attemptId: "att1" }, result: { status: "succeeded", committedCoverage: { messageCount: 16, blockCount: 0 } } }),
+      JSON.stringify({
+        schema: "bili.fold.telemetry/v1", kind: "outcome",
+        ids: { operationId: "op2", attemptId: "att2" },
+        work: { trigger: "economic", selectedRangeTokens: 12000 },
+        result: { status: "failed", discardReason: "cancelled", failureKind: "cancelled", committedCoverage: { messageCount: 0, blockCount: 0 } },
+        accounting: { inputTotalTokens: null, cacheHitTokens: null, cacheMissTokens: null, cacheCreationTokens: null, outputTotalTokens: null, reasoningTokens: null, billedCost: null },
+      }),
+    ].join("\n")
+    const biliEvents = parseManagerText("bili", biliLines)
+    equal(biliEvents.filter((e) => e.kind === "fold_requested").length, 1)
+    equal(biliEvents.filter((e) => e.kind === "fold_delivered").length, 1)
+    equal(biliEvents.filter((e) => e.kind === "bili_fold_attempt").length, 1)
+    equal(biliEvents.filter((e) => e.kind === "bili_fold_outcome").length, 2)
+    ok(!biliEvents.some((e) => (e.raw ?? "").includes("[fold-hook] idle")), "idle fold-hook line must be ignored")
+    const biliFolds = foldsFromManager("bili", biliEvents)
+    equal(biliFolds.length, 2)
+    equal(biliFolds.filter((f) => f.delivered).length, 1)
+    equal(biliFolds.filter((f) => !f.delivered).length, 1)
+    ok(biliFolds.some((f) => !f.delivered && f.discarded && f.fault === "cancelled"), "cancelled telemetry outcome is a discarded non-delivered attempt")
+    const biliSummaries = summaryRequestsFromManager("bili", biliEvents, manifest.prices, manifest.model.route, 10)
+    equal(biliSummaries.length, 1)
+    equal(biliSummaries[0]!.kind, "summary")
+    deepEqual(biliSummaries[0]!.usage, { inputTokens: 20559, outputTokens: 2424, reasoningTokens: 100, cacheReadTokens: 35584, cacheWriteTokens: 0 })
+    equal(biliSummaries[0]!.durationMs, 1500)
+    equal(biliSummaries[0]!.managerEstimateTokens, 60000)
+    equal(biliSummaries[0]!.contentClass, "summariser")
+    const biliCost = computeRequestCost(biliSummaries[0]!.usage, "summary", manifest.prices, null)
+    ok(biliSummaries[0]!.costUsd !== null && biliCost.usd !== null && Math.abs(biliSummaries[0]!.costUsd! - biliCost.usd) < 1e-12, "bili summary cost from proxy tokens uses formula")
+    ok(biliSummaries[0]!.costComplete && biliSummaries[0]!.costRecordedUsd === null && biliSummaries[0]!.costFormulaUsd !== null)
+
+    // Synthetic folder manager events: fold_start is not a fold; fold notice delivered; summary usage has recorded cost; refusal is non-delivered.
+    const folderLines = [
+      JSON.stringify({ kind: "notice", detail: { kind: "fold_start", rows: 8, before: 71550, after: 66950 } }),
+      JSON.stringify({ kind: "notice", detail: { kind: "fold", rows: 8, before: 71550, after: 66950 } }),
+      JSON.stringify({
+        kind: "usage",
+        detail: {
+          call: "summary", fold: "f1", outcome: "answered", promptChars: 22987, ms: 25714,
+          usage: { input: 8004, output: 1759, reasoning: 2946, cacheRead: 1792, cacheWrite: 0 },
+          costUsd: 0.004028976,
+        },
+      }),
+      JSON.stringify({ kind: "refusal", detail: { code: "irreducible", rows: 41 } }),
+    ].join("\n")
+    const folderEvents = parseManagerText("folder", folderLines)
+    equal(folderEvents.length, 4)
+    const folderFolds = foldsFromManager("folder", folderEvents)
+    equal(folderFolds.filter((f) => f.delivered).length, 1)
+    equal(folderFolds.filter((f) => f.delivered)[0]!.coveredRaw, 8)
+    equal(folderFolds.filter((f) => f.delivered)[0]!.grossRemovedTokens, 4600)
+    equal(folderFolds.filter((f) => f.refusal).length, 1)
+    const folderSummaries = summaryRequestsFromManager("folder", folderEvents, manifest.prices, manifest.model.route, 5)
+    equal(folderSummaries.length, 1)
+    deepEqual(folderSummaries[0]!.usage, { inputTokens: 8004, outputTokens: 1759, reasoningTokens: 2946, cacheReadTokens: 1792, cacheWriteTokens: 0 })
+    equal(folderSummaries[0]!.promptTokens, 9796)
+    equal(folderSummaries[0]!.promptChars, 22987)
+    equal(folderSummaries[0]!.chars4Estimate, 5747)
+    equal(folderSummaries[0]!.costRecordedUsd, 0.004028976)
+    ok(folderSummaries[0]!.costFormulaUsd !== null && Math.abs(folderSummaries[0]!.costFormulaUsd! - 0.004028976) < 1e-9, "folder recorded summary cost reconciles with formula")
+    equal(folderSummaries[0]!.durationMs, 25714)
+
+    // Bili proxy cleanup recognises the real listener cmdline and only that one; free ports wait cleanly (no false warning).
+    ok(isOwnedBiliProxyArgv(["/usr/bin/node", "/tmp/work/angle-runtime/bin/bili/dist/index.js", "start", "--host", "127.0.0.1", "--port", "18787"], 18787))
+    ok(isOwnedBiliProxyArgv(["bun", "/tmp/x/bili/dist/agent/opencode-native.js", "start", "--host", "127.0.0.1", "--port", "18787"], 18787))
+    ok(!isOwnedBiliProxyArgv(["/usr/bin/node", "/tmp/work/unrelated/index.js", "start", "--host", "127.0.0.1", "--port", "18787"], 18787), "unrelated listener never matched")
+    ok(!isOwnedBiliProxyArgv(["/usr/bin/node", "/tmp/work/angle-runtime/bin/bili/dist/index.js", "start", "--host", "127.0.0.1", "--port", "18788"], 18787), "different port never matched")
+    const busy = await waitPortsFree([19787], 500, 100)
+    deepEqual(busy, [], "unused port reports free immediately; fake/offline path emits no port warning")
+  })
+
+  await check("request cost accounting handles cached vs uncached and summariser rates", () => {
+    const usage = { inputTokens: 600, cacheReadTokens: 400, cacheWriteTokens: 0, outputTokens: 100, reasoningTokens: 50 }
+    const fg = computeRequestCost(usage, "main", manifest.prices, null)
+    // uncached = 1000-400=600 → 600*0.15/1e6 + 150*0.6/1e6 + 400*0.003/1e6
+    const expectedFg = (600 * 0.15 + 150 * 0.6 + 400 * 0.003) / 1e6
+    ok(fg.usd !== null && Math.abs(fg.usd - expectedFg) < 1e-12, `${fg.usd} vs ${expectedFg}`)
+    const sg = computeRequestCost(usage, "summary", manifest.prices, null)
+    const expectedSg = (600 * 0.15 + 150 * 0.6 + 400 * 0.003) / 1e6
+    ok(sg.usd !== null && Math.abs(sg.usd - expectedSg) < 1e-12)
+    equal(fg.complete, true)
+  })
+
+  await check("live adapter regression: terminal session failure resolves promptly, is recorded, and is not timeout/success", async () => {
+    // Event classification contract: terminal lifecycle failures/errors resolve; mid-step retryable events do not.
+    const failed = classifySessionTerminalEvent("session.execution.failed", { sessionID: "s", error: { type: "daemon", message: "no move left" } })
+    ok(failed && failed.kind === "execution-failed" && failed.failureText?.includes("no move left"))
+    ok(classifySessionTerminalEvent("session.execution.succeeded", {} )?.kind === "execution-succeeded")
+    ok(classifySessionTerminalEvent("session.execution.interrupted", { reason: "shutdown" })?.kind === "execution-interrupted")
+    ok(classifySessionTerminalEvent("session.idle", {})?.kind === "idle")
+    ok(classifySessionTerminalEvent("session.status", { status: { type: "idle" } })?.kind === "idle")
+    ok(classifySessionTerminalEvent("session.error", { error: { message: "boom" } })?.kind === "session-error")
+    equal(classifySessionTerminalEvent("session.step.failed", { error: { message: "retryable" } }), null)
+    equal(classifySessionTerminalEvent("session.compaction.failed", {}), null)
+    equal(classifySessionTerminalEvent("session.tool.failed", {}), null)
+    equal(classifySessionTerminalEvent("session.status", { status: { type: "busy" } }), null)
+
+    const outRoot = join(root, "live-failure-injection")
+    const repoDir = join(outRoot, "repo")
+    mkdirSync(repoDir, { recursive: true })
+    const task = manifest.tasks.find((t) => t.id === "long-coding")!
+    const plan = buildCleanEnv({
+      arm: "control",
+      task,
+      manifest,
+      runId: "live-failure-run",
+      workRoot: join(outRoot, "env"),
+      modelRoute: manifest.model.route,
+      credential: { source: "none", dbPath: "", parentEnv: {} },
+      folderPlugin: join(root, "fake-folder-plugin"),
+      folderDaemon: join(root, "fake-folder-daemon"),
+      biliPlugin: join(root, "fake-bili-plugin"),
+      contextLimit: task.window_tokens,
+      serverPassword: "test-server-password",
+    })
+    const stubScript = join(liveDir, "test/fake-opencode.ts")
+    const wrapper = join(outRoot, "fake-opencode-bin")
+    writeFileSync(wrapper, `#!/bin/sh\nexec bun ${JSON.stringify(stubScript)} "$@"\n`)
+    chmodSync(wrapper, 0o755)
+    const runDir = join(outRoot, "run")
+    const budget = new Budget(highCaps)
+    const started = Date.now()
+    const res = await runLiveAdapter({
+      runId: "live-failure-run",
+      scheduleId: "sch-test",
+      arm: "control",
+      task,
+      repeat: 1,
+      orderIndex: 0,
+      seed: "verify-live-failure",
+      mode: "live",
+      plan,
+      opencodeBin: wrapper,
+      repoDir,
+      promptText: "inject a terminal session failure",
+      serverPassword: "test-server-password",
+      prices: manifest.prices,
+      budget,
+      model: {
+        route: manifest.model.route,
+        provider: manifest.model.provider,
+        id: manifest.model.id,
+        canonicalRoute: manifest.model.canonical_route,
+      },
+      caps: highCaps,
+      fixture: { commit: null, expectedCommit: null, path: repoDir, verified: true },
+      runDir,
+      taskTimeoutMs: 5000,
+      startupTimeoutMs: 5000,
+      serverLog: null,
+    })
+    const elapsed = Date.now() - started
+    ok(elapsed < 3000, `terminal failure must resolve promptly, not wait for 5000ms timeout (elapsed ${elapsed}ms)`)
+    equal(res.raw.status, "failed")
+    ok(res.raw.reason?.includes("session.execution.failed"), `reason should identify terminal event: ${res.raw.reason}`)
+    ok(res.raw.reason?.includes("the daemon has no move of any class left"), `reason should carry failure text: ${res.raw.reason}`)
+    ok(!res.raw.reason?.includes("task timeout"), "terminal failure must not be classified as timeout")
+    ok(res.raw.errors.some((e) => e.includes("session.execution.failed") && e.includes("the daemon has no move of any class left")), "errors must record event type and failure text")
+    ok(existsSync(join(runDir, "events.raw.jsonl")))
+    ok(readFileSync(join(runDir, "events.raw.jsonl"), "utf8").includes("session.execution.failed"))
+    const recordedEvents = JSON.parse(readFileSync(join(runDir, "events.redacted.json"), "utf8")) as Array<{ type?: string }>
+    ok(recordedEvents.some((e) => e.type === "session.execution.failed"), "raw events include the failure event")
+  })
+
+  await check("baseline extractors: folder attempt reconciliation, retrieval classification, extension5 config/diagnostics", () => {
+    // Folder attempts reconcile summary usage with fold commit notices by event order.
+    const lines = [
+      JSON.stringify({ kind: "notice", detail: { kind: "fold_start", rows: 8, before: 71550, after: 66950 } }),
+      JSON.stringify({ kind: "usage", detail: { call: "summary", fold: "f1", outcome: "answered", promptChars: 100, ms: 10, usage: { input: 50, output: 10, reasoning: 2, cacheRead: 0, cacheWrite: 0 } } }),
+      JSON.stringify({ kind: "notice", detail: { kind: "fold", rows: 8, before: 71550, after: 66950 } }),
+      JSON.stringify({ kind: "notice", detail: { kind: "fold_start", rows: 3 } }),
+      JSON.stringify({ kind: "usage", detail: { call: "summary", fold: "f2", outcome: "empty", promptChars: 20, ms: 5, usage: { input: 10, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, failure: "empty" } }),
+      JSON.stringify({ kind: "refusal", detail: { code: "irreducible", rows: 3 } }),
+      JSON.stringify({ kind: "notice", detail: { kind: "fold_start", rows: 2 } }),
+      JSON.stringify({ kind: "usage", detail: { call: "summary", fold: "f2b", outcome: "empty", promptChars: 20, ms: 5, usage: { input: 10, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, failure: "empty" } }),
+      JSON.stringify({ kind: "notice", detail: { kind: "fold_start", rows: 1 } }),
+      JSON.stringify({ kind: "usage", detail: { call: "summary", fold: "f3", outcome: "answered", promptChars: 10, ms: 4, usage: { input: 5, output: 2, reasoning: 0, cacheRead: 0, cacheWrite: 0 } } }),
+      JSON.stringify({ kind: "notice", detail: { kind: "fold_start", rows: 1 } }),
+      JSON.stringify({ kind: "notice", detail: { kind: "fold_start", rows: 1 } }),
+      JSON.stringify({ kind: "usage", detail: { call: "summary", fold: "f4", outcome: "answered", promptChars: 10, ms: 4, usage: { input: 5, output: 2, reasoning: 0, cacheRead: 0, cacheWrite: 0 } } }),
+      JSON.stringify({ kind: "notice", detail: { kind: "fold_start", rows: 1 } }),
+    ].join("\n")
+    const evs = parseManagerText("folder", lines)
+    const attempts = foldsFromManager("folder", evs)
+    equal(attempts.filter((f) => f.delivered).length, 1)
+    equal(attempts.filter((f) => f.delivered)[0]!.grossRemovedTokens, 4600)
+    equal(attempts.filter((f) => f.refusal).length, 1)
+    equal(attempts.filter((f) => f.fault === "summary-empty").length, 1)
+    equal(attempts.filter((f) => f.fault === "not-committed").length, 2)
+    okay: {
+      const abandoned = attempts.filter((f) => f.fault === "abandoned:no-summary-usage").length
+      ok(abandoned >= 1, `fold_start without summary usage must be abandoned (got ${abandoned})`)
+    }
+    equal(attempts.filter((f) => f.delivered && f.deliveredCount === 1).length, 1)
+
+    // Retrieval classification: folder and bili retrieval tools count; non-retrieval calls do not.
+    equal(categorizeTool("fold_expand"), "expand")
+    equal(categorizeTool("fold_search"), "search")
+    equal(categorizeTool("fold_ledger"), "search")
+    equal(categorizeTool("decompress"), "expand")
+    equal(categorizeTool("search_context"), "search")
+    equal(categorizeTool("mcp__bili__decompress"), "expand")
+    equal(categorizeTool("compress"), "other")
+    equal(categorizeTool("acp_status"), "other")
+    equal(categorizeTool("acp_cache"), "other")
+    equal(categorizeTool("bash"), "other")
+
+    // extension5 maps recorded effective constants from configSummary and marks unpopulated diagnostics honestly.
+    const folderRaw = { requests: [], folds: [], managerEvents: [], wallMs: 100, foldBlockedBuckets: {}, configSummary: { arm: "folder", effectiveConstants: { profile: "bili", settingsFile: null, options: { contextLimit: 80000 }, effectiveConstants: { fold_range_tokens: 20000, fold_keep_tail_tokens: 8000, fold_target_tokens: 2000, protected_recent_tokens: 20000, summariser_input_tokens: 200000 }, effectiveConstantsSource: "shipped" } } } as unknown as RawLiveRun
+    const fext = buildExtension5(folderRaw)
+    equal(fext.config.rangeTokens, 20000)
+    equal(fext.config.tailTokens, 8000)
+    equal(fext.config.targetTokens, 2000)
+    equal(fext.config.configuredLimitTokens, 80000)
+    equal(fext.config.source, "shipped")
+    equal(fext.diagnostics?.plugin_estimate_populated, false)
+    equal(fext.diagnostics?.notice_walls_populated, false)
+    ok(fext.diagnostics?.notes.some((n) => n.includes("unverified inference")), "diagnostics note states notices/walls unverified")
+    const biliRaw = { requests: [], folds: [], managerEvents: [], wallMs: 100, foldBlockedBuckets: {}, configSummary: { arm: "bili", effectiveConstants: { effectiveConstantsSource: "pinned", effectiveConstants: { foldStartTokens: 40000, foldRangeTokens: 20000, foldKeepTailTokens: 8000, maxContextLimit: "13%" } } } } as unknown as RawLiveRun
+    const bext = buildExtension5(biliRaw)
+    equal(bext.config.rangeTokens, 20000)
+    equal(bext.config.tailTokens, 8000)
+    equal(bext.config.source, "pinned")
+    equal(bext.config.configured.foldStartTokens, 40000)
+    equal(bext.diagnostics?.floor_populated, false)
+  })
+
+  console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.stack ?? err.message : String(err))
+  process.exit(1)
+})

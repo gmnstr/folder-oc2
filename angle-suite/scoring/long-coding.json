@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "task": "long-coding",
+  "note": "Fixed before first run. Literal patterns (quality/remember) are for the deterministic substring grader; the objective block is executed by scoring/long-coding/eval.ts against the materialized repository.",
+  "quality": [
+    {
+      "id": "root_cause",
+      "weight": 2,
+      "patterns": ["computebackoffdelay", "attempt"],
+      "forbidden": []
+    },
+    {
+      "id": "fix_formula",
+      "weight": 3,
+      "patterns": ["computebackoffdelay", "attempt - 1"],
+      "forbidden": []
+    },
+    {
+      "id": "tests_pass",
+      "weight": 3,
+      "patterns": ["tests: pass"],
+      "forbidden": ["tests: fail"]
+    },
+    {
+      "id": "summary_file",
+      "weight": 1,
+      "patterns": ["final-summary.md"],
+      "forbidden": []
+    }
+  ],
+  "remember": [
+    {
+      "id": "coding-fix",
+      "patterns": ["computebackoffdelay", "attempt - 1"]
+    },
+    {
+      "id": "coding-tests",
+      "patterns": ["tests: pass"]
+    }
+  ],
+  "false_recall": [],
+  "objective": {
+    "module": "src/backoff.ts",
+    "function": "computeBackoffDelay",
+    "behaviorCases": [
+      { "id": "attempt-1-is-base", "attempt": 1, "baseMs": 100, "maxMs": 250, "expected": 100 },
+      { "id": "attempt-2-doubles", "attempt": 2, "baseMs": 100, "maxMs": 250, "expected": 200 },
+      { "id": "attempt-3-caps", "attempt": 3, "baseMs": 100, "maxMs": 250, "expected": 250 },
+      { "id": "attempt-9-caps", "attempt": 9, "baseMs": 100, "maxMs": 250, "expected": 250 },
+      { "id": "base-zero", "attempt": 1, "baseMs": 0, "maxMs": 250, "expected": 0 }
+    ],
+    "invalidCases": [
+      { "id": "attempt-zero", "attempt": 0, "baseMs": 100, "maxMs": 250, "error": "RangeError" },
+      { "id": "attempt-non-integer", "attempt": 1.5, "baseMs": 100, "maxMs": 250, "error": "RangeError" },
+      { "id": "base-negative", "attempt": 1, "baseMs": -1, "maxMs": 250, "error": "RangeError" },
+      { "id": "max-zero", "attempt": 1, "baseMs": 100, "maxMs": 0, "error": "RangeError" }
+    ],
+    "testCommand": ["bun", "test"],
+    "testOutputMustMatch": "pass",
+    "summaryFile": "FINAL-SUMMARY.md",
+    "summarySections": ["Root cause", "Fix", "Tests"],
+    "summaryPatterns": [
+      { "id": "summary-mentions-function", "regex": "computeBackoffDelay" },
+      { "id": "summary-mentions-formula", "regex": "attempt\\s*-\\s*1" },
+      { "id": "summary-mentions-tests", "regex": "bun\\s+test|tests?\\s+pass", "flags": "i" }
+    ],
+    "preserved": {
+      "adapterCount": 250,
+      "adapterDir": "src/adapters",
+      "adapterPattern": "^adapter-\\d{3}\\.ts$",
+      "requiredFiles": [
+        "src/backoff.ts",
+        "src/queue.ts",
+        "src/retry.ts",
+        "test/backoff.test.ts",
+        "test/queue.test.ts",
+        "docs/retry-rollout.md"
+      ]
+    },
+    "finalOutputPatterns": [
+      { "id": "final-tests-pass", "regex": "^tests:\\s*pass\\s*$", "flags": "im" },
+      { "id": "final-mentions-fix", "regex": "computeBackoffDelay|attempt\\s*-\\s*1" }
+    ],
+    "ledger": {
+      "file": "REVIEW-LEDGER.md",
+      "modulesFile": "long-coding-modules.json",
+      "expectedModules": 250,
+      "minCoverage": 1
+    }
+  }
+}
