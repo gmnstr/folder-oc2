@@ -358,12 +358,12 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
 }
 
 // ---------------------------------------------------------------------------
-// S4a — the work budget expires between moves: the turn is refused
-// `not_converged`, and no admission rests on an unconfirmed projection.
+// S4a — time awaiting the summary worker is the worker's time, not the turn's
+// spend: a 1 ms turn budget is not spent by a 5 ms summary call, so the committed
+// move continues and the fitting projection that follows is admitted.
 //
-// Negative control: the budget is zero, so a loop that did not read the budget
-// between moves would keep going and admit on a later reply; the assertion that
-// `event.messages` still equals the host's array fails for any loop that admitted.
+// The clock-expired stop itself is covered by `checks/work-budget.ts` (stalled
+// over-target turn stops `not_converged`; committed work continues).
 // ---------------------------------------------------------------------------
 {
   const messages = [user("u1", "x".repeat(12_000)), assistant("a1", "noted")]
@@ -373,8 +373,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     messages,
     syncFn: (_request, index) => {
       if (index === 0) return { version: 2, ok: true, verb: "sync", state: "over", moves: [{ kind: "fold", span: ["u1"] }], fold: { token: "f1", sources: ["u1"], span: ["u1"], prompt: "Condense row one." } }
-      // Committed progress, and the reply that follows it would admit — the budget
-      // is what stops the loop before that second move.
+      // Committed progress, and the reply that follows it includes the fitting projection.
       return {
         version: 2,
         ok: true,
@@ -384,8 +383,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
         projection: [{ kind: "summary", block: 1, at: "u1", covers: ["u1"], text: "Condensed." }, { kind: "message", id: "a1" }],
       }
     },
-    // The model call is what spends the budget: the check gives it 5 ms of a 1 ms
-    // turn, which is what a real summariser does at this scale.
+    // The model call takes 5 ms of a 1 ms turn budget: wait time is excluded.
     generateFn: async () => {
       await sleep(5)
       return { text: "condensed record" }
@@ -393,10 +391,8 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
   }
   const run = await attempt(world, "ses_budget")
   check("S4a: the first move is always allowed, so one fold was committed", run.commitRequests.length === 1, `${run.commitRequests.length} commit(s)`)
-  check("S4a: the spent budget ends the turn as not_converged", run.refusal?.code === "not_converged", String(run.refusal?.code))
-  check("S4a: the refusal reports the progress it made", run.refusal?.evidence?.progress?.commits === 1, JSON.stringify(run.refusal?.evidence?.progress))
-  check("S4a: the refusal reports the remaining deficit", typeof run.refusal?.evidence?.remaining?.deficit === "number", JSON.stringify(run.refusal?.evidence?.remaining))
-  check("S4a: nothing was admitted on the last projection", JSON.stringify(run.event.messages) === JSON.stringify(messages))
+  check("S4a: waiting on the summary worker does not spend the turn budget", run.ok, run.refusal?.code ?? run.error ?? "")
+  check("S4a: the committed turn continues to the fitting projection", run.syncRequests.length === 2 && JSON.stringify(run.event.messages).includes("Condensed."), `${run.syncRequests.length} sync(s)`)
 }
 
 // ---------------------------------------------------------------------------

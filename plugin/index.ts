@@ -3576,6 +3576,7 @@ export async function handleContext(deps: ContextDeps, event: any): Promise<void
         rules: rulesOf(evidence),
         budget: typeof evidence.budget === "number" ? evidence.budget : null,
         messages: typeof evidence.messages === "number" ? evidence.messages : null,
+        blocked_ms: typeof evidence.blocked_ms === "number" ? evidence.blocked_ms : null,
       })
     }
     throw error
@@ -3590,6 +3591,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   if (deps.enabled === false) return
   const sessionID = String(event?.sessionID ?? "")
   if (!sessionID) return
+  /** Elapsed time this turn spent waiting on summary workers it awaited, in ms.
+   * Carried on every admission line (and the deadline refusal evidence) through the
+   * existing event log, so the suite can read blocked turn time without new telemetry. */
+  let blockedMs = 0
   const model = event?.model ?? {}
   const key = modelKey(model)
   const messages = messagesOf(event?.messages)
@@ -3691,6 +3696,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       messages: messages.length,
       dispatch: "host",
       reason: "no context window known",
+      blocked_ms: blockedMs,
     })
     log(`no context window known for ${key}; the request is left untouched`)
     return
@@ -4070,6 +4076,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           removed: Math.max(0, messages.length - remembered.length),
           dispatch: "replay",
           replay: true,
+          blocked_ms: blockedMs,
         })
         info(
           `replayed the decision for an identical request: ${replay.tier} tier, ` +
@@ -4146,6 +4153,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       removed: 0,
       dispatch: "host",
       reason: "no rows to fold",
+      blocked_ms: blockedMs,
     })
     return
   }
@@ -4205,7 +4213,24 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
    * Every abandonment re-arms it, which is bounded in practice by
    * `max_folds_per_turn`: a model move that is not taken cannot fail. */
   let grace = false
-  const deadline = Date.now() + settings.turn_work_budget_ms
+  let deadline = Date.now() + settings.turn_work_budget_ms
+  /** Time awaited for a summary worker is the worker's time, not this turn's spend:
+   * delaying the deadline by the same interval keeps the budget an active-turn bound. */
+  const awaitWorker = async <T>(work: Promise<T>): Promise<T> => {
+    const started = Date.now()
+    try {
+      return await work
+    } finally {
+      const waited = Date.now() - started
+      deadline += waited
+      blockedMs += waited
+    }
+  }
+  /** The closest wire deficit seen so far, and how many commits have been observed here.
+   * A reply that moves closer to the window, commits work, or leaves model-free work
+   * is progress; the deadline cannot refuse it while the bounded loop still admits it. */
+  let closestDeficit: number | undefined = undefined
+  let seenCommits = 0
   // A backstop, not a state: every daemon-side move must strictly reduce the
   // request or the loop's own repeat-detection stops it, so this bound is only
   // reached by a daemon that keeps offering re-proposable work without progress.
@@ -4225,7 +4250,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     // for the running fold and syncs again, which is where that fold's commit shows.
     const running = runningDetached(deps, sessionID)
     if (running !== undefined) {
-      await waitForDetached(running)
+      await awaitWorker(waitForDetached(running))
       return
     }
     // A commit may have lost its reply since the sync that offered this fold was answered. No
@@ -4238,7 +4263,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     const earlier = late.get(sessionID)
     if (earlier?.fold === fold.token) {
       info(`fold ${fold.token}: its summary was already asked for; the turn waits for that answer`)
-      const landed = await withTimeout(earlier.ended.then(() => true), settings.summariser_timeout_ms, "the earlier answer did not come").catch(() => false)
+      const landed = await awaitWorker(withTimeout(earlier.ended.then(() => true), settings.summariser_timeout_ms, "the earlier answer did not come").catch(() => false))
       if (landed) return
       if (await abandonFold(deps, sessionID, fold.token)) {
         earlier.dropped = true
@@ -4260,7 +4285,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
     // abandoned arm below is what re-files it as the failure the fallback is owed to.
     const sections = foldSections(fold)
     tried.set(coverage.key, { sections, failed: false })
-    const outcome = await foldOnce(
+    const outcome = await awaitWorker(foldOnce(
       deps,
       sessionID,
       fold,
@@ -4268,7 +4293,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       settings.summariser_timeout_ms,
       notice,
       rowsOf(messages),
-    )
+    ))
     if (outcome.result === "unresolved") {
       // C5 (c): `landCommit` wrote the record that makes the next attempt safe; the refusal follows it.
       const refusal = new Refusal("commit_unresolved", lostMessage, {
@@ -4295,13 +4320,26 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
   }
 
   for (;;) {
-    if (moves > 0 && !grace && Date.now() >= deadline) {
+    const closer = moves > 0 && closestDeficit !== undefined && deficit < closestDeficit
+    const committedNow = commits > seenCommits
+    const modelFreeOffered = offer.some((move) => typeof move?.kind === "string" && move.kind !== "fold")
+    if (moves > 0 && (closestDeficit === undefined || deficit < closestDeficit)) closestDeficit = deficit
+    seenCommits = commits
+    if (
+      moves > 0 &&
+      !grace &&
+      Date.now() >= deadline &&
+      deficit > 0 &&
+      !closer &&
+      !committedNow &&
+      !modelFreeOffered
+    ) {
       const refusal = new Refusal(
         "not_converged",
         `the turn's ${settings.turn_work_budget_ms}ms work budget was spent between moves while the request ` +
           `is still ${deficit} tokens over target; ${commits} move(s) were committed this attempt, the committed ` +
           `state is durable and the next attempt resumes from it`,
-        { progress: { commits, folds, moves }, remaining: { deficit }, offered: offer, digests },
+        { progress: { commits, folds, moves }, remaining: { deficit }, offered: offer, digests, blocked_ms: blockedMs },
       )
       log(refusal.message)
       throw refusal
@@ -4642,6 +4680,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           model: key,
           messages: messages.length,
           dispatch: "host",
+          blocked_ms: blockedMs,
         })
         record(messages)
         info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
@@ -4698,6 +4737,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
         model: key,
         messages: messages.length,
         dispatch: "host",
+        blocked_ms: blockedMs,
       })
       record(messages)
       info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
@@ -4739,10 +4779,11 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
       let accepted = verdict
       const answer = setOutputLimit(verdict.est + overheadTokens)
       if (answer.ok) {
-        // A reply that carries a fold and also fits is still a reply that asked for
-        // a move: the daemon will not offer that span again, so buying it now keeps
-        // the commit and the measurement describing the same history step. The
-        // dispatch itself uses the projection this reply carried, unchanged.
+        // A reply that carries a fold and also fits is a reply that asked for the
+        // move: before this attempt has committed anything, buying it inline keeps
+        // the commit and the measurement describing the same history step. Once a
+        // commit has landed in this attempt, a fitting request dispatches without
+        // starting another blocking fold (review point 6).
         if (settings.detached_folds === 1) {
           // The fold is started and not awaited: this turn dispatches the array it has.
           if (reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn) {
@@ -4754,7 +4795,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
             }
           }
         } else if (
-          reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn &&
+          commits === 0 && reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn &&
           detachedOf(deps).late.get(sessionID)?.fold !== reply.fold.token
         ) {
           const coverage = foldCoverage(reply.fold)
@@ -4766,7 +4807,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
             tried.set(spanKey, { sections, failed: false })
             // The blocks the conversation already has, read before this commit lists its projection.
             const knownBefore = knownBlocks(deps, sessionID)
-            const outcome = await foldOnce(
+            const outcome = await awaitWorker(foldOnce(
               deps,
               sessionID,
               reply.fold,
@@ -4774,7 +4815,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
               settings.summariser_timeout_ms,
               notice,
               rowsOf(messages),
-            )
+            ))
             if (outcome.result === "unresolved") {
               const refusal = new Refusal(
                 "commit_unresolved",
@@ -4882,6 +4923,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn): Prom
           messages: final.length,
           removed: messages.length - final.length,
           dispatch: dispatched,
+          blocked_ms: blockedMs,
         })
         const owed = dispatched === "projection" ? takeOwedNotice(deps, sessionID, handoffOf(deps)?.last.get(sessionID)?.entries ?? entries) : undefined
         if ((commits > 0 || owed !== undefined) && dispatched === "projection") {
