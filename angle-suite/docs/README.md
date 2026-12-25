@@ -33,6 +33,14 @@ This directory is the curated, durable copy of selected Phase 1 reports, Phase 2
 | `phase1/offline-v2/replay-result.json` | Offline v2 replay result | `/tmp/work/angle-offline/phase1-v2-1798225302/replay-result.json` | 510 | `7f8c241202c1442d880f3ea9e5a7a32b8a09fff9af7d1970914ac6b9d01ef010` |
 | `phase1/offline-v2/scripted-result.json` | Offline v2 scripted result | `/tmp/work/angle-offline/phase1-v2-1798225302/scripted-result.json` | 514 | `7618b8ccc20ceb1bbc53b6d5cff94baa497eaa10274a67b214d1d0b19c5dba75` |
 
+### Phase 1 stop-cause investigation (recorded-event causes a–d, before fixes)
+
+`phase1/stop-causes.md` is a byte-for-byte copy of `/tmp/work/phase2-plan/stop-causes.md`. It establishes the recorded-event stop causes **a–d** from the existing v2b and needle-pilot evidence **before any fixes**, with source anchors, confidence, ruled-out causes, and remaining gaps.
+
+| File (relative to `docs/`) | Description | Source | Lines | Bytes | SHA-256 |
+|---|---|---|---:|---:|---|
+| `phase1/stop-causes.md` | Recorded-event stop causes a–d before fixes | `/tmp/work/phase2-plan/stop-causes.md` | 86 | 17443 | `e4d3f760b0668fe002e677da6cfdc6d6bbcb4f9dbd77dd68d61d71f89957624e` |
+
 ### Phase 1 task-side v2b — halted partial run (no blind grading)
 
 Status: **partial/halted** (2026-12-25). Source: `/tmp/work/angle-live/phase1-tasks-v2b-20261225T193343Z`.
