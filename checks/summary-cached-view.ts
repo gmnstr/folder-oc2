@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
 // A fold's summary request reuses the prompt cache. With `handoff: "view"` (the default) a background
 // fold asks for its summary only after the turn that started it has been sent and has begun its answer,
-// so the summary request starts with exactly the rows that turn sent, and the in-view prompt names the
-// covered rows instead of quoting them. A blocking fold whose current turn does not fit plans over the
+// unless the view last sent already holds every covered row: then it asks at once. Either way the summary
+// request starts with exactly the rows that were sent, and the in-view prompt names the covered rows
+// instead of quoting them. A blocking fold whose current turn does not fit plans over the
 // view the conversation last actually sent. A row edited since then falls back to the full prompt.
 //
 // Tool results without ids (OpenCode 2.5.1) are carried through the projection, not dropped (issue 112).
@@ -188,12 +189,12 @@ async function wire(w: any, mode: "view" | "on" | "off" | null) {
   await w.stub.route(w.sid)
 }
 
-function event(w: any, messages: any[]) {
+function event(w: any, messages: any[], model: any = MODEL) {
   w.stub.current = messages
-  return { sessionID: w.sid, model: MODEL, messages, options: { maxTokens: 1_024 }, system: null, tools: null }
+  return { sessionID: w.sid, model, messages, options: { maxTokens: 1_024 }, system: null, tools: null }
 }
-async function turn(w: any, messages: any[]) {
-  const ev = event(w, messages)
+async function turn(w: any, messages: any[], model: any = MODEL) {
+  const ev = event(w, messages, model)
   await handleContext(w.deps, ev)
   return ev.messages as any[]
 }
@@ -371,6 +372,104 @@ await scenario("(g)", async () => {
   check("(g) an id-less row does not make the projection undefined", extended !== undefined)
   const shaped = extended === undefined ? [] : applyProjection(rows, extended)
   check("(g) the id-less row is placed, after the summary", JSON.stringify(shaped).includes("a tool result with no id") && shaped.length === 3, `length ${shaped.length}`)
+})
+
+// ---- (h) a background fold over rows the provider already holds does not wait for the turn ------
+
+const SECOND_MODEL = { providerID: "anthropic", id: "claude-sonnet-4-6", limit: { context: 200_000, output: 32_000 } }
+const SECOND_KEY = "anthropic/claude-sonnet-4-6"
+/** Summary calls made so far, on either route. */
+const callsOf = (w: any) => w.stub.sessionCalls.length + w.stub.statelessPrompts.length
+const LATER = () => user("u4", "a later row")
+
+/** Turn 1 sends the rows and offers no fold. Turn 2 adds u4, and the daemon offers the fold over u1 and u2. */
+async function previousTurnFold(name: string, mode: "view" | "on", model: any = MODEL) {
+  const w = world(name, { handoff: mode, offerWhen: (rows) => rows.includes("u4") })
+  w.deps.windows.set(`${model.providerID}/${model.id}`, 200_000)
+  await wire(w, mode)
+  const sent = await turn(w, FITS())
+  await settle()
+  await turn(w, [...FITS(), LATER()], model)
+  await settle()
+  return { w, sent }
+}
+
+await scenario("(h)", async () => {
+  // The covered rows were in the request before: the summary is asked now, over exactly that request.
+  const { w, sent } = await previousTurnFold("h-previous", "view")
+  check("(h) covered rows sent before: the summary is asked before the turn's response", callsOf(w) === 1 && w.stub.sessionCalls.length === 1, `calls ${callsOf(w)}`)
+  const [request] = w.stub.sessionCalls
+  const head = request?.after.slice(0, -1) ?? []
+  check("(h) its messages start with exactly the array the previous turn sent", JSON.stringify(head) === JSON.stringify(sent), `head ${head.map((m: any) => m.id).join(",")}`)
+  check("(h) none of the new rows is in the request", !head.some((m: any) => m.id === "u4"))
+  check("(h) it ends with the in-view prompt", request?.after.at(-1)?.content?.[0]?.text === VIEW_PROMPT + NO_TOOLS)
+  await w.deps.detached?.running.get(w.sid)?.done
+})
+
+await scenario("(h)", async () => {
+  // The covered rows are only in the current turn: the summary waits for its response, as before.
+  const w = world("h-current", { handoff: "view", offerWhen: (rows) => rows.includes("u4") })
+  await wire(w, "view")
+  await turn(w, [user("u0", "an earlier row that the fold does not cover")])
+  await settle()
+  await turn(w, [...FITS(), LATER()])
+  await settle()
+  check("(h) covered rows only in this turn: no summary before the response", callsOf(w) === 0, `calls ${callsOf(w)}`)
+  await w.stub.answerTurn(w.sid)
+  await w.deps.detached?.running.get(w.sid)?.done
+  await settle()
+  check("(h) and the summary is asked once the response is seen", callsOf(w) === 1)
+})
+
+await scenario("(h)", async () => {
+  // The model changed since the view was sent: the summary waits for the response.
+  const { w } = await previousTurnFold("h-model", "view", SECOND_MODEL)
+  check("(h) model changed since the sent view: no summary before the response", callsOf(w) === 0, `calls ${callsOf(w)} key ${SECOND_KEY}`)
+  await w.stub.answerTurn(w.sid)
+  await w.deps.detached?.running.get(w.sid)?.done
+  await settle()
+  check("(h) and the summary is asked once the response is seen", callsOf(w) === 1)
+})
+
+await scenario("(h)", async () => {
+  // A forced turn that arrives while the early summary runs waits for it and asks no second one.
+  const w = world("h-forced", { handoff: "view", offerWhen: (rows) => rows.includes("u4") })
+  await wire(w, "view")
+  await turn(w, FITS())
+  await settle()
+  let release: () => void = () => undefined
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let attempts = 0
+  const generate = w.stub.ctx.session.generate
+  w.stub.ctx.session.generate = async (input: any) => {
+    attempts++
+    await held
+    return generate(input)
+  }
+  await turn(w, [...FITS(), LATER()])
+  await settle()
+  check("(h) the early summary is asked while the fold runs", attempts === 1, `attempts ${attempts}`)
+  // A row too large for the window makes this turn a forced one. The window itself is left alone, so the
+  // summary already in flight still fits.
+  const forced = handleContext(w.deps, event(w, [...FITS(), LATER(), user("x1", "x".repeat(600_000))])).catch((error: unknown) => error)
+  await settle()
+  release()
+  await forced
+  await w.deps.detached?.running.get(w.sid)?.done
+  await settle()
+  check("(h) the forced turn asks no second summary", attempts === 1 && w.stub.statelessPrompts.length === 0, `session ${attempts} stateless ${w.stub.statelessPrompts.length}`)
+})
+
+await scenario("(h)", async () => {
+  // handoff "on" keeps its hold: the summary waits for the response even when the rows were sent before.
+  const { w } = await previousTurnFold("h-on", "on")
+  check("(h) on: no summary before the turn's response", callsOf(w) === 0, `calls ${callsOf(w)}`)
+  await w.stub.answerTurn(w.sid)
+  await w.deps.detached?.running.get(w.sid)?.done
+  await settle()
+  check("(h) on: the summary is asked once the response is seen", callsOf(w) === 1)
 })
 
 console.log(failures === 0 ? "all summary-cached-view checks passed" : `${failures} summary-cached-view check(s) failed`)

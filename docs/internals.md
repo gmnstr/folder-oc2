@@ -175,8 +175,9 @@ as they were.
 absent, is `"view"`. `"off"` registers nothing new. `"view"` and `"on"` register the http.request, http.response
 and generate hooks. They also make the daemon send `prompt_in_view`.
 
-A background fold that starts in a turn waits for that turn's answer before it asks for its summary. The wait
-is a gate made when the fold starts. It is opened by the turn's http.response (any kind other than `generate`),
+A background fold that starts in a turn waits for that turn's answer before it asks for its summary, unless with
+`"view"` the view last sent holds its covered rows and fits the summary; then the summary is planned over that
+view when the fold starts, and no gate is made. Otherwise the wait is a gate made when the fold starts. It is opened by the turn's http.response (any kind other than `generate`),
 by the session's next context call, by a forced turn that waits for the fold, by `stopDetached` at dispose, or by
 a 30-second timer. Each of these opens every waiter of the session and clears the timer.
 

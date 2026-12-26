@@ -2298,7 +2298,7 @@ interface DetachedFold {
   /** Settles when the attempt is over. It never rejects. */
   readonly done: Promise<void>
   /** Holds the summary request until the turn that started the fold has been sent and has begun its
-   * answer. Present only with the handoff on. */
+   * answer. Present only with the handoff on, and absent when the fold was planned over the view already sent. */
   readonly gate?: TurnGate
 }
 
@@ -2438,16 +2438,18 @@ function startDetachedFold(
     finish = resolve
   })
   // With the handoff on, the summary is asked only after the turn that started this fold has been sent
-  // and has begun its answer: only then is that turn's view in the provider's cache. The gate is made
-  // here, before the first await, so a response that arrives early is not lost.
-  const gate = handoffOf(deps) !== undefined ? turnGate() : undefined
+  // and has begun its answer: only then is that turn's view in the provider's cache. When the view the
+  // provider last received already holds the covered rows, the summary is planned over it now and needs
+  // no wait. The gate is made here, before the first await, so a response that arrives early is not lost.
+  const early = earlyPlanOf(deps, sessionID, fold, model)
+  const gate = handoffOf(deps) !== undefined && early === undefined ? turnGate() : undefined
   const entry: DetachedFold = { token: fold.token, started: Date.now(), timeoutMs, done, gate }
   // Registered before the first await, so a second offer in the same tick sees it.
   state.running.set(sessionID, entry)
   const attempt = (async (): Promise<void> => {
     // The blocks the conversation already has, read before this commit lists its projection.
     const before = knownBlocks(deps, sessionID)
-    const outcome = await foldOnce(deps, sessionID, fold, model, timeoutMs, notice, rows, gate)
+    const outcome = await foldOnce(deps, sessionID, fold, model, timeoutMs, notice, rows, gate, early)
     if (outcome.result === "committed") {
       const carried = outcome.projection ?? []
       // The notice owes only what this commit created: the blocks and rows it added, not the
@@ -2905,6 +2907,21 @@ function sessionPlan(
   return { target, rows: last.anchor.rowIds, ticket, inView, exact: useSent || !state.holds }
 }
 
+type SessionPlan = NonNullable<ReturnType<typeof sessionPlan>>
+
+/** The plan a background fold's summary uses without waiting for its turn: the view the provider last
+ * received holds every covered row and the summary fits over it, on the model that view was sent with.
+ * `undefined` when the fold must wait. Only the handoff "view" plans it, since "on" keeps its hold. */
+function earlyPlanOf(deps: ContextDeps, sessionID: string, fold: NonNullable<SyncReply["fold"]>, model: unknown): SessionPlan | undefined {
+  const state = handoffOf(deps)
+  if (state === undefined || state.holds || !handoffRoute(deps, sessionID)) return undefined
+  const sent = state.sent.get(sessionID)
+  if (sent === undefined || sent.anchor.model !== modelKey(model)) return undefined
+  const prompt = typeof fold.prompt === "string" ? fold.prompt.trim() : ""
+  const plan = sessionPlan(deps, sessionID, prompt, inViewOf(deps, fold, prompt), true)
+  return plan?.inView === undefined ? undefined : plan
+}
+
 /** Whether a summary call may be made for this fold now: the turn still waits for it,
  * the plugin is not stopping, and no other fold has taken the session's generation slot.
  *
@@ -3012,6 +3029,7 @@ export async function summaryWork(
   wanted: SummaryCall,
   allowance?: number,
   view?: SummaryView,
+  planned?: SessionPlan,
 ): Promise<unknown> {
   // Every wait comes before the plan and the first call, on both routes: a plan can reserve a prime,
   // and a call started after the fold stopped waiting is a paid request nobody is owed.
@@ -3030,7 +3048,8 @@ export async function summaryWork(
     }
     return answer
   }
-  const plan = handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt, view) : undefined
+  // A plan made when the fold started is used as made: the view sent since then may be the new turn's.
+  const plan = planned ?? (handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt, view) : undefined)
   let fellBack = false
   const onFallback = () => {
     fellBack = true
@@ -3360,6 +3379,7 @@ async function foldOnce(
   notice: FoldTurn,
   rows: ReadonlyArray<FoldRow>,
   gate?: TurnGate,
+  planned?: SessionPlan,
 ): Promise<FoldOutcome> {
   // Before the model is asked anything: when the ledger already holds this span's
   // findings, the replacement is committed from them and no summariser prompt is sent.
@@ -3427,7 +3447,7 @@ async function foldOnce(
       sessionID,
       fold.token,
       foldCoverage(fold),
-      summaryWork(deps, sessionID, prompt, () => summariserModel(deps, model), model, wanted, fold.output_allowance_tokens, inViewOf(deps, fold, prompt)),
+      summaryWork(deps, sessionID, prompt, () => summariserModel(deps, model), model, wanted, fold.output_allowance_tokens, inViewOf(deps, fold, prompt), planned),
     )
     let generated: any
     try {
