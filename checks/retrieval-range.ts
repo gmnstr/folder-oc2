@@ -92,7 +92,8 @@ const context = { sessionID: SESSION }
 
 // (14b) A ranged multipart page: the next-part call repeats the range, and following it works.
 {
-  const big = "x".repeat(9000)
+  // Over the 8,000-token part budget (40,000 characters is 10,000 tokens), so it is cut in two.
+  const big = "x".repeat(40_000)
   const reply = { ok: true, items: [row("3", big)], page: 1, pages: 1 }
   const stub = base([reply, reply])
   const tool = (await toolsFor(stub.base))(EXPAND_TOOL)
