@@ -22339,10 +22339,7 @@ mod economic_tests {
     /// A refusal still lowers the ask below the target.
     #[test]
     fn the_writing_target_caps_pressure_and_rollup_asks() {
-        // The shipped target is 4 000; this test states the 2 000 it was written for.
-        let mut value: serde_json::Value = serde_json::from_str(include_str!("../profiles/bili.json")).expect("the bili profile is JSON");
-        value["fold_target_tokens"] = serde_json::json!(2_000);
-        let bili = config::parse(&value.to_string()).expect("the bili profile loads");
+        let bili = config::parse(include_str!("../profiles/bili.json")).expect("the bili profile loads");
         assert_eq!(bili.limits.fold_target_tokens, 2_000, "the profile states the target");
         let policy = Session::new(PathBuf::from("unused"), "ses_bili_target", 100_000, bili).policy();
         let pressure_leaf = summary_target(8_000, None, &policy);
@@ -22802,8 +22799,8 @@ mod review_fault_ab_tests {
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
     }
-    /// The shipped bili profile with the fold numbers it had before the 45 000 / 4 000
-    /// change, stated here because these fold rules depend on them: a 20 000 range, a
+    /// The shipped bili profile with the fold numbers it had before the change to larger
+    /// folds, stated here because these fold rules depend on them: a 20 000 range, a
     /// 2 000 writing target, a 0.75 pressure band, a frontier of 2, a pair merge and a
     /// 120 000-character summary prompt.
     fn bili() -> crate::config::Config {

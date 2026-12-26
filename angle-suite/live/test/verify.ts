@@ -1353,11 +1353,11 @@ async function main(): Promise<void> {
     equal(categorizeTool("bash"), "other")
 
     // extension5 maps recorded effective constants from configSummary and marks unpopulated diagnostics honestly.
-    const folderRaw = { requests: [], folds: [], managerEvents: [], wallMs: 100, foldBlockedBuckets: {}, configSummary: { arm: "folder", effectiveConstants: { profile: "bili", settingsFile: null, options: { contextLimit: 80000 }, effectiveConstants: { fold_range_tokens: 45000, fold_keep_tail_tokens: 8000, fold_target_tokens: 4000, protected_recent_tokens: 20000, summariser_input_tokens: 200000 }, effectiveConstantsSource: "shipped" } } } as unknown as RawLiveRun
+    const folderRaw = { requests: [], folds: [], managerEvents: [], wallMs: 100, foldBlockedBuckets: {}, configSummary: { arm: "folder", effectiveConstants: { profile: "bili", settingsFile: null, options: { contextLimit: 80000 }, effectiveConstants: { fold_range_tokens: 45000, fold_keep_tail_tokens: 8000, fold_target_tokens: 2000, protected_recent_tokens: 20000, summariser_input_tokens: 200000 }, effectiveConstantsSource: "shipped" } } } as unknown as RawLiveRun
     const fext = buildExtension5(folderRaw)
     equal(fext.config.rangeTokens, 45000)
     equal(fext.config.tailTokens, 8000)
-    equal(fext.config.targetTokens, 4000)
+    equal(fext.config.targetTokens, 2000)
     equal(fext.config.configuredLimitTokens, 80000)
     equal(fext.config.source, "shipped")
     equal(fext.diagnostics?.plugin_estimate_populated, false)

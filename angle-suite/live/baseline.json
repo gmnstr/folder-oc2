@@ -8,7 +8,7 @@
     "expected": {
       "fold_range_tokens": 45000,
       "fold_keep_tail_tokens": 8000,
-      "fold_target_tokens": 4000,
+      "fold_target_tokens": 2000,
       "protected_recent_tokens": 20000,
       "nudge_growth_tokens": 8000,
       "min_growth_floor": 8000,

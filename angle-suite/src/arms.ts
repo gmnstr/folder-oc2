@@ -228,7 +228,7 @@ export const PINNED_BASELINE_CONSTANTS = {
   folder: {
     fold_range_tokens: 45000,
     fold_keep_tail_tokens: 8000,
-    fold_target_tokens: 4000,
+    fold_target_tokens: 2000,
     fold_output_floor_tokens: 12000,
     tier_mass_share: 0.35,
     detached_folds: 1,
@@ -335,7 +335,7 @@ export const FOLDER_PROFILE_BASELINE: Record<string, unknown> = {
   detached_folds: 1,
   fold_range_tokens: 45000,
   fold_keep_tail_tokens: 8000,
-  fold_target_tokens: 4000,
+  fold_target_tokens: 2000,
   fold_output_floor_tokens: 12000,
   tier_mass_share: 0.35,
   models: {

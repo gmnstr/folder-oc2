@@ -236,7 +236,7 @@ test("pinned baseline constants match shipped bili profile and harness bili conf
   const fs = cfg.folderSettings as any
   assert.equal(fs.fold_range_tokens, 45000)
   assert.equal(fs.fold_keep_tail_tokens, 8000)
-  assert.equal(fs.fold_target_tokens, 4000)
+  assert.equal(fs.fold_target_tokens, 2000)
   assert.equal(fs.fold_range_tokens, PINNED_BASELINE_CONSTANTS.folder.fold_range_tokens)
   const bili = generateArmConfig({ arm: "bili", layout, found, model: config.model, baseURL: "http://127.0.0.1:9", toolPluginDir: join(root, "tool-plugin"), biliWrapperDir: join(root, "oc-plugin") })
   const bc = (bili.biliConfig as any).compress
@@ -280,7 +280,7 @@ test("pinned baseline constants match shipped bili profile and harness bili conf
   const profile = JSON.parse(docs)
   assert.equal(profile.fold_range_tokens, 45000)
   assert.equal(profile.fold_keep_tail_tokens, 8000)
-  assert.equal(profile.fold_target_tokens, 4000)
+  assert.equal(profile.fold_target_tokens, 2000)
   assert.equal(fs.version, 3)
   assert.deepEqual(fs, profile)
 })
