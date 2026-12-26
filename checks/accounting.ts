@@ -626,20 +626,10 @@ const WHOLE = [
 
   // R5: a commit reply that carries a projection is authoritative. The shim admits
   // that array as it stands — no second sync is spent asking the daemon for the
-  // history it has just described — and renders exactly it. Two transformations
-  // stand between the reply and the request: the C4 checkpoint envelope, which
-  // `enveloped()` applies to every summary before placement, and the N7 account
-  // line a commit turn writes inside that envelope (0dd8fd3).
-  //
-  // The account below is a *literal*, not a second call to the product's
-  // `accounted()`: an oracle that asks the function under test what to expect
-  // agrees with it by construction, and that is exactly how this assertion went
-  // stale when the line was added. The numbers are this fixture's own — one row
-  // replaced, 50 estimated tokens before, 325 after the placed array is measured
-  // with the envelope and the account in it (`count(placed).est`). If the
-  // estimator or the fixture changes, this line has to be re-derived by hand:
-  // that is what makes it an oracle rather than a mirror.
-  const ACCOUNT = "This projection replaced 1 row: estimated 49 → 325 tokens."
+  // history it has just described — and renders exactly it. Item 3 removes the
+  // volatile per-turn account line from the summary envelope so a primed prefix
+  // stays byte-identical across turns; `enveloped()` applies only the deterministic
+  // C4 checkpoint envelope around each summary.
   const verbs = backend.calls.map((call: any) => call?.request?.verb)
   check(
     "a committed fold costs one sync and one commit, not a second sync",
@@ -647,8 +637,17 @@ const WHOLE = [
     verbs.join(","),
   )
   const rendered = JSON.stringify(first.messages)
-  const target = JSON.stringify(applyProjection(sessionMessages() as any, enveloped(FOLDED as any, ACCOUNT) as any))
-  check("the hook renders the commit reply's projection, byte for byte", rendered === target, firstDifference(rendered, target))
+  const target = JSON.stringify(
+    applyProjection(
+      sessionMessages() as any,
+      enveloped(FOLDED as any, undefined, settings.shared_guidance === 1) as any,
+    ),
+  )
+  check(
+    "the hook renders the commit reply's projection, byte for byte",
+    rendered === target && !rendered.includes("This projection replaced"),
+    firstDifference(rendered, target),
+  )
 
   await handleContext(deps(backend, measured), event())
   check(

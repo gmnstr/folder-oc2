@@ -121,19 +121,20 @@ const event = () => ({
   check("the commit carries the trimmed summary", backend.calls[1]?.request?.summary === "the summary", String(backend.calls[1]?.request?.summary))
   check("the projection is applied", ev.messages.length === 2 && ev.messages[1].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))
   check("the summary is not pushed into the system block", ev.system.length === 0, JSON.stringify(ev.system))
-  // The plugin wraps every summary in the constant envelope before it is placed,
-  // and states the fold's account inside it (the model gets the same numbers the
-  // chat notice does). Assert the production render as a property rather than as
-  // bytes: frame for this handle, the daemon's body, the account line, close.
+  // The plugin wraps every summary in the constant envelope before placing it in
+  // the leading summary zone ahead of unfolded rows, omitting the volatile
+  // per-turn account line for cache-prefix determinism (Items 1 & 3). Assert the
+  // production render as a property rather than as bytes: frame for this handle,
+  // operator notice, the daemon's body, no volatile account line, close.
   const placedText = String((ev.messages[0] as any)?.content?.[0]?.text ?? "")
   const placedOk =
     placedText.startsWith(`<conversation-checkpoint source="acp-oc2" handle="${checkpointHandle(1)}">`) &&
     placedText.includes("Condensed record of earlier conversation") &&
     placedText.includes("COMMITTED TEXT") &&
-    /This projection replaced 1 row: estimated \d+ → \d+ tokens\./.test(placedText) &&
+    !placedText.includes("This projection replaced") &&
     placedText.trimEnd().endsWith("</conversation-checkpoint>")
   check(
-    "the summary takes the position the dropped rows had",
+    "the summary stands in the leading summary zone ahead of unfolded rows",
     ev.messages.length === 2 && placedOk && ev.messages[1].id === "msg_b",
     JSON.stringify(placedText).slice(0, 1600),
   )

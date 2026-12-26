@@ -296,7 +296,7 @@ const plain = (i: number) => ({
 const plainRows = [0, 1, 2, 3, 4, 5].map(plain)
 const equal = [
   { kind: "message", id: "msg_000" },
-  { kind: "summary", block: 1, at: "msg_001", covers: ["msg_001", "msg_002"], text: "FIRST" },
+  { kind: "summary", block: 1, at: "msg_001", covers: ["msg_001"], text: "FIRST" },
   { kind: "summary", block: 2, at: "msg_002", covers: ["msg_002", "msg_003"], text: "SECOND" },
   { kind: "message", id: "msg_004" },
 ]
@@ -335,11 +335,9 @@ check(
 )
 const sameAnchor = applyProjection(plainRows as any[], clamped as any[]) as any[]
 check(
-  "two summaries on one anchor are placed in their own order",
-  sameAnchor
-    .map(body)
-    .filter((text: string) => /^(FIRST|SECOND)$/.test(text))
-    .join(",") === "FIRST,SECOND",
+  "two summaries with overlapping covers are rejected",
+  sameAnchor.filter((message: any) => /^(FIRST|SECOND)$/.test(body(message))).length === 0 &&
+    JSON.stringify(sameAnchor) === JSON.stringify(plainRows),
   sameAnchor.map(body).join(","),
 )
 // The literal row-then-summary case: the row the summary stands at is also
@@ -383,10 +381,10 @@ writeFileSync(controlPath, mutated)
 // needs that module too or the import fails before any claim runs.
 writeFileSync(join(dir, "checkpoint-text.ts"), readFileSync(`${import.meta.dir}/../plugin/checkpoint-text.ts`, "utf8"))
 const control = (await import(controlPath)) as { applyProjection: typeof applyProjection }
-const controlled = control.applyProjection(plainRows as any[], clamped as any[]) as any[]
+const controlled = control.applyProjection(plainRows as any[], pinned as any[]) as any[]
 check(
   "the committed predicate would drop that projection and send every row raw",
-  controlled.filter((message: any) => /^(FIRST|SECOND)$/.test(body(message))).length === 0 &&
+  !controlled.some((message: any) => body(message) === "PINNED") &&
     JSON.stringify(controlled) === JSON.stringify(plainRows),
   `messages=${controlled.length}`,
 )

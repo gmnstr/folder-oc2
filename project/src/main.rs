@@ -5603,12 +5603,12 @@ impl Session {
         Ok(found)
     }
 
-    /// The projection entries for one rendering: withheld markers, `message`
-    /// entries naming a host id, `section` entries standing where a read's lines
-    /// are already in front of the model, and `summary` entries carrying a
-    /// block's text and the ids it stands in for — in the kernel's order, and
-    /// with each group's markers standing in front of the row they were anchored
-    /// on.
+    /// The projection entries for one rendering: the caller's augmentation first,
+    /// then one leading zone of `summary` entries in commit order (`BlockId`
+    /// ascending, matching `Kernel::render`), then any fallback `marker` entries
+    /// anchored to summaries (in ascending anchor-row history order), then all
+    /// unfolded `message` and `section` entries in rendering order with each group's
+    /// withheld markers standing in front of the row they were anchored on.
     ///
     /// Returns the entries and the rows they kept, so `report` can split the
     /// history without walking the rendering a second time.
@@ -5624,6 +5624,8 @@ impl Session {
             markers.entry(at).or_default().push(marker);
         }
         let mut projection: Vec<serde_json::Value> = Vec::with_capacity(presented.len() + self.augmentation.len());
+        let mut summaries: Vec<(u64, serde_json::Value, Vec<MsgId>)> = Vec::new();
+        let mut tail: Vec<serde_json::Value> = Vec::new();
         // The caller's augmentation stands at the head of the request, in slot
         // order, before any row the transcript names. It is placed here rather
         // than inside the loop because it is not a row and has no position in the
@@ -5656,9 +5658,9 @@ impl Session {
                     // The markers that stand in front of this row, in the order
                     // their groups were recorded.
                     if let Some(list) = markers.remove(msg) {
-                        projection.extend(list);
+                        tail.extend(list);
                     }
-                    projection.push(serde_json::json!({
+                    tail.push(serde_json::json!({
                         "kind": "message",
                         "id": name,
                     }));
@@ -5679,7 +5681,7 @@ impl Session {
                         continue;
                     }
                     if let Some(list) = markers.remove(msg) {
-                        projection.extend(list);
+                        tail.extend(list);
                     }
                     let pointers: Vec<serde_json::Value> = section
                         .pointers
@@ -5692,7 +5694,7 @@ impl Session {
                             })
                         })
                         .collect();
-                    projection.push(serde_json::json!({
+                    tail.push(serde_json::json!({
                         "kind": "section",
                         "at": name.clone(),
                         "covers": [name],
@@ -5751,19 +5753,44 @@ impl Session {
                             "the summary's render position is not the first row it covers",
                         ));
                     }
-                    if let Some(list) = covers.iter().find_map(|row| markers.remove(row)) {
-                        projection.extend(list);
-                    }
-                    projection.push(serde_json::json!({
-                        "kind": "summary",
-                        "block": block.0,
-                        "at": place,
-                        "text": summary,
-                        "covers": ids,
-                    }));
+                    summaries.push((
+                        block.0,
+                        serde_json::json!({
+                            "kind": "summary",
+                            "block": block.0,
+                            "at": place,
+                            "text": summary,
+                            "covers": ids,
+                        }),
+                        covers.to_vec(),
+                    ));
                 }
             }
         }
+        // Summaries stand in one leading append-ordered zone ordered by commit
+        // order (`BlockId` ascending), matching `Kernel::render`.
+        summaries.sort_by_key(|(block_id, _, _)| *block_id);
+        // Any marker still unplaced was anchored to a summary because no unfolded
+        // named row remained anywhere in the projection. Place it immediately
+        // after the summary zone in ascending anchor-row history order so no
+        // marker is dropped, the summary zone stays intact, and arrival indices
+        // remain monotonically non-decreasing (leading summaries sit at 0 while a
+        // marker sits at its anchor's arrival index).
+        let mut fallback_markers: Vec<(usize, Vec<serde_json::Value>)> = Vec::new();
+        for (_, _, covers) in &summaries {
+            for row in covers {
+                if let Some(list) = markers.remove(row) {
+                    let pos = host.history.position(*row).unwrap_or(usize::MAX);
+                    fallback_markers.push((pos, list));
+                }
+            }
+        }
+        fallback_markers.sort_by_key(|(pos, _)| *pos);
+        projection.extend(summaries.into_iter().map(|(_, entry, _)| entry));
+        for (_, list) in fallback_markers {
+            projection.extend(list);
+        }
+        projection.extend(tail);
         Ok((projection, kept))
     }
 
@@ -8757,8 +8784,12 @@ fn roam_to_floor(
     {
         return None;
     }
+    let active_extents = active_block_extents(host);
     for end in (base.len() + 1)..=original.len() {
         let candidate = &original[..end];
+        if !contiguous_unfolded_run(host, candidate, &active_extents) {
+            break;
+        }
         let release = span_release(view, candidate, shared);
         if release > release_cap {
             break;
@@ -8816,9 +8847,7 @@ fn next_span(
             // inside a block cannot be committed as a message range: the
             // projection would name the same row twice. A standing block is
             // merged as a whole (`adjacent_same_tier`), never folded.
-            && candidate.covered.iter().all(|id| {
-                !matches!(host.kernel.state().accounting.get(id), Some(seen) if seen.cover.is_some())
-            })
+            && contiguous_unfolded_run(host, &candidate.covered, &active_block_extents(host))
             // A withheld row is one the shim has been told is gone while the
             // kernel still renders it. A span that covered it would make a
             // summary name a row the report refuses, and the obligation outlives
@@ -9069,6 +9098,70 @@ fn paired(
     })
 }
 
+/// Sequence extents `(lo, hi)` of all active blocks in the kernel state.
+fn active_block_extents(host: &DurableHost) -> Vec<(u64, u64)> {
+    let state = host.kernel.state();
+    state
+        .blocks
+        .iter()
+        .filter(|(_, block)| block.is_active())
+        .filter_map(|(id, _)| {
+            let sources = host.kernel.transitive_sources(*id);
+            let mut span: Option<(u64, u64)> = None;
+            for item in &state.binding.items {
+                if !sources.contains(&item.id) {
+                    continue;
+                }
+                span = Some(match span {
+                    None => (item.seq.0, item.seq.0),
+                    Some((lo, hi)) => (lo.min(item.seq.0), hi.max(item.seq.0)),
+                });
+            }
+            span
+        })
+        .collect()
+}
+
+/// Whether one message is neither covered, nor omitted, nor inside any active block extent.
+fn msg_unfolded(host: &DurableHost, id: MsgId, seq: Seq, active_extents: &[(u64, u64)]) -> bool {
+    if matches!(
+        host.kernel.state().accounting.get(&id),
+        Some(seen) if seen.cover.is_some() || seen.omit.is_some()
+    ) {
+        return false;
+    }
+    !active_extents.iter().any(|&(lo, hi)| seq.0 >= lo && seq.0 <= hi)
+}
+
+/// Whether `ids` form a strictly consecutive run in `host.history.items()` and every
+/// message in the run is unfolded (not covered, omitted, or inside an active block).
+fn contiguous_unfolded_run(host: &DurableHost, ids: &[MsgId], active_extents: &[(u64, u64)]) -> bool {
+    let mut prev_pos: Option<usize> = None;
+    let mut prev_seq: Option<u64> = None;
+    for &id in ids {
+        let Some(pos) = host.history.position(id) else {
+            return false;
+        };
+        let message = &host.history.items()[pos];
+        if let Some(prev) = prev_pos {
+            if pos != prev + 1 {
+                return false;
+            }
+        }
+        if let Some(prev) = prev_seq {
+            if message.seq.0 != prev + 1 {
+                return false;
+            }
+        }
+        if !msg_unfolded(host, id, message.seq, active_extents) {
+            return false;
+        }
+        prev_pos = Some(pos);
+        prev_seq = Some(message.seq.0);
+    }
+    true
+}
+
 fn run_span(
     host: &DurableHost,
     view: &RenderView,
@@ -9083,6 +9176,14 @@ fn run_span(
     shared: bool,
 ) -> Option<Span> {
     let end_index = view.slots.len().checked_sub(keep)?;
+    let history_index: HashMap<MsgId, usize> = host
+        .history
+        .items()
+        .iter()
+        .enumerate()
+        .map(|(idx, message)| (message.id, idx))
+        .collect();
+    let active_extents = active_block_extents(host);
     let mut index = 0usize;
     // The first run that is eligible but too small. Kept rather than dropped so a
     // history whose every run is small is reported as "under the floor" (the
@@ -9098,13 +9199,36 @@ fn run_span(
         // row is a wall for the same reason from the other side: it is not in the
         // request at all, so a summary standing over it would name a row the
         // report refuses to cover.
-        if !named(names, host, msg.id) || withheld.contains(&msg.id) || row_wall(host, msg.id) {
+        if !history_index.contains_key(&msg.id)
+            || !named(names, host, msg.id)
+            || withheld.contains(&msg.id)
+            || row_wall(host, msg.id)
+            || !msg_unfolded(host, msg.id, msg.seq, &active_extents)
+        {
             index += 1;
             continue;
         }
         let start = index;
+        let mut prev_pos: Option<usize> = None;
+        let mut prev_seq: Option<u64> = None;
         while index < end_index {
             let RenderSlot::Message { msg } = &view.slots[index] else { break };
+            let Some(&cur_pos) = history_index.get(&msg.id) else { break };
+            // Because all `RenderSlot::Summary` slots stand ahead of
+            // `RenderSlot::Message` slots in `RenderView::slots`, unfolded rows on
+            // opposite sides of an already-folded stretch appear adjacent here.
+            // Break the run whenever the next message is not immediately consecutive
+            // in history/sequence order, or is covered, omitted, or inside an active block.
+            if let Some(prev) = prev_pos {
+                if cur_pos != prev + 1 {
+                    break;
+                }
+            }
+            if let Some(prev) = prev_seq {
+                if msg.seq.0 != prev + 1 {
+                    break;
+                }
+            }
             // A row with no host id may sit *inside* a run only when something
             // names it — a lowered tool result arrives on its own message with no
             // id and is paired by its tool call, which a run covers by name, and
@@ -9114,12 +9238,17 @@ fn run_span(
             // text in the request *and* inside the checkpoint (`checks/projection.ts`
             // section 8, and the `row(s) dispatched verbatim and also inside a
             // checkpoint` class R3 forbids). Such a run stops in front of it.
-            if withheld.contains(&msg.id) || row_wall(host, msg.id) {
+            if withheld.contains(&msg.id)
+                || row_wall(host, msg.id)
+                || !msg_unfolded(host, msg.id, msg.seq, &active_extents)
+            {
                 break;
             }
             if !named(names, host, msg.id) && !paired(&host.history, view, start, index, names, msg.id) {
                 break;
             }
+            prev_pos = Some(cur_pos);
+            prev_seq = Some(msg.seq.0);
             index += 1;
         }
         let run = &view.slots[start..index];
@@ -11667,7 +11796,8 @@ fn economic_plan(
     match economic_leaf(host, view, econ, refused, names, withheld, policy, floor)? {
         EconomicLeaf::Due(plan) => Some(plan),
         EconomicLeaf::NotDue(_) | EconomicLeaf::TooFew { .. } if merging => {
-            economic_rollup(host, view, econ, suppressed, refused, withheld).map(|rollup| Plan::Rollup { rollup })
+            economic_rollup(host, view, econ, suppressed, refused, withheld, policy.wide_merge.max(MIN_ECONOMIC_ROLLUP_FAN_IN))
+                .map(|rollup| Plan::Rollup { rollup })
         }
         EconomicLeaf::NotDue(_) | EconomicLeaf::TooFew { .. } => None,
     }
@@ -11765,6 +11895,10 @@ fn unnamed_barrier(host: &DurableHost, names: &[String], id: MsgId) -> bool {
     }
 }
 
+/// Minimum fan-in cap passed to `rollup_when_due` so economic rollups batch
+/// multiple accumulated same-tier blocks instead of stopping at pairs.
+const MIN_ECONOMIC_ROLLUP_FAN_IN: usize = 4;
+
 /// The rollup the economic trigger offers when no leaf is due: the tier gate's first
 /// candidate, unless a refusal, a suppression or a withheld row rules it out. The planner
 /// and the status mass both call this, so a rollup counts toward the gate exactly when a
@@ -11776,10 +11910,11 @@ fn economic_rollup(
     suppressed: &Suppression,
     refused: &LeafRefusals,
     withheld: &BTreeSet<MsgId>,
+    max_children: usize,
 ) -> Option<Rollup> {
     let view_tokens = budget::view_tokens(view, &budget::CharsPerToken);
     let RollupDue::Due(rollup) =
-        rollup_when_due(&host.kernel, &host.history, &RollupPolicy { max_children: 2 }, &econ.gate, view_tokens, &budget::CharsPerToken)
+        rollup_when_due(&host.kernel, &host.history, &RollupPolicy { max_children }, &econ.gate, view_tokens, &budget::CharsPerToken)
     else {
         return None;
     };
@@ -11805,7 +11940,7 @@ fn economic_reading(
     policy: &Policy,
     floor: u64,
 ) -> Option<EconomicReading> {
-    let merge = || economic_rollup(host, view, econ, suppressed, refused, withheld).is_some();
+    let merge = || economic_rollup(host, view, econ, suppressed, refused, withheld, policy.wide_merge.max(MIN_ECONOMIC_ROLLUP_FAN_IN)).is_some();
     match economic_leaf(host, view, econ, refused, names, withheld, policy, floor)? {
         EconomicLeaf::Due(_) => Some(EconomicReading::Mass(econ.range)),
         EconomicLeaf::NotDue(_) if merge() => Some(EconomicReading::Mass(econ.range)),
@@ -11928,7 +12063,12 @@ fn summariser_plan(
     // arm that asks for it. Width one keeps the batched rule exactly, so neither
     // shipped behaviour nor the batched arm changes.
     let eager = policy.span_target == 0 || policy.wide_merge > 1;
-    if eager && standing >= policy.frontier_cap {
+    let eager_cap = if policy.wide_merge > 1 {
+        policy.frontier_cap.max(policy.wide_merge)
+    } else {
+        policy.frontier_cap
+    };
+    if eager && standing >= eager_cap {
         if let Some(rollup) = merged {
             return Some(Plan::Rollup { rollup });
         }
@@ -19559,9 +19699,26 @@ mod withheld_tests {
             session.limit = 300;
             reply = session.sync(&rows, None, None).expect("the next turn");
         }
-        let (entry, next) = marker(&reply);
-        assert_eq!(next["kind"], "summary", "every named row is folded: {reply}");
-        assert_eq!(entry["at"], next["at"], "{reply}");
+        let entries = reply["projection"].as_array().cloned().unwrap_or_default();
+        let marker_idx = entries
+            .iter()
+            .position(|entry| entry["kind"] == "marker")
+            .unwrap_or_else(|| panic!("no marker: {reply}"));
+        let last_summary_idx = entries
+            .iter()
+            .rposition(|entry| entry["kind"] == "summary")
+            .unwrap_or_else(|| panic!("every named row is folded: {reply}"));
+        assert!(
+            marker_idx > last_summary_idx,
+            "fallback marker stands after the leading summary zone: {reply}"
+        );
+        let entry = &entries[marker_idx];
+        assert!(
+            entries[..=last_summary_idx]
+                .iter()
+                .any(|s| s["kind"] == "summary" && s["at"] == entry["at"]),
+            "marker anchor matches a summary in the leading zone: {reply}"
+        );
     }
 
     #[test]
@@ -22990,4 +23147,520 @@ mod review_fault_ab_tests {
         assert_r7_variant("control no user", 1_200, 0, 120_000, None);
     }
 
+}
+
+#[cfg(test)]
+mod cache_zone_and_rollup_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("acp-oc2-cache-zone-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    fn rows(count: usize, repeat: usize) -> Vec<Row> {
+        (0..count)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "payload ".repeat(repeat)),
+                }),
+            })
+            .collect()
+    }
+
+    fn fold_range(
+        host: &mut DurableHost,
+        proposal: &mut u64,
+        from: usize,
+        to: usize,
+        summary: &str,
+        tier: u8,
+    ) -> BlockId {
+        let view = host.kernel.issue_view(&host.history).expect("issue view");
+        let sources: Vec<MsgRef> = (from..to)
+            .map(|i| {
+                let id = host.history.items()[i].id;
+                host.kernel.view(view).expect("view").msg_ref(id).expect("msg ref")
+            })
+            .collect();
+        let dispositions: Vec<Disposition> = host
+            .history
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                if (from..to).contains(&i) {
+                    Disposition::cover(m.id, 0)
+                } else {
+                    Disposition::carry(m.id)
+                }
+            })
+            .collect();
+        let def = ProposalDef {
+            id: ProposalId(*proposal),
+            base_view: view,
+            ops: vec![Op::Fold { sources, children: Vec::new(), summary: summary.to_string(), tier }],
+            dispositions,
+        };
+        *proposal += 1;
+        let prepared = host.kernel.prepare(&host.history, def).expect("prepare fold");
+        match host.accept(&prepared).expect("accept fold") {
+            (AcceptOutcome::Committed { blocks, .. }, _) => blocks[0],
+            (other, _) => panic!("expected commit, got {other:?}"),
+        }
+    }
+
+    /// Out-of-order folds (later span committed first, earlier span committed second)
+    /// must emit summaries in commit order (`BlockId` ascending) inside one leading
+    /// zone ahead of all unfolded messages, while keeping each summary's `at` and
+    /// `covers` anchored to its earliest covered row.
+    #[test]
+    fn out_of_order_folds_emit_summaries_in_commit_order_ahead_of_unfolded_rows() {
+        let mut session = plain_session(scratch("out-of-order"), "ses_ooo", 4_000);
+        let input = rows(12, 8);
+        session.sync(&input, None, None).expect("initial sync");
+
+        let mut proposal = 1u64;
+        let host = session.host.as_mut().expect("host open");
+        let later_block = fold_range(host, &mut proposal, 4, 6, "later span summary", tiers::SUMMARY);
+        let earlier_block = fold_range(host, &mut proposal, 0, 2, "earlier span summary", tiers::SUMMARY);
+        assert!(
+            later_block.0 < earlier_block.0,
+            "later span committed first gets the lower BlockId"
+        );
+
+        let report = session.report().expect("report");
+        let entries = report["projection"].as_array().expect("projection array");
+
+        let summary_indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| (e["kind"] == "summary").then_some(idx))
+            .collect();
+        let message_indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| (e["kind"] == "message").then_some(idx))
+            .collect();
+
+        assert_eq!(summary_indices, vec![0, 1], "summaries form one leading zone: {entries:?}");
+        assert!(
+            message_indices.iter().all(|&idx| idx > *summary_indices.last().unwrap()),
+            "all unfolded messages follow the summary zone: {entries:?}"
+        );
+
+        assert_eq!(entries[0]["block"].as_u64(), Some(later_block.0));
+        assert_eq!(entries[0]["at"].as_str(), Some("msg_004"));
+        assert_eq!(entries[0]["covers"], serde_json::json!(["msg_004", "msg_005"]));
+
+        assert_eq!(entries[1]["block"].as_u64(), Some(earlier_block.0));
+        assert_eq!(entries[1]["at"].as_str(), Some("msg_000"));
+        assert_eq!(entries[1]["covers"], serde_json::json!(["msg_000", "msg_001"]));
+
+        let kept_ids: Vec<&str> = message_indices
+            .iter()
+            .map(|&idx| entries[idx]["id"].as_str().expect("message id"))
+            .collect();
+        assert_eq!(
+            kept_ids,
+            vec!["msg_002", "msg_003", "msg_006", "msg_007", "msg_008", "msg_009", "msg_010", "msg_011"],
+            "unfolded messages stay in seq order"
+        );
+    }
+
+    /// Committed block bytes are immutable: a rollup over standing children creates a
+    /// NEW block appended at the end of the summary zone, retires the superseded
+    /// children in the same commit, and leaves the children's stored summary text
+    /// untouched.
+    #[test]
+    fn rollup_is_immutable_appends_new_block_and_retires_children() {
+        let mut session = plain_session(scratch("immutable-rollup"), "ses_imm", 4_000);
+        let input = rows(10, 8);
+        session.sync(&input, None, None).expect("initial sync");
+
+        let mut proposal = 1u64;
+        let (b1, b2, b3, b1_text, b2_text, b3_text) = {
+            let host = session.host.as_mut().expect("host open");
+            let b1 = fold_range(host, &mut proposal, 0, 2, "child one immutable text", tiers::SUMMARY);
+            let b2 = fold_range(host, &mut proposal, 2, 4, "child two immutable text", tiers::SUMMARY);
+            let b3 = fold_range(host, &mut proposal, 4, 6, "sibling block stays", tiers::SUMMARY);
+            (
+                b1,
+                b2,
+                b3,
+                host.kernel.state().blocks[&b1].summary.clone(),
+                host.kernel.state().blocks[&b2].summary.clone(),
+                host.kernel.state().blocks[&b3].summary.clone(),
+            )
+        };
+
+        let rollup_block = {
+            let host = session.host.as_mut().expect("host open");
+            let view = host.kernel.issue_view(&host.history).expect("view");
+            let rollup = Rollup {
+                store: host.kernel.identity().0,
+                children: vec![b1, b2],
+                covered: host.history.items()[0..4].iter().map(|m| m.id).collect(),
+                versions: vec![
+                    host.kernel.state().blocks[&b1].refolds,
+                    host.kernel.state().blocks[&b2].refolds,
+                ],
+                summaries: vec![b1_text.clone(), b2_text.clone()],
+                tier: tiers::deeper(tiers::SUMMARY),
+            };
+            let def = rollup
+                .proposal(&host.kernel, &host.history, ProposalId(proposal), view, "rolled up summary over b1 and b2")
+                .expect("rollup proposal");
+            let prepared = host.kernel.prepare(&host.history, def).expect("prepare rollup");
+            match host.accept(&prepared).expect("accept rollup") {
+                (AcceptOutcome::Committed { blocks, .. }, _) => blocks[0],
+                (other, _) => panic!("expected commit, got {other:?}"),
+            }
+        };
+
+        assert!(rollup_block.0 > b3.0, "rollup allocates a new higher BlockId");
+        {
+            let host = session.host.as_ref().expect("host open");
+            let state = host.kernel.state();
+            assert!(!state.blocks[&b1].is_active(), "child b1 retired in same commit");
+            assert!(!state.blocks[&b2].is_active(), "child b2 retired in same commit");
+            assert!(state.blocks[&b3].is_active(), "unrelated sibling b3 stays active");
+            assert!(state.blocks[&rollup_block].is_active(), "new rollup block is active");
+            assert_eq!(state.blocks[&b1].summary, b1_text, "child b1 bytes untouched");
+            assert_eq!(state.blocks[&b2].summary, b2_text, "child b2 bytes untouched");
+            assert_eq!(state.blocks[&b3].summary, b3_text, "sibling b3 bytes untouched");
+            assert_eq!(state.blocks[&b1].refolds, 0, "child b1 was never refolded in place");
+            assert_eq!(state.blocks[&b2].refolds, 0, "child b2 was never refolded in place");
+        }
+
+        let report = session.report().expect("report");
+        let entries = report["projection"].as_array().expect("projection array");
+        let summary_blocks: Vec<u64> = entries
+            .iter()
+            .filter(|e| e["kind"] == "summary")
+            .map(|e| e["block"].as_u64().expect("block id"))
+            .collect();
+        assert_eq!(
+            summary_blocks,
+            vec![b3.0, rollup_block.0],
+            "retired children disappear and new rollup block is appended at the end of the summary zone"
+        );
+    }
+
+    /// `economic_rollup` passes a fan-in cap of at least 4 (not hardcoded 2), so when
+    /// tier mass reaches the threshold with 4 same-tier blocks standing, a single
+    /// batched rollup consumes all 4 children at once.
+    #[test]
+    fn economic_rollup_batches_four_same_tier_blocks_instead_of_pairing() {
+        let mut session = plain_session(scratch("econ-batch"), "ses_econ_batch", 10_000);
+        let input = rows(12, 8);
+        session.sync(&input, None, None).expect("initial sync");
+
+        let leaf_summary = "alpha beta gamma delta epsilon zeta eta theta ".repeat(9);
+        let leaf_tokens = budget::estimate_tokens(&leaf_summary);
+        let econ = EconomicLimits {
+            range: 20_000,
+            tail: 2_000,
+            target: 2_000,
+            gate: RollupGate {
+                thresholds: settings::TierThresholds {
+                    t1: leaf_tokens * 4 - 1,
+                    t2: leaf_tokens * 4,
+                    t3: leaf_tokens * 4,
+                },
+                tier_mass_share: settings::Ratio::new(0, 1),
+                leaf_tier: tiers::SUMMARY,
+            },
+        };
+        let policy = session.policy();
+        let suppressed = Suppression::default();
+        let refused = LeafRefusals::default();
+        let withheld = BTreeSet::new();
+
+        let mut proposal = 1u64;
+        for step in 0..3 {
+            let host = session.host.as_mut().expect("host open");
+            fold_range(host, &mut proposal, step * 2, step * 2 + 2, &leaf_summary, tiers::SUMMARY);
+            let view = host.kernel.issue_render_view(&host.history).expect("render view");
+            let due = economic_rollup(
+                host,
+                &view,
+                &econ,
+                &suppressed,
+                &refused,
+                &withheld,
+                policy.wide_merge.max(MIN_ECONOMIC_ROLLUP_FAN_IN),
+            );
+            assert!(
+                due.is_none(),
+                "no rollup should fire with only {} same-tier block(s) below threshold",
+                step + 1
+            );
+        }
+
+        let host = session.host.as_mut().expect("host open");
+        fold_range(host, &mut proposal, 6, 8, &leaf_summary, tiers::SUMMARY);
+        let view = host.kernel.issue_render_view(&host.history).expect("render view");
+        let rollup = economic_rollup(
+            host,
+            &view,
+            &econ,
+            &suppressed,
+            &refused,
+            &withheld,
+            policy.wide_merge.max(MIN_ECONOMIC_ROLLUP_FAN_IN),
+        )
+        .expect("rollup due once 4 same-tier blocks reach threshold");
+
+        assert_eq!(
+            rollup.children.len(),
+            4,
+            "economic_rollup must batch all 4 eligible same-tier blocks instead of stopping at 2"
+        );
+    }
+
+    /// When `wide_merge_width > 1`, `summariser_plan` waits until at least
+    /// `max(frontier_cap, wide_merge_width)` blocks stand before eagerly merging,
+    /// avoiding premature pair rollups when `frontier_cap < wide_merge_width`.
+    #[test]
+    fn wide_merge_waits_for_full_batch_even_when_frontier_cap_is_smaller() {
+        let mut session = plain_session(scratch("wide-cap"), "ses_wide_cap", 40_000);
+        let input = rows(20, 8);
+        session.sync(&input, None, None).expect("initial sync");
+
+        let mut proposal = 1u64;
+        let suppressed = Suppression::default();
+        let refused = LeafRefusals::default();
+        let withheld = BTreeSet::new();
+        let mut policy = session.policy();
+        policy.frontier_cap = 2;
+        policy.wide_merge = 4;
+        policy.span_target = 0;
+
+        for step in 0..3 {
+            let host = session.host.as_mut().expect("host open");
+            fold_range(host, &mut proposal, step * 2, step * 2 + 2, "short leaf summary", tiers::SUMMARY);
+            let view = host.kernel.issue_render_view(&host.history).expect("render view");
+            let plan = summariser_plan(
+                host,
+                &view,
+                40_000,
+                3,
+                &suppressed,
+                &refused,
+                &session.ids,
+                &withheld,
+                &policy,
+                true,
+                0,
+            );
+            assert!(
+                !matches!(plan, Some(Plan::Rollup { .. })),
+                "with wide_merge=4 and {} standing blocks, eager merge must wait (got rollup)",
+                step + 1
+            );
+        }
+
+        let host = session.host.as_mut().expect("host open");
+        fold_range(host, &mut proposal, 6, 8, "short leaf summary", tiers::SUMMARY);
+        let view = host.kernel.issue_render_view(&host.history).expect("render view");
+        let plan = summariser_plan(
+            host,
+            &view,
+            40_000,
+            3,
+            &suppressed,
+            &refused,
+            &session.ids,
+            &withheld,
+            &policy,
+            true,
+            0,
+        );
+        match plan {
+            Some(Plan::Rollup { rollup }) => {
+                assert_eq!(rollup.children.len(), 4, "eager wide merge batches all 4 blocks");
+            }
+            _ => panic!("expected batched rollup of 4 blocks once standing reached wide_merge"),
+        }
+    }
+
+    /// Issue 124: Because all `RenderSlot::Summary` slots sit in a leading zone in
+    /// front of all `RenderSlot::Message` slots, unfolded rows on opposite sides of
+    /// an already-folded middle stretch stand adjacent in `view.slots`. `sync` must
+    /// never offer a fold whose `sources` bridge across that folded stretch, and the
+    /// offered fold must commit cleanly without `fold_moved`.
+    #[test]
+    fn sync_does_not_fold_across_an_already_folded_middle_stretch() {
+        let mut file = shipped_policy();
+        file.frontier_cap = 64;
+        file.settings.nudge_growth_tokens = 0;
+        file.settings.min_growth_floor = 0;
+        file.settings.min_growth_ratio = settings::Ratio::ZERO;
+        file.settings.tier_nudge_tokens = settings::TierThresholds { t1: 0, t2: 0, t3: 0 };
+        file.settings.min_pressure_benefit_tokens = 0;
+        file.settings.min_pressure_benefit_ratio = settings::Ratio::ZERO;
+        file.settings.selection.keep_recent = 2;
+
+        let mut session = plain_session(scratch("issue-124"), "ses_124", 40_000).configured(file);
+        let input = rows(12, 40);
+        session.sync(&input, None, None).expect("initial sync");
+
+        let mut proposal = session.next_proposal;
+        {
+            let host = session.host.as_mut().expect("host open");
+            fold_range(host, &mut proposal, 2, 5, "already folded middle stretch", tiers::SUMMARY);
+        }
+        session.next_proposal = proposal;
+
+        // Tighten the limit so pressure planning calls `next_span` -> `run_span`.
+        session.limit = 400;
+        let reply = session.sync(&input, None, None).expect("sync after middle fold");
+        let fold = reply.get("fold").filter(|v| !v.is_null()).unwrap_or_else(|| {
+            panic!("expected a fold offer over unfolded rows: {reply}")
+        });
+        let sources: Vec<String> = fold["sources"]
+            .as_array()
+            .expect("fold sources array")
+            .iter()
+            .map(|v| v.as_str().expect("source id").to_string())
+            .collect();
+        assert!(sources.len() >= 2, "expected multi-row fold offer, got {sources:?}");
+        let positions: Vec<usize> = sources
+            .iter()
+            .map(|id| input.iter().position(|r| r.id == *id).expect("source in input"))
+            .collect();
+        for pair in positions.windows(2) {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "fold sources must be contiguous in history without crossing folded stretch 2..5: {sources:?} (positions {positions:?})"
+            );
+        }
+        assert!(
+            positions.iter().all(|&p| p < 2) || positions.iter().all(|&p| p >= 5),
+            "fold sources must not bridge folded stretch 2..5: {sources:?} (positions {positions:?})"
+        );
+
+        let token = fold["token"].as_str().expect("fold token");
+        session
+            .commit("Summary of contiguous unfolded stretch.", token)
+            .expect("offered fold must commit cleanly without fold_moved");
+    }
+
+    /// Issue 126 (daemon half): When no unfolded named row remains and a withheld
+    /// marker falls back to a summary's anchor row (which can have arrival index > 0
+    /// while leading summaries stand at arrival index 0), `projection_entries` must
+    /// emit the fallback marker immediately after the summary zone in ascending
+    /// anchor order so `applyProjection`'s monotonic arrival check accepts it.
+    #[test]
+    fn fallback_withheld_marker_follows_summary_zone_in_monotonic_order() {
+        let mut file = shipped_policy();
+        file.frontier_cap = 64;
+        file.settings.nudge_growth_tokens = 0;
+        file.settings.min_growth_floor = 0;
+        file.settings.min_growth_ratio = settings::Ratio::ZERO;
+        file.settings.tier_nudge_tokens = settings::TierThresholds { t1: 0, t2: 0, t3: 0 };
+        file.settings.min_pressure_benefit_tokens = 0;
+        file.settings.min_pressure_benefit_ratio = settings::Ratio::ZERO;
+
+        let mut session = plain_session(scratch("issue-126"), "ses_126", 4_000).configured(file);
+        let mut input: Vec<Row> = (0..6)
+            .map(|i| Row {
+                id: format!("msg_{i:03}"),
+                raw: serde_json::json!({
+                    "type": "user",
+                    "text": format!("row {i} {}", "lorem ipsum dolor sit amet ".repeat(60)),
+                }),
+            })
+            .collect();
+        // Append the same tool exchange + unnamed tail as `withheld_tests::cornered`.
+        input.push(Row {
+            id: "msg_call".into(),
+            raw: serde_json::json!({
+                "type": "assistant",
+                "content": [{ "type": "tool-call", "id": "call_p", "name": "read" }],
+            }),
+        });
+        input.push(Row {
+            id: "msg_result".into(),
+            raw: serde_json::json!({
+                "type": "tool",
+                "content": [{
+                    "type": "tool-result",
+                    "id": "call_p",
+                    "result": { "output": "line of tool output ".repeat(60) },
+                }],
+            }),
+        });
+        for tail in ["tail one", "tail two", "tail three"] {
+            input.push(Row {
+                id: String::new(),
+                raw: serde_json::json!({ "type": "user", "text": tail }),
+            });
+        }
+
+        // First withhold the tool exchange while all named rows still stand.
+        session.limit = 500;
+        let withheld = session.sync(&input, None, None).expect("withholding turn");
+        assert_eq!(withheld["structural"]["kind"], "omit", "expected omit: {withheld}");
+
+        // Now fold ALL named rows into two summaries so the fallback marker anchors on
+        // the second summary (`msg_002`, arrival index 2 > 0).
+        let mut proposal = 1u64;
+        {
+            let host = session.host.as_mut().expect("host open");
+            fold_range(host, &mut proposal, 0, 2, "first summary", tiers::SUMMARY);
+            fold_range(host, &mut proposal, 2, 6, "second summary", tiers::SUMMARY);
+        }
+
+        let report = session.report().expect("report after folding all named rows");
+        let entries = report["projection"].as_array().expect("projection array");
+        let last_summary = entries
+            .iter()
+            .rposition(|e| e["kind"] == "summary")
+            .expect("summaries present");
+        let marker_pos = entries
+            .iter()
+            .position(|e| e["kind"] == "marker")
+            .expect("fallback marker present");
+        assert!(
+            marker_pos > last_summary,
+            "fallback marker must be emitted after the summary zone: {entries:?}"
+        );
+        assert_eq!(entries[marker_pos]["at"], "msg_002", "marker anchored on second summary: {entries:?}");
+
+        // Simulate `applyProjection`'s monotonic arrival-index check.
+        let mut seen_unfolded = false;
+        let mut prev_at = 0usize;
+        for (idx, entry) in entries.iter().enumerate() {
+            let at = match entry["kind"].as_str() {
+                Some("summary") if !seen_unfolded => 0,
+                Some("summary") => {
+                    let anchor = entry["at"].as_str().expect("summary at");
+                    input.iter().position(|r| r.id == anchor).expect("anchor in input")
+                }
+                Some("marker") => {
+                    seen_unfolded = true;
+                    let anchor = entry["at"].as_str().expect("marker at");
+                    input.iter().position(|r| r.id == anchor).expect("anchor in input")
+                }
+                Some("message") => {
+                    seen_unfolded = true;
+                    let id = entry["id"].as_str().expect("message id");
+                    input.iter().position(|r| r.id == id).expect("id in input")
+                }
+                _ => prev_at,
+            };
+            assert!(
+                at >= prev_at,
+                "projection arrival index decreased at entry {idx}: {at} < {prev_at} in {entries:?}"
+            );
+            prev_at = at;
+        }
+    }
 }

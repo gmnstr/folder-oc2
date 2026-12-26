@@ -161,25 +161,6 @@ export function checkpointEnvelope(
   return `${open}\n${notice}\n${line}${neutraliseDelimiters(body.trim())}\n${close}`
 }
 
-/** What this projection did, in one line, for the model reading it.
- *
- * The envelope's notice is operator-owned text and says what a record *is*; it
- * says nothing about the fold that produced it, so an agent had no account of an
- * event that removed rows from its own transcript. This is that account, added as
- * its own line rather than by rewording the notice: rows removed, and the
- * estimate before and after, so the model can tell a projection that shrank a
- * little from one that replaced most of what it could see. The numbers are the
- * same ones the chat notice and the `notice` event carry, computed once by the
- * caller. */
-export function checkpointAccount(fold: {
-  rows: number
-  before: number
-  after: number
-}): string {
-  const removed = `${fold.rows} row${fold.rows === 1 ? "" : "s"}`
-  return `This projection replaced ${removed}: estimated ${fold.before} → ${fold.after} tokens.`
-}
-
 /** The opening element, with the source fixed and the handle captured. Matched
  * against the frame `checkpointParts` writes, so the two cannot drift. */
 const ENVELOPE_OPEN = new RegExp(`^<conversation-checkpoint source="${CHECKPOINT_SOURCE}" handle="([^"<>\\n]*)">\\n`)
@@ -235,12 +216,22 @@ type Placed = { readonly message: Message; readonly at: number }
  * from it, because an anchor is a position rather than a claim on the row: a
  * summary may stand at a row the projection also carries, and that row is then
  * placed before it. `pending` holds the hoisted guidance until the entry it belongs
- * to is placed. */
+ * to is placed. `coveredBySummary` tracks every row id claimed by a placed
+ * `summary` entry so overlapping or repeated summary coverage is refused even when
+ * leading-zone summaries share `at: 0`. `seenUnfolded` becomes true once the
+ * first unfolded entry (`message`, `section`, or an after-summary `marker`) is
+ * placed: leading-zone `summary` entries (and any `marker` placed in front of
+ * them) sit at `at: 0` without tripping the monotonic check. `remainingSummaries`
+ * counts summaries not yet placed so a marker ahead of the summary zone knows not
+ * to enter unfolded placement. */
 type Walk = {
   readonly byId: Map<string, Placed[]>
   readonly positions: Map<string, Placed[]>
+  readonly coveredBySummary: Set<string>
   readonly out: Placed[]
   pending: Message | undefined
+  seenUnfolded: boolean
+  remainingSummaries: number
 }
 
 /** Place one entry, flushing a waiting guide onto the position it explains.
@@ -278,41 +269,52 @@ const placeGuidance = (
   return true
 }
 
-/** `summary`: place its text at the position of the first row it covers.
+/** `summary`: validate the entry and place it in the leading summary zone (`at: 0`)
+ * while `!walk.seenUnfolded`, or at `anchored[0].at` if interleaved after an
+ * unfolded entry.
  *
  * False means the projection is refused whole. */
 const placeSummary = (
   walk: Walk,
   entry: Extract<ProjectionEntry, { kind: "summary" }>,
 ): boolean => {
+  walk.remainingSummaries -= 1
   const text = typeof entry.text === "string" ? entry.text.trim() : ""
   // A summary is the only entry that replaces content: the rows it covers are
   // not named, so sending it blank would drop them without a trace. The kernel
   // and the daemon both refuse a blank summary at commit, so a blank one means
   // the wire is already broken — refuse instead of losing the rows quietly.
   if (text.length === 0) return false
-  // The summary stands where the daemon says it stands: `at` is the row whose
-  // position the kernel rendered the block at, carried on the wire instead of
-  // inferred from `covers` order. Without it there is nothing to place the
-  // id-less messages around, and guessing from the first cover would be an
-  // assumption about the daemon's ordering that this shim cannot check — so a
-  // summary that does not name its position is refused with the rest. If the
-  // row it names is not in this request, the position cannot be shown at all.
+  // The summary names an anchor row `at` within `covers`, and that row must map
+  // uniquely in `walk.positions`. Even in the append-ordered leading summary zone
+  // (placed at `at: 0` before any unfolded entry), validating `at` preserves the
+  // safety invariant that every summary corresponds to known rows of this request.
   const anchorId = typeof entry.at === "string" ? entry.at : ""
+  const covers = (entry.covers ?? []).map(String)
   // The row the summary stands at must be one it says it covers. The daemon
   // checks that too (`at` is the first row of `covers` when it sends the
   // entry), but a shim that trusted the claim blindly would place a summary
   // at a row it did not replace and tell the provider two stories about the
   // same span.
-  if (!(entry.covers ?? []).map(String).includes(anchorId)) return false
+  if (!covers.includes(anchorId)) return false
   // A duplicated id is an ambiguous position: `positions` holds every copy, and
   // picking the first would place the summary at a row the daemon may not
   // have meant. Refuse rather than choose.
   const anchored = anchorId.length === 0 ? undefined : walk.positions.get(anchorId)
   if (!anchored || anchored.length !== 1) return false
+  // Leading-zone summaries share `at: 0`, so position monotonicity alone no
+  // longer catches two summaries claiming the same row (or duplicate ids within
+  // one `covers` array). Reject any duplicate summary coverage outright.
+  for (const id of covers) {
+    if (walk.coveredBySummary.has(id)) return false
+    walk.coveredBySummary.add(id)
+  }
+  // Leading-zone summaries (`!walk.seenUnfolded`) sit at `at: 0` in daemon-emitted
+  // commit order so later folds covering earlier rows never fail the monotonic
+  // check; legacy summaries interleaved after an unfolded entry keep `anchored[0].at`.
   place(walk, {
     message: { role: "user", content: [{ type: "text", text }] } as Message,
-    at: anchored[0].at,
+    at: walk.seenUnfolded ? anchored[0].at : 0,
   })
   return true
 }
@@ -348,10 +350,17 @@ const placeMarker = (
   const anchorId = typeof entry.at === "string" ? entry.at : ""
   const anchoredMarker = anchorId.length === 0 ? undefined : walk.positions.get(anchorId)
   if (!anchoredMarker || anchoredMarker.length !== 1) return false
+  // When no unfolded named row remains, the daemon places withheld markers ahead
+  // of the leading summary zone anchored on a summary's covered row. Placing
+  // those markers at `at: 0` (without flipping `seenUnfolded`) keeps them
+  // monotonic with the summaries that follow; unfolded markers after the summary
+  // zone keep `anchoredMarker[0].at` so id-less rows splice around them accurately.
+  const beforeSummaryZone = !walk.seenUnfolded && walk.remainingSummaries > 0
   place(walk, {
     message: { role: "user", content: [{ type: "text", text }] } as Message,
-    at: anchoredMarker[0].at,
+    at: beforeSummaryZone ? 0 : anchoredMarker[0].at,
   })
+  if (!beforeSummaryZone) walk.seenUnfolded = true
   return true
 }
 
@@ -404,6 +413,7 @@ const placeSection = (
     } as Message,
     at: taken.at,
   })
+  walk.seenUnfolded = true
   walk.byId.delete(anchorId)
   return true
 }
@@ -425,6 +435,7 @@ const placeMessage = (
   const taken = list.shift()
   if (!taken) return false
   place(walk, taken)
+  walk.seenUnfolded = true
   walk.byId.delete(entry.id)
   return true
 }
@@ -570,7 +581,19 @@ export function applyProjection(
   // below reads as one comparison over one list; `checks/review_pinned_anchor.ts`
   // mutates that exact line to prove the predicate it replaces is this one.
   const out: Placed[] = []
-  const walk: Walk = { byId, positions, out, pending: undefined }
+  let remainingSummaries = 0
+  for (const entry of projection) {
+    if (entry.kind === "summary") remainingSummaries += 1
+  }
+  const walk: Walk = {
+    byId,
+    positions,
+    coveredBySummary: new Set<string>(),
+    out,
+    pending: undefined,
+    seenUnfolded: false,
+    remainingSummaries,
+  }
   for (const entry of projection) {
     if (!placeEntry(walk, entry)) return messages as Message[]
   }

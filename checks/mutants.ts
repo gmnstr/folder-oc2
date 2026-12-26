@@ -223,9 +223,9 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     kind: "bun",
     check: "checks/accounting.ts",
     expect: "kill",
-    note: "N7: the commit turn's model-visible array states what its own projection did; a bare envelope here is the exact regression the 0dd8fd3 accounting oracle missed, so this row proves the corrected byte comparison discriminates instead of agreeing with the product",
-    find: `      return enveloped(projection, checkpointAccount({ rows, before, after }), shared)`,
-    replace: `      return bare`,
+    note: "Item 3: the commit turn's model-visible array omits the volatile per-turn account line for cache-prefix determinism; injecting an account line here breaks the byte-for-byte deterministic envelope check in checks/accounting.ts",
+    find: `      return enveloped(projection, undefined, settings.shared_guidance === 1)`,
+    replace: `      return enveloped(projection, "This projection replaced 1 row: estimated 0 → 0 tokens.", settings.shared_guidance === 1)`,
   },
   {
     id: "index-repeat-span-allowed",

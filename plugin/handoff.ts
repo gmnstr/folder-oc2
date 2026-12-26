@@ -60,6 +60,14 @@ export interface Decision {
   readonly reason: Reason
 }
 
+/** Split between the unchanged leading prefix (frozen head) and the new boundary region. */
+export interface BoundarySplit {
+  readonly stablePrefixCount: number
+  readonly boundaryStartIndex: number
+  readonly boundaryEntries: readonly ProjectionEntry[]
+  readonly fullPrefixPreserved: boolean
+}
+
 /** A ticket names one prime attempt. It is compared by identity, so a copy built by a
  * caller is refused even when its fields match. `target` is the projection the prime
  * request must send: the one the hold was last retargeted to. */
@@ -69,6 +77,9 @@ export interface Ticket {
   /** The rows the session last sent when this target was set. The hold keeps the rows it began on,
    * and those say nothing about a row that came after them and before this target. */
   readonly rows: readonly string[]
+  /** Split between the frozen head and the boundary region computed when `begin()` issued
+   * this ticket. Optional so existing structural Ticket literals stay source-compatible. */
+  readonly boundary?: BoundarySplit
 }
 
 export type BeginRefusal = "pending-end" | EndReason
@@ -86,6 +97,13 @@ export interface Route {
   readonly observed: "http.request" | null
 }
 
+/** Background prime traffic accounted apart from foreground request totals. */
+export interface PrimeTraffic {
+  readonly requests: number
+  readonly tokens: number
+  readonly cachedTokens: number
+}
+
 export interface HandoffStats {
   readonly state: "idle" | "holding" | "priming"
   /** Foreground requests answered with the old projection in the current or last hold. */
@@ -93,6 +111,8 @@ export interface HandoffStats {
   readonly endReason: EndReason | null
   readonly primed: boolean
   readonly cachedTokens: number
+  /** Prime traffic accumulated separately so it is never folded into foreground arm totals. */
+  readonly primeTraffic: PrimeTraffic
 }
 
 export interface Handoff {
@@ -101,7 +121,12 @@ export interface Handoff {
    * cap, and it voids any ticket already issued or running. */
   begin(
     session: string,
-    input: { anchor: Anchor; newEntries: readonly ProjectionEntry[]; facts: Facts },
+    input: {
+      anchor: Anchor
+      oldEntries?: readonly ProjectionEntry[]
+      newEntries: readonly ProjectionEntry[]
+      facts: Facts
+    },
   ): Begun
   /** Asked on each foreground request. Returns "old" only while the hold stands and the
    * current rows extend the anchored rows. */
@@ -110,7 +135,7 @@ export interface Handoff {
   primeSettled(
     session: string,
     ticket: Ticket,
-    result: { readonly ok: boolean; readonly cachedTokens: number },
+    result: { readonly ok: boolean; readonly cachedTokens: number; readonly primeTokens?: number },
   ): TicketStep
   /** Drops the session's record. `onForget` is told, so the copies a caller keeps go too. */
   forget(session: string): void
@@ -141,10 +166,96 @@ interface Hold {
 interface Session {
   hold: Hold | null
   stats: { held: number; endReason: EndReason | null; primed: boolean; cachedTokens: number }
+  /** Cumulative across holds for this session until `forget` or LRU eviction. */
+  primeTraffic: { requests: number; tokens: number; cachedTokens: number }
 }
 
 function blankStats(): Session["stats"] {
   return { held: 0, endReason: null, primed: false, cachedTokens: 0 }
+}
+
+function blankPrimeTraffic(): Session["primeTraffic"] {
+  return { requests: 0, tokens: 0, cachedTokens: 0 }
+}
+
+function safeCount(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function pointersEqual(
+  a: ReadonlyArray<{ handle: string; from: number; to: number }>,
+  b: ReadonlyArray<{ handle: string; from: number; to: number }>,
+): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const pa = a[i]
+    const pb = b[i]
+    if (pa.handle !== pb.handle || pa.from !== pb.from || pa.to !== pb.to) return false
+  }
+  return true
+}
+
+function entriesEqual(a: ProjectionEntry, b: ProjectionEntry): boolean {
+  if (a === b) return true
+  if (a.kind !== b.kind) return false
+  switch (a.kind) {
+    case "message":
+      return b.kind === "message" && a.id === b.id
+    case "guidance":
+      return b.kind === "guidance" && a.text === b.text
+    case "augmentation":
+      return b.kind === "augmentation" && a.slot === b.slot && a.text === b.text
+    case "summary":
+      return (
+        b.kind === "summary" &&
+        a.block === b.block &&
+        a.text === b.text &&
+        a.at === b.at &&
+        stringArraysEqual(a.covers, b.covers)
+      )
+    case "marker":
+      return (
+        b.kind === "marker" &&
+        a.text === b.text &&
+        a.at === b.at &&
+        stringArraysEqual(a.covers, b.covers)
+      )
+    case "section":
+      return (
+        b.kind === "section" &&
+        a.text === b.text &&
+        a.at === b.at &&
+        stringArraysEqual(a.covers, b.covers) &&
+        pointersEqual(a.pointers, b.pointers)
+      )
+  }
+}
+
+/** Computes the exact longest identical leading prefix between `oldEntries` and `newEntries`,
+ * returning where the stable frozen head ends and the remaining boundary entries slice. */
+export function splitBoundary(
+  oldEntries: readonly ProjectionEntry[],
+  newEntries: readonly ProjectionEntry[],
+): BoundarySplit {
+  const limit = Math.min(oldEntries.length, newEntries.length)
+  let stablePrefixCount = 0
+  while (stablePrefixCount < limit && entriesEqual(oldEntries[stablePrefixCount], newEntries[stablePrefixCount])) {
+    stablePrefixCount++
+  }
+  return Object.freeze({
+    stablePrefixCount,
+    boundaryStartIndex: stablePrefixCount,
+    boundaryEntries: Object.freeze(newEntries.slice(stablePrefixCount)),
+    fullPrefixPreserved: stablePrefixCount === oldEntries.length,
+  })
 }
 
 /** True when `current` begins with every id in `anchored`, in order: the rows were only
@@ -211,7 +322,7 @@ export function createHandoff(options: { onForget?: (session: string) => void } 
   function open(session: string): Session {
     const found = touch(session)
     if (found !== undefined) return found
-    const fresh: Session = { hold: null, stats: blankStats() }
+    const fresh: Session = { hold: null, stats: blankStats(), primeTraffic: blankPrimeTraffic() }
     sessions.set(session, fresh)
     while (sessions.size > SESSION_CAP) {
       const [oldest] = sessions.keys()
@@ -253,7 +364,13 @@ export function createHandoff(options: { onForget?: (session: string) => void } 
         hold = held
       }
 
-      const ticket: Ticket = Object.freeze({ session, target: hold.target, rows: [...input.facts.rowIds] })
+      const boundary = splitBoundary(input.oldEntries ?? [], input.newEntries)
+      const ticket: Ticket = Object.freeze({
+        session,
+        target: hold.target,
+        rows: [...input.facts.rowIds],
+        boundary,
+      })
       hold.issued = ticket
       hold.latest = ticket
       return { ok: true, ticket }
@@ -300,6 +417,7 @@ export function createHandoff(options: { onForget?: (session: string) => void } 
       held.issued = null
       held.running = ticket
       held.phase = "priming"
+      record.primeTraffic.requests++
       return { ok: true }
     },
 
@@ -311,9 +429,13 @@ export function createHandoff(options: { onForget?: (session: string) => void } 
       if (held.phase !== "priming" || held.running !== ticket) return { ok: false, code: "stale" }
 
       held.running = null
+      const cached = safeCount(result.cachedTokens)
+      const tokens = safeCount(result.primeTokens)
+      record.primeTraffic.tokens += tokens
+      record.primeTraffic.cachedTokens += cached
       if (result.ok) {
         record.stats.primed = true
-        record.stats.cachedTokens = Number.isFinite(result.cachedTokens) ? Math.max(0, Math.floor(result.cachedTokens)) : 0
+        record.stats.cachedTokens = cached
         end(record, held, "primed")
       } else {
         end(record, held, "prime-failed")
@@ -346,6 +468,7 @@ export function createHandoff(options: { onForget?: (session: string) => void } 
         endReason: record?.stats.endReason ?? null,
         primed: record?.stats.primed ?? false,
         cachedTokens: record?.stats.cachedTokens ?? 0,
+        primeTraffic: record !== undefined ? { ...record.primeTraffic } : blankPrimeTraffic(),
       }
     },
   }

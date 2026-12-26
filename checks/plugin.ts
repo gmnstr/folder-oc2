@@ -107,16 +107,16 @@ const summary = (text: string, covers: string[], block = 1, at = covers[0]): Ent
   check("the pair is not reordered", out[3]?.id === "m2", String(out[3]?.id))
 }
 
-// 3b. A summary takes its position relative to carried rows too: an id-less
-//     notice before the folded rows stays before the summary.
+// 3b. A summary lands in the leading summary zone (`at: 0`), ahead of unfolded
+//     rows and id-less notices, so carried id-less rows follow it in arrival order.
 {
   const rows = [notice("before"), user("m1", "one"), notice("after")]
   const out = applyProjection(rows, [summary("SUM", ["m1"])])
-  check("a carried row before the fold stays before the summary", out.length === 3, `length ${out.length}`)
+  check("all three entries survive in the rendered output", out.length === 3, `length ${out.length}`)
   check(
-    "the summary stands between the two carried rows",
-    (out[0]?.content?.[0] as any)?.text === "before" &&
-      (out[1]?.content?.[0] as any)?.text === "SUM" &&
+    "the summary lands in the leading summary zone ahead of the carried rows",
+    (out[0]?.content?.[0] as any)?.text === "SUM" &&
+      (out[1]?.content?.[0] as any)?.text === "before" &&
       (out[2]?.content?.[0] as any)?.text === "after",
     out.map((row) => String((row.content?.[0] as any)?.text)).join(","),
   )
@@ -209,12 +209,18 @@ const summary = (text: string, covers: string[], block = 1, at = covers[0]): Ent
 }
 
 // 12. An unnamed row is carried, never addressed: the projection cannot name it,
-// so omitting it from the entries leaves it exactly where it stood.
+// so omitting it from the entries keeps it right after the leading summary zone.
 {
   const rows = [user("m1", "one"), notice("checkpoint"), user("m2", "two")]
   const out = applyProjection(rows, [summary("OLD", ["m1"]), summary("SUM", ["m2"])])
   check("an unnamed row is not removed by naming its neighbours", out.length === 3, `length ${out.length}`)
-  check("it keeps its place between them", out[1]?.content?.[0]?.text === "checkpoint", JSON.stringify(out[1]))
+  check(
+    "it follows the leading summary zone",
+    out[0]?.content?.[0]?.text === "OLD" &&
+      out[1]?.content?.[0]?.text === "SUM" &&
+      out[2]?.content?.[0]?.text === "checkpoint",
+    JSON.stringify(out),
+  )
 }
 
 // 13. A blank summary would drop the rows it covers without naming them: the
@@ -248,16 +254,17 @@ const summary = (text: string, covers: string[], block = 1, at = covers[0]): Ent
   const noCovers = applyProjection(rows, [summary("OLD", []), message("m3")])
   check("a summary with no rows at all refuses the projection", noCovers === (rows as unknown), `length ${noCovers.length}`)
 
-  // The place comes from `at`, not from the order of `covers`: a summary that
-  // names a later row as its position must stand there, even when an earlier row
-  // is also covered. Anchoring on `covers[0]` would satisfy every case above and
-  // fail this one.
+  // Under the leading summary zone rule, summaries placed ahead of any
+  // unfolded row land at `at: 0` in front of id-less notices and unfolded rows,
+  // regardless of which covered row `at` names (while `at` must still belong to
+  // `covers`).
   const later = applyProjection(rows, [summary("OLD", ["m1", "m2", "m3"], 1, "m2"), message("m3")])
   check("the summary stands at the row it names", later.length === 3, `length ${later.length}`)
   check(
-    "not at the first row it covers",
-    (later[0] as Message | undefined)?.content?.[0]?.text === "checkpoint" &&
-      (later[1] as Message | undefined)?.content?.[0]?.text === "OLD",
+    "it lands in the leading summary zone ahead of id-less notices and unfolded rows",
+    (later[0] as Message | undefined)?.content?.[0]?.text === "OLD" &&
+      (later[1] as Message | undefined)?.content?.[0]?.text === "checkpoint" &&
+      (later[2] as Message | undefined)?.id === "m3",
     JSON.stringify(later),
   )
   const earlier = applyProjection(rows, [summary("OLD", ["m1", "m2", "m3"], 1, "m1"), message("m3")])

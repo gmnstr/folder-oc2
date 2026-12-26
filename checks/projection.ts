@@ -298,23 +298,22 @@ check(
   const texts = request.map((message) => String((message.content[0] as any)?.text ?? ""))
   const notice = texts.indexOf("BARRIER-NOTICE")
   check("the notice is carried, not dropped", notice >= 0, texts.join("|"))
-  // Where the notice belongs: after every entry anchored in front of it and
-  // before every entry anchored behind it. That is the whole point of `at` — the
-  // shim has no other way to know where an unnamed row stood. A projection that
-  // stacks its summaries at the head, or anchors one at the wrong row, changes
-  // this count.
+  // Where the notice belongs under the leading summary zone: all summaries sit
+  // at `at: 0` ahead of unfolded rows and id-less notices, so an id-less notice
+  // stands right after the leading summary zone and any unfolded message entries
+  // anchored before it.
   const noticeAt = withNotice.findIndex((entry) => entry.id === "")
   const emission = (id: string) => withNotice.findIndex((entry) => entry.id === id)
-  const anchoredBefore = (entries: any[]) =>
+  const expectedBeforeNotice = (entries: any[]) =>
     entries.filter((entry: any) =>
       entry.kind === "summary"
-        ? emission(String(entry.at)) >= 0 && emission(String(entry.at)) < noticeAt
+        ? true
         : emission(entry.id) >= 0 && emission(entry.id) < noticeAt,
     ).length
   check(
-    "the notice stands after exactly the entries anchored in front of it",
-    notice === anchoredBefore(grown.projection ?? []),
-    `notice=${notice} expected=${anchoredBefore(grown.projection ?? [])}`,
+    "the notice stands right after the leading summary zone and any earlier messages",
+    notice === expectedBeforeNotice(grown.projection ?? []),
+    `notice=${notice} expected=${expectedBeforeNotice(grown.projection ?? [])}`,
   )
   // Negative case: move one summary to a *later* row it already covers. The
   // anchor is still one of its own covers and still climbs, so the projection is
@@ -369,8 +368,8 @@ check(
   const atSecondTexts = atSecond.map((message) => String((message.content[0] as any)?.text ?? ""))
   check("a summary anchored at its first covered row stands in front of the notice", atFirstTexts.join("|") === "PROBE|NOTICE|three", atFirstTexts.join("|"))
   check(
-    "the same summary anchored at its second covered row stands behind the notice",
-    atSecondTexts.join("|") === "NOTICE|PROBE|three",
+    "the same summary anchored at its second covered row also lands in the leading summary zone ahead of the notice",
+    atSecondTexts.join("|") === "PROBE|NOTICE|three",
     atSecondTexts.join("|"),
   )
 }

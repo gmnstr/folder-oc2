@@ -329,10 +329,10 @@ function fakeChat() {
 }
 
 // ---------------------------------------------------------------------------
-// 7: the model gets the same account. The checkpoint envelope's notice is
-// operator-owned and says what a record is; the fold that produced it was an
-// event the agent had no description of. The account is its own line, so the
-// frame's wording is untouched and the counts match the chat notice.
+// 7: the model-visible summary envelope omits the volatile per-turn account
+// line (Item 3). The checkpoint envelope's operator-owned notice and summary
+// body stay intact, and the chat notice still reports both estimates, while
+// the model-visible array stays deterministic for cache-prefix stability.
 // ---------------------------------------------------------------------------
 {
   const dir = join(root, "model")
@@ -353,18 +353,15 @@ function fakeChat() {
     .join("\n")
   const notices = lines(events.status().path).filter((line) => line.kind === "notice")
   const detail = notices.find((line) => line.detail.kind === "fold")?.detail ?? {}
-  // The account states the estimate of the placed array, so its "after" counts the
-  // envelope and the account line itself; the chat notice reports the same placed
-  // array, so the two agree exactly.
   check(
-    "the model is told what the projection replaced, with both estimates",
-    text.includes(`This projection replaced 2 rows: estimated ${detail.before} → ${detail.after} tokens.`),
+    "the model-visible summary envelope omits the volatile per-turn account line",
+    !text.includes("This projection replaced") && text.includes("Two early rows condensed."),
     text.slice(0, 1200),
   )
   check(
-    "the account is stated once, not once per record",
-    text.split("This projection replaced").length - 1 === 1,
-    String(text.split("This projection replaced").length - 1),
+    "no per-turn estimate leaks into the model-visible summary envelope",
+    !text.includes(`estimated ${detail.before} → ${detail.after}`),
+    text.slice(0, 1200),
   )
   check(
     "and it did not reword the operator-owned notice",
@@ -374,8 +371,10 @@ function fakeChat() {
     text.slice(0, 400),
   )
   check(
-    "the chat notice and the model account carry the same numbers",
-    chat.shown.length === 2 && text.includes(`estimated ${detail.before} → ${detail.after}`) && (chat.shown[1]?.text ?? "").includes(`estimated ${detail.before} → ${detail.after}`),
+    "the chat notice still carries both estimates while the model envelope stays deterministic",
+    chat.shown.length === 2 &&
+      (chat.shown[1]?.text ?? "").includes(`estimated ${detail.before} → ${detail.after}`) &&
+      !text.includes("This projection replaced"),
     JSON.stringify(chat.shown),
   )
 }

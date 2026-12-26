@@ -39,7 +39,6 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import {
   applyProjection,
-  checkpointAccount,
   checkpointEnvelope,
   checkpointGuide,
   checkpointHandle,
@@ -1873,6 +1872,8 @@ export type UnresolvedCode = "post_commit" | "floor" | "commit_unresolved" | "se
 export interface FoldOutcome {
   readonly result: "committed" | "abandoned" | "unresolved"
   readonly detail?: string
+  /** Set when the summariser returned empty text after retry so the loop degrades cleanly. */
+  readonly empty?: boolean
   /** Set on an unresolved commit: a code from a closed set. The daemon's own message is
    *  never carried here, so refusals and the event log cannot leak what it said. */
   readonly code?: UnresolvedCode
@@ -2675,6 +2676,19 @@ function cachedTokensOf(answer: unknown): number {
   return Number.isFinite(read) && read > 0 ? read : 0
 }
 
+/** Input/prompt tokens consumed by a prime request, falling back to an estimate of the
+ * boundary/target projection when the host answer omits usage counts. */
+function primeTokensOf(answer: unknown, ticket: Ticket, sentPrimed: boolean): number {
+  const input = Number((answer as any)?.tokens?.input ?? (answer as any)?.tokens?.prompt)
+  if (Number.isFinite(input) && input > 0) return Math.floor(input)
+  if (!sentPrimed) return 0
+  const region =
+    ticket.boundary !== undefined && ticket.boundary.boundaryEntries.length > 0
+      ? ticket.boundary.boundaryEntries
+      : ticket.target
+  return Math.ceil(JSON.stringify(region).length / 4)
+}
+
 /** The projection a session-route summary call carries, and the ticket of the prime it
  * starts when a hold stands. `undefined` when no projection can be shaped over the host
  * rows last dispatched and passes the size gate with the prompt: the call then carries the prompt
@@ -2817,7 +2831,9 @@ export async function summaryWork(
   if (route === undefined || !own) {
     const ask = (text: string) => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel))
     let answer = await ask(prompt)
-    if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
+    if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) {
+      answer = await ask(prompt + NO_TOOLS_LINE)
+    }
     return answer
   }
   const plan = handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt) : undefined
@@ -2844,9 +2860,13 @@ export async function summaryWork(
   try {
     let answer = await ask(prompt)
     // Exactly one more attempt, with the no-tools line, on the same route and projection.
-    if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
+    if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) {
+      answer = await ask(prompt + NO_TOOLS_LINE)
+    }
     if (plan?.ticket !== undefined) {
-      settlePrime(deps, sessionID, plan.ticket, answerTextOf(answer).length > 0 && armed.shaped && !fellBack, cachedTokensOf(answer))
+      const sentPrimed = armed.shaped && !fellBack
+      const ok = answerTextOf(answer).length > 0 && sentPrimed
+      settlePrime(deps, sessionID, plan.ticket, ok, cachedTokensOf(answer), primeTokensOf(answer, plan.ticket, sentPrimed))
     }
     return answer
   } catch (error) {
@@ -2859,8 +2879,14 @@ export async function summaryWork(
 
 /** Report the end of a hold: one `handoff` line, with the held requests and the cached
  * tokens. Counts and reasons only. */
-function reportHandoff(deps: ContextDeps, sessionID: string, reason: string, before: { held: number; primed: boolean; cachedTokens: number }): void {
+function reportHandoff(
+  deps: ContextDeps,
+  sessionID: string,
+  reason: string,
+  before: { held: number; primed: boolean; cachedTokens: number; extra?: Record<string, unknown> },
+): void {
   deps.events?.append("handoff", sessionID, {
+    ...(before.extra ?? {}),
     reason,
     held: before.held,
     primed: before.primed,
@@ -2871,11 +2897,18 @@ function reportHandoff(deps: ContextDeps, sessionID: string, reason: string, bef
 /** Settle a prime. `ok` is what was passed to the machine: true only for a prime whose
  * request carried the new projection and answered with text. A successful prime makes the
  * primed projection the one this session last sent, so the next hold begins from it. */
-function settlePrime(deps: ContextDeps, sessionID: string, ticket: Ticket, ok: boolean, cachedTokens = 0): void {
+function settlePrime(
+  deps: ContextDeps,
+  sessionID: string,
+  ticket: Ticket,
+  ok: boolean,
+  cachedTokens = 0,
+  primeTokens = 0,
+): void {
   const state = handoffOf(deps)
   if (state === undefined) return
   const before = state.machine.stats(sessionID)
-  const result = state.machine.primeSettled(sessionID, ticket, { ok, cachedTokens })
+  const result = state.machine.primeSettled(sessionID, ticket, { ok, cachedTokens, primeTokens })
   if (!result.ok) return
   state.held.delete(sessionID)
   if (ok) {
@@ -2885,7 +2918,22 @@ function settlePrime(deps: ContextDeps, sessionID: string, ticket: Ticket, ok: b
     // Rows that no longer continue the ones the target was set over cannot be shown through it.
     if (last !== undefined && extendsRows(ticket.rows, last.anchor.rowIds)) last.entries = [...ticket.target]
   }
-  reportHandoff(deps, sessionID, ok ? "primed" : "prime-failed", { held: before.held, primed: ok, cachedTokens })
+  const after = state.machine.stats(sessionID)
+  reportHandoff(deps, sessionID, ok ? "primed" : "prime-failed", {
+    held: before.held,
+    primed: ok,
+    cachedTokens,
+    extra: {
+      kind: "prime_settled",
+      ok,
+      cachedTokens,
+      primeTokens,
+      stablePrefixCount: ticket.boundary?.stablePrefixCount ?? 0,
+      boundaryEntries: ticket.boundary?.boundaryEntries.length ?? ticket.target.length,
+      fullPrefixPreserved: ticket.boundary?.fullPrefixPreserved ?? false,
+      primeTraffic: after.primeTraffic,
+    },
+  })
 }
 
 /** Begin a hold after a detached commit. The old projection is what this session last
@@ -2903,11 +2951,12 @@ function beginHandoff(deps: ContextDeps, sessionID: string, carried: ReadonlyArr
     state.machine.project(sessionID, facts)
     state.primedEnded.delete(sessionID)
   }
-  const begun = state.machine.begin(sessionID, { anchor: last.anchor, newEntries: [...carried], facts })
-  if (!begun.ok) return
   const held = state.held.get(sessionID)
+  const oldEntries = held?.old ?? last.entries
+  const begun = state.machine.begin(sessionID, { anchor: last.anchor, oldEntries, newEntries: [...carried], facts })
+  if (!begun.ok) return
   // A second commit during a hold retargets it: the old projection stays the one the hold began on.
-  state.held.set(sessionID, { old: held?.old ?? last.entries, ticket: begun.ticket })
+  state.held.set(sessionID, { old: oldEntries, ticket: begun.ticket })
 }
 
 /** An older projection with the rows the host appended since, or undefined when it cannot
@@ -3231,7 +3280,7 @@ async function foldOnce(
     // the reason the daemon records.
     await abandonFold(deps, sessionID, fold.token, "empty")
     notice.stopped({ reason: "no-text" })
-    return { result: "abandoned", detail: "the summariser returned empty text" }
+    return { result: "abandoned", detail: "the summariser returned empty text", empty: true }
   }
   return commitFold(deps, sessionID, fold.token, foldCoverage(fold), text, notice, {
     started,
@@ -4278,6 +4327,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
    * and the model's account report. Zero until a commit lands. */
   let foldedRows = 0
   let lastFailure: Failure | undefined
+  let emptyDegraded = false
   /** What the daemon said it was willing to do next, and why its digests were
    * taken — both reported as they arrived, neither interpreted here. */
   let offer: ReadonlyArray<Record<string, unknown>> = []
@@ -4386,6 +4436,56 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     })
   }
 
+  const dispatchIfFits = async (reason: string, foldToken?: string, detail?: string): Promise<boolean> => {
+    for (const array of confirmed === messages ? [messages] : [confirmed, messages]) {
+      const measured = count(array)
+      const gate = decideSize(dispatchBudget, measured, settings.size_gate)
+      if (!gate.ok || !setOutputLimit(gate.est + overheadTokens).ok) continue
+      deps.events?.append("auto_fold", sessionID, {
+        fold: foldToken ?? null,
+        decision: "degraded",
+        reason,
+        detail: detail ?? null,
+        skipped: true,
+      })
+      event.messages = array
+      record(array)
+      deps.events?.append("admission", sessionID, {
+        tier: gate.tier,
+        est: gate.est,
+        upper: measured.upper,
+        budget: dispatchBudget,
+        planning_budget: budget,
+        model: key,
+        messages: array.length,
+        dispatch: array === messages ? "host" : "projection",
+        blocked_ms: blocked.ms,
+        reason,
+        fold_token: lost.get(sessionID)?.fold_token ?? null,
+      })
+      notice.settle()
+      log(`skipping fold (${reason}) and continuing turn with ${array === messages ? "host" : "projection"} array`)
+      return true
+    }
+    return false
+  }
+
+  const degradeAndDispatch = async (reason: string, foldToken?: string, detail?: string): Promise<boolean> => {
+    deps.events?.append("auto_fold", sessionID, {
+      fold: foldToken ?? null,
+      decision: "degraded",
+      reason,
+      detail: detail ?? null,
+      skipped: true,
+    })
+    if (await dispatchAfterRecovery(reason)) {
+      notice.settle()
+      log(`skipping fold (${reason}) and continuing turn with recovered array`)
+      return true
+    }
+    return false
+  }
+
   const takeFold = async (fold: NonNullable<SyncReply["fold"]>, lostMessage: string): Promise<true | void> => {
     // A forced turn never starts a second model call beside a background one: it waits
     // for the running fold and syncs again, which is where that fold's commit shows.
@@ -4470,6 +4570,24 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
       // deterministic ones re-file the key as failed so mayTake still admits only
       // the daemon's single-summary fallback.
       recordAbandonedFold(coverage, sections, fold.token, outcome.failure)
+      const isEmptySummary = outcome.empty === true || outcome.detail === "the summariser returned empty text"
+      const spent = tried.get(coverage.key)
+      const isRetryableTransient =
+        outcome.failure !== undefined &&
+        TRANSIENT_FOLD_FAILURES.has(outcome.failure.class) &&
+        (spent?.retries ?? 0) <= MAX_TRANSIENT_FOLD_RETRIES
+      const isHttp400OrExhausted500 =
+        outcome.failure !== undefined &&
+        (outcome.failure.class === "provider.invalid-request" ||
+          (TRANSIENT_FOLD_FAILURES.has(outcome.failure.class) && !isRetryableTransient))
+      if (isEmptySummary) emptyDegraded = true
+      if ((isEmptySummary && sections < 2) || (outcome.failure !== undefined && !isRetryableTransient && !isHttp400OrExhausted500)) {
+        if (await dispatchIfFits(
+          isEmptySummary ? "empty_summary" : outcome.failure!.class,
+          fold.token,
+          outcome.detail,
+        )) return true
+      }
     }
   }
 
@@ -4825,23 +4943,9 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
      * the account itself: it is what the provider will bill, not what the rows
      * weighed before either was written. */
     const accounted = (projection: ReadonlyArray<ProjectionEntry>): ProjectionEntry[] => {
-      // `shared_guidance` is a presentation: the guide is one entry of the placed
-      // array, so it is counted by measuring that array, not by a second formula.
-      const shared = settings.shared_guidance === 1
-      const bare = enveloped(projection, undefined, shared)
-      if (commits === 0) return bare
-      const probe = applyProjection(messages, bare)
-      if (probe === (messages as unknown)) return bare
-      const rows = removedRowsOf(projection, bare, messages, probe)
-      const before = count(messages).est
-      // The account is itself billed, so a single measurement under-reports the
-      // array it describes by its own length. Measure once, then state the estimate
-      // of the array *with* that line — two passes, and the second is stable because
-      // replacing `283` with `306` does not change the line's length.
-      const first = checkpointAccount({ rows, before, after: count(probe).est })
-      const placed = applyProjection(messages, enveloped(projection, first, shared))
-      const after = placed === (messages as unknown) ? count(probe).est : count(placed).est
-      return enveloped(projection, checkpointAccount({ rows, before, after }), shared)
+      // Item 3: deterministic projection text — emit no volatile per-turn account
+      // line so a primed prefix is byte-identical to what the foreground sends.
+      return enveloped(projection, undefined, settings.shared_guidance === 1)
     }
 
     const entries = accounted(Array.isArray(reply.projection) ? reply.projection : [])
@@ -4979,7 +5083,14 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     let finalCount = count(final)
     const verdict = decideSize(budget, finalCount, settings.size_gate)
     if (!verdict.ok && stop !== undefined) {
-      if (await dispatchAfterRecovery(stop.kind)) return
+      if (stop.kind === "summariser_unavailable" || emptyDegraded) {
+        if (reply.fold?.token) await abandonFold(deps, sessionID, reply.fold.token)
+        if (await degradeAndDispatch(
+          stop.kind === "summariser_unavailable" ? "summariser_unavailable" : "empty_summary",
+          reply.fold?.token,
+          String(stop.error ?? "summariser unavailable"),
+        )) return
+      } else if (await dispatchAfterRecovery(stop.kind)) return
       // F2: the terminal now has a measured array behind it, and that array does not
       // fit — so the terminal's own reason is the cause, stated with the size that
       // decided it rather than instead of it.
@@ -5137,6 +5248,15 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
               // the one repeat `mayTake` still admits over this key.
               tried.set(spanKey, { sections, failed: true })
               if (outcome.failure !== undefined) lastFailure = outcome.failure
+              if (outcome.empty === true || outcome.failure === undefined || !TRANSIENT_FOLD_FAILURES.has(outcome.failure.class)) {
+                deps.events?.append("auto_fold", sessionID, {
+                  fold: reply.fold.token,
+                  decision: "degraded",
+                  reason: outcome.empty === true ? "empty_summary" : (outcome.failure?.class ?? "summary_abandoned"),
+                  detail: outcome.detail ?? null,
+                  skipped: true,
+                })
+              }
             }
           }
         }
@@ -5243,6 +5363,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         // F2: with a terminal in hand, the cause is the terminal's — this gate is what
         // makes the terminal actionable, not a separate diagnosis.
         if (stop !== undefined) {
+          if (stop.kind === "summariser_unavailable") {
+            if (reply.fold?.token) await abandonFold(deps, sessionID, reply.fold.token)
+            if (await degradeAndDispatch("summariser_unavailable", reply.fold?.token, String(stop.error ?? "summariser unavailable"))) return
+          }
           refuseTerminal(
             `The answer could not leave its ${settings.output_floor_tokens}-token floor in this window either: ` +
               `the catalogue caps it at ${answer.ceiling} tokens and ${limit} − ${settings.admission_margin} leaves ` +
@@ -5304,6 +5428,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
           // admits, and it is admitted once. A shortening move the daemon still
           // offers is processed below before this refusal can end the turn.
           if (!shorteningOffer) {
+            if (emptyDegraded && await degradeAndDispatch("empty_summary", reply.fold.token)) return
             const refusal = new Refusal(
               "over_budget",
               `the answer is ${need} tokens short of its ${settings.output_floor_tokens}-token floor and the only fold the ` +
@@ -5373,6 +5498,14 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
             `${settings.output_floor_tokens}-token floor`
           : "no shortening (digest) move was offered"
       if (stop !== undefined) {
+        if (stop.kind === "summariser_unavailable" || emptyDegraded) {
+          if (reply.fold?.token) await abandonFold(deps, sessionID, reply.fold.token)
+          if (await degradeAndDispatch(
+            stop.kind === "summariser_unavailable" ? "summariser_unavailable" : "empty_summary",
+            reply.fold?.token,
+            String(stop.error ?? "summariser unavailable"),
+          )) return
+        }
         // F2: this arm is reached only with no fold and no model-free move left, which
         // is exactly the state the terminal describes — so it is the cause, and the
         // floor is the gate that made it decide this turn.
@@ -5428,6 +5561,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         // otherwise fall through to the sync below, which applies the shortening.
         const shorteningOffer = offer.some((move) => typeof move?.kind === "string" && move.kind !== "fold")
         if (!shorteningOffer) {
+          if (emptyDegraded && await degradeAndDispatch("empty_summary", reply.fold.token)) return
           const refusal = new Refusal(
             "over_budget",
             `the daemon re-proposed the span (${spanKey}) this attempt already spent a move on: the fold step was ` +
@@ -5459,7 +5593,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
                 ` while the request remains ${verdict.deficit} tokens over target and no shortening move was offered`,
             },
           )
-          if (await dispatchAfterRecovery(refusal.code)) return
+          if (!emptyDegraded && await dispatchAfterRecovery(refusal.code)) return
           log(refusal.message)
           throw refusal
         }
@@ -5522,6 +5656,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     }
     const signature = `${reply.state ?? "?"}/${reply.tokens ?? "?"}/${verdict.deficit}`
     if (signature === previousSignature) {
+      if (emptyDegraded && await degradeAndDispatch("empty_summary", reply.fold?.token)) return
       const refusal = new Refusal(
         "over_budget",
         `the request is ${verdict.evidence.deciding} tokens against a ${budget}-token message budget and the daemon ` +
@@ -5539,7 +5674,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
             (lastFailure !== undefined ? `; last failure: ${lastFailure.class}` : ""),
         },
       )
-      if (await dispatchAfterRecovery(refusal.code)) return
+      if (!emptyDegraded && await dispatchAfterRecovery(refusal.code)) return
       log(refusal.message)
       throw refusal
     }
