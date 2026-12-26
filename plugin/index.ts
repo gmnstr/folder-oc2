@@ -2593,8 +2593,14 @@ function summaryRoomLeft(deps: ContextDeps, sessionID: string, messages: Readonl
   }
 }
 
-/** Appended to a summary prompt once, when the answer had no text. */
+/** Appended to every summary prompt, so the first attempt and the retry ask the same thing. */
 const NO_TOOLS_LINE = "\nDo not use any tools; only the summary text is wanted."
+
+/** A summary prompt with the no-tools line on its end, once. A text that already ends with it is
+ * left as it is, so the retry, which passes the line itself, does not carry it twice. */
+function withNoTools(text: string): string {
+  return text.endsWith(NO_TOOLS_LINE) ? text : text + NO_TOOLS_LINE
+}
 
 function digestOf(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value ?? null) ?? "").digest("hex").slice(0, 16)
@@ -2702,7 +2708,7 @@ function sessionPlan(
   if (entries === undefined) return cannotCarry()
   const shaped = applyProjection(last.messages as Message[], entries)
   if (target.length > 0 && shaped === (last.messages as unknown)) return cannotCarry()
-  const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: prompt }] }
+  const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: withNoTools(prompt) }] }
   if (!last.fits([...shaped, promptRow])) return cannotCarry()
   // A prime starts only when a hold stands and the machine accepts its ticket.
   const ticket = current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok ? current.ticket : undefined
@@ -2789,8 +2795,8 @@ async function askSession(
   }
 }
 
-/** The summary work for one fold: the first attempt, and at most one retry with the
- * no-tools line when the answer had no text. The retry carries the same projection, because
+/** The summary work for one fold: the first attempt, and at most one retry when the answer had no
+ * text. Every attempt carries the no-tools line. The retry carries the same projection, because
  * it is the same call on the same route. A prime is settled when the work settles, and it
  * counts as primed only when the hook wrote the projection and no fallback answered.
  *
@@ -2815,7 +2821,7 @@ export async function summaryWork(
   // The session route serves the session's own model. A summary model that is another one is a choice
   // that route would replace silently, so its call stays on the stateless one.
   if (route === undefined || !own) {
-    const ask = (text: string) => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel))
+    const ask = (text: string) => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, withNoTools(text), summaryModel))
     let answer = await ask(prompt)
     if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
     return answer
@@ -2827,10 +2833,10 @@ export async function summaryWork(
   }
   const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
   const ask = (text: string) => {
-    if (!route.unwatched.has(modelKey(sessionModel))) return askSession(deps, route, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
+    if (!route.unwatched.has(modelKey(sessionModel))) return askSession(deps, route, sessionID, withNoTools(text), summaryModel, sessionModel, armed, onFallback, wanted)
     // The first attempt found that out: another session request would be paid for and not used.
     onFallback()
-    return attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel))
+    return attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, withNoTools(text), summaryModel))
   }
   route.armed.set(sessionID, armed)
   wanted.release = () => {

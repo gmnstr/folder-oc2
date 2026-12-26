@@ -116,7 +116,7 @@ const event = () => ({
   })
   const ev = event()
   await handleContext(request, ev)
-  check("the summary prompt is the one the daemon sent", prompt === "PLEASE SUMMARISE", prompt)
+  check("the summary prompt is the one the daemon sent, with the no-tools line", prompt === "PLEASE SUMMARISE\nDo not use any tools; only the summary text is wanted.", prompt)
   check("the commit carries the fold token", backend.calls[1]?.request?.fold === "tok_7", JSON.stringify(backend.calls[1]?.request))
   check("the commit carries the trimmed summary", backend.calls[1]?.request?.summary === "the summary", String(backend.calls[1]?.request?.summary))
   check("the projection is applied", ev.messages.length === 2 && ev.messages[1].id === "msg_b", JSON.stringify(ev.messages.map((m: any) => m.id)))

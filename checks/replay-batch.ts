@@ -126,7 +126,9 @@ const WORKLOAD = ["--workload", "prose", "--turns", "160", "--context", "128000"
  *  (batched 9, frozen 12); only the prompt text grew: batched +288 characters,
  *  frozen +384, the template wording itself. */
 const STUB_BASIS: Record<number, { batched: number; frozen: number }> = {
-  1: { batched: 1046502, frozen: 980055 },
+  // Re-recorded after the no-tools line went on the first summary attempt: each summary prompt grows by
+  // its 55 characters, 9 of them on batched and 12 on frozen (495 and 660 characters).
+  1: { batched: 1046997, frozen: 980715 },
 }
 
 let failures = 0
