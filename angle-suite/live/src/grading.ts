@@ -353,7 +353,7 @@ export function applyBlindGrades(input: { outDir: string; suiteDir: string }): {
         raw.managerEvents.some((e) => e.kind === "fold_delivered" || e.kind === "bili_fold_outcome" ||
           (e.kind === "notice" && ["fold", "fold_start", "fold_stopped"].includes(String((e.detail ?? {}).kind ?? ""))) ||
           (e.kind === "usage" && String((e.detail ?? {}).call ?? "") === "summary") || e.kind === "refusal")) {
-      raw.folds = foldsFromManager(raw.arm, raw.managerEvents)
+      raw.folds = foldsFromManager(raw.arm, raw.managerEvents, raw.requests)
       raw.extension5 = buildExtension5(raw)
     }
     if (Array.isArray(raw.toolCalls)) raw.toolCalls = raw.toolCalls.map((c) => ({ ...c, category: categorizeTool(c.name) }))

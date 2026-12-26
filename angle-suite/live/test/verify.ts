@@ -11,7 +11,7 @@ import { buildCleanEnv } from "../src/config"
 import { computeRequestCost, sha256Hex } from "../src/util"
 import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts, hashFolderPackage, verifyPinnedDaemonProvenance, verifyPinnedPackageProvenance, verifyPinnedArmConfiguration, resolveDefaults } from "../src/runner"
 import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } from "../src/grading"
-import { ANGLE_IDS, ARMS, type Arm, type ManagerEventRec, type RawLiveRun, type ResolvedCaps } from "../src/types"
+import { ANGLE_IDS, ARMS, type Arm, type ManagerEventRec, type RawLiveRun, type RequestRec, type ResolvedCaps } from "../src/types"
 import { loadBaselineConstants } from "../src/config"
 import { Budget } from "../src/budget"
 import { categorizeTool, classifySessionTerminalEvent, foldsFromManager, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
@@ -2220,6 +2220,120 @@ async function main(): Promise<void> {
     let promptLeakMsg = ""
     try { createGradingPackets({ outDir: out, suiteDir: leakPromptSuite, seed: "prompt-leak-seed" }) } catch (e) { promptLeakMsg = e instanceof Error ? e.message : String(e) }
     ok(/blind packet leak check failed/.test(promptLeakMsg) && /folder arm|folder-frozen/.test(promptLeakMsg), `genuine prompt leak must fail packets (got: ${promptLeakMsg || "no error"})`)
+  })
+
+  await check('issue116: shortening marker parser accepts both fold_expand({ handle: "row:<n>" }) and legacy expand(row:<n>)', async () => {
+    const fixedMarker = '…[42 characters left out; fold_expand({ handle: "row:5" }) returns the original]…'
+    const parsedFixed = parseShorteningMarker(fixedMarker)
+    ok(parsedFixed !== null, "fixed fold_expand marker must parse")
+    equal(parsedFixed!.charsRemoved, 42)
+    equal(parsedFixed!.seq, 5)
+    equal(parsedFixed!.route, 'fold_expand({ handle: "row:5" })')
+    equal(parsedFixed!.retrievalPresent, true)
+    const legacyMarker = "…[42 characters left out; expand(row:5) returns the original]…"
+    const parsedLegacy = parseShorteningMarker(legacyMarker)
+    ok(parsedLegacy !== null, "legacy expand marker must still parse for frozen arm")
+    equal(parsedLegacy!.seq, 5)
+    equal(parsedLegacy!.route, "expand(row:5)")
+  })
+
+  await check("issue118: delivered folds pair with the actual foreground request carrying them for every folding arm, and report unavailable without evidence", async () => {
+    const t0 = Date.parse("2026-12-26T08:00:00.000Z")
+    const mkReq = (seq: number, hitRatio: number, durationMs: number | null = 2000): RequestRec => {
+      const prompt = 1000
+      const cached = Math.round(prompt * hitRatio)
+      return {
+        seq, kind: "main", startedAtMs: t0 + (seq - 1) * 5000, durationMs, providerWaitMs: durationMs,
+        blockedMs: 0, blockBucket: null, promptChars: 4000, promptTokens: prompt,
+        usage: { inputTokens: prompt - cached, outputTokens: 100, reasoningTokens: 0, cacheReadTokens: cached, cacheWriteTokens: 0 },
+        contentClass: "foreground", overflow: false, managerEstimateTokens: null, chars4Estimate: null,
+        calibration: null, costRecordedUsd: null, costFormulaUsd: 0.001, costUsd: 0.001, costComplete: true,
+        modelRoute: "commandcode/deepseek/deepseek-v4.1-flash", responseId: `msg_${seq}`, error: null,
+      }
+    }
+    // 15 main requests: req 1..9 have 0.90 cache hit; req 10 has 0.25; req 14 has 0.60.
+    // Folds seq=1 and seq=2 are first carried by req 10 and req 14 (NOT req 2 and req 3).
+    const requests: RequestRec[] = []
+    for (let s = 1; s <= 15; s++) {
+      requests.push(mkReq(s, s === 10 ? 0.25 : s === 14 ? 0.60 : 0.90))
+    }
+    const tsReq10 = new Date(requests[9]!.startedAtMs - 500).toISOString()
+    const tsReq14 = new Date(requests[13]!.startedAtMs - 500).toISOString()
+
+    // 1. folder & folder-frozen: plugin-events.jsonl timestamps pair fold 1 -> req 10, fold 2 -> req 14.
+    const folderLog = [
+      JSON.stringify({ seq: 1, ts: tsReq10, kind: "usage", detail: { call: "summary", outcome: "answered", usage: { input: 500, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, ms: 100 } }),
+      JSON.stringify({ seq: 2, ts: tsReq10, kind: "notice", detail: { kind: "fold", rows: 6, before: 20000, after: 12000 } }),
+      JSON.stringify({ seq: 3, ts: tsReq14, kind: "usage", detail: { call: "summary", outcome: "answered", usage: { input: 600, output: 120, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, ms: 120 } }),
+      JSON.stringify({ seq: 4, ts: tsReq14, kind: "notice", detail: { kind: "fold", rows: 8, before: 24000, after: 14000 } }),
+    ].join("\n")
+    for (const arm of ["folder", "folder-frozen"] as const) {
+      const evs = parseManagerText(arm, folderLog)
+      const folds = foldsFromManager(arm, evs, requests)
+      equal(folds.length, 2, `${arm} expected 2 folds`)
+      equal(folds[0]!.firstMainRequestSeq, 10, `${arm} fold 1 must pair with req 10, not req 2`)
+      equal(folds[1]!.firstMainRequestSeq, 14, `${arm} fold 2 must pair with req 14, not req 3`)
+      const raw = {
+        schema_version: "angle-suite.live.raw.v1",
+        run_id: `issue118-${arm}`, schedule_id: "sched-118", task: "needle", arm, repeat: 1, order_index: 0,
+        mode: "fake", status: "ok", reason: null, startedAt: new Date(t0).toISOString(), endedAt: new Date(t0 + 80000).toISOString(),
+        wallMs: 80000, providerMs: 30000, foldBlockedMs: 0, foldBlockedBuckets: {}, localMs: 50000,
+        model: { route: "commandcode/deepseek/deepseek-v4.1-flash", provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", canonicalRoute: null, recordedRoute: null },
+        requests, toolCalls: [], transcript: [], finalOutput: "ok", errors: [],
+        managerEvents: evs, folds, rawEventsPath: null, env: {}, configSummary: {},
+      } as unknown as RawLiveRun
+      const m = computeRunMetrics(raw, { sheet: { id: "needle", title: "needle", rubric: null, quality: [], remember: [], false_recall: [] }, facts: [], probes: [], windowTokens: 200_000 }, root)
+      const d = m.angles["cache-preservation"].details as Record<string, any>
+      equal(d.turnAfterFoldStatus, "measured", `${arm} status must be measured`)
+      equal(d.turnAfterFoldCount, 2, `${arm} paired count`)
+      equal(d.turnAfterFoldDelivered[0].requestSeq, 10, `${arm} first paired request must be 10`)
+      equal(d.turnAfterFoldDelivered[1].requestSeq, 14, `${arm} second paired request must be 14`)
+      equal(d.turnAfterFoldAverageHitRate, 0.425, `${arm} avg hit rate must be (0.25+0.60)/2=0.425, not 0.9`)
+    }
+
+    // 2. bili, in the order real OpenCode 2.5.1 and bili 0.1.209 produce: a zero-token compress
+    // step is open when the receipt is logged, and the next step is the first to carry the fold.
+    // bili's log time is local time without a zone.
+    const biliRequests = requests.map((r) => r.seq === 9 || r.seq === 13
+      ? { ...r, promptTokens: 0, usage: { ...r.usage, inputTokens: 0, cacheReadTokens: 0 } } : r)
+    const local = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 23)
+    const receipt = (ms: number, range: string) =>
+      `${local(ms)} [info] [v=0.1.209] [ses_x] [plugin] [acp-proxy: [Compressed ${range} → 1 block(s), ~21643 tokens saved.]`
+    const biliLog = [
+      receipt(biliRequests[8]!.startedAtMs + 40, "m00001–m00017"),
+      receipt(biliRequests[12]!.startedAtMs - 40, "m00018–m00035"),
+    ].join("\n")
+    const biliEvs = parseManagerText("bili", biliLog)
+    const biliFolds = foldsFromManager("bili", biliEvs, biliRequests)
+    equal(biliFolds.length, 2, "bili expected 2 folds")
+    equal(biliFolds[0]!.firstMainRequestSeq, 10, "a receipt inside the compress step must pair with the next step")
+    equal(biliFolds[1]!.firstMainRequestSeq, 14, "a zero-token compress step never carries a fold")
+    equal(foldsFromManager("bili", parseManagerText("bili", receipt(requests[14]!.startedAtMs + 40, "m1–m2")), requests)[0]!.firstMainRequestSeq, null, "a fold after the last request must stay unpaired")
+
+    // 3. Unavailable when evidence cannot settle it (never fall back to r.seq > fold.seq).
+    const noTsFolderLog = [
+      JSON.stringify({ seq: 1, kind: "usage", detail: { call: "summary", outcome: "answered", usage: { input: 500, output: 100, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, ms: 100 } }),
+      JSON.stringify({ seq: 2, kind: "notice", detail: { kind: "fold", rows: 6, before: 20000, after: 12000 } }),
+    ].join("\n")
+    const unpEvs = parseManagerText("folder", noTsFolderLog)
+    const unpFolds = foldsFromManager("folder", unpEvs, requests)
+    equal(unpFolds[0]!.firstMainRequestSeq, null, "missing timestamp must leave firstMainRequestSeq null")
+    const unpRaw = {
+      schema_version: "angle-suite.live.raw.v1",
+      run_id: "issue118-unavailable", schedule_id: "sched-118", task: "needle", arm: "folder", repeat: 1, order_index: 0,
+      mode: "fake", status: "ok", reason: null, startedAt: new Date(t0).toISOString(), endedAt: new Date(t0 + 80000).toISOString(),
+      wallMs: 80000, providerMs: 30000, foldBlockedMs: 0, foldBlockedBuckets: {}, localMs: 50000,
+      model: { route: "commandcode/deepseek/deepseek-v4.1-flash", provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", canonicalRoute: null, recordedRoute: null },
+      requests, toolCalls: [], transcript: [], finalOutput: "ok", errors: [],
+      managerEvents: unpEvs, folds: unpFolds, rawEventsPath: null, env: {}, configSummary: {},
+    } as unknown as RawLiveRun
+    const unpMetrics = computeRunMetrics(unpRaw, { sheet: { id: "needle", title: "needle", rubric: null, quality: [], remember: [], false_recall: [] }, facts: [], probes: [], windowTokens: 200_000 }, root)
+    const ud = unpMetrics.angles["cache-preservation"].details as Record<string, any>
+    equal(ud.turnAfterFoldStatus, "unavailable", "missing pairing evidence must report unavailable")
+    equal(ud.turnAfterFoldAverageHitRate, null, "missing pairing evidence must not guess hit rate from r.seq > fold.seq")
+    equal(ud.turnAfterFoldCount, 0, "missing pairing evidence must pair 0 turns")
+    equal(ud.turnAfterFoldDelivered.length, 0, "missing pairing evidence must emit empty turnAfterFoldDelivered")
+    ok(typeof ud.turnAfterFoldReason === "string" && ud.turnAfterFoldReason.length > 0, "unavailable status must include reason")
   })
 
   console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)

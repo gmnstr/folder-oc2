@@ -505,10 +505,20 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
   const totalPrompt = totals.prompt
   const overallHitRate = totalPrompt > 0 ? totals.cached / totalPrompt : null
   const afterFold: Array<Record<string, unknown>> = []
+  let deliveredFoldCount = 0
+  let unpairedDeliveredFoldCount = 0
   for (const fold of raw.folds) {
     if (!fold.delivered) continue
-    const nextMain = raw.requests.find((r) => r.kind === "main" && (fold.firstMainRequestSeq !== null ? r.seq === fold.firstMainRequestSeq : r.seq > fold.seq))
-    if (!nextMain) continue
+    deliveredFoldCount += 1
+    if (fold.firstMainRequestSeq === null) {
+      unpairedDeliveredFoldCount += 1
+      continue
+    }
+    const nextMain = raw.requests.find((r) => r.kind === "main" && r.seq === fold.firstMainRequestSeq)
+    if (!nextMain) {
+      unpairedDeliveredFoldCount += 1
+      continue
+    }
     const p = nextMain.usage.inputTokens + nextMain.usage.cacheReadTokens + nextMain.usage.cacheWriteTokens
     afterFold.push({
       foldSeq: fold.seq,
@@ -519,6 +529,18 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
     })
   }
   const afterFoldRates = afterFold.map((r) => r.hitRate).filter((v): v is number => typeof v === "number")
+  const turnAfterFoldStatus = deliveredFoldCount === 0
+    ? "not_applicable"
+    : afterFoldRates.length > 0 && unpairedDeliveredFoldCount === 0
+      ? "measured"
+      : afterFoldRates.length > 0
+        ? "partial"
+        : "unavailable"
+  const turnAfterFoldReason = deliveredFoldCount === 0
+    ? "no delivered folds"
+    : unpairedDeliveredFoldCount > 0
+      ? `${unpairedDeliveredFoldCount} of ${deliveredFoldCount} delivered fold(s) could not be paired with a recorded foreground request`
+      : null
   const cachePreservation: MetricValue = raw.requests.length === 0
     ? unavailable("no provider requests recorded")
     : {
@@ -532,8 +554,12 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
         cachedPromptTokens: totals.cached,
         totalPromptTokens: totalPrompt,
         turnAfterFoldDelivered: afterFold,
-        turnAfterFoldAverageHitRate: afterFoldRates.length > 0 ? round(mean(afterFoldRates), 4) : null,
+        turnAfterFoldAverageHitRate: afterFoldRates.length > 0 && unpairedDeliveredFoldCount === 0 ? round(mean(afterFoldRates), 4) : null,
         turnAfterFoldCount: afterFoldRates.length,
+        turnAfterFoldDeliveredCount: deliveredFoldCount,
+        turnAfterFoldUnpairedCount: unpairedDeliveredFoldCount,
+        turnAfterFoldStatus,
+        turnAfterFoldReason,
       },
     }
 

@@ -485,7 +485,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
   }
 
   const managerEvents = await readManagerEvents(options.plan as CleanEnvPlanLike, options.arm, warnings)
-  const folds = foldsFromManager(options.arm, managerEvents)
+  const folds = foldsFromManager(options.arm, managerEvents, requests)
   const summaryRequests = summaryRequestsFromManager(
     options.arm,
     managerEvents,
@@ -617,7 +617,8 @@ export function categorizeTool(name: string): ToolCallRec["category"] {
 }
 
 function parseLogTimestampMs(line: string): number | null {
-  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)/.exec(line)
+  // bili writes local time without a zone; Date.parse reads that form as local time.
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z?)/.exec(line)
   if (!match) return null
   const ms = Date.parse(match[1])
   return Number.isFinite(ms) ? ms : null
@@ -637,9 +638,12 @@ export function parseManagerText(arm: "folder-frozen" | "folder" | "bili" | "con
       seq += 1
       const kind = asString(parsed.kind ?? parsed.type) ?? "other"
       const detail = parsed.detail ? asRecord(parsed.detail) : parsed
+      const tsStr = asString(parsed.ts ?? detail.ts)
+      const tsMs = tsStr ? Date.parse(tsStr) : Number.NaN
+      const tMs = asNumber(detail.tMs ?? parsed.tMs ?? parsed.timeMs) ?? (Number.isFinite(tsMs) ? tsMs : null)
       events.push({
         seq,
-        tMs: asNumber(detail.tMs ?? parsed.tMs ?? parsed.timeMs),
+        tMs,
         kind,
         arm,
         tokens: asNumber(detail.tokens ?? parsed.tokens ?? detail.tokensSaved ?? detail.summaryTokens),
@@ -950,7 +954,26 @@ export function summaryRequestsFromManager(
   return out
 }
 
-export function foldsFromManager(arm: "folder-frozen" | "folder" | "bili" | "control", events: ManagerEventRec[]): FoldDetailRec[] {
+/**
+ * The first foreground request that carried a fold: the first one whose step starts at or
+ * after the delivery. OpenCode 2.5.1 reports a step as started when its response begins, and
+ * both managers log a fold before the request that carries it is sent. bili logs it while
+ * OpenCode runs the compress tool, inside the step that asked for it: that step is not the
+ * carrier. Zero-token steps are bili's own compress steps and reached no provider.
+ */
+export function pairFoldToFirstMainRequest(deliveredAtMs: number | null, requests: RequestRec[]): number | null {
+  if (deliveredAtMs === null || !Number.isFinite(deliveredAtMs)) return null
+  const carrier = requests
+    .filter((r) => r.kind === "main" && r.promptTokens > 0 && r.startedAtMs > 0 && r.startedAtMs >= deliveredAtMs)
+    .sort((x, y) => x.startedAtMs - y.startedAtMs || x.seq - y.seq)[0]
+  return carrier?.seq ?? null
+}
+
+export function foldsFromManager(
+  arm: "folder-frozen" | "folder" | "bili" | "control",
+  events: ManagerEventRec[],
+  requests: RequestRec[] = [],
+): FoldDetailRec[] {
   if (arm === "control") return []
   const folds: FoldDetailRec[] = []
   const push = (partial: Partial<FoldDetailRec> & { trigger: string; delivered: boolean }) => {
@@ -1000,6 +1023,7 @@ export function foldsFromManager(arm: "folder-frozen" | "folder" | "bili" | "con
       partial: Partial<FoldDetailRec> & { trigger: string; delivered: boolean }
       usageDetail: Record<string, unknown> | null
       noticeDetail: Record<string, unknown> | null
+      deliveredAtMs: number | null
       refusalCode: string | null
     }
     const attempts: FolderAttempt[] = []
@@ -1013,7 +1037,7 @@ export function foldsFromManager(arm: "folder-frozen" | "folder" | "bili" | "con
         attempts.push({
           kind: "fold_start", seq: ev.seq, matched: false,
           partial: { trigger: "manager", delivered: false, pending: true, commitResult: "fold_started" },
-          usageDetail: null, noticeDetail: d, refusalCode: null,
+          usageDetail: null, noticeDetail: d, deliveredAtMs: null, refusalCode: null,
         })
         continue
       }
@@ -1041,12 +1065,13 @@ export function foldsFromManager(arm: "folder-frozen" | "folder" | "bili" | "con
         }
         if (target) {
           target.matched = true
+          target.deliveredAtMs = ev.tMs
           Object.assign(target.partial, fields)
         } else {
           attempts.push({
             kind: "notice", seq: ev.seq, matched: true,
             partial: { trigger: "manager", ...fields },
-            usageDetail: null, noticeDetail: d, refusalCode: null,
+            usageDetail: null, noticeDetail: d, deliveredAtMs: ev.tMs, refusalCode: null,
           })
         }
         foldStartsWithUsage = new Set()
@@ -1087,7 +1112,7 @@ export function foldsFromManager(arm: "folder-frozen" | "folder" | "bili" | "con
             latencyMs: ms,
             commitResult: failed ? `summary-${outcome}` : "answered-uncommitted",
           },
-          usageDetail: d, noticeDetail: null, refusalCode: null,
+          usageDetail: d, noticeDetail: null, deliveredAtMs: null, refusalCode: null,
         } as FolderAttempt)
         continue
       }
@@ -1114,7 +1139,7 @@ export function foldsFromManager(arm: "folder-frozen" | "folder" | "bili" | "con
               fault: code, error: asString(d.reason ?? d.message ?? d.code),
               commitResult: "refused",
             },
-            usageDetail: null, noticeDetail: d, refusalCode: code,
+            usageDetail: null, noticeDetail: d, deliveredAtMs: null, refusalCode: code,
           })
         }
         openFoldStarts = []
@@ -1159,7 +1184,10 @@ export function foldsFromManager(arm: "folder-frozen" | "folder" | "bili" | "con
         },
       }
       // Preserve promptTokens as recorded usage prompt tokens (not promptChars).
-      const merged = { ...a.partial, detail }
+      const firstMainRequestSeq = a.partial.delivered
+        ? (a.partial.firstMainRequestSeq ?? pairFoldToFirstMainRequest(a.deliveredAtMs, requests))
+        : null
+      const merged = { ...a.partial, firstMainRequestSeq, detail }
       if (a.partial.promptTokens == null && promptTokens !== null) merged.promptTokens = null
       push(merged as Partial<FoldDetailRec> & { trigger: string; delivered: boolean })
     }
@@ -1178,6 +1206,7 @@ export function foldsFromManager(arm: "folder-frozen" | "folder" | "bili" | "con
         grossRemovedTokens: saved,
         netReleaseTokens: saved,
         commitResult: "Compressed",
+        firstMainRequestSeq: pairFoldToFirstMainRequest(ev.tMs, requests),
         detail: d,
       })
     } else if (ev.kind === "bili_fold_outcome") {
