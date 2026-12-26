@@ -176,6 +176,34 @@ test("metric calculations: fold reliability, retrieval, wasted work, growth, cos
   assert.equal(m.angles["task-quality"].source, "offline-proxy")
 })
 
+test("fold reliability uses proven identities before proxy coverage", () => {
+  const config = loadConfig()
+  const task = taskById(config, "needle")
+  const ctx = { task, sheet: config.scoring["needle"], needles: config.needles, prices: config.prices, pricesName: "test", rawDir: "raw" }
+  for (const [arm, idField] of [["folder", "fold_id"], ["bili", "operation_id"]] as const) {
+    const raw = simulateReplay({ task, arm, seed: "identity", config, caseId: "default", facts: task.facts, probes: config.needles.unanswerable })
+    const template = raw.folds[0]!
+    const fold = (id: string, seq: number) => ({
+      ...template, seq, delivered: true, discarded: false, pending: false,
+      firstMainRequestSeq: 42, coveredTokens: null,
+      detail: { delivery_evidence: { [idField]: id } },
+    })
+    raw.folds = Array.from({ length: 20 }, (_, i) => fold(`id-${i}`, i + 1))
+    const metric = () => computeRunMetrics(raw, ctx).angles["fold-reliability"].details
+    assert.equal(metric().duplicate_deliveries, 0, arm)
+    assert.equal(metric().exactly_once, true, arm)
+    raw.folds.push({ ...fold("id-0", 21), firstMainRequestSeq: 99 })
+    assert.equal(metric().duplicate_deliveries, 1, arm)
+    raw.folds.push({ ...fold("contradiction", 22), discarded: true })
+    assert.equal(metric().exactly_once_violations, 2, arm)
+    raw.folds = [
+      { ...fold("unused", 1), detail: null },
+      { ...fold("unused", 2), detail: null },
+    ]
+    assert.equal(metric().duplicate_deliveries, 1, `${arm} legacy proxy fallback`)
+  }
+})
+
 test("clean-env config: no global plugins, native compaction off, no MCP, denied tools", () => {
   const config = loadConfig()
   const root = mkdtempSync(join(tmpdir(), "angle-cfg-"))

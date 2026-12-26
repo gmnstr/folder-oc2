@@ -48,16 +48,30 @@ function foldReliability(raw: RawRun, src: Source): MetricValue {
   const writtenTokens = folds.reduce((sum, f) => sum + (f.summaryTokensWritten ?? 0), 0)
   const coveredTokens = folds.reduce((sum, f) => sum + (f.coveredTokens ?? 0), 0)
   const removedTokens = folds.reduce((sum, f) => sum + (f.proxyTokensRemoved ?? 0), 0)
-  // Exactly-once: no fold both delivered and discarded, and no two delivered
-  // folds claim the same first main request + covered token span.
-  const coverageKey = new Map<string, number>()
+  // Prefer the manager's committed identity. Multiple folds can precede the
+  // same main request and may have no token coverage measurement at all.
+  // Legacy replay records lack identities and retain the proxy comparison.
+  const seenIdentities = new Set<string>()
+  const seenProxies = new Set<string>()
   let duplicateDeliveries = 0
   for (const f of folds) {
     if (!f.delivered || f.discarded) continue
-    const key = `${f.firstMainRequestSeq ?? "na"}:${f.coveredTokens ?? "na"}`
-    const seen = coverageKey.get(key) ?? 0
-    if (seen > 0) duplicateDeliveries++
-    coverageKey.set(key, seen + 1)
+    const evidence = f.detail?.delivery_evidence
+    const detail = evidence !== null && typeof evidence === "object" ? evidence as Record<string, unknown> : {}
+    const identities = ["fold_id", "operation_id"].flatMap((field) => {
+      const id = detail[field]
+      return (typeof id === "string" && id.length > 0) || (typeof id === "number" && Number.isSafeInteger(id))
+        ? [`${field}:${String(id)}`]
+        : []
+    })
+    if (identities.length > 0) {
+      if (identities.some((id) => seenIdentities.has(id))) duplicateDeliveries++
+      for (const id of identities) seenIdentities.add(id)
+    } else {
+      const key = `${f.firstMainRequestSeq ?? "na"}:${f.coveredTokens ?? "na"}`
+      if (seenProxies.has(key)) duplicateDeliveries++
+      seenProxies.add(key)
+    }
   }
   const contradictory = folds.filter((f) => f.delivered && f.discarded).length
   const exactlyOnceViolations = duplicateDeliveries + contradictory
