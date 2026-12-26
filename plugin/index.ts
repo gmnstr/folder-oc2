@@ -2602,6 +2602,12 @@ function withNoTools(text: string): string {
   return text.endsWith(NO_TOOLS_LINE) ? text : text + NO_TOOLS_LINE
 }
 
+/** A summary call that shows reasoning and no answer text is given up after this share of
+ * `summariser_timeout_ms`, on the first attempt only. Good summaries end in 3 to 15 seconds, while a
+ * call whose model spends its output on reasoning comes back empty only after 42 to 78 seconds, which
+ * leaves the retry little time. That is 20 seconds at the shipped 120 second bound. */
+const SILENT_REASONING_DIVISOR = 6
+
 function digestOf(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value ?? null) ?? "").digest("hex").slice(0, 16)
 }
@@ -2748,6 +2754,9 @@ async function attemptSummary(wanted: SummaryCall, model: unknown, send: (attemp
   return answer
 }
 
+/** Marks a session call that was given up on, so the race can tell it from an answer. */
+const GAVE_UP = Symbol("gave up")
+
 /** One summary request through the session, and the stateless call when it fails while the fold
  * still waits. An answer that came with a tool call has no text here: the model went on to work
  * instead of answering, so what it wrote is not the summary, and it is asked again as for any
@@ -2762,20 +2771,28 @@ async function askSession(
   armed: ArmedSummary,
   onFallback: () => void,
   wanted: SummaryCall,
+  abandonAfterMs?: number,
 ): Promise<unknown> {
   try {
     // The session serves its own model at its own variant. The host's model hook could change that,
     // but it does not say which request it is asked about, so another request could be changed.
     const answer = await attemptSummary(wanted, sessionModel, async (attempt) => {
       attempt.withheld = true
-      const watch = await watchToolCalls(deps.ctx, sessionID)
+      const watch = await watchToolCalls(deps.ctx, sessionID, abandonAfterMs)
       armed.watch = watch
       try {
         if (!mayAskSummary(deps, sessionID, wanted)) throw new Error("the fold stopped waiting before its summary was asked for")
         attempt.withheld = false
         armed.attempt = attempt
         armed.mark = randomUUID()
-        const given: any = await (deps.ctx as any).session.generate({ sessionID, prompt: `${text}\n[folder-oc2 summary request ${armed.mark}]` })
+        const generated: Promise<any> = Promise.resolve((deps.ctx as any).session.generate({ sessionID, prompt: `${text}\n[folder-oc2 summary request ${armed.mark}]` }))
+        // A call given up on settles later. Its rejection is nobody's to report.
+        generated.catch(() => undefined)
+        const given: any = await Promise.race([generated, watch.whenAbandoned.then(() => GAVE_UP)])
+        if (given === GAVE_UP) {
+          log(`fold summary: reasoning with no answer text after ${Date.now() - attempt.started} ms; the call is given up and asked again at once`)
+          return { text: "" }
+        }
         return watch.called ? { ...given, text: "" } : given
       } finally {
         await watch.stop()
@@ -2832,8 +2849,12 @@ export async function summaryWork(
     fellBack = true
   }
   const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
+  // Only the first attempt is given up on early: the retry gets the rest of the bound.
+  let asks = 0
+  const bound = Number(deps.settings?.summariser_timeout_ms)
   const ask = (text: string) => {
-    if (!route.unwatched.has(modelKey(sessionModel))) return askSession(deps, route, sessionID, withNoTools(text), summaryModel, sessionModel, armed, onFallback, wanted)
+    const abandonAfterMs = asks++ === 0 && Number.isFinite(bound) && bound > 0 ? Math.floor(bound / SILENT_REASONING_DIVISOR) : undefined
+    if (!route.unwatched.has(modelKey(sessionModel))) return askSession(deps, route, sessionID, withNoTools(text), summaryModel, sessionModel, armed, onFallback, wanted, abandonAfterMs)
     // The first attempt found that out: another session request would be paid for and not used.
     onFallback()
     return attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, withNoTools(text), summaryModel))
