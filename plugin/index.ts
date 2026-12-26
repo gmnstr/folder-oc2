@@ -354,6 +354,9 @@ export interface SyncReply {
     /** The summariser prompt. PROTOCOL-V2.md does not list it; the brief requires
      * the daemon to supply it, and a fold without one cannot be executed. */
     readonly prompt?: string
+    /** The same prompt with each covered row named by a pointer, because the conversation above
+     * already shows it. Sent only to a request that asked for it (`prompt_in_view`). */
+    readonly prompt_in_view?: string
     /** What the daemon's planner knows about this span, stated so the host can decide
      * whether the ledger already holds the replacement (`plugin/ledger-fold.ts`).
      *
@@ -2542,6 +2545,9 @@ interface ArmedSummary {
   readonly target: ReadonlyArray<ProjectionEntry> | undefined
   /** The rows the projection was planned over, as `rowsAnchor` names them. */
   readonly rows: readonly string[]
+  /** The prompt the request sends in place of the full one, when the view above shows every covered
+   * row. Undefined: the full prompt. */
+  readonly inView: string | undefined
   readonly allowance: number | undefined
   readonly catalog: number
   /** The request this call is making now. */
@@ -2687,6 +2693,29 @@ function cachedTokensOf(answer: unknown): number {
   return Number.isFinite(read) && read > 0 ? read : 0
 }
 
+/** The in-view prompt of a fold and the sources it names, which a view must show in full. */
+interface SummaryView {
+  readonly prompt: string
+  readonly sources: ReadonlyArray<string>
+}
+
+/** Whether a view shows every covered source: a row as a message entry with its id, a rollup's child
+ * `b<n>` as a summary entry with its block. A row that only a marker, a section or another summary
+ * states is not shown, so the full prompt has to quote it. No sources means nothing is shown. */
+function viewShows(view: ReadonlyArray<ProjectionEntry>, sources: ReadonlyArray<string>): boolean {
+  if (sources.length === 0) return false
+  const rows = new Set<string>()
+  const blocks = new Set<number>()
+  for (const entry of view) {
+    if (entry.kind === "message") rows.add(entry.id)
+    else if (entry.kind === "summary") blocks.add(entry.block)
+  }
+  return sources.every((source) => {
+    const block = /^b(\d+)$/.exec(source)
+    return block !== null ? blocks.has(Number(block[1])) : rows.has(source)
+  })
+}
+
 /** The projection a session-route summary call carries, and the ticket of the prime it
  * starts when a hold stands. `undefined` when no projection can be shaped over the host
  * rows last dispatched and passes the size gate with the prompt: the call then carries the prompt
@@ -2695,7 +2724,8 @@ function sessionPlan(
   deps: ContextDeps,
   sessionID: string,
   prompt: string,
-): { target: ReadonlyArray<ProjectionEntry>; rows: readonly string[]; ticket: Ticket | undefined } | undefined {
+  view?: SummaryView,
+): { target: ReadonlyArray<ProjectionEntry>; rows: readonly string[]; ticket: Ticket | undefined; inView: string | undefined } | undefined {
   const state = handoffOf(deps)
   const last = state?.last.get(sessionID)
   if (state === undefined || last === undefined) return undefined
@@ -2714,11 +2744,14 @@ function sessionPlan(
   if (entries === undefined) return cannotCarry()
   const shaped = applyProjection(last.messages as Message[], entries)
   if (target.length > 0 && shaped === (last.messages as unknown)) return cannotCarry()
-  const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: withNoTools(prompt) }] }
+  // An empty view sends the host's rows, which show every row they hold.
+  const shownBy = target.length === 0 ? last.messages.flatMap((message) => (message.id === undefined ? [] : [{ kind: "message", id: message.id } as ProjectionEntry])) : entries
+  const inView = view !== undefined && viewShows(shownBy, view.sources) ? withNoTools(view.prompt) : undefined
+  const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: inView ?? withNoTools(prompt) }] }
   if (!last.fits([...shaped, promptRow])) return cannotCarry()
   // A prime starts only when a hold stands and the machine accepts its ticket.
   const ticket = current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok ? current.ticket : undefined
-  return { target, rows: last.anchor.rowIds, ticket }
+  return { target, rows: last.anchor.rowIds, ticket, inView }
 }
 
 /** Whether a summary call may be made for this fold now: the turn still waits for it,
@@ -2827,6 +2860,7 @@ export async function summaryWork(
   sessionModel: unknown,
   wanted: SummaryCall,
   allowance?: number,
+  view?: SummaryView,
 ): Promise<unknown> {
   // Every wait comes before the plan and the first call, on both routes: a plan can reserve a prime,
   // and a call started after the fold stopped waiting is a paid request nobody is owed.
@@ -2843,12 +2877,12 @@ export async function summaryWork(
     if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) answer = await ask(prompt + NO_TOOLS_LINE)
     return answer
   }
-  const plan = handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt) : undefined
+  const plan = handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt, view) : undefined
   let fellBack = false
   const onFallback = () => {
     fellBack = true
   }
-  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
+  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], inView: plan?.inView, allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
   // Only the first attempt is given up on early: the retry gets the rest of the bound.
   let asks = 0
   const bound = Number(deps.settings?.summariser_timeout_ms)
@@ -2882,6 +2916,13 @@ export async function summaryWork(
   } finally {
     if (route.armed.get(sessionID) === armed) route.armed.delete(sessionID)
   }
+}
+
+/** The in-view prompt and its sources for a fold, when the handoff is on and the daemon sent one. */
+function inViewOf(deps: ContextDeps, fold: NonNullable<SyncReply["fold"]>, prompt: string): SummaryView | undefined {
+  const inView = typeof fold.prompt_in_view === "string" ? fold.prompt_in_view.trim() : ""
+  if (deps.handoffState === undefined || inView.length === 0 || inView === prompt) return undefined
+  return { prompt: inView, sources: fold.sources ?? [] }
 }
 
 /** Report the end of a hold: one `handoff` line, with the held requests and the cached
@@ -3024,7 +3065,8 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const armed = route.armed.get(sessionID)
       // Sent as it is, the request would carry the whole conversation.
       if (armed === undefined || armed.mark !== found.mark) throw new Error("the fold stopped waiting for this summary before it was sent")
-      const prompt = found.prompt
+      // When the view above shows the covered rows, the request names them there and does not quote them again.
+      const prompt = armed.inView === undefined ? found.prompt : ({ ...found.prompt, content: [{ type: "text", text: armed.inView }] } as unknown as Message)
       const attempt = armed.attempt
       // Cleared at the end: a throw below means this request never left.
       if (attempt !== undefined) attempt.withheld = true
@@ -3175,7 +3217,7 @@ async function foldOnce(
       sessionID,
       fold.token,
       foldCoverage(fold),
-      summaryWork(deps, sessionID, prompt, () => summariserModel(deps, model), model, wanted, fold.output_allowance_tokens),
+      summaryWork(deps, sessionID, prompt, () => summariserModel(deps, model), model, wanted, fold.output_allowance_tokens, inViewOf(deps, fold, prompt)),
     )
     let generated: any
     try {
@@ -4558,6 +4600,9 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
 
     confirmed = messages
     const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
+    // With the handoff on, the summary call may carry the conversation above it, so the fold can name
+    // its rows there instead of quoting them again (`prompt_in_view`).
+    if (deps.handoffState !== undefined) request.prompt_in_view = true
     // T8: a caller that already builds this context may name a file whose text
     // rides the head of the request as one augmentation entry. It is read here
     // and nowhere else — never from the environment, never merged from operator

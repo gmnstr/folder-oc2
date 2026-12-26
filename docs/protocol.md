@@ -57,6 +57,7 @@ fold: a summary to write for a run of rows.
 | `held` | `{"count", "digest"}`, the prefix the caller believes the daemon holds. Only the rows after it are sent. A wrong count or digest gets a `resync` answer that gives the daemon's own `held`. `held` and `base` cannot both be sent. |
 | `fold_token` | A fold token from a commit whose reply was lost. The reply says whether that fold was applied. |
 | `augmentation` | An array of `{"kind", "slot", "text"}`. When present it replaces the whole set. `[]` clears it. |
+| `prompt_in_view` | `true` says the conversation the summary call sends already shows the rows the fold covers. A fold offered in reply carries `prompt_in_view`. Without it the reply is unchanged. |
 | `measured`, `overhead`, `deficit`, `evidence` | The plugin's measurements of the request it dispatched, and the caller's own evidence of overshoot. The daemon keeps them for the next fold decision. The test runs did not exercise them. |
 
 ### Reply
@@ -126,6 +127,7 @@ The `fold` object:
 | `output_allowance_tokens` | The cap on what the model may emit. It is `summary_target_tokens` plus a fixed headroom, and never below `fold_output_floor_tokens`. It is not a length to write to. |
 | `units` | One entry per checkpoint: `{"sources", "span", "bound_tokens", "summary_target_tokens"}`. A fold without batching has one unit that repeats the whole fold. |
 | `prompt` | The instruction to the summariser, with the rows it covers. Each row is cut to `summary_row_chars` characters in the prompt. The stored row is not changed. |
+| `prompt_in_view` | Present only when the sync sent `prompt_in_view: true`. The same prompt with each covered row replaced by one pointer line, `(shown above: N characters, starts "…", ends "…")`, which gives the row's size and its first and last 80 characters. A row no longer than its pointer is quoted as it is. A rollup's child summary is named `(shown above as blk:<n>: …)`. One sentence before the first pointer says the rows named below are in the conversation above, so only those rows are summarised. The size and digest decisions are made on `prompt`. A standing fold offers this field to any sync that asks for it, also when the first offer had none. |
 
 A fold is offered only when the gate is open. The gate is reported by `status`.
 
