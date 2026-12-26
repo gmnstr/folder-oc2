@@ -57,29 +57,50 @@ export interface CredentialOptions {
   source: "db" | "env" | "none"
   dbPath: string
   parentEnv?: Record<string, string | undefined>
+  provider?: string
+  authPath?: string
 }
 
-export function resolveProviderCredential(options: CredentialOptions): { env: Record<string, string>; source: string; used: boolean; note: string } {
-  const parent = options.parentEnv ?? process.env
-  if (options.source === "none") return { env: {}, source: "none", used: false, note: "credential source disabled" }
-  if (options.source === "env") {
-    const key = parent.MINIMAX_API_KEY
-    if (!key) return { env: {}, source: "env", used: false, note: "MINIMAX_API_KEY not present in parent environment" }
-    return { env: { MINIMAX_API_KEY: key }, source: "env", used: true, note: "injected from parent environment" }
-  }
-  if (parent.MINIMAX_API_KEY) {
-    return { env: { MINIMAX_API_KEY: parent.MINIMAX_API_KEY }, source: "env", used: true, note: "injected from parent environment; DB not read" }
-  }
-  if (!existsSync(options.dbPath)) {
-    return { env: {}, source: "db", used: false, note: `credential DB not found at ${options.dbPath}` }
-  }
+const PROVIDER_CREDENTIALS: Record<string, { provider: string; envName: string; integrationId: string; authKey: string }> = {
+  commandcode: { provider: "commandcode", envName: "CMD_API_KEY", integrationId: "commandcode", authKey: "commandcode" },
+  minimax: { provider: "minimax", envName: "MINIMAX_API_KEY", integrationId: "minimax", authKey: "minimax" },
+}
+
+function providerCredentialSpec(provider: string | undefined): { provider: string; envName: string; integrationId: string; authKey: string } {
+  const id = (provider ?? "minimax").split("/")[0] || "minimax"
+  return PROVIDER_CREDENTIALS[id] ?? { provider: id, envName: id === "commandcode" ? "CMD_API_KEY" : "MINIMAX_API_KEY", integrationId: id, authKey: id }
+}
+
+function readAuthFileKey(authPath: string, authKey: string): string | null {
+  if (!existsSync(authPath)) return null
   try {
-    const db = new Database(options.dbPath, { readonly: true })
+    const parsed = JSON.parse(readFileSync(authPath, "utf8")) as unknown
+    const root = asRecord(parsed)
+    const entry = asRecord(root[authKey] ?? root[authKey.replace(/-/g, "_")])
+    const key = asString(entry.key) ?? asString(entry.api_key) ?? asString(entry.apiKey) ?? asString(entry.token)
+    return key && key.length > 0 ? key : null
+  } catch {
+    return null
+  }
+}
+
+function resolveAuthPath(options: CredentialOptions): string | null {
+  if (options.authPath) return options.authPath
+  if (!options.dbPath) return null
+  const candidates = [
+    join(dirname(dirname(resolve(options.dbPath))), "auth.json"),
+    join(dirname(resolve(options.dbPath)), "auth.json"),
+  ]
+  return candidates.find((p) => existsSync(p)) ?? candidates[0]!
+}
+
+function readDbCredential(dbPath: string, integrationId: string): { key: string | null; note: string } {
+  if (!existsSync(dbPath)) return { key: null, note: `credential DB not found at ${dbPath}` }
+  try {
+    const db = new Database(dbPath, { readonly: true })
     try {
-      const row = db.query("select value from credential where integration_id = ? and active = 1 limit 1").get("minimax") as { value?: string } | null
-      if (!row || typeof row.value !== "string") {
-        return { env: {}, source: "db", used: false, note: "no active minimax credential row" }
-      }
+      const row = db.query("select value from credential where integration_id = ? and active = 1 limit 1").get(integrationId) as { value?: string } | null
+      if (!row || typeof row.value !== "string") return { key: null, note: `no active ${integrationId} credential row` }
       let key: string | null = null
       try {
         const parsed = JSON.parse(row.value) as unknown
@@ -88,16 +109,58 @@ export function resolveProviderCredential(options: CredentialOptions): { env: Re
       } catch {
         key = row.value
       }
-      if (!key) return { env: {}, source: "db", used: false, note: "minimax credential value had no recognized key field" }
-      return { env: { MINIMAX_API_KEY: key }, source: "db", used: true, note: "injected at runtime from local opencode credential store for integration_id=minimax; value never written to artifacts" }
+      if (!key) return { key: null, note: `${integrationId} credential value had no recognized key field` }
+      return { key, note: `injected at runtime from local opencode credential store for integration_id=${integrationId}; value never written to artifacts` }
     } finally {
       db.close()
     }
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
     // Never include row values; message only reports path/operation failure.
-    return { env: {}, source: "db", used: false, note: `credential DB read failed: ${msg.slice(0, 200)}` }
+    return { key: null, note: `credential DB read failed: ${msg.slice(0, 200)}` }
   }
+}
+
+export function resolveProviderCredential(options: CredentialOptions): { env: Record<string, string>; source: string; used: boolean; note: string } {
+  const parent = options.parentEnv ?? process.env
+  if (options.source === "none") return { env: {}, source: "none", used: false, note: "credential source disabled" }
+  const spec = providerCredentialSpec(options.provider)
+  const fromEnv = parent[spec.envName]
+  const envResult = (): { env: Record<string, string>; source: string; used: boolean; note: string } => ({
+    env: { [spec.envName]: fromEnv! }, source: "env", used: true,
+    note: `${spec.envName} injected from parent environment for provider ${spec.provider}; value never written to artifacts`,
+  })
+  if (options.source === "env") {
+    if (!fromEnv) return { env: {}, source: "env", used: false, note: `${spec.envName} not present in parent environment for provider ${spec.provider}` }
+    return envResult()
+  }
+  // db source for minimax keeps its original order. commandcode uses the steered chain:
+  // env CMD_API_KEY -> DB integration_id=commandcode -> auth.json commandcode, never printing values.
+  if (spec.provider === "commandcode") {
+    if (fromEnv) return envResult()
+    const dbResult = readDbCredential(options.dbPath, spec.integrationId)
+    if (dbResult.key) {
+      return { env: { [spec.envName]: dbResult.key }, source: "db", used: true, note: dbResult.note }
+    }
+    const authPath = resolveAuthPath(options)
+    const authKey = authPath ? readAuthFileKey(authPath, spec.authKey) : null
+    if (authKey) {
+      return {
+        env: { [spec.envName]: authKey }, source: "auth", used: true,
+        note: `injected at runtime from auth.json provider ${spec.authKey}; value never written to artifacts`,
+      }
+    }
+    return {
+      env: {}, source: "db", used: false,
+      note: `${spec.envName} absent, ${dbResult.note}, and no ${spec.authKey} key in auth.json; provider ${spec.provider} credential unavailable`,
+    }
+  }
+  if (fromEnv) {
+    return { env: { [spec.envName]: fromEnv }, source: "env", used: true, note: "injected from parent environment; DB not read" }
+  }
+  const dbResult = readDbCredential(options.dbPath, spec.integrationId)
+  if (dbResult.key) return { env: { [spec.envName]: dbResult.key }, source: "db", used: true, note: dbResult.note }
+  return { env: {}, source: "db", used: false, note: dbResult.note }
 }
 
 export function makeEnvDirs(workRoot: string, runId: string): EnvDirs {
@@ -164,16 +227,30 @@ export function providerConfig(route: string, prices: PriceSheet, contextLimit: 
       ...(prices.per_million.cache_write !== null ? { cache_write: prices.per_million.cache_write } : {}),
     },
   }
+  const providerEntry: Record<string, unknown> = {
+    name: providerId,
+    models: {
+      [modelId]: modelEntry,
+    },
+  }
+  if (providerId === "commandcode") {
+    // Commandcode provider facts: package @ai-sdk/openai-compatible and base URL
+    // https://api.commandcode.ai/provider/v1 (Vault REP-20260811-muse-spark-commandcode-provider.json).
+    // Effort vocabulary and variant settings.reasoningEffort match Vault opencode.oc2.json commandcode model.
+    const efforts = ["off", "low", "medium", "high", "xhigh"]
+    modelEntry.variants = efforts.map((effort) => ({ id: effort, settings: { reasoningEffort: effort } }))
+    providerEntry.npm = "@ai-sdk/openai-compatible"
+    providerEntry.options = {
+      baseURL: "https://api.commandcode.ai/provider/v1",
+      // Environment placeholder only; the runtime secret is injected into the child env as CMD_API_KEY.
+      apiKey: "{env:CMD_API_KEY}",
+    }
+  }
   return {
     providerId,
     modelId,
     provider: {
-      [providerId]: {
-        name: providerId,
-        models: {
-          [modelId]: modelEntry,
-        },
-      },
+      [providerId]: providerEntry,
     },
   }
 }
@@ -189,6 +266,8 @@ export interface BuildEnvOptions {
   opencodeBin?: string | null
   folderPlugin?: string | null
   folderDaemon?: string | null
+  folderFrozenPlugin?: string | null
+  folderFrozenDaemon?: string | null
   biliPlugin?: string | null
   biliSettingsPath?: string | null
   folderSettingsPath?: string | null
@@ -206,14 +285,19 @@ export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
   if (!Number.isFinite(outputLimit) || outputLimit <= 0) throw new Error(`route assertion failed: manifest model.output_limit invalid (${String(outputLimit)})`)
   const dirs = makeEnvDirs(options.workRoot, options.runId)
   const provider = providerConfig(options.modelRoute, options.manifest.prices, contextLimit, outputLimit)
-  const cred = resolveProviderCredential(options.credential)
+  const cred = resolveProviderCredential({ ...options.credential, provider: provider.providerId })
   const plugins: unknown[] = []
   const armConfig: Record<string, unknown> = {}
 
   const baseline = loadBaselineConstants()
-  if (options.arm === "folder") {
-    const folderPlugin = options.folderPlugin ?? resolveArmPath(options.manifest, "folder", "plugin_path") ?? join(dirname(options.manifest.path ?? ""), "plugin")
-    const daemon = options.folderDaemon ?? resolveArmPath(options.manifest, "folder", "daemon_path")
+  if (options.arm === "folder" || options.arm === "folder-frozen") {
+    const frozen = options.arm === "folder-frozen"
+    const folderPlugin = frozen
+      ? (options.folderFrozenPlugin ?? resolveArmPath(options.manifest, "folder-frozen", "plugin_path") ?? join(dirname(options.manifest.path ?? ""), "pinned-arm/plugin"))
+      : (options.folderPlugin ?? resolveArmPath(options.manifest, "folder", "plugin_path") ?? join(dirname(options.manifest.path ?? ""), "plugin"))
+    const daemon = frozen
+      ? (options.folderFrozenDaemon ?? resolveArmPath(options.manifest, "folder-frozen", "daemon_path"))
+      : (options.folderDaemon ?? resolveArmPath(options.manifest, "folder", "daemon_path"))
     // Phase 1 baseline guard: never pass a settingsFile override. The shipped profile
     // "bili" is the single authority for fold range/tail/target constants.
     if (options.folderSettingsPath) {
@@ -229,7 +313,7 @@ export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
     }
     const shippedProfile = readShippedFolderProfile(folderPlugin, baseline.folder.expected)
     plugins.push({ package: folderPlugin, options: folderOptions })
-    armConfig.folder = {
+    armConfig[options.arm] = {
       plugin: folderPlugin,
       options: folderOptions,
       profile: "bili",
@@ -289,6 +373,16 @@ export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
     permissions: permissionRules(options.arm, options.task),
     provider: provider.provider,
     plugins,
+  }
+  if (provider.providerId === "commandcode") {
+    // Explicit, identical medium effort for foreground agents and summariser/compaction agents.
+    config.agent = {
+      build: { model: options.modelRoute, variant: "medium" },
+      general: { model: options.modelRoute, variant: "medium" },
+      summary: { model: options.modelRoute, variant: "medium" },
+      title: { model: options.modelRoute, variant: "medium" },
+      compaction: { model: options.modelRoute, variant: "medium" },
+    }
   }
   writeJsonSync(join(dirs.config, "opencode", "opencode.json"), config)
   writeJsonSync(join(dirs.evidence, "config.redacted.json"), config)
@@ -417,9 +511,9 @@ function assertRouteConfig(plan: CleanEnvPlan, options: BuildEnvOptions): string
 export function assertBaselineConfig(plan: CleanEnvPlan, arm: Arm, task?: Pick<TaskDef, "id" | "window_tokens">): string[] {
   const baseline = loadBaselineConstants()
   const errors: string[] = []
-  if (arm === "folder") {
-    const cfg = asRecord(plan.armConfig.folder)
-    if (cfg.profile !== baseline.folder.profile) errors.push(`folder profile is ${String(cfg.profile)}, expected ${baseline.folder.profile}`)
+  if (arm === "folder" || arm === "folder-frozen") {
+    const cfg = asRecord(plan.armConfig[arm])
+    if (cfg.profile !== baseline.folder.profile) errors.push(`${arm} profile is ${String(cfg.profile)}, expected ${baseline.folder.profile}`)
     if (cfg.settingsFile !== null) errors.push(`folder settingsFile must be null in Phase 1 baseline, got ${String(cfg.settingsFile)}`)
     const actual = canonical(asRecord(cfg.effectiveConstants))
     const expected = canonical(baseline.folder.expected)
@@ -462,15 +556,21 @@ export function assertLivePreconditions(plan: CleanEnvPlan, options: {
   biliPlugin: string | null
   folderPlugin: string | null
   folderDaemon: string | null
+  folderFrozenPlugin?: string | null
+  folderFrozenDaemon?: string | null
 }): string[] {
   const errors: string[] = []
   if (!options.opencodeBin || !existsSync(options.opencodeBin)) errors.push(`opencode binary not found: ${options.opencodeBin ?? "(unset)"}`)
   if (plan.credential.source !== "none" && !plan.credential.used) {
-    errors.push(`live provider credential unavailable (${plan.credential.note}); refusing to start paid live run`)
+    errors.push(`live ${plan.route.provider} provider credential unavailable (${plan.credential.note}); refusing to start paid live run`)
   }
   if (options.arm === "folder") {
     if (!options.folderPlugin || !existsSync(options.folderPlugin)) errors.push(`folder plugin not found: ${options.folderPlugin ?? "(unset)"}`)
     if (!options.folderDaemon || !existsSync(options.folderDaemon)) errors.push(`folder daemon not found: ${options.folderDaemon ?? "(unset)"}`)
+  }
+  if (options.arm === "folder-frozen") {
+    if (!options.folderFrozenPlugin || !existsSync(options.folderFrozenPlugin)) errors.push(`folder-frozen plugin not found: ${options.folderFrozenPlugin ?? "(unset)"}`)
+    if (!options.folderFrozenDaemon || !existsSync(options.folderFrozenDaemon)) errors.push(`folder-frozen daemon not found: ${options.folderFrozenDaemon ?? "(unset)"}`)
   }
   if (options.arm === "bili") {
     if (!options.biliPlugin || !existsSync(options.biliPlugin)) errors.push(`bili plugin not found: ${options.biliPlugin ?? "(unset)"}`)

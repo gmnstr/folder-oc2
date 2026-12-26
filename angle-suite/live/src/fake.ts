@@ -148,8 +148,8 @@ export function runFakeAdapter(input: FakeAdapterInput): { raw: RawLiveRun; even
     // Fake local tool work before the provider call.
     const callNameFor = (n: number): { name: string; category: ToolCallRec["category"]; input: Record<string, unknown>; signature: string } => {
       if (task.retrieval && entry.arm !== "control" && n % 2 === 0) {
-        const foldTool = entry.arm === "folder" ? "fold_search" : "compress_search"
-        const expandTool = entry.arm === "folder" ? "fold_expand" : "compress_expand"
+        const foldTool = (entry.arm === "folder" || entry.arm === "folder-frozen") ? "fold_search" : "compress_search"
+        const expandTool = (entry.arm === "folder" || entry.arm === "folder-frozen") ? "fold_expand" : "compress_expand"
         return n % 4 === 0
           ? { name: foldTool, category: "search", input: { query: `token-${step % 3}` }, signature: `search:${step % 3}` }
           : { name: expandTool, category: "expand", input: { range: `fold-${foldSeq}` }, signature: `expand:${foldSeq}` }

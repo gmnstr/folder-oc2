@@ -96,7 +96,7 @@ function asEffectiveConfig(summary: Record<string, unknown>): EffectiveConfigRec
   }
   const arm = asString(summary.arm)
   const source = asString(armConfig.effectiveConstantsSource)
-  if (arm === "folder") {
+  if (arm === "folder" || arm === "folder-frozen") {
     const options = asRecord(armConfig.options)
     const limit = asNumber(options.contextLimit)
     return {
@@ -314,7 +314,7 @@ export function defaultConfigSummary(task: { window_tokens: number; keep_tail_to
 }
 
 function roleForArm(arm: string): string {
-  if (arm === "folder") return "folder-oc2 options/profile"
+  if (arm === "folder" || arm === "folder-frozen") return "folder-oc2 options/profile"
   if (arm === "bili") return "billion-context compress config"
   return "no manager"
 }

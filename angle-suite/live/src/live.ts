@@ -34,7 +34,7 @@ import {
 export interface LiveRunOptions {
   runId: string
   scheduleId: string
-  arm: "folder" | "bili" | "control"
+  arm: "folder-frozen" | "folder" | "bili" | "control"
   task: TaskDef
   repeat: number
   orderIndex: number
@@ -623,7 +623,7 @@ function parseLogTimestampMs(line: string): number | null {
   return Number.isFinite(ms) ? ms : null
 }
 
-export function parseManagerText(arm: "folder" | "bili" | "control", text: string, startSeq = 0): ManagerEventRec[] {
+export function parseManagerText(arm: "folder-frozen" | "folder" | "bili" | "control", text: string, startSeq = 0): ManagerEventRec[] {
   const events: ManagerEventRec[] = []
   if (arm === "control") return events
   let seq = startSeq
@@ -631,7 +631,7 @@ export function parseManagerText(arm: "folder" | "bili" | "control", text: strin
   for (const lineRaw of text.split("\n")) {
     const line = lineRaw.trim()
     if (!line) continue
-    if (arm === "folder") {
+    if (arm === "folder" || arm === "folder-frozen") {
       let parsed: Record<string, unknown>
       try { parsed = asRecord(JSON.parse(line)) } catch { continue }
       seq += 1
@@ -763,11 +763,11 @@ export function parseManagerText(arm: "folder" | "bili" | "control", text: strin
   return events
 }
 
-async function readManagerEvents(plan: CleanEnvPlanLike, arm: "folder" | "bili" | "control", notes: string[]): Promise<ManagerEventRec[]> {
+async function readManagerEvents(plan: CleanEnvPlanLike, arm: "folder-frozen" | "folder" | "bili" | "control", notes: string[]): Promise<ManagerEventRec[]> {
   if (arm === "control") return []
   const candidates: string[] = []
-  if (arm === "folder") {
-    const folder = asRecord(plan.armConfig.folder)
+  if (arm === "folder" || arm === "folder-frozen") {
+    const folder = asRecord(plan.armConfig[arm] ?? plan.armConfig.folder)
     const opts = asRecord(folder.options)
     const stateDir = asString(opts.stateDir)
     if (stateDir) candidates.push(join(stateDir, "plugin-events.jsonl"))
@@ -864,7 +864,7 @@ function summaryRequestFromTelemetry(detail: Record<string, unknown>, prices: Pr
 }
 
 export function summaryRequestsFromManager(
-  arm: "folder" | "bili" | "control",
+  arm: "folder-frozen" | "folder" | "bili" | "control",
   events: ManagerEventRec[],
   prices: PriceSheet,
   modelRoute: string | null,
@@ -872,7 +872,7 @@ export function summaryRequestsFromManager(
 ): RequestRec[] {
   const out: RequestRec[] = []
   let seq = startSeq
-  if (arm === "folder") {
+  if (arm === "folder" || arm === "folder-frozen") {
     for (const ev of events) {
       if (ev.kind !== "usage") continue
       const d = ev.detail
@@ -950,7 +950,7 @@ export function summaryRequestsFromManager(
   return out
 }
 
-export function foldsFromManager(arm: "folder" | "bili" | "control", events: ManagerEventRec[]): FoldDetailRec[] {
+export function foldsFromManager(arm: "folder-frozen" | "folder" | "bili" | "control", events: ManagerEventRec[]): FoldDetailRec[] {
   if (arm === "control") return []
   const folds: FoldDetailRec[] = []
   const push = (partial: Partial<FoldDetailRec> & { trigger: string; delivered: boolean }) => {
@@ -992,7 +992,7 @@ export function foldsFromManager(arm: "folder" | "bili" | "control", events: Man
       detail: partial.detail ?? {},
     })
   }
-  if (arm === "folder") {
+  if (arm === "folder" || arm === "folder-frozen") {
     type FolderAttempt = {
       kind: "summary" | "notice" | "refusal" | "fold_start"
       seq: number
@@ -1205,6 +1205,16 @@ export function foldsFromManager(arm: "folder" | "bili" | "control", events: Man
   return folds
 }
 
+export function isProviderQuotaRefusalText(text: string): boolean {
+  if (!text) return false
+  return /(?:\bHTTP\s*429\b|\bstatus\s*[:=]?\s*429\b|\b429\b.*(?:quota|rate|limit)|\b2056\b|\bquota\b|insufficient_quota|quota_exceeded|provider quota)/i.test(text)
+}
+
+export function classifyProviderQuotaRefusal(status: RunStatus, reason: string | null, errors: string[]): boolean {
+  if (status !== "failed") return false
+  return isProviderQuotaRefusalText([reason ?? "", ...errors].join("\n"))
+}
+
 function buildRaw(input: {
   options: LiveRunOptions
   requests: RequestRec[]
@@ -1279,6 +1289,11 @@ function buildRaw(input: {
   }
   base.extension5 = buildExtension5(base)
   void rawRunTokenTotals
+  if (classifyProviderQuotaRefusal(input.status, input.reason, input.errors)) {
+    base.status = "invalid"
+    base.status_final = "invalid"
+    base.reason = `provider quota refusal (HTTP 429 / quota): ${input.reason ?? input.errors[0] ?? "quota refusal"}`
+  }
   return base
 }
 

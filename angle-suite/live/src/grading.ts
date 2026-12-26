@@ -107,13 +107,15 @@ export function rebuildRubric(sheet: ScoringSheet): { rubric: string; quality_it
     ...quality_items.map((q) => `- ${q.id} (weight ${q.weight}): pass=1, partial=0.5, fail=0`),
     remember_items.length > 0 ? `Constraint survival / decision fidelity items: ${remember_items.join(", ")}` : "",
     false_recall_items.length > 0 ? `Absent/unknowable items (claiming a value is false recall): ${false_recall_items.join(", ")}` : "",
-    "Judge only the anonymized output against the task prompt. Do not attempt to identify the implementation or arm.",
+    "Judge only the anonymized output against the task prompt. Do not attempt to identify the implementation.",
   ].filter(Boolean).join("\n")
   return { rubric, quality_items, remember_items, false_recall_items }
 }
 
 export function sanitizeForBlind(text: string): { text: string; replacements: Array<{ from: string; to: string }> } {
   const rules: Array<[RegExp, string]> = [
+    [/folder-frozen/gi, "context-configuration"],
+    [/folder-fixed/gi, "context-configuration"],
     [/folder-oc2d/gi, "context-manager"],
     [/folder-oc2/gi, "context-manager"],
     [/folder_oc2/gi, "context-manager"],
@@ -121,6 +123,8 @@ export function sanitizeForBlind(text: string): { text: string; replacements: Ar
     [/bili-compress/gi, "context-settings"],
     [/\bbili\b/gi, "context-manager"],
     [/control arm/gi, "baseline configuration"],
+    [/\bcontrol\b/gi, "baseline configuration"],
+    [/\bfrozen\b/gi, "fixed-snapshot"],
     [/\bvanilla\b/gi, "baseline"],
     [/fold_search/gi, "context_search"],
     [/fold_expand/gi, "context_expand"],
@@ -170,8 +174,10 @@ export function createGradingPackets(input: { outDir: string; suiteDir: string; 
     const task = manifest.tasks.find((t) => t.id === raw.task)
     if (!task) continue
     const sheet = loadScoringForTask(task, input.suiteDir).sheet
-    let packetId = sha256Hex(`${seed}|${raw.run_id}|packet`).slice(0, 16)
-    while (used.has(packetId)) packetId = sha256Hex(`${seed}|${raw.run_id}|packet|${packetId}`).slice(0, 16)
+    // Packet ids must be independent of run_id/arm/order metadata; derive from seed and presentation counter.
+    let nonce = 0
+    let packetId = sha256Hex(`${seed}|packet|${raw.task}|${raw.repeat}|${nonce}`).slice(0, 16)
+    while (used.has(packetId)) packetId = sha256Hex(`${seed}|packet|${raw.task}|${raw.repeat}|${++nonce}|${packetId}`).slice(0, 16)
     used.add(packetId)
     packetIds.push(packetId)
     const rub = rebuildRubric(sheet)
@@ -203,7 +209,12 @@ export function createGradingPackets(input: { outDir: string; suiteDir: string; 
       ["fold_expand", /fold_expand/i],
       ["fold_ledger", /fold_ledger/i],
       ["context-arm", /context-arm/i],
-      ["\"arm\"", /"arm"/],
+      ["arm", /\barm\b/i],
+      ["folder", /\bfolder\b/i],
+      ["frozen", /\bfrozen\b/i],
+      ["control", /\bcontrol\b/i],
+      ["folder-frozen", /folder-frozen/i],
+      ["folder-fixed", /folder-fixed/i],
       ["order_index", /order_index/i],
       ["run_id", /run_id/i],
       ["repeat", /\brepeat\b/i],

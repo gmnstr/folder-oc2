@@ -1,8 +1,8 @@
 // Safety: type declarations only; no I/O, no secrets.
 // Permanent live (paid, milestone) tier types for the Folder Angle Suite.
 
-export type Arm = "folder" | "bili" | "control"
-export const ARMS: readonly Arm[] = ["folder", "bili", "control"]
+export type Arm = "folder-frozen" | "folder" | "bili" | "control"
+export const ARMS: readonly Arm[] = ["folder-frozen", "folder", "bili", "control"]
 
 export const TASK_IDS = ["long-coding", "long-synthesis", "needle"] as const
 export type TaskId = string
@@ -24,7 +24,7 @@ export const ANGLE_IDS = [
 export type AngleId = typeof ANGLE_IDS[number]
 
 export type Source = "measured" | "unavailable"
-export type RunStatus = "ok" | "failed" | "capped" | "blocked" | "skipped"
+export type RunStatus = "ok" | "failed" | "capped" | "blocked" | "skipped" | "invalid"
 
 export interface CleanEnvPlanLike {
   dirs: { work: string; evidence?: string; config?: string; stateDir?: string }
@@ -481,8 +481,8 @@ export interface MetaDoc {
   repeats: number
   caps: ResolvedCaps
   budget_final: BudgetState
-  stop_report: { capped: boolean; cap_hit: string | null; reason: string | null; skipped: Array<{ order_index: number; task: string; arm: Arm }>; completed: number; total: number }
-  arm_constants: Array<{ task: string; window_tokens: number; folder: Record<string, unknown>; bili: Record<string, unknown>; control: Record<string, never> }>
+  stop_report: { capped: boolean; cap_hit: string | null; reason: string | null; invalid_run?: string | null; skipped: Array<{ order_index: number; task: string; arm: Arm }>; completed: number; total: number }
+  arm_constants: Array<{ task: string; window_tokens: number; "folder-frozen"?: Record<string, unknown>; folder: Record<string, unknown>; bili: Record<string, unknown>; control: Record<string, never> }>
   schedule: ScheduleDoc
   grader: Record<string, unknown>
   warnings: string[]

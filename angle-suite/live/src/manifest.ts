@@ -7,7 +7,7 @@ import type { Arm, FactDef, ManifestDoc, PriceSheet, ProbeDef, QualityItem, Scor
 import { ARMS } from "./types"
 import { asNumber, asRecord, asString, asStringArray, sha256Hex } from "./util"
 
-const DEFAULT_MODEL_ROUTE = "minimax/DeepSeek-Flash"
+const DEFAULT_MODEL_ROUTE = "commandcode/deepseek/deepseek-v4.1-flash"
 
 export interface ManifestOptions {
   suiteDir: string
@@ -183,12 +183,14 @@ function parsePrices(path: string, fallback: PriceSheet): PriceSheet {
 function defaultPrices(liveDir: string, pricesPath: string | null): { prices: PriceSheet; source: string } {
   const fallback: PriceSheet = {
     schema_version: "angle-suite.live.pricing.v1",
-    name: "minimax-DeepSeek-Flash-active-route",
+    name: "commandcode-deepseek-v4.1-flash-fallback-route",
     currency: "USD",
     route: DEFAULT_MODEL_ROUTE,
-    provider: "minimax",
-    model: "DeepSeek-Flash",
-    limits: { context: 1_000_000, output: 393_216 },
+    canonical_route: "deepseek/deepseek-v4.1-flash",
+    source: "builtin fallback price record (pricing.json not found next to live root)",
+    provider: "commandcode",
+    model: "deepseek/deepseek-v4.1-flash",
+    limits: { context: 1_000_000, output: 384_000 },
     per_million: {
       input_uncached: 0.15,
       input_cached: 0.003,
@@ -222,7 +224,7 @@ function defaultPrompt(task: TaskDef, manifestSource: "manifest" | "fallback"): 
 export function loadManifest(options: ManifestOptions): ManifestDoc {
   const suiteDir = resolve(options.suiteDir)
   const workspaceDir = dirname(suiteDir)
-  const liveDir = dirname(new URL(import.meta.url).pathname)
+  const liveDir = dirname(dirname(new URL(import.meta.url).pathname))
   const warnings: string[] = []
   const errors: string[] = []
   const candidates = [
@@ -253,7 +255,10 @@ export function loadManifest(options: ManifestOptions): ManifestDoc {
   const rawArms = asRecord(raw.arms)
   const arms = {} as ManifestDoc["arms"]
   for (const arm of ARMS) {
-    const rawArm = asRecord(rawArms[arm])
+    const synthesizedFrozen = arm === "folder-frozen" && Object.keys(asRecord(rawArms[arm])).length === 0
+    const rawArm = synthesizedFrozen
+      ? { pin: asRecord(rawArms.folder).pin ?? {}, plugin_path: "pinned-arm/plugin", daemon_path: "pinned-arm/daemon/folder-oc2d", settings_path: null, commit: asRecord(rawArms.folder).commit ?? null }
+      : asRecord(rawArms[arm])
     const pin: Record<string, string> = {}
     for (const [k, v] of Object.entries(asRecord(rawArm.pin))) if (typeof v === "string") pin[k] = v
     const commit = asString(rawArm.commit ?? rawArm.pinned_commit ?? rawArm.sha) ??
@@ -270,7 +275,7 @@ export function loadManifest(options: ManifestOptions): ManifestDoc {
   const rawModel = asRecord(raw.model)
   const defaultProvider = prices.provider
   const defaultId = prices.model
-  let route = options.modelOverride ?? asString(rawModel.route) ?? null
+  let route = options.modelOverride ?? (prices.route !== "minimax/DeepSeek-Flash" ? prices.route : asString(rawModel.route)) ?? null
   if (!route) {
     const p = asString(rawModel.provider)
     const m = asString(rawModel.id ?? rawModel.model)
@@ -293,7 +298,7 @@ export function loadManifest(options: ManifestOptions): ManifestDoc {
     route,
     provider: provider || defaultProvider,
     id: id || defaultId,
-    canonical_route: asString(rawModel.canonical_route) ?? prices.canonical_route ?? null,
+    canonical_route: prices.route !== "minimax/DeepSeek-Flash" ? (prices.canonical_route ?? asString(rawModel.canonical_route) ?? null) : (asString(rawModel.canonical_route) ?? prices.canonical_route ?? null),
     context_window: contextWindow,
     output_limit: outputLimit,
   }

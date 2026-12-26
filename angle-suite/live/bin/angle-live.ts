@@ -94,8 +94,8 @@ run options:
   --suite-dir DIR            suite root (default: two levels above this CLI)
   --manifest FILE            manifest path (default: spec/manifest.json)
   --prices FILE              price sheet JSON
-  --model ROUTE              provider/model route (default from manifest: minimax/DeepSeek-Flash)
-  --arms a,b,c               default folder,bili,control
+  --model ROUTE              provider/model route (default from price sheet: commandcode/deepseek/deepseek-v4.1-flash)
+  --arms a,b,c,d             default folder-frozen,folder,bili,control
   --tasks a,b,c              default all manifest tasks
   --repeats N                default 3; values <3 refused unless --allow-fewer-repeats
   --seed S                   deterministic schedule/packet seed
@@ -103,8 +103,10 @@ run options:
   --max-tokens N             required cap
   --max-cost-usd X           optional cap
   --opencode PATH            opencode binary (default: /app/dist/opencode-linux-x64/bin/opencode if present)
-  --folder-plugin PATH       folder plugin dir (default: <workspace>/plugin)
-  --folder-daemon PATH       folder-oc2d binary (default: /tmp/work/angle-runtime/bin/folder-oc2d)
+  --folder-plugin PATH       fixed Folder worktree plugin dir (default: <workspace>/plugin)
+  --folder-daemon PATH       fixed folder-oc2d binary (default: /tmp/work/angle-runtime/bin/folder-oc2d)
+  --folder-frozen-plugin PATH  frozen Folder pinned-arm plugin (default: <suite>/pinned-arm/plugin)
+  --folder-frozen-daemon PATH  frozen folder-oc2d pinned-arm daemon (default: <suite>/pinned-arm/daemon/folder-oc2d)
   --folder-settings PATH     FORBIDDEN in Phase 1 baseline (folder always uses profile "bili")
   --bili-plugin PATH         bili plugin (default: /tmp/work/angle-runtime/bin/bili-plugin)
   --bili-dist PATH           bili native plugin file (overrides plugin dir)
@@ -160,7 +162,7 @@ async function cmdRun(args: Args): Promise<number> {
   console.log(`  planned runs: ${total} (${plannedCost})`)
   if (!apply) {
     console.log("DRY RUN: no provider calls, no files written by run; pass --apply --out DIR to execute.")
-    console.log("  planned A-B-C arms per task:")
+    console.log("  planned folder-frozen-folder-bili-control arms per task:")
     for (const t of manifest.tasks) {
       const perRepeat: string[] = []
       for (let r = 1; r <= repeatsInfo.repeats; r++) {
@@ -189,6 +191,8 @@ async function cmdRun(args: Args): Promise<number> {
     opencodeBin: getStr(args, "opencode") ?? defaults.opencode,
     folderPlugin: getStr(args, "folder-plugin") ?? defaults.folderPlugin,
     folderDaemon: getStr(args, "folder-daemon") ?? defaults.folderDaemon,
+    folderFrozenPlugin: getStr(args, "folder-frozen-plugin") ?? defaults.folderFrozenPlugin,
+    folderFrozenDaemon: getStr(args, "folder-frozen-daemon") ?? defaults.folderFrozenDaemon,
     folderSettingsPath: getStr(args, "folder-settings"),
     biliPlugin: getStr(args, "bili-plugin") ?? defaults.biliPlugin,
     biliDist: getStr(args, "bili-dist"),

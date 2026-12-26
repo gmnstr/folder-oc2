@@ -205,9 +205,9 @@ async function main(): Promise<void> {
     deepEqual(s1.order, s2.order)
     equal(s1.schedule_id, s2.schedule_id)
     equal(s1.order_digest, s2.order_digest)
-    deepEqual(rotatedArms(ARMS, 0), ["folder", "bili", "control"])
-    deepEqual(rotatedArms(ARMS, 1), ["bili", "control", "folder"])
-    deepEqual(rotatedArms(ARMS, 2), ["control", "folder", "bili"])
+    deepEqual(rotatedArms(ARMS, 0), ["folder-frozen", "folder", "bili", "control"])
+    deepEqual(rotatedArms(ARMS, 1), ["folder", "bili", "control", "folder-frozen"])
+    deepEqual(rotatedArms(ARMS, 2), ["bili", "control", "folder-frozen", "folder"])
     const inter = checkInterleaving(s1)
     ok(inter.ok, inter.issues.join("; "))
     for (const task of ["long-coding", "needle"]) {
@@ -279,14 +279,14 @@ async function main(): Promise<void> {
       const plugins = cfg.plugins as unknown[]
       if (arm === "control") {
         equal(plugins.length, 0, "control arm must have no plugins")
-      } else if (arm === "folder") {
+      } else if (arm === "folder" || arm === "folder-frozen") {
         equal(plugins.length, 1)
         const p = plugins[0] as { package: string; options: Record<string, unknown> }
-        equal(p.package, join(root, "fake-folder-plugin"))
+        equal(p.package, arm === "folder-frozen" ? join(suiteDir, "pinned-arm", "plugin") : join(root, "fake-folder-plugin"))
         equal(p.options.nativeCompaction, "off")
         equal(p.options.profile, "bili")
         equal(p.options.settingsFile, undefined, "folder settingsFile must not be set")
-        deepEqual(plan.armConfig.folder && (plan.armConfig.folder as Record<string, unknown>).effectiveConstants, baseline.folder.expected)
+        deepEqual(plan.armConfig[arm] && (plan.armConfig[arm] as Record<string, unknown>).effectiveConstants, baseline.folder.expected)
       } else {
         equal(plugins.length, 1)
         const biliCfgPath = join(plan.dirs.config!, "billion-context", "billion-context.json")
@@ -299,7 +299,7 @@ async function main(): Promise<void> {
       ok(!JSON.stringify(cfg).includes("MINIMAX_API_KEY"), "secret not in config")
       ptrs[arm] = plan.configPath!
     }
-    equal(new Set(Object.values(ptrs)).size, 3, "per-arm config paths distinct")
+    equal(new Set(Object.values(ptrs)).size, 4, "per-arm config paths distinct")
     // baseline guard: folder settings override forbidden
     let threw = false
     try {
@@ -335,7 +335,7 @@ async function main(): Promise<void> {
       caps: highCaps, mode: "fake", credentialSource: "none",
       folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
     })
-    equal(res.stopReport.completed, 27)
+    equal(res.stopReport.completed, 36)
     for (const taskId of ["long-coding", "long-synthesis", "needle"]) {
       const biliRuns = readdirSync(join(out, "runs")).sort().filter((rd) => rd.endsWith("-bili") || rd.includes("-bili-"))
       const matching = biliRuns.length
@@ -357,9 +357,9 @@ async function main(): Promise<void> {
     ok(dry.stdout.includes("PLAN (dry-run=true)"))
     ok(dry.stdout.includes("max-requests=30"))
     ok(dry.stdout.includes("max-tokens=200000"))
-    ok(dry.stdout.includes("r1=folder-bili-control"))
-    ok(dry.stdout.includes("r2=bili-control-folder"))
-    ok(dry.stdout.includes("r3=control-folder-bili"))
+    ok(dry.stdout.includes("r1=folder-frozen-folder-bili-control"))
+    ok(dry.stdout.includes("r2=folder-bili-control-folder-frozen"))
+    ok(dry.stdout.includes("r3=bili-control-folder-frozen-folder"))
     ok(dry.stdout.includes("interleaved=true"))
     ok(dry.stdout.includes("DRY RUN"))
     const missing = runCli(["run"])
@@ -379,7 +379,7 @@ async function main(): Promise<void> {
       opencodeBin: stubs.opencodeBin,
       folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin, biliDist: stubs.biliDist,
     })
-    equal(res.stopReport.completed, 9)
+    equal(res.stopReport.completed, 12)
     equal(res.stopReport.capped, false)
     equal(res.meta.repeats, 3)
     equal(res.meta.model.route, manifest.model.route)
@@ -402,7 +402,7 @@ async function main(): Promise<void> {
     const schedule = JSON.parse(readFileSync(join(out, "schedule.json"), "utf8")) as { order: Array<{ arm: string }> }
     ok(checkInterleaving(schedule as never).ok)
     const runDirs = readdirSync(join(out, "runs")).sort()
-    equal(runDirs.length, 9)
+    equal(runDirs.length, 12)
     let tokenTotal = 0
     let costTotal = 0
     const configPaths = new Set<string>()
@@ -445,11 +445,11 @@ async function main(): Promise<void> {
       ok(runHashes && typeof runHashes === "object", "per-run runtime_hashes recorded")
       perRunHashes.push(runHashes)
     }
-    equal(configPaths.size, 9, "each run has a fresh clean config")
+    equal(configPaths.size, 12, "each run has a fresh clean config")
     const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { tokensUsed: number; costUsedUsd: number }; arms: unknown; runtime_hashes: Record<string, string | null> }
     ok(meta.budget_final.tokensUsed >= tokenTotal, `budget tokens ${meta.budget_final.tokensUsed} vs raw ${tokenTotal}`)
     ok(meta.budget_final.costUsedUsd > 0 && Math.abs(meta.budget_final.costUsedUsd - costTotal) < 1e-6)
-    equal(perRunHashes.length, 9)
+    equal(perRunHashes.length, 12)
     for (const runHashes of perRunHashes) deepEqual(runHashes, meta.runtime_hashes, "per-run runtime_hashes equal meta.json runtime_hashes")
     deepEqual(res.meta.runtime_hashes, meta.runtime_hashes, "returned meta runtime_hashes equal meta.json")
     for (const key of ["opencode", "folderPlugin", "folderPluginTree", "folderPackageTree", "folderDaemon", "biliPlugin", "biliDist"]) {
@@ -1041,14 +1041,14 @@ async function main(): Promise<void> {
       caps: highCaps, mode: "fake", credentialSource: "none",
       folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
     })
-    equal(res.stopReport.completed, 9)
+    equal(res.stopReport.completed, 12)
     const prep = createGradingPackets({ outDir: out, suiteDir, seed: "packet-seed" })
-    equal(prep.packetIds.length, 9)
+    equal(prep.packetIds.length, 12)
     equal(prep.leaks.length, 0, prep.leaks.join("; "))
-    equal(new Set(prep.packetIds).size, 9)
+    equal(new Set(prep.packetIds).size, 12)
     const gradingDir = join(out, "grading")
     const packetFiles = walkFiles(join(gradingDir, "packets"))
-    ok(packetFiles.length >= 36)
+    ok(packetFiles.length >= 48)
     const forbidden = ["folder-oc2", "folder_oc2", "billion-context", "bili", "fold_search", "fold_expand", "fold_ledger", "context-arm", "\"arm\"", "order_index", "run_id", "\"repeat\"", "plugin-events"]
     for (const f of packetFiles) {
       const text = readFileSync(f, "utf8").toLowerCase()
@@ -1059,29 +1059,29 @@ async function main(): Promise<void> {
     ok(!mappingText.includes("-r1-") && !mappingText.includes("-bili-"), "mapping must not contain run ids in plaintext")
     const manifestDoc = JSON.parse(readFileSync(join(gradingDir, "manifest.json"), "utf8")) as { packet_ids_in_presentation_order: string[]; leak_check_passed: boolean }
     equal(manifestDoc.leak_check_passed, true)
-    equal(manifestDoc.packet_ids_in_presentation_order.length, 9)
+    equal(manifestDoc.packet_ids_in_presentation_order.length, 12)
     const sortedA = prep.packetIds.map((id) => readFileSync(join(gradingDir, "packets", id, "output.md"), "utf8"))
     ok(sortedA.every((o) => o.trim().length > 0))
     let unlockEarly = false
     try { unlockGrading({ outDir: out }) } catch { unlockEarly = true }
     ok(unlockEarly, "unlock must fail before scores exist")
-    const partial = prep.packetIds.slice(0, 8).map((id) => ({ packet_id: id, score: 0.8 }))
+    const partial = prep.packetIds.slice(0, 11).map((id) => ({ packet_id: id, score: 0.8 }))
     const ing = ingestScores({ outDir: out, scores: partial, grader: { model: "test-grader", source: "manual" } })
     equal(ing.allScored, false)
     equal(ing.missing.length, 1)
     let unlockPartial = false
     try { unlockGrading({ outDir: out }) } catch { unlockPartial = true }
     ok(unlockPartial, "unlock must fail while a packet is unscored")
-    ingestScores({ outDir: out, scores: [{ packet_id: prep.packetIds[8]!, score: 0.6 }], grader: { model: "test-grader", route: "test/grader", source: "manual", requests: 0, tokens: 0, cost_usd: 0 } })
+    ingestScores({ outDir: out, scores: [{ packet_id: prep.packetIds[11]!, score: 0.6 }], grader: { model: "test-grader", route: "test/grader", source: "manual", requests: 0, tokens: 0, cost_usd: 0 } })
     const unlocked = unlockGrading({ outDir: out })
     equal(unlocked.unlocked, true)
     ok(existsSync(join(gradingDir, "mapping.unlocked.json")))
     const applied = applyBlindGrades({ outDir: out, suiteDir })
-    equal(applied.applied, 9)
+    equal(applied.applied, 12)
     const scoresDoc = JSON.parse(readFileSync(join(gradingDir, "scores.json"), "utf8")) as { grader_accounting: { model: string; source: string } }
     equal(scoresDoc.grader_accounting.model, "test-grader")
     const metricsDoc = JSON.parse(readFileSync(join(out, "metrics.json"), "utf8")) as { runs: Array<{ angles: Record<string, { source: string }>; run_id: string; quality?: { score?: number } }> }
-    ok(metricsDoc.runs.length === 9)
+    ok(metricsDoc.runs.length === 12)
     ok(metricsDoc.runs.every((r) => r.angles["task-quality"]?.source === "measured"), "blind grades applied to task-quality")
     // report still has all 12 angles after grade apply
     const angles = JSON.parse(readFileSync(join(out, "angles.json"), "utf8")) as { all_12_emitted: boolean }
@@ -1096,7 +1096,7 @@ async function main(): Promise<void> {
       folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
     })
     const prep = createGradingPackets({ outDir: out, suiteDir, seed: "judgeseed" })
-    equal(prep.packetIds.length, 9)
+    equal(prep.packetIds.length, 12)
     const judgeScript = join(root, "judge.ts")
     writeFileSync(judgeScript, [
       `const pid = process.env.PACKET_ID ?? "unknown"`,
@@ -1109,19 +1109,19 @@ async function main(): Promise<void> {
     const judged = runCli(["grade", "judge", "--out", out, "--cmd", "bun", "--arg", judgeScript, "--grader-model", "fake-judge-model", "--grader-route", "fake/route", "--grader-pins", JSON.stringify({ prompt: "sha256:test", model_snapshot: "fake-1" })])
     equal(judged.code, 0, judged.stderr)
     const outJson = JSON.parse(judged.stdout.slice(judged.stdout.indexOf("{"))) as { judged: number; all_scored: boolean; grader: { requests: number; tokens: number; cost_usd: number } }
-    equal(outJson.judged, 9)
+    equal(outJson.judged, 12)
     equal(outJson.all_scored, true)
-    equal(outJson.grader.requests, 9)
-    equal(outJson.grader.tokens, 9 * 123)
-    ok(Math.abs(outJson.grader.cost_usd - 9 * 0.0005) < 1e-9)
+    equal(outJson.grader.requests, 12)
+    equal(outJson.grader.tokens, 12 * 123)
+    ok(Math.abs(outJson.grader.cost_usd - 12 * 0.0005) < 1e-9)
     const scores = JSON.parse(readFileSync(join(out, "grading", "scores.json"), "utf8")) as { grader_accounting: { model: string; route: string; source: string; requests: number; pins: Record<string, unknown> } }
     equal(scores.grader_accounting.model, "fake-judge-model")
     equal(scores.grader_accounting.route, "fake/route")
     equal(scores.grader_accounting.source, "judge-command")
-    equal(scores.grader_accounting.requests, 9)
+    equal(scores.grader_accounting.requests, 12)
     deepEqual(scores.grader_accounting.pins, { prompt: "sha256:test", model_snapshot: "fake-1" })
     equal(unlockGrading({ outDir: out }).unlocked, true)
-    equal(applyBlindGrades({ outDir: out, suiteDir }).applied, 9)
+    equal(applyBlindGrades({ outDir: out, suiteDir }).applied, 12)
   })
 
   await check("manager fold/summary accounting: idle/failed not delivered, summariser tokens and cost included (synthetic)", async () => {
@@ -1944,6 +1944,220 @@ async function main(): Promise<void> {
     equal(result.estimatedTokensRemoved, 12400)
     equal(result.tokensRemoved, null)
     equal(result.tokensRemovedState, "unavailable")
+  })
+
+  // --- issue 105 red-first checks: four arms, shared caps, provenance, route/effort, credential, quota, blind ---
+
+  await check("issue105: dry-run lists four interleaved arms and 36 runs on commandcode medium route without credential", () => {
+    const cli = runCli(["run", "--mode", "live", "--model", "commandcode/deepseek/deepseek-v4.1-flash", "--max-requests", "30", "--max-tokens", "200000"])
+    equal(cli.code, 0, `dry-run exit ${cli.code}: ${cli.stderr}`)
+    const out = cli.stdout
+    ok(out.includes("folder-frozen"), `dry-run must name frozen Folder arm:\n${out}`)
+    ok(out.includes("planned runs: 36"), `dry-run must plan 3 tasks x 4 arms x 3 repeats = 36 runs:\n${out}`)
+    ok(!/CMD_API_KEY|api[_-]?key\s*[:=]\s*\S+/i.test(out), "dry-run output must not print credential or key values")
+    ok(out.includes("schedule_id") && out.includes("order_digest") && out.includes("interleaved"), "dry-run schedule digest and interleaving summary present")
+    ok(out.includes("canonical deepseek/deepseek-v4.1-flash)"), "dry-run canonical route comes from pricing.json")
+  })
+
+  await check("issue105: four-arm schedule rotates four distinct arms per repeat and is globally interleaved", () => {
+    const schedule = buildSchedule({ tasks: ["long-coding", "long-synthesis", "needle"], arms: [...ARMS], repeats: 3, seed: "four-arm" })
+    equal(schedule.order.length, 36)
+    equal(new Set(ARMS).size, 4)
+    equal(checkInterleaving(schedule).ok, true)
+    for (const task of ["long-coding", "long-synthesis", "needle"]) {
+      for (let r = 1; r <= 3; r++) {
+        const row = schedule.order.filter((e) => e.task === task && e.repeat === r).map((e) => e.arm)
+        equal(new Set(row).size, 4, `repeat ${r} task ${task} must cover all four arms`)
+      }
+    }
+    const sorted = schedule.order.slice().sort((a, b) => a.order_index - b.order_index)
+    for (let i = 1; i < sorted.length; i++) notEqual(sorted[i]!.arm, sorted[i - 1]!.arm, "adjacent arms must differ")
+  })
+
+  await check("issue105: one invocation shares caps across all four arms", async () => {
+    const stubs = makeStubArtifacts("issue105-shared-caps")
+    const out = join(root, "issue105-shared-caps-run")
+    const res = await runSuite({
+      suiteDir, outDir: out, tasks: ["long-coding"], arms: [...ARMS], repeats: 3, seed: "shared",
+      caps: { maxRequests: 8, maxTokens: 10_000_000, maxCostUsd: null }, mode: "fake", credentialSource: "none",
+      folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin,
+      folderFrozenPlugin: join(suiteDir, "pinned-arm", "plugin"), folderFrozenDaemon: join(suiteDir, "pinned-arm", "daemon", "folder-oc2d"),
+    } as any)
+    equal(res.stopReport.total, 12)
+    equal(res.stopReport.capped, true)
+    equal(res.stopReport.cap_hit, "requests")
+    ok(res.stopReport.completed < res.stopReport.total && res.stopReport.skipped.length > 0)
+    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { requestsUsed: number } }
+    equal(meta.budget_final.requestsUsed, 8, "shared request cap enforced across whole schedule")
+  })
+
+  await check("issue105: per-arm provenance refuses unpinned frozen pair while accepting pinned frozen pair", async () => {
+    const stubs = makeStubArtifacts("issue105-provenance")
+    const out = join(root, "issue105-prov-refuse")
+    let msg = ""
+    try {
+      await runSuite({
+        suiteDir, outDir: out, tasks: ["long-coding"], arms: ["folder-frozen"], repeats: 1, allowFewerRepeats: true, seed: "prov",
+        caps: highCaps, mode: "fake", credentialSource: "none",
+        folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin,
+        folderFrozenPlugin: stubs.folderPlugin, folderFrozenDaemon: stubs.folderDaemon,
+      } as any)
+    } catch (e) { msg = e instanceof Error ? e.message : String(e) }
+    ok(/frozen/i.test(msg) && /pinned|provenance/i.test(msg), `frozen arm must require pinned package provenance (got: ${msg || "no error"})`)
+    ok(!existsSync(join(out, "runs")) || readdirSync(join(out, "runs")).length === 0, "refused frozen pair starts zero runs")
+    const okOut = join(root, "issue105-prov-ok")
+    const okRes = await runSuite({
+      suiteDir, outDir: okOut, tasks: ["long-coding"], arms: ["folder-frozen"], repeats: 1, allowFewerRepeats: true, seed: "prov-ok",
+      caps: highCaps, mode: "fake", credentialSource: "none",
+      folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin,
+      folderFrozenPlugin: join(suiteDir, "pinned-arm", "plugin"), folderFrozenDaemon: join(suiteDir, "pinned-arm", "daemon", "folder-oc2d"),
+    } as any)
+    equal(okRes.stopReport.completed, 1)
+  })
+
+  await check("issue105: commandcode route package, base URL, price sheet, and medium effort are identical in every arm including summariser", () => {
+    const task = manifest.tasks.find((t) => t.id === "long-coding")!
+    const route = "commandcode/deepseek/deepseek-v4.1-flash"
+    const workRoot = join(root, "issue105-route-config")
+    mkdirSync(workRoot, { recursive: true })
+    const stubs = makeStubArtifacts("issue105-route-stubs")
+    const configs: Array<Record<string, unknown>> = []
+    for (const arm of ARMS) {
+      const plan = buildCleanEnv({
+        arm,
+        task,
+        manifest: { ...manifest, model: { ...manifest.model, route, provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", canonical_route: "deepseek/deepseek-v4.1-flash" } },
+        runId: `route-${arm}`,
+        workRoot,
+        modelRoute: route,
+        credential: { source: "none", dbPath: "", parentEnv: {} },
+        opencodeBin: stubs.opencodeBin,
+        folderPlugin: stubs.folderPlugin,
+        folderDaemon: stubs.folderDaemon,
+        folderFrozenPlugin: join(suiteDir, "pinned-arm", "plugin"),
+        folderFrozenDaemon: join(suiteDir, "pinned-arm", "daemon", "folder-oc2d"),
+        biliPlugin: stubs.biliPlugin,
+        contextLimit: task.window_tokens,
+        serverPassword: "route-test-password",
+      } as any)
+      const cfg = plan.config as Record<string, unknown>
+      equal(cfg.model, route, `${arm}: model route`)
+      equal(cfg.small_model, route, `${arm}: summariser/small model route identical`)
+      const providerEntry = (cfg.provider as Record<string, Record<string, unknown>>).commandcode!
+      equal(providerEntry.npm, "@ai-sdk/openai-compatible", `${arm}: commandcode package`)
+      const options = providerEntry.options as Record<string, unknown>
+      equal(options.baseURL, "https://api.commandcode.ai/provider/v1", `${arm}: commandcode base URL`)
+      ok(typeof options.apiKey === "string" && options.apiKey.includes("{env:CMD_API_KEY}"), `${arm}: apiKey must be env placeholder, never literal`)
+      const modelEntry = (providerEntry.models as Record<string, Record<string, unknown>>)["deepseek/deepseek-v4.1-flash"]!
+      ok(Array.isArray(modelEntry.variants) && modelEntry.variants.some((v: any) => v.id === "medium" && v.settings?.reasoningEffort === "medium"), `${arm}: medium model variant`)
+      const agents = cfg.agent as Record<string, Record<string, unknown>>
+      for (const agentName of ["build", "general", "summary", "title", "compaction"]) {
+        const a = agents[agentName]
+        ok(a, `${arm}: agent.${agentName} must be explicit for medium effort`)
+        equal(a.model, route, `${arm}: agent.${agentName} model route`)
+        equal(a.variant, "medium", `${arm}: agent.${agentName} variant`)
+      }
+      configs.push(cfg)
+    }
+    const shapes = configs.map((c) => JSON.stringify({ model: c.model, small_model: c.small_model, provider: c.provider, agent: c.agent }))
+    for (let i = 1; i < shapes.length; i++) equal(shapes[i], shapes[0], "route/effort/provider config identical across arms")
+    const prices = JSON.parse(readFileSync(join(liveDir, "pricing.json"), "utf8")) as Record<string, any>
+    equal(prices.route, route)
+    equal(prices.provider, "commandcode")
+    equal(prices.per_million.input_uncached, 0.15)
+    equal(prices.per_million.output, 0.6)
+  })
+
+  await check("issue105: missing commandcode credential refuses fail-closed before any run starts", async () => {
+    const stubs = makeStubArtifacts("issue105-missing-cred")
+    const out = join(root, "issue105-missing-cred-run")
+    let msg = ""
+    try {
+      await runSuite({
+        suiteDir, outDir: out, tasks: ["long-coding"], arms: [...ARMS], repeats: 1, allowFewerRepeats: true, seed: "no-cred",
+        caps: highCaps, mode: "live", model: "commandcode/deepseek/deepseek-v4.1-flash",
+        credentialSource: "env", parentEnv: {} as Record<string, string>, credentialDbPath: join(root, "absent-opencode.db"),
+        opencodeBin: stubs.opencodeBin, folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin,
+        folderFrozenPlugin: join(suiteDir, "pinned-arm", "plugin"), folderFrozenDaemon: join(suiteDir, "pinned-arm", "daemon", "folder-oc2d"),
+      } as any)
+    } catch (e) { msg = e instanceof Error ? e.message : String(e) }
+    ok(/credential/i.test(msg) && /commandcode|CMD_API_KEY/i.test(msg) && /refus|unavailable/i.test(msg), `missing credential must refuse before start (got: ${msg || "no error"})`)
+    ok(!existsSync(join(out, "runs")) || readdirSync(join(out, "runs")).length === 0, "no run directory may exist after credential preflight refusal")
+  })
+
+  await check("issue105: resolved commandcode credential stays out of all files and logs (sentinel scan)", () => {
+    const task = manifest.tasks.find((t) => t.id === "long-coding")!
+    const route = "commandcode/deepseek/deepseek-v4.1-flash"
+    const sentinel = "SENTINEL_CMD_KEY_DO_NOT_LEAK_105"
+    const workRoot = join(root, "issue105-sentinel-config")
+    mkdirSync(workRoot, { recursive: true })
+    const stubs = makeStubArtifacts("issue105-sentinel-stubs")
+    const plan = buildCleanEnv({
+      arm: "control",
+      task,
+      manifest: { ...manifest, model: { ...manifest.model, route, provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", canonical_route: "deepseek/deepseek-v4.1-flash" } },
+      runId: "sentinel-run",
+      workRoot,
+      modelRoute: route,
+      credential: { source: "env", dbPath: "", parentEnv: { CMD_API_KEY: sentinel } },
+      opencodeBin: stubs.opencodeBin,
+      folderPlugin: stubs.folderPlugin,
+      folderDaemon: stubs.folderDaemon,
+      biliPlugin: stubs.biliPlugin,
+      contextLimit: task.window_tokens,
+      serverPassword: "sentinel-test-password",
+    } as any)
+    ok(plan.secretEnv?.CMD_API_KEY === sentinel, "resolved secret supplied via child process env only")
+    ok(!JSON.stringify(plan.env ?? {}).includes(sentinel), "secret must not be in clean env snapshot")
+    ok(!JSON.stringify(plan.config).includes(sentinel), "secret must not be in config object")
+    for (const f of walkFiles(workRoot)) {
+      ok(!readFileSync(f, "utf8").includes(sentinel), `secret sentinel leaked into ${f}`)
+    }
+  })
+
+  await check("issue105: quota refusal stops schedule and marks affected run invalid preserving prior data", async () => {
+    const stubs = makeStubArtifacts("issue105-quota")
+    const out = join(root, "issue105-quota-run")
+    const res = await runSuite({
+      suiteDir, outDir: out, tasks: ["long-coding"], arms: [...ARMS], repeats: 3, seed: "quota",
+      caps: highCaps, mode: "fake", credentialSource: "none", fakeQuotaAtOrderIndex: 1,
+      folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin,
+      folderFrozenPlugin: join(suiteDir, "pinned-arm", "plugin"), folderFrozenDaemon: join(suiteDir, "pinned-arm", "daemon", "folder-oc2d"),
+    } as any)
+    const raw0 = JSON.parse(readFileSync(join(out, "runs", readdirSync(join(out, "runs")).sort()[0]!, "raw.json"), "utf8")) as RawLiveRun
+    equal(raw0.status_final, "ok", "prior run preserved")
+    const second = readdirSync(join(out, "runs")).sort()[1]!
+    const raw1 = JSON.parse(readFileSync(join(out, "runs", second, "raw.json"), "utf8")) as RawLiveRun
+    equal(raw1.status_final, "invalid", "quota-affected run status invalid")
+    ok(/429|quota|2056/i.test(String(raw1.reason)), `invalid reason cites quota refusal (got: ${String(raw1.reason)})`)
+    const stop = res.stopReport as any
+    equal(stop.completed, 2, "schedule stops after invalid run")
+    ok(stop.skipped.length === 10, `remaining 10 runs skipped, got ${stop.skipped.length}`)
+    ok(/quota|429|2056/i.test(String(stop.reason)), `stop reason names quota refusal (got: ${String(stop.reason)})`)
+  })
+
+  await check("issue105: blind packets reveal no arm/folder/bili/control/frozen token in ids, filenames, prompt, rubric, metadata", async () => {
+    const stubs = makeStubArtifacts("issue105-blind")
+    const out = join(root, "issue105-blind-run")
+    await runSuite({
+      suiteDir, outDir: out, tasks: ["needle"], arms: [...ARMS], repeats: 3, seed: "blind4",
+      caps: highCaps, mode: "fake", credentialSource: "none",
+      folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin,
+      folderFrozenPlugin: join(suiteDir, "pinned-arm", "plugin"), folderFrozenDaemon: join(suiteDir, "pinned-arm", "daemon", "folder-oc2d"),
+    } as any)
+    const prep = createGradingPackets({ outDir: out, suiteDir, seed: "blind4-seed" })
+    equal(prep.leaks.length, 0, prep.leaks.join("; "))
+    equal(prep.packetIds.length, 12)
+    const forbidden = /\b(folder-frozen|folder-fixed|folder|bili|control|arm|frozen|run_id|order_index)\b/i
+    for (const id of prep.packetIds) ok(!forbidden.test(id), `packet id leaks: ${id}`)
+    for (const f of walkFiles(join(out, "grading", "packets"))) {
+      ok(!forbidden.test(f), `packet filename leaks: ${f}`)
+      const text = readFileSync(f, "utf8")
+      ok(!forbidden.test(text), `packet file ${f} leaks arm token`)
+    }
+    const manifestDoc = JSON.parse(readFileSync(join(out, "grading", "manifest.json"), "utf8")) as { packet_ids_in_presentation_order: string[]; leak_check_passed: boolean }
+    equal(manifestDoc.leak_check_passed, true)
+    ok(!forbidden.test(JSON.stringify(manifestDoc)), "grading manifest metadata leaks arm token")
   })
 
   console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)

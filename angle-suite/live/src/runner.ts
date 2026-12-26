@@ -4,7 +4,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { Budget, validateCaps } from "./budget"
-import { assertLivePreconditions, buildCleanEnv, effectiveBiliCompress, loadBaselineConstants, type CleanEnvPlan } from "./config"
+import { assertLivePreconditions, buildCleanEnv, effectiveBiliCompress, loadBaselineConstants, resolveProviderCredential, type CleanEnvPlan } from "./config"
 import { materializeFixture } from "./fixture"
 import { runFakeAdapter } from "./fake"
 import { runLiveAdapter } from "./live"
@@ -33,6 +33,9 @@ export interface RunnerOptions {
   folderPlugin?: string | null
   folderDaemon?: string | null
   folderSettingsPath?: string | null
+  folderFrozenPlugin?: string | null
+  folderFrozenDaemon?: string | null
+  fakeQuotaAtOrderIndex?: number | null
   biliPlugin?: string | null
   biliDist?: string | null
   biliSettingsPath?: string | null
@@ -60,7 +63,7 @@ const DEFAULT_RUNTIME_MANIFEST = "/tmp/work/angle-runtime/local-manifest.json"
 const DEFAULT_CREDENTIAL_DB = "/mnt/vault/system/opencode/local/share/opencode/opencode.db"
 const BILI_PORTS = [18787, 18431, 18432]
 
-export function resolveDefaults(suiteDir: string, workspaceDir: string): { folderPlugin: string; folderDaemon: string; biliPlugin: string; opencode: string } {
+export function resolveDefaults(suiteDir: string, workspaceDir: string): { folderPlugin: string; folderDaemon: string; folderFrozenPlugin: string; folderFrozenDaemon: string; biliPlugin: string; opencode: string } {
   const pluginCandidates = [
     join(workspaceDir, "plugin"),
     join(suiteDir, "plugin"),
@@ -70,7 +73,9 @@ export function resolveDefaults(suiteDir: string, workspaceDir: string): { folde
   const folderDaemon = existsSync(DEFAULT_FOLDER_DAEMON) ? DEFAULT_FOLDER_DAEMON : join(workspaceDir, "project/target/release/folder-oc2d")
   const biliPlugin = existsSync(DEFAULT_BILI_PLUGIN) ? DEFAULT_BILI_PLUGIN : join(workspaceDir, "..", "billion-context/dist/agent/opencode-native.js")
   const opencode = existsSync(DEFAULT_OPENCODE) ? DEFAULT_OPENCODE : "opencode"
-  return { folderPlugin, folderDaemon, biliPlugin, opencode }
+  const folderFrozenPlugin = join(suiteDir, "pinned-arm", "plugin")
+  const folderFrozenDaemon = join(suiteDir, "pinned-arm", "daemon", "folder-oc2d")
+  return { folderPlugin, folderDaemon, folderFrozenPlugin, folderFrozenDaemon, biliPlugin, opencode }
 }
 
 export interface RuntimeArtifact { role: string; destination: string; sha256: string }
@@ -366,6 +371,21 @@ export function verifyPinnedArmConfiguration(folderPlugin: string | null, folder
     `${path ?? "(unset)"} (${pinned ? "inside pinned-arm" : "outside pinned-arm"})`
   return [
     `mixed pinned-arm configuration refused: folderPlugin and folderDaemon must both be inside or both outside a pinned-arm directory; folderPlugin=${describe(pluginAbs, pluginPinned)}; folderDaemon=${describe(daemonAbs, daemonPinned)}`,
+  ]
+}
+
+/**
+ * The frozen Folder arm must use the pinned-arm package and daemon together;
+ * worktree or mixed paths are refused for that arm.
+ */
+export function verifyFrozenArmConfiguration(folderFrozenPlugin: string | null, folderFrozenDaemon: string | null): string[] {
+  const pluginAbs = folderFrozenPlugin ? resolve(folderFrozenPlugin) : null
+  const daemonAbs = folderFrozenDaemon ? resolve(folderFrozenDaemon) : null
+  const pluginPinned = pluginAbs ? findPinnedArmRoot(pluginAbs) !== null : false
+  const daemonPinned = daemonAbs ? findPinnedArmRoot(daemonAbs) !== null : false
+  if (pluginPinned && daemonPinned) return []
+  return [
+    `folder-frozen arm requires pinned-arm folder plugin and daemon together: plugin=${pluginAbs ?? "(unset)"} (${pluginPinned ? "inside pinned-arm" : "outside pinned-arm"}); daemon=${daemonAbs ?? "(unset)"} (${daemonPinned ? "inside pinned-arm" : "outside pinned-arm"})`,
   ]
 }
 
@@ -682,12 +702,15 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
   const opencodeBin = options.opencodeBin ?? manifest.opencode_bin ?? defaults.opencode
   const folderPlugin = options.folderPlugin ?? defaults.folderPlugin
   const folderDaemon = options.folderDaemon ?? defaults.folderDaemon
+  const folderFrozenPlugin = options.folderFrozenPlugin ?? defaults.folderFrozenPlugin
+  const folderFrozenDaemon = options.folderFrozenDaemon ?? defaults.folderFrozenDaemon
   const biliDist = options.biliDist ?? null
   const biliPlugin = options.biliPlugin ?? (biliDist ? dirname(biliDist) : defaults.biliPlugin)
   const runtimeManifestPath = options.runtimeManifestPath ?? (existsSync(DEFAULT_RUNTIME_MANIFEST) ? DEFAULT_RUNTIME_MANIFEST : null)
   const runtime = loadRuntimeArtifacts(runtimeManifestPath)
   if (runtime.errors.length > 0 && options.mode === "live") throw new Error(runtime.errors.join("; "))
 
+  const modelRoute = manifest.model.route
   const armConfigErrors = verifyPinnedArmConfiguration(folderPlugin, folderDaemon)
   if (armConfigErrors.length > 0) {
     throw new Error(armConfigErrors.join("; "))
@@ -709,6 +732,31 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
     throw new Error(`folder package check failed: ${errorText(error)}`)
   }
 
+  const frozenArmErrors = verifyFrozenArmConfiguration(folderFrozenPlugin, folderFrozenDaemon)
+  if (frozenArmErrors.length > 0) throw new Error(frozenArmErrors.join("; "))
+  const frozenDaemonErrors = verifyPinnedDaemonProvenance(folderFrozenDaemon)
+  if (frozenDaemonErrors.length > 0) throw new Error(`pinned frozen daemon provenance check failed: ${frozenDaemonErrors.join("; ")}`)
+  const frozenPackageErrors = verifyPinnedPackageProvenance(folderFrozenPlugin)
+  if (frozenPackageErrors.length > 0) throw new Error(`pinned frozen package provenance check failed: ${frozenPackageErrors.join("; ")}`)
+  try {
+    hashFolderPackage(folderFrozenPlugin)
+  } catch (error) {
+    throw new Error(`frozen folder package check failed: ${errorText(error)}`)
+  }
+
+  if (options.mode === "live" && (options.credentialSource ?? "db") !== "none") {
+    const provider = modelRoute.split("/")[0] ?? manifest.model.provider
+    const cred = resolveProviderCredential({
+      source: options.credentialSource ?? "db",
+      dbPath: options.credentialDbPath ?? DEFAULT_CREDENTIAL_DB,
+      parentEnv: options.parentEnv ?? process.env,
+      provider,
+    })
+    if (!cred.used) {
+      throw new Error(`live ${provider} provider credential unavailable (${cred.note}); refusing to start paid live run`)
+    }
+  }
+
   const artifacts = { opencode: opencodeBin, folderPlugin, folderDaemon, biliPlugin, biliDist }
   if (options.mode === "live") {
     const verify = verifyArtifacts(artifacts, runtime.artifacts, runtimeManifestPath)
@@ -725,14 +773,15 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
   const runIds: string[] = []
   const skipped: MetaDoc["stop_report"]["skipped"] = []
   let completed = 0
+  let quotaStopReason: string | null = null
+  let invalidRun: string | null = null
   const created_at = nowIso()
-  const modelRoute = manifest.model.route
   const ledgerPath = join(outDir, "ledger.jsonl")
   writeTextSync(ledgerPath, "")
 
   for (const entry of schedule.order) {
     const task = tasks.find((t) => t.id === entry.task)!
-    if (budget.state.capped) {
+    if (budget.state.capped || quotaStopReason !== null) {
       skipped.push({ order_index: entry.order_index, task: entry.task, arm: entry.arm })
       continue
     }
@@ -807,6 +856,8 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       opencodeBin,
       folderPlugin,
       folderDaemon,
+      folderFrozenPlugin,
+      folderFrozenDaemon,
       biliPlugin,
       biliSettingsPath: options.biliSettingsPath,
       folderSettingsPath: options.folderSettingsPath,
@@ -852,6 +903,12 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
         })
         raw = out.raw
         events = out.events
+        if (options.fakeQuotaAtOrderIndex !== undefined && options.fakeQuotaAtOrderIndex !== null && entry.order_index === options.fakeQuotaAtOrderIndex) {
+          raw.status = "invalid"
+          raw.status_final = "invalid"
+          raw.reason = "provider quota refusal: HTTP 429 quota code 2056 (fake simulation)"
+          raw.errors.push(raw.reason)
+        }
       } else {
         const pre = assertLivePreconditions(plan, {
           arm: entry.arm,
@@ -859,6 +916,8 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
           biliPlugin,
           folderPlugin,
           folderDaemon,
+          folderFrozenPlugin,
+          folderFrozenDaemon,
         })
         if (pre.length > 0) throw new Error(`live preconditions failed: ${pre.join("; ")}`)
         if (entry.arm === "bili") {
@@ -948,13 +1007,20 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
     metrics.push(m)
     completed += 1
     appendLedger(ledgerPath, { order_index: entry.order_index, run_id: runId, task: entry.task, arm: entry.arm, repeat: entry.repeat, status: raw.status, reason: raw.reason, requests: raw.requests.length, wallMs: raw.wallMs })
+    if (raw.status_final === "invalid" && quotaStopReason === null) {
+      quotaStopReason = raw.reason ?? "provider quota refusal (HTTP 429)"
+      invalidRun = runId
+    }
   }
 
-  const stopReason = budget.state.capHit ? `cap:${budget.state.capHit}` : null
+  const stopReason = quotaStopReason !== null
+    ? `invalid:${quotaStopReason}`
+    : budget.state.capHit ? `cap:${budget.state.capHit}` : null
   const stopReport: MetaDoc["stop_report"] = {
     capped: budget.state.capped,
     cap_hit: budget.state.capHit,
     reason: stopReason,
+    invalid_run: invalidRun,
     skipped,
     completed,
     total: schedule.order.length,
@@ -1005,6 +1071,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       task: task.id,
       window_tokens: task.window_tokens,
       folder: { ...loadBaselineConstants().folder.expected },
+      "folder-frozen": { ...loadBaselineConstants().folder.expected },
       bili: { ...effectiveBiliCompress(task) },
       control: {},
     })),
