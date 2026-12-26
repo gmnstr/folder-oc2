@@ -11,11 +11,12 @@ import { buildCleanEnv } from "../src/config"
 import { computeRequestCost, sha256Hex } from "../src/util"
 import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts, hashFolderPackage, verifyPinnedDaemonProvenance, verifyPinnedPackageProvenance, verifyPinnedArmConfiguration, resolveDefaults } from "../src/runner"
 import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } from "../src/grading"
-import { ANGLE_IDS, ARMS, type Arm, type RawLiveRun, type ResolvedCaps } from "../src/types"
+import { ANGLE_IDS, ARMS, type Arm, type ManagerEventRec, type RawLiveRun, type ResolvedCaps } from "../src/types"
 import { loadBaselineConstants } from "../src/config"
 import { Budget } from "../src/budget"
 import { categorizeTool, classifySessionTerminalEvent, foldsFromManager, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
-import { computeAngles, type MetricsContext } from "../src/metrics"
+import { computeAngles, computeRunMetrics, type MetricsContext } from "../src/metrics"
+import { extractShorteningEvidence, parseShorteningMarker, summarizeShorteningForReport } from "../src/shortening"
 import { PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON } from "../src/util"
 import { buildExtension5 } from "../src/extension"
 import { gradeProbes } from "../src/scoring"
@@ -396,6 +397,7 @@ async function main(): Promise<void> {
     const report = readFileSync(join(out, "report.md"), "utf8")
     for (const id of ANGLE_IDS) ok(report.includes(id), `report missing angle ${id}`)
     ok(report.includes("measured") && report.includes("unavailable"))
+    ok(report.includes("## Shortening uses (daemon shortening / D2)"), "report must include shortening-use table")
     ok(!report.includes("bili proxy port(s) still listening"), "fake run must not emit bili proxy port cleanup warning")
     const schedule = JSON.parse(readFileSync(join(out, "schedule.json"), "utf8")) as { order: Array<{ arm: string }> }
     ok(checkInterleaving(schedule as never).ok)
@@ -412,6 +414,16 @@ async function main(): Promise<void> {
       ok(existsSync(join(out, "runs", rd, "events.redacted.json")))
       ok(raw.status === "ok" || raw.status === "capped")
       ok(raw.requests.length > 0)
+      const rawShort = raw.shortening
+      ok(rawShort?.schema_version === "angle-suite.live.shortening.v1", "raw must preserve shortening evidence")
+      if (raw.arm === "control") {
+        equal(rawShort!.applicable, false, "control arm shortening is not applicable")
+      } else {
+        equal(rawShort!.state, "unavailable", "fake arm has no shortening record; absent evidence is unavailable")
+        equal(rawShort!.count, null, "absent shortening must not be reported as zero")
+        equal(rawShort!.tokensRemoved, null)
+        equal(rawShort!.charsRemoved, null)
+      }
       const reqTokens = raw.requests.reduce((a, r) => a + r.usage.inputTokens + r.usage.cacheReadTokens + r.usage.cacheWriteTokens + r.usage.outputTokens + (r.usage.reasoningTokens ?? 0), 0)
       tokenTotal += reqTokens
       let rawCost = 0
@@ -1620,6 +1632,318 @@ async function main(): Promise<void> {
     equal(zeroSummariser.reasoningAvailable, true)
     equal(zeroAngles.cost.source, "measured")
     notEqual(zeroAngles.cost.value, null)
+  })
+
+  await check("shortening: exact record counted, absent evidence unavailable, marker/retrieval fields, folds unchanged", () => {
+    const task = manifest.tasks.find((t) => t.id === "long-coding")!
+    const sheet = loadScoringForTask(task, suiteDir).sheet
+    const baseRaw = (over: Partial<RawLiveRun>): RawLiveRun => ({
+      schema_version: "angle-suite.live.raw.v1", run_id: "fake-shortening", schedule_id: "fake-schedule",
+      arm: "folder", task: task.id, repeat: 1, order_index: 0, mode: "fake", status: "ok", reason: null,
+      startedAt: new Date(0).toISOString(), endedAt: new Date(1000).toISOString(),
+      wallMs: 1000, providerMs: 0, localMs: 1000, foldBlockedMs: 0, foldBlockedBuckets: {},
+      requests: [], folds: [], toolCalls: [], managerEvents: [], transcript: [],
+      rawEventsPath: null, finalOutput: "", errors: [], env: {},
+      fixture: { commit: null, expectedCommit: null, path: "", verified: true },
+      caps: { maxRequests: 100, maxTokens: 10_000_000, maxCostUsd: null },
+      model: { route: "fake-route", provider: "fake", id: "fake-model", canonicalRoute: null, recordedRoute: null },
+      configSummary: {}, status_final: "ok", seed: "fake",
+      shortening: extractShorteningEvidence({ arm: "folder" }),
+      ...over,
+    } as RawLiveRun)
+
+    // (a) Explicit shortening record carries exact tokens -> counted exactly.
+    const exactEvent = {
+      seq: 4, tMs: 20, kind: "notice", arm: "folder", tokens: null, raw: JSON.stringify({ kind: "shortening_use" }),
+      detail: {
+        kind: "shortening_use",
+        uses: [{
+          row: 7, seq: 7, charsRemoved: 1234, tokensRemoved: 300,
+          route: "expand(row:7)", kind: "tool_result_shortening",
+          markerPresent: true, retrievalPresent: true,
+          markerText: "…[1234 characters left out; expand(row:7) returns the original]…",
+        }],
+      },
+    } as unknown as ManagerEventRec
+    const exact = extractShorteningEvidence({ arm: "folder", managerEvents: [exactEvent] })
+    equal(exact.state, "measured")
+    equal(exact.applicable, true)
+    equal(exact.count, 1)
+    equal(exact.uses.length, 1)
+    equal(exact.uses[0]!.row, 7)
+    equal(exact.uses[0]!.seq, 7)
+    equal(exact.uses[0]!.charsRemoved, 1234)
+    equal(exact.uses[0]!.tokensRemoved, 300)
+    equal(exact.uses[0]!.tokensRemovedState, "exact")
+    equal(exact.uses[0]!.tokensRemovedSource, "tokensRemoved")
+    equal(exact.charsRemoved, 1234)
+    equal(exact.tokensRemoved, 300)
+    equal(exact.tokensRemovedState, "exact")
+    equal(exact.uses[0]!.route, "expand(row:7)")
+    equal(exact.uses[0]!.markerPresent, true)
+    equal(exact.uses[0]!.retrievalPresent, true)
+    equal(exact.exactTokenUses, 1)
+    equal(exact.unknownTokenUses, 0)
+    ok(summarizeShorteningForReport(exact).includes("tokensRemoved 300"))
+    const exactMetrics = computeRunMetrics(baseRaw({
+      managerEvents: [exactEvent],
+      shortening: exact,
+    }), { sheet, facts: [], probes: [], windowTokens: task.window_tokens }, root)
+    equal(exactMetrics.shortening.tokensRemoved, 300)
+    equal(exactMetrics.details.shortening_summary, summarizeShorteningForReport(exact))
+
+    // Marker parser requires the paired D2 retrieval route `expand(row:<n>)`
+    // with a consistent row; prose or bare row references are not uses.
+    equal(parseShorteningMarker("The draft removed 12 characters for readability."), null, "ordinary prose mentioning removed chars is not a use")
+    equal(parseShorteningMarker("…[42 characters left out; see row:5 for details]…"), null, "removal phrase plus bare row without expand(...) is not a use")
+    equal(parseShorteningMarker("…[42 characters left out; row:7 expand(row:5) returns the original]…"), null, "mismatched row references are not a use")
+    equal(parseShorteningMarker("…[42 characters left out; expand(row:5); expand(row:9)]…"), null, "conflicting expand rows are not a use")
+    equal(parseShorteningMarker("…[42 characters left out; expand(row:5) returns the original]…")?.route, "expand(row:5)")
+    equal(parseShorteningMarker("…[42 characters left out; expand row 5]…"), null, "loose expand row prose is not the emitted marker")
+    equal(parseShorteningMarker("42 characters left out; expand(row:5)"), null, "unanchored removal statement is not a use")
+
+    // Marker-only use: chars exact, tokens NOT carried -> null/unavailable, never 0.
+    const markerText = "…[42 characters left out; expand(row:5) returns the original]…"
+    const parsed = parseShorteningMarker(markerText)
+    ok(parsed, "marker phrase parsed")
+    equal(parsed!.charsRemoved, 42)
+    equal(parsed!.route, "expand(row:5)")
+    equal(parsed!.seq, 5)
+    const markerEvent = {
+      seq: 5, tMs: 30, kind: "notice", arm: "folder", tokens: null, raw: "",
+      detail: { kind: "marker", text: markerText },
+    } as unknown as ManagerEventRec
+    const markerOnly = extractShorteningEvidence({ arm: "folder", managerEvents: [markerEvent] })
+    equal(markerOnly.state, "measured")
+    equal(markerOnly.count, 1)
+    equal(markerOnly.uses[0]!.charsRemoved, 42)
+    equal(markerOnly.tokensRemoved, null)
+    equal(markerOnly.tokensRemovedState, "unavailable")
+    equal(markerOnly.tokensRemoved, null)
+    ok(markerOnly.tokensRemoved !== 0, "absent token count is not zero")
+    equal(markerOnly.knownTokensSum, 0)
+    equal(markerOnly.uses[0]!.retrievalPresent, true)
+
+    // (b) Absent shortening evidence stays unavailable, not zero; refusal offers are not uses.
+    const refusalEvent = {
+      seq: 6, tMs: 40, kind: "refusal", arm: "folder", tokens: null,
+      raw: "refusal: shortening offered but no use recorded",
+      detail: { kind: "refusal", code: "benefit_below_floor", shortening_offered: true, tried: ["digest"], offered: ["shortening"] },
+    } as unknown as ManagerEventRec
+    const absent = extractShorteningEvidence({ arm: "folder", managerEvents: [refusalEvent] })
+    equal(absent.state, "unavailable")
+    equal(absent.count, null, "absent evidence must not be zero uses")
+    equal(absent.tokensRemoved, null)
+    equal(absent.charsRemoved, null)
+    ok(absent.fieldsAvailable.includes("shortening_offered"))
+    ok(absent.fieldsUnavailable.includes("tokensRemoved"))
+    ok(String(absent.reason ?? "").includes("no shortening-use record"))
+    const absentRaw = baseRaw({ managerEvents: [refusalEvent], shortening: absent })
+    const absentMetrics = computeRunMetrics(absentRaw, { sheet, facts: [], probes: [], windowTokens: task.window_tokens }, root)
+    equal(absentMetrics.shortening.state, "unavailable")
+    equal(absentMetrics.shortening.count, null)
+    ok(String(absentMetrics.details.shortening_summary).startsWith("unavailable (evidence:"))
+
+    // Explicit empty shortening channel -> measured zero, distinct from absence.
+    const emptyChannelEvent = {
+      seq: 7, tMs: 50, kind: "notice", arm: "folder", tokens: null, raw: "",
+      detail: { kind: "shortening_summary", shortening: [] },
+    } as unknown as ManagerEventRec
+    const empty = extractShorteningEvidence({ arm: "folder", managerEvents: [emptyChannelEvent] })
+    equal(empty.state, "measured")
+    equal(empty.count, 0)
+    equal(empty.tokensRemoved, 0)
+    equal(empty.tokensRemovedState, "exact")
+
+    // Separate evidence records carrying counts are summed (not collapsed by max);
+    // only true duplicates of the same record are deduplicated.
+    const countRecord = (seq: number, n: number, key = "shorteningCount"): ManagerEventRec => ({
+      seq, tMs: seq * 10, kind: "notice", arm: "folder", tokens: null, raw: "",
+      detail: { kind: "shortening_count", [key]: n },
+    } as unknown as ManagerEventRec)
+    const onePlusOne = extractShorteningEvidence({ arm: "folder", managerEvents: [countRecord(10, 1), countRecord(11, 1)] })
+    equal(onePlusOne.state, "measured")
+    equal(onePlusOne.count, 2, "two separate count=1 records sum to 2")
+    const twoPlusThree = extractShorteningEvidence({ arm: "folder", managerEvents: [countRecord(12, 2), countRecord(13, 3)] })
+    equal(twoPlusThree.count, 5, "count=2 plus count=3 records sum to 5")
+    const duplicateRecord = countRecord(14, 1)
+    const duplicated = extractShorteningEvidence({
+      arm: "folder",
+      managerEvents: [duplicateRecord, JSON.parse(JSON.stringify(duplicateRecord)) as ManagerEventRec],
+    })
+    equal(duplicated.count, 1, "identical duplicate record is not double-counted")
+    const arrayCounts = {
+      seq: 15, tMs: 150, kind: "notice", arm: "folder", tokens: null, raw: "",
+      detail: { kind: "shortening", shortening: [{ count: 2 }, { count: 3 }] },
+    } as unknown as ManagerEventRec
+    const summedArray = extractShorteningEvidence({ arm: "folder", managerEvents: [arrayCounts] })
+    equal(summedArray.state, "measured")
+    equal(summedArray.count, 5, "distinct count-carrying records in one channel sum to 5")
+
+    // Distinct identical marker occurrences count separately; same occurrence re-emitted
+    // across transcript text/preview (or duplicated manager event) dedupes once.
+    const identMarker = "…[42 characters left out; expand(row:5) returns the original]…"
+    const transcriptTwice = extractShorteningEvidence({
+      arm: "folder",
+      transcript: [
+        { role: "user", text: identMarker, toolResultPreview: "" },
+        { role: "tool", text: `prefix ${identMarker} suffix`, toolResultPreview: "" },
+      ] as unknown as RawLiveRun["transcript"],
+    })
+    equal(transcriptTwice.count, 2, "two identical markers at different transcript positions count twice")
+    const transcriptSameMessage = extractShorteningEvidence({
+      arm: "folder",
+      transcript: [{ role: "tool", text: identMarker, toolResultPreview: identMarker }] as unknown as RawLiveRun["transcript"],
+    })
+    equal(transcriptSameMessage.count, 1, "same transcript occurrence re-emitted across fields counts once")
+    const sameOccurrenceDuplicate = extractShorteningEvidence({
+      arm: "folder",
+      managerEvents: [{
+        seq: 20, tMs: 200, kind: "notice", arm: "folder", tokens: null, raw: "",
+        detail: { marker: identMarker, markerText: identMarker, row: 5, route: "expand(row:5)", kind: "marker" },
+      } as unknown as ManagerEventRec],
+    })
+    equal(sameOccurrenceDuplicate.count, 1, "same evidence record duplicated across channels counts once")
+    const distinctOccurrenceRecords = extractShorteningEvidence({
+      arm: "folder",
+      managerEvents: [{
+        seq: 21, tMs: 210, kind: "notice", arm: "folder", tokens: null, raw: "",
+        detail: { kind: "shortening", shortening: [
+          { row: 5, route: "expand(row:5)", kind: "marker", charsRemoved: 42, markerText: identMarker },
+          { row: 5, route: "expand(row:5)", kind: "marker", charsRemoved: 42, markerText: identMarker },
+        ] },
+      } as unknown as ManagerEventRec],
+    })
+    equal(distinctOccurrenceRecords.count, 2, "two explicit identical records at distinct occurrences sum to 2")
+
+    // Explicit control arm: not applicable and no counted uses even with use evidence present.
+    const control = extractShorteningEvidence({ arm: "control", managerEvents: [exactEvent], finalOutput: markerText })
+    equal(control.applicable, false)
+    equal(control.state, "unavailable")
+    equal(control.count, null)
+    equal(control.uses.length, 0)
+
+    // (c) Fold accounting unchanged by shortening event presence.
+    const foldEvents: ManagerEventRec[] = [
+      {
+        seq: 1, tMs: 10, kind: "usage", arm: "folder", tokens: null, raw: "",
+        detail: { call: "summary", fold: "abcdef0123456789abcdef0123456789-1", outcome: "answered", promptChars: 100, ms: 20, usage: { input: 50, output: 10, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, costUsd: 0.1 },
+      } as unknown as ManagerEventRec,
+      {
+        seq: 2, tMs: 20, kind: "notice", arm: "folder", tokens: null, raw: "",
+        detail: { kind: "fold", rows: 2, before: 900, after: 600, handles: ["blk:1"] },
+      } as unknown as ManagerEventRec,
+    ]
+    const foldsWith = foldsFromManager("folder", foldEvents)
+    const foldsWithShortening = foldsFromManager("folder", [...foldEvents, exactEvent])
+    equal(foldsWith.length, 1)
+    equal(foldsWithShortening.length, foldsWith.length)
+    equal(JSON.stringify(foldsWithShortening), JSON.stringify(foldsWith))
+
+    const ctx: MetricsContext = { sheet, facts: [], probes: [], windowTokens: task.window_tokens }
+    const rawNoShort = baseRaw({ managerEvents: foldEvents, folds: foldsWith })
+    const rawWithShort = baseRaw({
+      managerEvents: [...foldEvents, exactEvent],
+      folds: foldsWithShortening,
+      shortening: exact,
+    })
+    rawNoShort.extension5 = buildExtension5(rawNoShort)
+    rawWithShort.extension5 = buildExtension5(rawWithShort)
+    equal(computeAngles(rawWithShort, ctx)["fold-reliability"].value, computeAngles(rawNoShort, ctx)["fold-reliability"].value)
+    equal(computeAngles(rawWithShort, ctx)["fold-reliability"].details.delivered, 1)
+    equal(computeAngles(rawNoShort, ctx)["fold-reliability"].details.delivered, 1)
+  })
+
+  await check("shortening ignores ordinary bili fold aliases", () => {
+    const events = parseManagerText("bili", "[acp-proxy: compress requested 3 range(s): a..b]")
+    equal(events[0]?.kind, "fold_requested")
+    const result = extractShorteningEvidence({ arm: "bili", managerEvents: events })
+    equal(result.state, "unavailable")
+    equal(result.count, null)
+    equal(result.uses.length, 0)
+    const generic = extractShorteningEvidence({ arm: "folder", managerEvents: [{
+      seq: 1, tMs: 0, kind: "notice", arm: "folder", tokens: null, raw: "",
+      detail: { count: 3, text: "ordinary message", seq: 8, row: 9 },
+    } as unknown as ManagerEventRec] })
+    equal(generic.state, "unavailable")
+    equal(generic.count, null)
+  })
+
+  await check("shortening does not count mirrored outputs and errors", () => {
+    const marker = "…[42 characters left out; expand(row:5) returns the original]…"
+    const transcript = [{ role: "assistant", text: marker }] as unknown as RawLiveRun["transcript"]
+    equal(extractShorteningEvidence({ arm: "folder", transcript, finalOutput: marker }).count, 1)
+    equal(extractShorteningEvidence({ arm: "folder", errors: [marker], reason: marker }).count, 1)
+    equal(extractShorteningEvidence({ arm: "folder", finalOutput: marker }).count, 1)
+    equal(extractShorteningEvidence({ arm: "folder", reason: marker }).count, 1)
+  })
+
+  await check("shortening counts summary records once", () => {
+    const result = extractShorteningEvidence({ arm: "folder", managerEvents: [{
+      seq: 1, tMs: 0, kind: "notice", arm: "folder", tokens: null, raw: "",
+      detail: { kind: "shortening_use", count: 1, uses: [{ row: 5, charsRemoved: 42 }] },
+    } as unknown as ManagerEventRec] })
+    equal(result.count, 1)
+    equal(result.uses.length, 1)
+    equal(result.charsRemoved, 42)
+  })
+
+  await check("shortening preserves multiple marker occurrences including long text", () => {
+    const marker = "…[42 characters left out; expand(row:5) returns the original]…"
+    const transcript = [
+      { role: "assistant", text: marker + " " + marker },
+      { role: "tool", text: "", toolResultPreview: "x".repeat(700) + marker + " " + marker },
+    ] as unknown as RawLiveRun["transcript"]
+    const result = extractShorteningEvidence({ arm: "folder", transcript })
+    equal(result.count, 4)
+    equal(result.uses.length, 4)
+    const events = [{
+      seq: 1, tMs: 0, kind: "notice", arm: "folder", tokens: null, raw: "",
+      detail: { kind: "notice", text: "x".repeat(700) + marker + " " + marker },
+    } as unknown as ManagerEventRec]
+    equal(extractShorteningEvidence({ arm: "folder", managerEvents: events }).count, 2)
+  })
+
+  await check("shortening scans full tool results without duplicating previews", () => {
+    const marker = "…[42 characters left out; expand(row:5) returns the original]…"
+    const full = marker + "x".repeat(700) + marker + " " + marker
+    const transcript = [
+      { role: "assistant", text: marker },
+      { role: "tool", text: "", toolResultPreview: full.slice(0, 500) },
+    ] as unknown as RawLiveRun["transcript"]
+    const result = extractShorteningEvidence({ arm: "folder", transcript, toolResultTexts: { 1: full }, finalOutput: marker })
+    equal(result.count, 4)
+    equal(result.uses.length, 4)
+  })
+
+  await check("shortening marker records in arrays count once", () => {
+    const marker = "…[42 characters left out; expand(row:5) returns the original]…"
+    const count = (detail: unknown) => extractShorteningEvidence({ arm: "folder", managerEvents: [{
+      seq: 1, tMs: 0, kind: "notice", arm: "folder", tokens: null, raw: "", detail,
+    } as ManagerEventRec] }).count
+    equal(count({ kind: "shortening", shortening: [{ markerText: marker }] }), 1)
+    equal(count({ projection: [{ kind: "summary", block: 1, at: "u1", covers: ["u1"], text: marker }] }), 1)
+  })
+
+  await check("shortening aggregates cover only their own children", () => {
+    const result = extractShorteningEvidence({ arm: "folder", managerEvents: [{
+      seq: 1, tMs: 0, kind: "notice", arm: "folder", tokens: null, raw: "",
+      detail: { kind: "shortening", shortening: [{ count: 2, row: 5 }, { row: 6 }] },
+    } as ManagerEventRec] })
+    equal(result.count, 3)
+  })
+
+  await check("folder admission shortening preserves estimated tokens separately", () => {
+    const events = parseManagerText("folder", JSON.stringify({ kind: "admission", detail: {
+      shorteningUses: [{ row: 7, charsRemoved: 40000, estimatedTokensRemoved: 12400,
+        route: "expand(row:7)", markerPresent: true, retrievalPresent: true }],
+    } }))
+    const result = extractShorteningEvidence({ arm: "folder", managerEvents: events })
+    equal(result.count, 1)
+    equal(result.uses[0]?.estimatedTokensRemoved, 12400)
+    equal(result.estimatedTokensRemoved, 12400)
+    equal(result.tokensRemoved, null)
+    equal(result.tokensRemovedState, "unavailable")
   })
 
   console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)

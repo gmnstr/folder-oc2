@@ -14,6 +14,7 @@ import type {
 import { ANGLE_IDS } from "./types"
 import { buildExtension5, rawRunTokenTotals } from "./extension"
 import { gradeNeedleFacts, gradeProbes, gradeQuality, gradeRemember, needleCounts } from "./scoring"
+import { extractShorteningEvidence, summarizeShorteningForReport } from "./shortening"
 import {
   PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
   asNumber,
@@ -752,6 +753,17 @@ export function computeRunMetrics(raw: RawLiveRun, ctx: MetricsContext, rawDir: 
   const factResults = facts.length > 0 ? gradeNeedleFacts(raw.finalOutput, facts) : []
   const probeResults = ctx.probes.length > 0 ? gradeProbes(raw.finalOutput, ctx.probes) : []
   const factCounts = needleCounts(factResults)
+  const shortening = raw.shortening && raw.shortening.schema_version === "angle-suite.live.shortening.v1"
+    ? raw.shortening
+    : extractShorteningEvidence({
+      arm: raw.arm,
+      managerEvents: Array.isArray(raw.managerEvents) ? raw.managerEvents : [],
+      transcript: Array.isArray(raw.transcript) ? raw.transcript : [],
+      errors: Array.isArray(raw.errors) ? raw.errors : [],
+      reason: raw.reason,
+      finalOutput: raw.finalOutput,
+      toolCalls: Array.isArray(raw.toolCalls) ? raw.toolCalls : [],
+    })
   return {
     schema_version: "angle-suite.live.metrics.v1",
     run_id: raw.run_id,
@@ -781,11 +793,13 @@ export function computeRunMetrics(raw: RawLiveRun, ctx: MetricsContext, rawDir: 
       }
       : null,
     extension5: raw.extension5,
+    shortening,
     details: {
       model: raw.model,
       fixture: raw.fixture,
       caps: raw.caps,
       extension_note: "Angle 5 trailing tracking fields are carried in extension5; null means unavailable.",
+      shortening_summary: summarizeShorteningForReport(shortening),
     },
   }
 }

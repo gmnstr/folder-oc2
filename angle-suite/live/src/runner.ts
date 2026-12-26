@@ -8,6 +8,7 @@ import { assertLivePreconditions, buildCleanEnv, effectiveBiliCompress, loadBase
 import { materializeFixture } from "./fixture"
 import { runFakeAdapter } from "./fake"
 import { runLiveAdapter } from "./live"
+import { extractShorteningEvidence } from "./shortening"
 import { loadFactsForTask, loadManifest, loadProbesForTask, loadScoringForTask } from "./manifest"
 import { computeRunMetrics } from "./metrics"
 import { buildSchedule, checkInterleaving, parseRepeats } from "./schedule"
@@ -781,6 +782,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
         configSummary: {},
         status_final: "blocked",
         extension5: {} as RawLiveRun["extension5"],
+        shortening: extractShorteningEvidence({ arm: entry.arm, reason: `fixture materialization failed: ${fixture.errors.join("; ") || "commit verification failed"}` }),
         seed,
       }
       writeJsonSync(join(runDir, "raw.json"), raw)
@@ -1086,6 +1088,7 @@ function blockedRaw(input: {
     configSummary: {},
     status_final: "blocked",
     extension5: {} as RawLiveRun["extension5"],
+    shortening: extractShorteningEvidence({ arm: input.entry.arm, reason: input.reason }),
     seed: input.seed,
   }
 }
@@ -1181,6 +1184,70 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
   for (const m of metrics) {
     const a = m.angles
     lines.push(`| ${m.run_id} | ${m.task} | ${m.arm} | ${m.repeat} | ${m.status} | ${fmt(a.latency.value)} | ${fmt(a.tokens.value)} | ${fmt(a.cost.value)} | ${fmt(a["task-quality"].value)} | ${fmt(a.remembrance.value)} | ${fmt(a["false-recall"].value)} | ${fmt(a["fold-reliability"].value)} |`)
+  }
+  lines.push("")
+  lines.push("## Shortening uses (daemon shortening / D2)")
+  lines.push("")
+  lines.push("Exact counts and removed tokens are reported only when raw evidence carries them; absent evidence reads `unavailable`, never zero. `partial` means some uses carried exact values and some did not.")
+  lines.push("")
+  lines.push("| run | task | arm | state | count | chars removed | tokens removed | uses | routes / rows | source |")
+  lines.push("|---|---|---|---|---:|---|---|---|---|---|")
+  for (const m of metrics) {
+    const s = m.shortening
+    if (!s) {
+      lines.push(`| ${m.run_id} | ${m.task} | ${m.arm} | unavailable | n/a | unavailable | unavailable | n/a | n/a | no shortening record |`)
+      continue
+    }
+    if (!s.applicable) {
+      lines.push(`| ${m.run_id} | ${m.task} | ${m.arm} | n/a | n/a | n/a | n/a | n/a | n/a | ${s.reason ?? "control arm"} |`)
+      continue
+    }
+    const count = s.state === "measured" ? String(s.count ?? s.uses.length) : "unavailable"
+    const chars = s.charsRemovedState === "exact" ? String(s.charsRemoved) : s.charsRemovedState === "partial" ? `partial (${s.knownCharsSum} known)` : "unavailable"
+    const tokens = s.tokensRemovedState === "exact" ? String(s.tokensRemoved) : s.tokensRemovedState === "partial" ? `partial (${s.knownTokensSum} known)` : "unavailable"
+    const useDescs = s.uses.length === 0
+      ? "n/a"
+      : s.uses.map((u) => {
+        const parts = [
+          u.route ?? null,
+          u.row !== null ? `row:${u.row}` : u.seq !== null ? `seq:${u.seq}` : null,
+          u.kind ?? null,
+          u.markerPresent ? "marker" : null,
+          u.retrievalPresent ? "retrieval" : null,
+        ].filter((v): v is string => Boolean(v))
+        return parts.length > 0 ? parts.join(" ") : "(fields unavailable)"
+      }).join("; ").replace(/\|/g, "\\|")
+    const src = s.source ?? (s.reason ?? "n/a")
+    lines.push(`| ${m.run_id} | ${m.task} | ${m.arm} | ${s.state} | ${count} | ${chars} | ${tokens} | ${s.uses.length} | ${useDescs} | ${String(src).replace(/\|/g, "\\|")} |`)
+  }
+  lines.push("")
+  const shortGroups = new Map<string, { task: string; arm: string; runs: number; measuredRuns: number; countSum: number; exactTokenUses: number; unknownTokenUses: number; exactCharUses: number; unknownCharUses: number; tokenStates: string[] }>()
+  for (const m of metrics) {
+    const key = `${m.task}#${m.arm}`
+    let g = shortGroups.get(key)
+    if (!g) {
+      g = { task: m.task, arm: m.arm, runs: 0, measuredRuns: 0, countSum: 0, exactTokenUses: 0, unknownTokenUses: 0, exactCharUses: 0, unknownCharUses: 0, tokenStates: [] }
+      shortGroups.set(key, g)
+    }
+    g.runs += 1
+    const s = m.shortening
+    if (s?.applicable && s.state === "measured") {
+      g.measuredRuns += 1
+      g.countSum += s.count ?? 0
+      g.exactTokenUses += s.exactTokenUses
+      g.unknownTokenUses += s.unknownTokenUses
+      g.exactCharUses += s.exactCharUses
+      g.unknownCharUses += s.unknownCharUses
+      g.tokenStates.push(s.tokensRemovedState)
+    }
+  }
+  lines.push("### Shortening uses by task/arm")
+  lines.push("")
+  lines.push("| task | arm | measured runs | uses (measured runs) | chars exact/unknown uses | tokens exact/unknown uses | token aggregate states |")
+  lines.push("|---|---|---:|---:|---|---|---|")
+  for (const key of Array.from(shortGroups.keys()).sort()) {
+    const g = shortGroups.get(key)!
+    lines.push(`| ${g.task} | ${g.arm} | ${g.measuredRuns}/${g.runs} | ${g.measuredRuns > 0 ? g.countSum : "unavailable"} | ${g.exactCharUses}/${g.unknownCharUses} | ${g.exactTokenUses}/${g.unknownTokenUses} | ${g.tokenStates.length > 0 ? g.tokenStates.join(",") : "unavailable"} |`)
   }
   lines.push("")
   lines.push("## Arm-level angle medians (measured runs only)")

@@ -299,6 +299,53 @@ export interface Extension5Rec {
   }
 }
 
+export interface ShorteningUseRec {
+  source_event_seq: number | null
+  source_event_kind: string | null
+  evidence_field: string | null
+  kind: string | null
+  route: string | null
+  row: number | null
+  seq: number | null
+  charsRemoved: number | null
+  charsRemovedState: "exact" | "unavailable"
+  tokensRemoved: number | null
+  tokensRemovedState: "exact" | "unavailable"
+  tokensRemovedSource: string | null
+  estimatedTokensRemoved?: number | null
+  count?: number
+  countSource?: string | null
+  occurrence_id?: string
+  markerPresent: boolean | null
+  markerText: string | null
+  retrievalPresent: boolean | null
+  retrievalRoute: string | null
+}
+
+export interface ShorteningEvidenceRec {
+  schema_version: "angle-suite.live.shortening.v1"
+  applicable: boolean
+  state: "measured" | "unavailable"
+  source: string | null
+  reason: string | null
+  count: number | null
+  uses: ShorteningUseRec[]
+  charsRemoved: number | null
+  charsRemovedState: "exact" | "partial" | "unavailable"
+  tokensRemoved: number | null
+  tokensRemovedState: "exact" | "partial" | "unavailable"
+  knownCharsSum: number | null
+  knownTokensSum: number | null
+  estimatedTokensRemoved?: number | null
+  exactCharUses: number
+  unknownCharUses: number
+  exactTokenUses: number
+  unknownTokenUses: number
+  fieldsAvailable: string[]
+  fieldsUnavailable: string[]
+  note: string | null
+}
+
 export interface RawLiveRun {
   schema_version: "angle-suite.live.raw.v1"
   run_id: string
@@ -332,6 +379,7 @@ export interface RawLiveRun {
   configSummary: Record<string, unknown>
   status_final: RunStatus
   extension5: Extension5Rec
+  shortening: ShorteningEvidenceRec
   seed: string
 }
 
@@ -388,6 +436,7 @@ export interface RunMetrics {
   quality: { score: number; passed_weight: number; total_weight: number; items: Array<{ id: string; matched: boolean; weight: number; missing: string[] }>; grader: Record<string, unknown> } | null
   needle: { facts: NeedleFactResult[]; probes: NeedleProbeResult[]; counts: { exact: number; partial: number; wrong: number; absent: number }; false_recall_count: number } | null
   extension5: Extension5Rec
+  shortening: ShorteningEvidenceRec
   details: Record<string, unknown>
 }
 

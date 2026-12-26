@@ -17,6 +17,7 @@ import type {
   ToolCallRec,
   UsageRec,
 } from "./types"
+import { extractShorteningEvidence } from "./shortening"
 import {
   PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
   asNumber,
@@ -194,6 +195,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
   let finalOutput = ""
   let rawEventsPath: string | null = null
   let toolCalls: ToolCallRec[] = []
+  let toolResultTexts: Record<number, string> = {}
 
   const port = await freePort()
   const base = `http://127.0.0.1:${port}`
@@ -450,6 +452,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
         const parsed = parseMessages(list)
         transcript.push(...parsed.transcript)
         toolCalls = parsed.toolCalls
+        toolResultTexts = parsed.toolResultTexts
         finalOutput = parsed.finalOutput
         // Attach tool result token approximations / request sequence where possible.
         for (const tc of toolCalls) {
@@ -496,7 +499,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
   }
 
   const raw = buildRaw({
-    options, requests, transcript, finalOutput, toolCalls, errors, status, reason,
+    options, requests, transcript, finalOutput, toolCalls, toolResultTexts, errors, status, reason,
     startedAt, t0, providerMs, foldBlockedMs, rawEventsPath, managerEvents, folds,
     env: Object.fromEntries(Object.entries(plan.env ?? {})),
   })
@@ -521,10 +524,11 @@ async function postJson(url: string, auth: string, body: unknown): Promise<Respo
   })
 }
 
-function parseMessages(list: unknown[]): { transcript: RawLiveRun["transcript"]; toolCalls: ToolCallRec[]; finalOutput: string } {
+function parseMessages(list: unknown[]): { transcript: RawLiveRun["transcript"]; toolCalls: ToolCallRec[]; finalOutput: string; toolResultTexts: Record<number, string> } {
   const transcript: RawLiveRun["transcript"] = []
   const toolCalls: ToolCallRec[] = []
   let finalOutput = ""
+  const toolResultTexts: Record<number, string> = {}
   let toolSeq = 0
   let tMs = 0
   for (const rawMessage of list) {
@@ -578,12 +582,13 @@ function parseMessages(list: unknown[]): { transcript: RawLiveRun["transcript"];
           replacedByFoldReceipt: false,
           error: asString(part.error ?? state.error),
         })
+        toolResultTexts[transcript.length] = resultText
         transcript.push({ role: "assistant", tMs, kind: "tool_call", toolName: name, toolInput: input, toolResultPreview: resultText.slice(0, 500) })
       }
     }
     if (msgTexts.length > 0) finalOutput = msgTexts.join("\n")
   }
-  return { transcript, toolCalls, finalOutput }
+  return { transcript, toolCalls, finalOutput, toolResultTexts }
 }
 
 function stringifyResult(value: unknown): string {
@@ -1205,6 +1210,7 @@ function buildRaw(input: {
   requests: RequestRec[]
   transcript: RawLiveRun["transcript"]
   finalOutput: string
+  toolResultTexts?: Record<number, string>
   toolCalls: ToolCallRec[]
   errors: string[]
   status: RunStatus
@@ -1259,6 +1265,16 @@ function buildRaw(input: {
     },
     status_final: input.status,
     extension5: {} as RawLiveRun["extension5"],
+    shortening: extractShorteningEvidence({
+      arm: options.arm,
+      managerEvents: input.managerEvents,
+      transcript: input.transcript,
+      errors: input.errors,
+      reason: input.reason,
+      finalOutput: input.finalOutput,
+      toolCalls: input.toolCalls,
+      toolResultTexts: input.toolResultTexts,
+    }),
     seed: options.seed,
   }
   base.extension5 = buildExtension5(base)

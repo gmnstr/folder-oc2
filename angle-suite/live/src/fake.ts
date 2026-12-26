@@ -20,6 +20,7 @@ import type {
 import { buildExtension5, defaultConfigSummary } from "./extension"
 import { Budget } from "./budget"
 import { computeRequestCost, sha256Hex } from "./util"
+import { extractShorteningEvidence } from "./shortening"
 
 export interface FakeAdapterInput {
   entry: ScheduleEntry
@@ -400,6 +401,15 @@ export function runFakeAdapter(input: FakeAdapterInput): { raw: RawLiveRun; even
 
   const endedAt = new Date(Date.now()).toISOString()
   const finalOutput = buildFinalOutput(task, sheet)
+  const shortening = extractShorteningEvidence({
+    arm: entry.arm,
+    managerEvents,
+    transcript,
+    errors: [],
+    reason,
+    finalOutput,
+    toolCalls,
+  })
   const raw: RawLiveRun = {
     schema_version: "angle-suite.live.raw.v1",
     run_id: input.runId,
@@ -443,6 +453,7 @@ export function runFakeAdapter(input: FakeAdapterInput): { raw: RawLiveRun; even
     },
     status_final: status,
     extension5: {} as RawLiveRun["extension5"],
+    shortening,
     seed: input.seed,
   }
   raw.extension5 = buildExtension5(raw)
