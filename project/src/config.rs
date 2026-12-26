@@ -1247,14 +1247,14 @@ mod config_tests {
         let config = parse(BILI).expect("the bili profile loads");
         let limits = &config.limits;
         assert!(limits.detached_folds);
-        assert_eq!(limits.fold_range_tokens, 20_000);
+        assert_eq!(limits.fold_range_tokens, 45_000);
         assert_eq!(limits.fold_keep_tail_tokens, 8_000);
-        assert_eq!(limits.fold_target_tokens, 2_000);
+        assert_eq!(limits.fold_target_tokens, 4_000);
         assert_eq!(limits.fold_output_floor_tokens, 12_000);
         assert_eq!(limits.tier_mass_share, Ratio::new(35, 100));
         assert!(
             limits.summary_max_tokens >= 4_000,
-            "a 2,000-token summary plus its Constraints section must not be refused"
+            "a 4,000-token summary plus its Constraints section must not be refused"
         );
     }
 

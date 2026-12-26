@@ -117,9 +117,9 @@ for (const name of names) {
 // 4. The default profile pins the baseline fold numbers.
 const bili = await readSettings(profileFile("bili"))
 check("bili turns detached folds on", bili.detached_folds === 1)
-check("bili pins the range trigger at 20000", bili.fold_range_tokens === 20_000, String(bili.fold_range_tokens))
+check("bili pins the range trigger at 45000", bili.fold_range_tokens === 45_000, String(bili.fold_range_tokens))
 check("bili pins the kept tail at 8000", bili.fold_keep_tail_tokens === 8_000, String(bili.fold_keep_tail_tokens))
-check("bili pins the writing target at 2000", bili.fold_target_tokens === 2_000, String(bili.fold_target_tokens))
+check("bili pins the writing target at 4000", bili.fold_target_tokens === 4_000, String(bili.fold_target_tokens))
 check("bili pins the output floor at 12000", bili.fold_output_floor_tokens === 12_000, String(bili.fold_output_floor_tokens))
 check("bili allows a summary of at least 4000 tokens", bili.summary_max_tokens >= 4_000, String(bili.summary_max_tokens))
 

@@ -6,6 +6,29 @@
     "profile": "bili",
     "settingsFile": null,
     "expected": {
+      "fold_range_tokens": 45000,
+      "fold_keep_tail_tokens": 8000,
+      "fold_target_tokens": 4000,
+      "protected_recent_tokens": 20000,
+      "nudge_growth_tokens": 8000,
+      "min_growth_floor": 8000,
+      "min_growth_ratio": 0.45,
+      "tier_nudge_tokens": {
+        "t1": 8000,
+        "t2": 8000,
+        "t3": 20000
+      },
+      "tier_mass_share": 0.35,
+      "summary_max_tokens": 4000,
+      "summariser_input_tokens": 200000,
+      "max_folds_per_turn": 8
+    }
+  },
+  "folder_frozen": {
+    "profile": "bili",
+    "settingsFile": null,
+    "notes": "The frozen folder arm (folder-frozen) runs the pinned-arm copy of bili.json, which keeps the Phase 1 numbers. Its expected constants are the Phase 1 values and do not follow the shipped profile.",
+    "expected": {
       "fold_range_tokens": 20000,
       "fold_keep_tail_tokens": 8000,
       "fold_target_tokens": 2000,
