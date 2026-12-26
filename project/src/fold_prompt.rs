@@ -19,7 +19,7 @@ use crate::digest::sha256;
 /// Version of the templates below. Bump it with any wording change, and update the
 /// digests pinned in the tests on purpose: a digest is the only record of which
 /// text a summary was made from.
-pub const TEMPLATE_VERSION: &str = "v4.1";
+pub const TEMPLATE_VERSION: &str = "v4.2";
 
 /// Output headroom above the writing target. Reasoning tokens count against the
 /// output budget and do not shrink with the target, so the allowance is the target
@@ -69,6 +69,8 @@ Constraints:
 End constraints.
 Write one item per line, each starting with one of those four labels. Copy the user's wording and every identifier exactly; do not paraphrase, shorten or merge them. Add the message ref when available. Leave out labels that have no items; if there are none at all, write "- none". Keep the two marker lines exactly as shown. Do not record a proposal or a guess as a rule or a permission.
 
+Then write "Files read:" with one line per file, in the form "- path: lines A-B, C-D". Copy the lines from the list "Files read in this section" in the section, or from a "Files read:" section in an earlier summary. Write "- none" when there is none. These lines say what was read, not what changed. Never invent or widen a line range. This section does not count toward the target.
+
 Then keep a compact index to the archived originals. Use dense bullets by topic. Aim for at most a tenth of the source length and stop as soon as the index is useful.
 - Give the user's goal. Under "Open objectives:" carry forward unfinished work and the next step.
 - Record outcomes, decisions and reasons, blockers and failed approaches worth avoiding. Distinguish proposals, uncertainty and superseded facts from current state.
@@ -92,6 +94,8 @@ Constraints:
 - lifted: a rule or permission the user withdrew
 End constraints.
 Write one item per line, each starting with one of those four labels. Build the section from the Constraints items of the input summaries: take the union, copying each item exactly, with its label and its message ref. Leave out "- none" and any item that repeats another. A lifted item cancels the rule or allowed item it lifts; leave that rule or allowed item out, and keep the lifted item so the withdrawal stays visible. Where two items disagree, keep both readings and say which is older, by the position of its input summary in the conversation. Keep the two marker lines exactly as shown.
+
+Then write "Files read:" as the union of the input summaries' "Files read:" sections: one line per file, in the form "- path: lines A-B, C-D", with the line ranges merged. Write "- none" when no input has one. Never invent or widen a line range.
 
 Then write the merged index: dense bullets under short headings, keeping the chronology. Keep decisions and their reasons, file paths and identifiers, exact values and error text, what was tried and failed, and what remains open. Where two inputs disagree, keep both readings and say which is older. Preserve distinctions between observed facts, interpretations, unresolved uncertainties, and authorizations. Do not strengthen conclusions beyond their supporting evidence. Do not invent facts that are not in the text. Output the plain-text summary directly; never call fold_expand, fold_search or any tool."#;
 
@@ -308,9 +312,9 @@ mod tests {
 
     #[test]
     fn digests_are_pinned_to_the_exact_template_text() {
-        assert_eq!(TEMPLATE_VERSION, "v4.1");
-        assert_eq!(template_digest(PromptKind::Summary), "aa37cacf64acdffeeff73b2209b07af791af03f49db93e9c16577f632d326050");
-        assert_eq!(template_digest(PromptKind::Rollup), "202eefc02c0eacda90c19075c88ea8676b1d90151df95e44badad820159d3cae");
+        assert_eq!(TEMPLATE_VERSION, "v4.2");
+        assert_eq!(template_digest(PromptKind::Summary), "a14dea9798ed388b22b3b5e148d89ad54b9bc7458f65ce17efda9f3acec5927b");
+        assert_eq!(template_digest(PromptKind::Rollup), "9aa8dad3a0cffa8dfceaf69241b840ff7df117d0835c66a6a99db3c3e452df04");
     }
 
     #[test]

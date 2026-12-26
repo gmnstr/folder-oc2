@@ -124,11 +124,24 @@ const WORKLOAD = ["--workload", "prose", "--turns", "160", "--context", "128000"
  *  Re-recorded for seed 1 when the fold prompt moved to v4.1 (the tool bans name
  *  fold_expand and fold_search instead of the retired `compress`). Calls are unchanged
  *  (batched 9, frozen 12); only the prompt text grew: batched +288 characters,
- *  frozen +384, the template wording itself. */
+ *  frozen +384, the template wording itself.
+ *
+ *  Re-recorded for seed 1 when the fold prompt moved to v4.2 (the `Files read:` section
+ *  in both templates, item 6). The old figures, batched 1046502 and frozen 980055, were
+ *  read from the same check on the v4.1 sources, per call. The new batched total is
+ *  1046502 + 9 x 384 = 1049958, every batched fold prompt having grown by exactly 384
+ *  characters: the summary template grew by 384 and no computed list was in these rows.
+ *  The frozen total is 975261 = 980055 + 4 x 247 (the four rollups, each +247: the rollup
+ *  template grew by 247) + 8 folds moved by -5782 in all. A fold that stays on the same
+ *  rows gains 384; these folds do not stay put. The larger header leaves 384 fewer
+ *  characters for rows, so from the fold at invocation 76 the frozen arm cuts different
+ *  spans (its fold invocations move from 76, 91, 108, 123, 138, 154 to 76, 90, 107, 122,
+ *  138, 153) and the net for those folds is -8854 characters beyond the template. Calls
+ *  are unchanged (batched 9, frozen 12, both arms 4 rollups). */
 const STUB_BASIS: Record<number, { batched: number; frozen: number }> = {
   // Re-recorded after the no-tools line went on the first summary attempt: each summary prompt grows by
   // its 55 characters, 9 of them on batched and 12 on frozen (495 and 660 characters).
-  1: { batched: 1046997, frozen: 980715 },
+  1: { batched: 1050453, frozen: 975921 },
 }
 
 let failures = 0

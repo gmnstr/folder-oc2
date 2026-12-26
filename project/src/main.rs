@@ -81,6 +81,7 @@ mod config;
 // `structure()` when a row is larger than a summary prompt should carry.
 mod digest;
 mod expand_range;
+mod files_read;
 mod fold_gate;
 mod fold_prompt;
 mod former;
@@ -7467,10 +7468,24 @@ impl Session {
                     } else {
                         String::new()
                     };
-                    let mut first_row = true;
+                    // The reads this unit's rows make, listed so the summary can copy them under
+                    // `Files read:`. The list follows the section header, so it counts toward the
+                    // budget as the header does. It is held to an eighth of the unit's bound
+                    // (bound tokens x 4 characters), and is empty when no file was read, which
+                    // keeps those prompts unchanged.
+                    let unit_reads: Vec<serde_json::Value> = unit
+                        .covered
+                        .iter()
+                        .filter_map(|id| host.history.position(*id))
+                        .filter_map(|position| parse_raw(stored_text(&host.history.items()[position].content)))
+                        .collect();
+                    let files = files_read::section_block(
+                        &files_read::from_rows(&unit_reads),
+                        (unit.bound.saturating_mul(4) / 8) as usize,
+                    );
+                    let mut pending_heading = format!("{section_header}{files}");
                     for id in &unit.covered {
-                    let heading = if first_row { section_header.as_str() } else { "" };
-                    first_row = false;
+                    let heading = std::mem::take(&mut pending_heading);
                     // A span is planned from the history the view was issued for, so
                     // an entry that no longer maps to a host id means the id map and
                     // the history disagree. Summarising a shorter set than the model
@@ -15419,7 +15434,7 @@ mod incremental_tests {
         assert_eq!(lines.len(), 1, "one block was made, so one stamp: {text}");
         let stamp: serde_json::Value = serde_json::from_str(lines[0]).expect("a JSON line");
         assert_eq!(stamp["commit_rev"], committed["commit_rev"], "{stamp}");
-        assert_eq!(stamp["template_version"], serde_json::Value::from("v4.1"), "{stamp}");
+        assert_eq!(stamp["template_version"], serde_json::Value::from("v4.2"), "{stamp}");
         assert_eq!(
             stamp["template_digest"],
             serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)),
@@ -15787,7 +15802,7 @@ mod incremental_tests {
         assert_eq!(lines.len(), 1, "one block was made, so one stamp, and it is written once: {text}");
         let stamp: serde_json::Value = serde_json::from_str(lines[0]).expect("a JSON line");
         assert_eq!(stamp["commit_rev"], commit_rev, "{stamp}");
-        assert_eq!(stamp["template_version"], serde_json::Value::from("v4.1"), "{stamp}");
+        assert_eq!(stamp["template_version"], serde_json::Value::from("v4.2"), "{stamp}");
         assert_eq!(
             stamp["template_digest"],
             serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)),

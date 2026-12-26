@@ -35,9 +35,23 @@ pub fn block_title(summary: &str) -> String {
 /// `End constraints.` marker is not relied on, because models often omit it.
 /// Returns an empty string when no line can title the block.
 fn constraints_title(summary: &str) -> String {
+    // The `Files read:` list sits between the constraints and the index. Its path
+    // lines are not a goal, so they are skipped with their heading.
+    let mut in_files = false;
     let lines: Vec<String> = summary
         .lines()
         .map(str::trim)
+        .filter(|line| {
+            if is_files_read_heading(line) {
+                in_files = true;
+                return false;
+            }
+            if in_files && strip_bullet(line).is_some() {
+                return false;
+            }
+            in_files = false;
+            true
+        })
         .filter(|line| !line.is_empty() && !is_constraint_or_marker(line))
         .map(clean_constraint_line)
         .filter(|line| !line.is_empty() && !is_bare_heading(line) && !is_end_marker(line))
@@ -126,6 +140,11 @@ fn is_constraint_keyword(rest: &str) -> bool {
 
 fn is_end_marker(line: &str) -> bool {
     closes_constraints(line)
+}
+
+/// The `Files read:` heading, with or without its emphasis marks.
+fn is_files_read_heading(line: &str) -> bool {
+    plain(line).eq_ignore_ascii_case("Files read:")
 }
 
 /// A label-only line such as `Index:`: no colon inside, 1 to 40 characters, and a
@@ -309,6 +328,14 @@ mod tests {
             assert_eq!(block_title(&plain), "The reader is done", "{header}");
         }
         assert_eq!(block_title("## Constraints:\n- rule: keep x\nEnd constraints.\n\nThe reader is done"), "The reader is done");
+    }
+
+    #[test]
+    fn block_title_skips_the_files_read_list() {
+        let index_only = "Constraints:\n- rule: keep x (user)\nEnd constraints.\nFiles read:\n- src/a.ts: lines 1-120\n- src/b.ts: lines 7\nRefactor the reader";
+        assert_eq!(block_title(index_only), "Refactor the reader");
+        let goal = "Constraints:\n- none\nFiles read:\n- src/a.ts: lines 1-120\nGoal: port block titles\nEnd constraints.";
+        assert_eq!(block_title(goal), "port block titles");
     }
 
     #[test]

@@ -196,7 +196,7 @@ The checks are in `checks/`. Each file opens with a header that says what it che
 `bun checks/<name>.ts`. They fall into these groups:
 
 - wire and envelope: `smoke`, `envelope`, `transport`, `daemon-args`, `settings`;
-- folding: `budget`, `batching`, `groups`, `spans`, `structure`, `tiers`, `bound`, `floor`, `limits`;
+- folding: `budget`, `batching`, `groups`, `spans`, `structure`, `tiers`, `bound`, `floor`, `limits`, `files-read`;
 - projection and digests: `projection`, `projection-digest`, `preserve`, `drift`, `lossless`;
 - durability: `journal`, `lineage`, `recovery`, `durability`, `retry`, `restart`, `lock`, `crash-matrix`;
 - plugin behaviour: `plugin`, `hook`, `accounting`, `handoff-wiring`, `detached-fold`;

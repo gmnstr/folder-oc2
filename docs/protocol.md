@@ -355,7 +355,7 @@ is not an error. The reason then lists the active blocks, at most 20 of them.
 A block handle with no `depth`:
 
 ```json
-{"items":[{"handle":"b1","kind":"block","stamp":{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"aa37cacf…","template_version":"v4.1"},"text":"A short summary of the first three rows.","tier":0}],"ok":true,"page":1,"pages":1,"verb":"expand","version":2}
+{"items":[{"handle":"b1","kind":"block","stamp":{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"a14dea97…","template_version":"v4.2"},"text":"A short summary of the first three rows.","tier":0}],"ok":true,"page":1,"pages":1,"verb":"expand","version":2}
 ```
 
 A block handle with a row range:
@@ -454,7 +454,7 @@ Gate codes: `open`, `within_budget`, `below_economic_range`, `too_few_messages`,
 `gate.trigger` is `pressure_threshold`, `pressure_caller`, `pressure_seam`, `economic` or `null`.
 
 ```json
-{"active_blocks":1,"block_list":[{"first_id":"msg_001","handle":"b1","last_id":"msg_003","tier":0,"title":"A short summary of the first three rows"}],"blocks":1,"commit_rev":1,"compaction":null,"epoch":1,"events":{"path":null,"seq":0},"gate":{"code":"within_budget","line":"no fold: 1,044 of 1,500 tokens, under the fold threshold","open":false,"trigger":null},"history_rev":6,"lock":{"held":true,"path":"/tmp/oc2doc-AMKlkK/.lock"},"messages":6,"ok":true,"open":1,"pending_fold":null,"stamps":[{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"aa37cacf…","template_version":"v4.1"}],"state":"within","state_dir":"/tmp/oc2doc-AMKlkK","tiers":[{"active":true,"children":[],"covers":3,"id":1,"tier":0}],"tokens":1044,"verb":"status","version":2}
+{"active_blocks":1,"block_list":[{"first_id":"msg_001","handle":"b1","last_id":"msg_003","tier":0,"title":"A short summary of the first three rows"}],"blocks":1,"commit_rev":1,"compaction":null,"epoch":1,"events":{"path":null,"seq":0},"gate":{"code":"within_budget","line":"no fold: 1,044 of 1,500 tokens, under the fold threshold","open":false,"trigger":null},"history_rev":6,"lock":{"held":true,"path":"/tmp/oc2doc-AMKlkK/.lock"},"messages":6,"ok":true,"open":1,"pending_fold":null,"stamps":[{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"a14dea97…","template_version":"v4.2"}],"state":"within","state_dir":"/tmp/oc2doc-AMKlkK","tiers":[{"active":true,"children":[],"covers":3,"id":1,"tier":0}],"tokens":1044,"verb":"status","version":2}
 ```
 
 While a fold stands, `gate` is open and its `line` gives the seconds left on the lease:
