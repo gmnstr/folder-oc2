@@ -351,7 +351,8 @@ export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
       settingsAdjusted = fromFile.foldStartTokens !== effective.foldStartTokens
       constantsSource = settingsAdjusted ? `${resolve(settingsPath)} (foldStartTokens adjusted to window-proportional baseline)` : resolve(settingsPath)
     }
-    const biliConfig = { compress }
+    // bili installs newer releases by itself while it runs; the comparison must stay on the pinned build.
+    const biliConfig = { compress, autoUpdate: false, advisoryCheck: false }
     writeJsonSync(join(dirs.config, "billion-context", "billion-context.json"), biliConfig)
     armConfig.bili = {
       plugin: biliPluginPath,

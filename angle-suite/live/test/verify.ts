@@ -1210,6 +1210,11 @@ async function main(): Promise<void> {
     deepEqual(busy, [], "unused port reports free immediately; fake/offline path emits no port warning")
   })
 
+  await check("bili arm cannot replace its pinned build during a run", () => {
+    const src = readFileSync(join(liveDir, "src", "config.ts"), "utf8")
+    ok(/biliConfig = \{ compress, autoUpdate: false, advisoryCheck: false \}/.test(src), "bili self-update and forced advisory install are off")
+  })
+
   await check("request cost accounting handles cached vs uncached and summariser rates", () => {
     const usage = { inputTokens: 600, cacheReadTokens: 400, cacheWriteTokens: 0, outputTokens: 100, reasoningTokens: 50 }
     const fg = computeRequestCost(usage, "main", manifest.prices, null)
