@@ -1071,7 +1071,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       task: task.id,
       window_tokens: task.window_tokens,
       folder: { ...loadBaselineConstants().folder.expected },
-      "folder-frozen": { ...loadBaselineConstants().folder.expected },
+      "folder-frozen": { ...loadBaselineConstants().folder_frozen.expected },
       bili: { ...effectiveBiliCompress(task) },
       control: {},
     })),

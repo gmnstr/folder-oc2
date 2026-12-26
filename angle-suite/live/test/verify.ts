@@ -638,9 +638,10 @@ async function main(): Promise<void> {
     const liveStubs = makeStubArtifacts("package-live-stubs")
     const liveOut = join(root, "package-live")
     await runSuite({
-      suiteDir, outDir: liveOut, tasks: ["needle"], arms: ["folder"], repeats: 1, allowFewerRepeats: true,
+      // The pinned package carries the Phase 1 constants, which only the frozen arm may run with.
+      suiteDir, outDir: liveOut, tasks: ["needle"], arms: ["folder-frozen"], repeats: 1, allowFewerRepeats: true,
       seed: "package-live", caps: highCaps, mode: "live", credentialSource: "none",
-      opencodeBin: liveWrapper, folderPlugin: frozenPlugin, folderDaemon: frozenDaemon,
+      opencodeBin: liveWrapper, folderPlugin: frozenPlugin, folderDaemon: frozenDaemon, folderFrozenPlugin: frozenPlugin, folderFrozenDaemon: frozenDaemon,
       biliPlugin: liveStubs.biliPlugin, biliDist: liveStubs.biliDist, runtimeManifestPath: null,
       taskTimeoutMs: 5000, startupTimeoutMs: 5000,
     })
