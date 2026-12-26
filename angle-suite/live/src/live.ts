@@ -483,6 +483,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
   }
 
   const managerEvents = await readManagerEvents(options.plan as CleanEnvPlanLike, options.arm, warnings)
+  managerEvents.push(...foldCommitEvents(options.arm, scrubSecrets(logLines, secretEnv), managerEvents.length))
   const folds = foldsFromManager(options.arm, managerEvents, requests)
   const summaryRequests = summaryRequestsFromManager(
     options.arm,
@@ -989,6 +990,16 @@ export function pairFoldToFirstMainRequest(deliveredAtMs: number | null, request
   return carrier?.seq ?? null
 }
 
+/** One event per fold the plugin's log says was committed. A turn that commits several folds
+ *  writes one notice, so the notices alone cannot say which summaries were used. */
+export function foldCommitEvents(arm: ManagerEventRec["arm"], serverLog: string, startSeq = 0): ManagerEventRec[] {
+  if (arm !== "folder" && arm !== "folder-frozen") return []
+  const tokens = new Set([...serverLog.matchAll(/fold (\S+): committed in /g)].map((m) => m[1]!))
+  return [...tokens].map((fold, i) => ({
+    seq: startSeq + i + 1, tMs: null, kind: "fold_commit", arm, tokens: null, raw: null, detail: { fold },
+  }))
+}
+
 export function foldsFromManager(
   arm: "folder-frozen" | "folder" | "bili" | "control",
   events: ManagerEventRec[],
@@ -1048,7 +1059,16 @@ export function foldsFromManager(
     }
     const attempts: FolderAttempt[] = []
     let openFoldStarts: number[] = []
-    let foldStartsWithUsage = new Set<number>()
+    const foldStartsWithUsage = new Set<number>()
+    const committed = new Set(events.filter((e) => e.kind === "fold_commit").map((e) => asString(e.detail.fold)))
+    const wasCommitted = (a: FolderAttempt) =>
+      a.kind === "summary" && !a.matched && a.partial.fault == null && a.usageDetail?.fold != null && committed.has(asString(a.usageDetail.fold))
+    // The notice's sizes and rows cover the whole turn, so only one fold of the turn carries them.
+    const markCommitted = (a: FolderAttempt, deliveredAtMs: number | null) => {
+      a.matched = true
+      a.deliveredAtMs = deliveredAtMs
+      Object.assign(a.partial, { delivered: true, deliveredCount: 1, pending: false, commitResult: "folded" })
+    }
     for (const ev of events) {
       const d = ev.detail
       const noticeKind = ev.kind === "notice" ? asString(d.kind) : null
@@ -1094,7 +1114,7 @@ export function foldsFromManager(
             usageDetail: null, noticeDetail: d, deliveredAtMs: ev.tMs, refusalCode: null,
           })
         }
-        foldStartsWithUsage = new Set()
+        for (const a of attempts) if (wasCommitted(a)) markCommitted(a, ev.tMs)
         openFoldStarts = []
         continue
       }
@@ -1163,7 +1183,6 @@ export function foldsFromManager(
           })
         }
         openFoldStarts = []
-        foldStartsWithUsage = new Set()
         continue
       }
       if (noticeKind === "fold_stopped") {
@@ -1172,10 +1191,10 @@ export function foldsFromManager(
         if (last) last.noticeDetail = { ...(last.noticeDetail ?? {}), fold_stopped: d }
       }
     }
+    for (const a of attempts) if (wasCommitted(a)) markCommitted(a, null)
     for (const a of attempts) {
       if (a.kind === "fold_start") {
-        const hasUsage = foldStartsWithUsage.has(a.seq)
-        if (hasUsage) continue
+        if (foldStartsWithUsage.has(a.seq)) continue
         a.partial.pending = false
         a.partial.fault = "abandoned:no-summary-usage"
         a.partial.error = "fold_start recorded without any summary usage event"
@@ -1187,6 +1206,8 @@ export function foldsFromManager(
       }
     }
     for (const a of attempts) {
+      // A start that led to a summary is that summary's attempt, not one of its own.
+      if (a.kind === "fold_start" && foldStartsWithUsage.has(a.seq)) continue
       const usageDetail = a.usageDetail
       const promptTokens = asNumber(usageDetail?.usage ? asRecord(usageDetail.usage).input : null) ?? null
       const detail: Record<string, unknown> = {

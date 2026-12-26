@@ -519,6 +519,8 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
       unpairedDeliveredFoldCount += 1
       continue
     }
+    // Folds committed in one turn travel in one request: count that request once.
+    if (afterFold.some((x) => x.requestSeq === nextMain.seq)) continue
     const p = nextMain.usage.inputTokens + nextMain.usage.cacheReadTokens + nextMain.usage.cacheWriteTokens
     afterFold.push({
       foldSeq: fold.seq,

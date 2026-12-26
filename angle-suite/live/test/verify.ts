@@ -15,7 +15,7 @@ import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } f
 import { ANGLE_IDS, ARMS, type Arm, type ManagerEventRec, type RawLiveRun, type RequestRec, type ResolvedCaps } from "../src/types"
 import { loadBaselineConstants } from "../src/config"
 import { Budget } from "../src/budget"
-import { categorizeTool, classifySessionTerminalEvent, fetchSessionMessages, foldsFromManager, parseMessages, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
+import { categorizeTool, classifySessionTerminalEvent, fetchSessionMessages, foldCommitEvents, foldsFromManager, parseMessages, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
 import { computeAngles, computeRunMetrics, type MetricsContext } from "../src/metrics"
 import { extractShorteningEvidence, parseShorteningMarker, summarizeShorteningForReport } from "../src/shortening"
 import { PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON } from "../src/util"
@@ -2361,6 +2361,27 @@ async function main(): Promise<void> {
       equal(parsed.toolCalls[0]!.id, "t0", "tool calls must be oldest first")
       equal(parsed.finalOutput, "FINAL", "the final answer is the last text, not the first")
     } finally { server.close() }
+  })
+
+  await check("folder folds: every committed summary counts, and one that was not committed still fails", async () => {
+    const at = (s: number) => `2026-12-26T09:49:${String(s).padStart(2, "0")}.000Z`
+    const summary = (fold: string, s: number) => ({ ts: at(s), kind: "usage", detail: { call: "summary", fold, outcome: "answered", usage: { input: 9, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, ms: 5 } })
+    const log = [
+      { ts: at(1), kind: "notice", detail: { kind: "fold_start" } }, summary("aa-1", 2), summary("aa-2", 3), summary("aa-3", 4),
+      { ts: at(5), kind: "notice", detail: { kind: "fold", rows: 9, before: 70000, after: 40000 } },
+      { ts: at(6), kind: "notice", detail: { kind: "fold_start" } }, summary("aa-4", 7),
+      { ts: at(8), kind: "notice", detail: { kind: "fold", rows: 9, before: 70000, after: 40000 } },
+    ].map((e, i) => JSON.stringify({ seq: i + 1, ...e })).join("\n")
+    for (const arm of ["folder", "folder-frozen"] as const) {
+      const evs = parseManagerText(arm, log)
+      const commits = foldCommitEvents(arm, "fold aa-1: committed in 5 ms (model 5 ms)\nfold aa-3: committed in 6 ms\nfold aa-4: committed in 6 ms\nfold aa-2: not committed in the background", evs.length)
+      const folds = foldsFromManager(arm, [...evs, ...commits])
+      equal(folds.length, 4, "a start with a summary is not an attempt of its own")
+      equal(folds.map((f) => f.delivered).join(), "true,false,true,true", `${arm} delivered folds`)
+      equal(folds[1]!.fault, "not-committed")
+      equal(folds.filter((f) => f.beforeContext !== null).length, 2, "one fold per notice carries the turn's sizes")
+    }
+    equal(foldCommitEvents("bili", "fold aa-1: committed in 5 ms").length, 0)
   })
 
   console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)
