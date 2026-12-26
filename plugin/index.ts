@@ -79,6 +79,8 @@ import {
   validateStructure,
 } from "./admission"
 import type { Calibration, Counter, CountOptions, Failure, Structure, Violation } from "./admission"
+import { USAGE_MIN_SAMPLES } from "./admission"
+import { type UsageWatch, startUsageWatch } from "./usage-watch"
 
 export { applyProjection, checkpointEnvelope } from "./projection"
 export type { Message, ProjectionEntry } from "./projection"
@@ -711,6 +713,9 @@ export interface ContextDeps {
   outputs?: Map<string, number>
   /** Per (provider, model) calibration, in memory for the life of the plugin. */
   calibration?: Map<string, Calibration>
+  /** Pairs the host's step counts with the requests this plugin sent (`plugin/usage-watch.ts`). Absent in
+   * a check that does not drive the host's events. */
+  usage?: UsageWatch
   /** Per session: the last request and the array dispatched for it, so a retry of the same
    * body is answered from memory instead of taking a second move (P6). Stored readonly: the
    * array is written into the event and read back, never edited in place, and a mutable
@@ -4372,6 +4377,16 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
   const record = (sent: ReadonlyArray<Message>, view?: { entries: ReadonlyArray<ProjectionEntry>; messages: ReadonlyArray<Message> }): void => {
     rememberSent(sent)
     noteSent(deps, sessionID, view, event, key, fitsArray)
+    // The request as the host is handed it: its JSON in UTF-8 bytes, and the characters outside the
+    // list. The host's step events for it are paired with this note (plugin/usage-watch.ts).
+    const body = bodyOf(sent)
+    if (body !== undefined) {
+      deps.usage?.noteDispatch(sessionID, {
+        key,
+        bytes: new TextEncoder().encode(body).length + overhead.chars,
+        media: (count(sent).media ?? 0) > 0,
+      })
+    }
     if (deps.measured === undefined) return
     try {
       writeSession(deps.measured, sessionID, { ...measureWithBody(sent, bodyOf(sent), partsOf.get(sent)), overhead: overhead.chars, idless: carried, ids: identity })
@@ -5523,7 +5538,6 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         }
         event.messages = final
         record(final, final === messages ? hostView : handoffOf(deps)?.last.get(sessionID))
-        deps.calibration?.set(key, calibration)
         // `dispatch` names the operation that produced the array actually sent. This
         // arm is also reached with no projection applied — no fold, the fold budget
         // spent, the span already tried, the fold abandoned — where `final` is still
@@ -5579,13 +5593,11 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         // The bound the next request will be measured against: the same characters
         // charged at the ratio this admission used, plus any media cost.
         //
-        // `learned: false` is the honest half of this event: the ratio is the seeded
-        // prior (`estimator_prior_tokens_per_char * estimator_safety_factor`) and
-        // stays there for the life of the process. `observeUsage`/`observeOverflow`
-        // (plugin/admission.ts:812, :843) can do the pairing PLAN.md C6.2 asks for,
-        // but nothing this plugin is handed carries a provider input count — the
-        // context hook sees messages/system/tools/options only — so there is no
-        // caller for them here and the ratio must not be read as a measurement.
+        // The ratio is the one this turn read at its start. It stands on the provider's
+        // counts once `USAGE_MIN_SAMPLES` have come in (plugin/usage-watch.ts pairs each
+        // step's count with its request); until then it is the seeded prior
+        // (`estimator_prior_tokens_per_char * estimator_safety_factor`).
+        const learned = calibration.samples.length >= USAGE_MIN_SAMPLES
         deps.events?.append("calibration", sessionID, {
           model: key,
           kind: calibration.kind,
@@ -5596,8 +5608,11 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
           max_overflows: calibration.maxOverflows,
           bound_tokens: finalCount.est,
           untrusted: calibration.kind !== "bounded" && calibration.overflows >= calibration.maxOverflows,
-          learned: false,
-          reason: "the host supplies no token usage to the context hook",
+          samples: calibration.samples.length,
+          learned,
+          reason: learned
+            ? "provider token counts"
+            : `${calibration.samples.length} of ${USAGE_MIN_SAMPLES} provider token counts so far; the seeded prior holds`,
         })
         if (deps.requests !== undefined) {
           // Bounded, so that the arrays of sessions long gone are not held.
@@ -6127,6 +6142,8 @@ export const FolderOpenCode = Plugin.define({
       // mistaken for a human having seen the fold.
       notify: chat,
     }
+    // The host's step counts teach the size estimate; the stream is read in the background.
+    if (deps.calibration !== undefined) deps.usage = startUsageWatch(ctx, { calibrations: deps.calibration, log })
     log(`events are written to ${events.status().path}`)
     info(`status ${JSON.stringify(statusOf(deps))}`)
 
@@ -6167,6 +6184,7 @@ export const FolderOpenCode = Plugin.define({
       // Dispose stops new background folds. A running one may finish; its failures are handled
       // where they occur, so nothing is thrown into the host and the backend queue drains.
       stopDetached(deps)
+      deps.usage?.dispose()
       deps.handoffState = undefined
       deps.summaryRoute = undefined
       releaseBackend(backend)

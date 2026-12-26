@@ -1009,26 +1009,15 @@ const event = () => ({
   )
 }
 
-// (o) F-a2-1, narrowed by R44: the production path has no calibration writer.
+// (o) F-a2-1: the calibration writer lives in plugin/usage-watch.ts, not in the hook.
 //
-// PLAN.md C6.2 wants the ratio learned by pairing the provider's reported input
-// count (uncached + cache-read + cache-write) with the characters measured for
-// *that* request, kept as a running maximum never lowered within a process.
-// `observeUsage` (plugin/admission.ts:812) and `observeOverflow` (:843) implement
-// exactly that pairing and stay exported and tested — they are a seam, not dead
-// code — but nothing the shim is handed carries a provider count: `ContextDeps.ctx`
-// types `session.context` and `generate.text` only (plugin/index.ts:279-284), the
-// single hook it registers is `ctx.session.hook("context", …)`, whose event carries
-// messages, system, tools and options and no usage, and `PluginSpec.setup(context:
-// any)` (plugin/opencode-plugin.d.ts:13-22) declares nothing more — that file is
-// this tree's whole claim about the host. So the ratio cannot leave its seeded
-// prior (`estimator_prior_tokens_per_char * estimator_safety_factor`), and the
-// honest surface is the narrower one this block pins: the plugin carries no
-// calibration writer, and the `calibration` event says the ratio was not learned
-// and why, so a consumer cannot read a constant for a measurement.
+// The ratio is learned from the provider's input counts (uncached + cache-read +
+// cache-write), each paired with the request it answers. The host reports those counts on
+// its step events, so the pairing is done by `plugin/usage-watch.ts`, which is the only
+// production file that calls `observeUsage` or `observeOverflow`. The hook file reads the
+// ratio and writes nothing into it. checks/usage-calibration.ts covers the pairing itself.
 //
-// The seam's own behaviour is asserted in checks/admission.ts; this file only
-// pins what the production path claims.
+// The `calibration` event says whether the ratio stands on counts yet, and why not.
 {
   const { EventLog } = await import("../plugin/events.ts")
   const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
@@ -1041,9 +1030,15 @@ const event = () => ({
   const code = source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:])\/\/[^\n]*/g, "$1 ")
   const writers = ["observeUsage", "observeOverflow"].filter((name) => new RegExp(`\\b${name}\\b`).test(code))
   check(
-    "F-a2-1: the plugin carries no calibration writer",
+    "F-a2-1: the hook file carries no calibration writer",
     writers.length === 0,
-    `plugin/index.ts still names ${writers.join(", ")}, so the import surface claims a learning path this hook has no input for`,
+    `plugin/index.ts still names ${writers.join(", ")}; the pairing that feeds them belongs in plugin/usage-watch.ts`,
+  )
+  const watchSource = readFileSync(join(import.meta.dir, "..", "plugin", "usage-watch.ts"), "utf8")
+  check(
+    "F-a2-1: the usage watch is the writer",
+    /\bobserveUsage\b/.test(watchSource) && /\bforgetUsage\b/.test(watchSource),
+    "plugin/usage-watch.ts does not call observeUsage and forgetUsage",
   )
 
   const dir = mkdtempSync(join(tmpdir(), "acp-hook-a2-1-"))
@@ -1072,8 +1067,8 @@ const event = () => ({
   )
   check(
     "F-a2-1: the calibration event states why the ratio was not learned",
-    typeof detail.reason === "string" && /usage/.test(detail.reason),
-    `reason ${JSON.stringify(detail.reason ?? null)} does not name the missing usage`,
+    typeof detail.reason === "string" && /provider token counts/.test(detail.reason),
+    `reason ${JSON.stringify(detail.reason ?? null)} does not name the missing provider counts`,
   )
   rmSync(dir, { recursive: true, force: true })
 }

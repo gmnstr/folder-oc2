@@ -238,7 +238,7 @@ The checks are in `checks/`. Each file opens with a header that says what it che
 - Recovery is exact or refused. The history is rebuilt from the lineage and checked against the journal's
   binding. A missing or tampered lineage, or a binding the rows cannot rebuild, is refused with
   `code: "recovery"`. A host that really removed rows should `reset`.
-- Token counts are estimates from character counts. They are not a provider's tokenizer count.
+- Token counts are estimates from character counts. They are not a provider's tokenizer count. The plugin's estimate follows the input counts the provider reported for earlier requests of the same model (`plugin/usage-watch.ts`).
 - At most 32 sessions stay resident. Past that, the least recently used session without a pending fold
   is dropped and reopens on its next `sync`. If every resident session has a pending fold, a new
   session is refused with `session_capacity`.

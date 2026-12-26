@@ -578,12 +578,13 @@ for (const test of controlCases) {
 {
   const cal = calibrationOf({ kind: "unbounded", prior: 0.3125, safetyFactor: 1.05, overflowStep: 1.1, maxOverflows: 3 })
   check("calibration: the prior is scaled by the safety factor", Math.abs(cal.ratio - 0.3125 * 1.05) < 1e-9, `${cal.ratio}`)
-  const raised = observeUsage(cal, 1_000, { uncached: 100, cache_read: 200, cache_write: 100 })
+  // Counts are over the 20,000-token floor and over 0.15 tokens per byte to be observed at all.
+  const raised = observeUsage(cal, { bytes: 100_000 }, { uncached: 10_000, cache_read: 20_000, cache_write: 10_000 })
   check("calibration: all three input classes count", Math.abs(raised.ratio - 0.4 * 1.05) < 1e-9, `${raised.ratio}`)
-  const notLowered = observeUsage(raised, 1_000, { uncached: 10, cache_read: 0, cache_write: 0 })
+  const notLowered = observeUsage(raised, { bytes: 100_000 }, { uncached: 30_000, cache_read: 0, cache_write: 0 })
   check("calibration: an observation below the maximum does not lower it", notLowered.ratio === raised.ratio)
   check("calibration: an ignored observation leaves no streak", notLowered.overflows === 0)
-  const noChars = observeUsage(cal, 0, { uncached: 100, cache_read: 0, cache_write: 0 })
+  const noChars = observeUsage(cal, { bytes: 0 }, { uncached: 100_000, cache_read: 0, cache_write: 0 })
   check("calibration: a zero-width observation changes nothing", noChars === cal)
 
   const first = observeOverflow(cal, 1_000, { limit: 400 })
@@ -619,7 +620,7 @@ for (const test of controlCases) {
     seen.join(",") === "retry,retry,estimator_untrusted",
     seen.join(","),
   )
-  const recovered = observeUsage(unbounded, 1_000, { uncached: 500, cache_read: 0, cache_write: 0 })
+  const recovered = observeUsage(unbounded, { bytes: 1_000 }, { uncached: 30_000, cache_read: 0, cache_write: 0 })
   check("calibration: a successful observation clears the streak", recovered.overflows === 0 && recovered.ratio === 1)
 }
 
@@ -681,7 +682,7 @@ for (const test of controlCases) {
   // E2.3: cache-accounting flips make single deltas nonsense (p95 13 tok/char,
   // max 898), so one observation may never push the ratio past one token per byte.
   const cal = calibrationOf({ kind: "unbounded", prior: 0.3125, safetyFactor: 1.05, overflowStep: 1.1, maxOverflows: 3 })
-  const wild = observeUsage(cal, 10, { uncached: 8_000, cache_read: 0, cache_write: 0 })
+  const wild = observeUsage(cal, { bytes: 10_000 }, { uncached: 30_000, cache_read: 0, cache_write: 0 })
   check(
     "calibration: one contaminated observation is held at the ceiling",
     wild.ratio === RATIO_CEILING,

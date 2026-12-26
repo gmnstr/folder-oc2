@@ -418,7 +418,7 @@ export async function runSoak(config: SoakConfig): Promise<RunResult> {
           const wall = Math.round(performance.now() - started)
           if (usage !== null) {
             peak = Math.max(peak, usage.input_tokens)
-            const next = observeUsage(calibration, estChars, {
+            const next = observeUsage(calibration, { bytes: estChars }, {
               uncached: Math.max(0, usage.input_tokens - usage.cached_tokens),
               cache_read: usage.cached_tokens,
               cache_write: 0,

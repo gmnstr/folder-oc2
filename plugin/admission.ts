@@ -27,10 +27,10 @@
  *
  * The estimate is `ceil(ascii_chars * ratio + non_ascii_bytes)`: ASCII at the
  * operating tokens-per-character ratio — in the plugin that is
- * `estimator_prior_tokens_per_char * estimator_safety_factor`, unchanged for the
- * life of the process, because the host supplies no usage to learn from —
- * everything else at its UTF-8 byte length, because that is where a prose-derived
- * ratio fails worst.
+ * `estimator_prior_tokens_per_char * estimator_safety_factor` until the provider's
+ * input counts arrive, then the largest recent count per byte times the safety
+ * factor (`observeUsage`) — everything else at its UTF-8 byte length, because that is
+ * where a prose-derived ratio fails worst.
  */
 import type { ModelKind } from "./settings"
 
@@ -73,9 +73,7 @@ export interface CountOptions {
   readonly kind: ModelKind
   /** Operating ratio: the prior already multiplied by the safety factor.
    *
-   * `observeUsage` can only raise it, and only for a caller that has a provider
-   * count for the request it measured; the plugin has none, so there the ratio is
-   * whatever `calibrationOf` seeded. */
+   * It starts at the seeded prior and moves with the provider's counts (`observeUsage`). */
   readonly ratio: number
   /** Non-payload bytes the byte bound adds for one request. Bounded models only. */
   readonly framingBytes?: number
@@ -909,16 +907,19 @@ export interface TokenUsage {
 
 /** The state of the gate for one (provider, model), in memory only.
  *
- * `ratio` already includes the safety factor. In the plugin it never moves: it is
- * seeded by `calibrationOf` from configuration, and the host supplies no provider
- * count to observe it with — the `calibration` event therefore says
- * `learned: false` and names that reason. `observeUsage`/`observeOverflow` can
- * move it for a caller that does have usage (the checks, the soak driver). Nothing
- * here is durable: calibration is evidence for this process, and a restart starts
- * from the prior. */
+ * `ratio` already includes the safety factor. It starts at `prior`, the seeded
+ * `estimator_prior_tokens_per_char * estimator_safety_factor`, and moves with the
+ * provider's own input counts (`observeUsage`, fed by plugin/usage-watch.ts) and with
+ * overflows (`observeOverflow`). `forgetUsage` puts the prior back. Nothing here is
+ * durable: calibration is evidence for this process, and a restart starts from the
+ * prior. */
 export interface Calibration {
   readonly kind: ModelKind
   readonly ratio: number
+  /** The seeded ratio, safety factor included. */
+  readonly prior: number
+  /** Observations in the window, oldest first: provider input tokens per byte, before the safety factor. */
+  readonly samples: readonly number[]
   readonly overflows: number
   readonly overflowStep: number
   readonly safetyFactor: number
@@ -935,9 +936,12 @@ export interface CalibrationOptions {
 }
 
 export function calibrationOf(options: CalibrationOptions): Calibration {
+  const prior = Math.min(1, options.prior * options.safetyFactor)
   return {
     kind: options.kind,
-    ratio: Math.min(1, options.prior * options.safetyFactor),
+    ratio: prior,
+    prior,
+    samples: [],
     overflows: 0,
     overflowStep: options.overflowStep,
     safetyFactor: options.safetyFactor,
@@ -945,29 +949,53 @@ export function calibrationOf(options: CalibrationOptions): Calibration {
   }
 }
 
-/** A provider-reported input count for one request, paired with the characters
- * measured for *that* request.
+/** Observations kept for the ratio. */
+export const USAGE_WINDOW = 8
+
+/** Observations before the ratio may fall below the prior. */
+export const USAGE_MIN_SAMPLES = 3
+
+/** Counts below this are mostly the fixed part of a request (system prompt, tools,
+ * framing), not its text, so they say little about text density. */
+export const USAGE_MIN_TOKENS = 20_000
+
+/** A count below this tokens-per-byte is one where the provider did not report the
+ * cached part of the input, so it is not a density. */
+export const USAGE_MIN_RATIO = 0.15
+
+/** One request whose provider count is observed. */
+export interface UsageRequest {
+  /** The UTF-8 bytes of the dispatched messages' JSON, plus the characters outside them. */
+  readonly bytes: number
+  /** Whether the request carried media, which the provider does not price by bytes. */
+  readonly media?: boolean
+}
+
+/** Learn from the provider's input count for one request.
  *
- * Nothing in the plugin calls this: the one hook it registers
- * (`ctx.session.hook("context", …)` in `plugin/index.ts`) carries messages,
- * system, tools and options and no usage, and `ContextDeps.ctx` types no usage
- * reader. So the production ratio stays at its seeded prior and the `calibration`
- * event says `learned: false`. Callers today are `checks/admission.ts` and
- * `reports/soak-drive.ts` — a seam for a caller that does have the provider's
- * count, not a production path.
- *
- * The ratio is the running maximum and is never lowered: an observation that came
- * in under the current ratio says nothing about unseen content, and lowering it
- * would trade a guarantee for a number that is smaller today. Uncached, cache-read
- * and cache-write tokens all count — the provider bills all three as input. */
-export function observeUsage(calibration: Calibration, chars: number, usage: TokenUsage): Calibration {
+ * Uncached, cache-read and cache-write tokens all count: the provider bills all three
+ * as input. An observation is ignored when the request had media, when it is under
+ * `USAGE_MIN_TOKENS`, or when it is under `USAGE_MIN_RATIO`; an ignored observation
+ * returns the calibration it was given. Otherwise it is capped at `RATIO_CEILING`,
+ * kept in the window, and the ratio becomes the largest sample times the safety factor,
+ * at most 1. Until `USAGE_MIN_SAMPLES` samples stand the ratio is never below the
+ * prior; from then on it moves both ways. An accepted observation clears the overflow
+ * streak. */
+export function observeUsage(calibration: Calibration, request: UsageRequest, usage: TokenUsage): Calibration {
   const tokens = (usage.uncached ?? 0) + (usage.cache_read ?? 0) + (usage.cache_write ?? 0)
-  if (!(chars > 0) || !(tokens > 0)) return calibration
-  // Clamped before it can reach the running maximum: a delta over one token per
-  // byte is a cache-accounting flip or a model switch, not text density (E2.3), and
-  // the running maximum is never lowered once it has been set.
-  const observed = Math.min(RATIO_CEILING, (tokens / chars) * calibration.safetyFactor)
-  return { ...calibration, ratio: Math.min(1, Math.max(calibration.ratio, observed)), overflows: 0 }
+  if (request.media === true || !(request.bytes > 0) || tokens < USAGE_MIN_TOKENS) return calibration
+  const observed = Math.min(RATIO_CEILING, tokens / request.bytes)
+  if (observed < USAGE_MIN_RATIO) return calibration
+  const samples = [...calibration.samples, observed].slice(-USAGE_WINDOW)
+  const learned = Math.min(1, Math.max(...samples) * calibration.safetyFactor)
+  const ratio = samples.length < USAGE_MIN_SAMPLES ? Math.max(calibration.prior, learned) : learned
+  return { ...calibration, samples, ratio, overflows: 0 }
+}
+
+/** Puts the prior back and forgets the samples. Called when a request may have
+ * been too large for the provider although the samples said it fits. The overflow streak is kept. */
+export function forgetUsage(calibration: Calibration): Calibration {
+  return { ...calibration, ratio: calibration.prior, samples: [] }
 }
 
 export interface OverflowInputs {
@@ -984,9 +1012,9 @@ export interface OverflowResult {
 
 /** Learn from a provider overflow.
  *
- * Same standing as `observeUsage`: the plugin has no provider rejection to feed
- * this (its daemon reports over-budget before dispatch, not the provider after
- * it), so today's callers are the checks and the soak driver.
+ * The plugin has no provider rejection to feed this (its daemon reports over-budget
+ * before dispatch, not the provider after it), so the callers are the checks and the
+ * soak driver.
  *
  * A stated count is a true observation and is used directly. Otherwise the
  * rejection proves only `tokens > limit`, a lower bound on the ratio, so the ratio

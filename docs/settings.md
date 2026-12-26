@@ -118,8 +118,8 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `output_reserve_floor` | 8192 | 8192 | The room a request leaves for the answer. The answer itself may use more: up to the model's own output limit, at most 32,000 tokens, as far as the window has room. |
 | `output_floor_tokens` | 1024 | 1024 | The smallest answer the plugin accepts. |
 | `admission_margin` | 2048 | 2048 | The margin between an admitted estimate and the window. |
-| `estimator_prior_tokens_per_char` | 0.3125 | 0.3125 | The tokens per character the estimate starts from. |
-| `estimator_safety_factor` | 1.05 | 1.05 | The factor applied to the estimate. |
+| `estimator_prior_tokens_per_char` | 0.3125 | 0.3125 | The tokens per character the estimate starts from. It holds until three of the provider's own input counts have arrived for a model. The estimate then follows the largest of the last eight counts per byte, and can fall below the prior. A step that fails for a reason that may be its size puts the prior back. |
+| `estimator_safety_factor` | 1.05 | 1.05 | The factor applied to the estimate, and to the learned ratio. |
 | `overflow_step` | 1.1 | 1.1 | The growth applied to the estimate after an overflow. |
 | `max_consecutive_overflows` | 3 | 3 | The overflows tolerated in a row. |
 | `shared_guidance` | 0 | 0 | `0` keeps the retrieval guidance in each checkpoint. `1` puts it once per projection. It changes the rendered bytes only. |
