@@ -312,7 +312,8 @@ export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
       handoff: "off",
       profile: "bili",
     }
-    const shippedProfile = readShippedFolderProfile(folderPlugin, baseline.folder.expected)
+    const folderBaseline = options.arm === "folder-frozen" ? baseline.folder_frozen : baseline.folder
+    const shippedProfile = readShippedFolderProfile(folderPlugin, folderBaseline.expected)
     plugins.push({ package: folderPlugin, options: folderOptions })
     armConfig[options.arm] = {
       plugin: folderPlugin,
@@ -430,6 +431,7 @@ export interface BaselineConstants {
   schema_version: string
   phase: string
   folder: { profile: string; settingsFile: null; expected: Record<string, unknown> }
+  folder_frozen: { profile: string; settingsFile: null; expected: Record<string, unknown> }
   bili: {
     foldStartRatio: number
     compress: Record<string, unknown>
@@ -515,10 +517,11 @@ export function assertBaselineConfig(plan: CleanEnvPlan, arm: Arm, task?: Pick<T
   const errors: string[] = []
   if (arm === "folder" || arm === "folder-frozen") {
     const cfg = asRecord(plan.armConfig[arm])
-    if (cfg.profile !== baseline.folder.profile) errors.push(`${arm} profile is ${String(cfg.profile)}, expected ${baseline.folder.profile}`)
+    const folderBaseline = arm === "folder-frozen" ? baseline.folder_frozen : baseline.folder
+    if (cfg.profile !== folderBaseline.profile) errors.push(`${arm} profile is ${String(cfg.profile)}, expected ${folderBaseline.profile}`)
     if (cfg.settingsFile !== null) errors.push(`folder settingsFile must be null in Phase 1 baseline, got ${String(cfg.settingsFile)}`)
     const actual = canonical(asRecord(cfg.effectiveConstants))
-    const expected = canonical(baseline.folder.expected)
+    const expected = canonical(folderBaseline.expected)
     if (actual !== expected) errors.push(`folder effective constants differ from pinned Phase 1 baseline: expected ${expected}, got ${actual}`)
   } else if (arm === "bili") {
     const cfg = asRecord(plan.armConfig.bili)

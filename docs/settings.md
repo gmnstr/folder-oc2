@@ -83,21 +83,21 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `version` | 3 | 3 | The file format. Must be `3`. |
 | `leaf_bound_divisor` | 4 | 4 | The share of a window that one leaf fold may spend on the material it replaces. |
 | `rollup_bound_divisor` | 3 | 3 | The same share, for a rollup of summaries. |
-| `frontier_cap` | 2 | 2 | The number of frontier blocks at which the planner offers a merge. |
+| `frontier_cap` | 8 | 2 | The number of frontier blocks at which the planner offers a merge. |
 | `nudge_growth_tokens` | 8000 | 8000 | The pending mass needed before a nudge is worth making. |
 | `min_growth_floor` | 8000 | 8000 | The least growth since the last accepted fold. |
 | `min_growth_ratio` | 0.45 | 0.45 | With `min_growth_floor`: the growth needed is `max(min_growth_floor, ceil(min_growth_ratio × nudge_growth_tokens))`. Inside the pressure band the growth gates are bypassed. |
 | `tier_nudge_tokens` | `t1` 8000, `t2` 8000, `t3` 20000 | same | The pending mass at a rung that justifies distilling it. `t1`, `t2` and `t3` are the thresholds for rungs 1, 2 and 3. A rung above 3 has none. |
-| `max_context_pressure` | 0.75 | 0.75 | Sets the pressure target: this share of the window, less the deductions the plugin makes. A pressure fold starts only when the projection is above three quarters of that target, not at it. Folds continue until the projection is back at or under the target. Example: a 100 000-token window, a share of 0.75 and no deductions give a target of 75 000, and a fold starts above 56 250 tokens; 56 250 itself does not fold. |
+| `max_context_pressure` | 0.9 | 0.75 | Sets the pressure target: this share of the window, less the deductions the plugin makes. A pressure fold starts only when the projection is above three quarters of that target, not at it. Folds continue until the projection is back at or under the target. Example: a 100 000-token window, a share of 0.75 and no deductions give a target of 75 000, and a fold starts above 56 250 tokens; 56 250 itself does not fold. |
 | `min_pressure_benefit_tokens` | 5000 | 5000 | The least tokens a fold must release inside the band before a model call is made. |
 | `min_pressure_benefit_ratio` | 0.01 | 0.01 | The least benefit is the larger of `min_pressure_benefit_tokens` and this share of the window. |
 | `selection` | `keep_recent` 3, `min_covered` 2, `min_release` 0 | same | `keep_recent`: the newest slots never proposed. `min_covered`: the fewest rows a span may replace, at least 2. `min_release`: the fewest tokens a span must release, gross. |
 | `protected_recent_tokens` | 20000 | 20000 | The tail the planner never proposes, in estimated tokens. |
 | `protected_min_rows` | 4 | 4 | The tail the planner never proposes, in rows. |
-| `summary_prompt_chars` | 120000 | 120000 | The bound on the summary prompt, in characters. |
+| `summary_prompt_chars` | 300000 | 120000 | The bound on the summary prompt, in characters. |
 | `summary_row_chars` | 40000 | 40000 | The most characters of one row that go into a summary prompt. A longer row is cut in the prompt. The stored row is not changed. |
 | `span_target_tokens` | 0 | 0 | The size of one unit when a span is cut. `0` proposes the span as one unit. Above `0`, one summary per unit is asked for in one request. |
-| `wide_merge_width` | 1 | 1 | The most neighbouring blocks one merge may consume. `1` is the pair rule. |
+| `wide_merge_width` | 4 | 1 | The most neighbouring blocks one merge may consume. `1` is the pair rule. |
 | `summary_max_tokens` | 4000 | 4000 | The most a summary may be asked to write, in tokens. |
 | `summary_input_share` | 0.75 | 0.75 | The share of the input budget the summary material may take. |
 | `summariser_input_tokens` | 200000 | 200000 | The input budget of the summary model. |
@@ -123,9 +123,9 @@ Each field is in the table once. The value columns give the shipped value in eac
 | `expand_max_tokens` | 8000 | 8000 | The budget one retrieval expansion may spend. |
 | `auto_compression` | 0 | 0 | `1` gives the host the facts it needs to decide whether a ledger can stand in for a span. `0` leaves the proposal unchanged. |
 | `detached_folds` | 1 | 0 | `1`: a fold the plugin is offered is started in the background, and the turn does not wait for it. The result lands on a later turn. `0`: the fold is awaited on the turn. The plugin reads this field. |
-| `fold_range_tokens` | 20000 | 0 | The mass of eligible history that makes a fold due with no pressure. A row nothing can name, such as a notice without an id, ends a stretch of eligible history, and the rows behind it still count. `0` turns the trigger off, and then only the pressure band starts a fold. |
+| `fold_range_tokens` | 45000 | 0 | The mass of eligible history that makes a fold due with no pressure. A row nothing can name, such as a notice without an id, ends a stretch of eligible history, and the rows behind it still count. `0` turns the trigger off, and then only the pressure band starts a fold. |
 | `fold_keep_tail_tokens` | 8000 | 0 | The newest mass that a range fold never touches. A pressure fold keeps `protected_recent_tokens` instead. |
-| `fold_target_tokens` | 2000 | 0 | The writing target of a fold in the summary prompt, in tokens. Above 0 it is a ceiling on the first ask of every fold: a range fold, a pressure fold and a rollup. A range fold's answer is accepted up to twice this, and never above what the fold replaces. Smaller asks that follow from the acceptance bound or from a refused answer stay smaller. `0` sets no ceiling: the bound and `summary_max_tokens` decide the ask. Required when `fold_range_tokens` is above 0. |
+| `fold_target_tokens` | 4000 | 0 | The writing target of a fold in the summary prompt, in tokens. Above 0 it is a ceiling on the first ask of every fold: a range fold, a pressure fold and a rollup. A range fold's answer is accepted up to twice this, and never above what the fold replaces. Smaller asks that follow from the acceptance bound or from a refused answer stay smaller. `0` sets no ceiling: the bound and `summary_max_tokens` decide the ask. Required when `fold_range_tokens` is above 0. |
 | `fold_output_floor_tokens` | 12000 | 12000 | The smallest output allowance a summary call may carry. The daemon uses it for `output_allowance_tokens`, and the plugin sets that as the output limit of the summary request, never above the model's catalogue limit. See [Summary requests](#summary-requests) for the one case without a limit. |
 | `tier_mass_share` | 0.35 | 0 | The least share of the view the summaries of one tier must hold before a range merge. The tier's `tier_nudge_tokens` threshold must be met too. |
 | `models` | see below | see below | Per model, keyed `<provider>/<model>`. |
