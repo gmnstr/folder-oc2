@@ -445,11 +445,9 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
 
     // Fetch session messages for transcript and final output.
     try {
-      const msgRes = await fetch(`${base}/api/session/${sessionId}/message?limit=200`, { headers: { Authorization: auth } })
-      if (msgRes.ok) {
-        const body = asRecord(await msgRes.json())
-        const list = Array.isArray(body.data) ? body.data : (Array.isArray(body.messages) ? body.messages : [])
-        const parsed = parseMessages(list)
+      const fetched = await fetchSessionMessages(base, sessionId, auth)
+      if (fetched.error === null) {
+        const parsed = parseMessages(fetched.messages)
         transcript.push(...parsed.transcript)
         toolCalls = parsed.toolCalls
         toolResultTexts = parsed.toolResultTexts
@@ -459,7 +457,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
           if (tc.requestSeq === null && requests.length > 0) tc.requestSeq = requests[requests.length - 1]!.seq
         }
       } else {
-        errors.push(`message fetch failed: HTTP ${msgRes.status}`)
+        errors.push(`message fetch failed: ${fetched.error}`)
       }
     } catch (err) {
       errors.push(`message fetch error: ${String(err)}`)
@@ -524,7 +522,29 @@ async function postJson(url: string, auth: string, body: unknown): Promise<Respo
   })
 }
 
-function parseMessages(list: unknown[]): { transcript: RawLiveRun["transcript"]; toolCalls: ToolCallRec[]; finalOutput: string; toolResultTexts: Record<number, string> } {
+/**
+ * Every message of a session, oldest first. OpenCode 2.5.1 answers newest first unless asked
+ * otherwise and returns at most 200 per page; a cursor carries its own order, so `order` goes
+ * with the first page only.
+ */
+export async function fetchSessionMessages(base: string, sessionId: string, auth: string): Promise<{ messages: unknown[]; error: string | null }> {
+  const messages: unknown[] = []
+  const seen = new Set<string>()
+  let query = "limit=200&order=asc"
+  for (;;) {
+    const res = await fetch(`${base}/api/session/${sessionId}/message?${query}`, { headers: { Authorization: auth } })
+    if (!res.ok) return { messages, error: `HTTP ${res.status}` }
+    const body = asRecord(await res.json())
+    const page = Array.isArray(body.data) ? body.data : (Array.isArray(body.messages) ? body.messages : [])
+    const next = asString(asRecord(body.cursor).next)
+    messages.push(...page)
+    if (page.length === 0 || !next || seen.has(next)) return { messages, error: null }
+    seen.add(next)
+    query = `limit=200&cursor=${encodeURIComponent(next)}`
+  }
+}
+
+export function parseMessages(list: unknown[]): { transcript: RawLiveRun["transcript"]; toolCalls: ToolCallRec[]; finalOutput: string; toolResultTexts: Record<number, string> } {
   const transcript: RawLiveRun["transcript"] = []
   const toolCalls: ToolCallRec[] = []
   let finalOutput = ""

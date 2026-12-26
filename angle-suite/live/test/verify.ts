@@ -1,6 +1,7 @@
 // Safety: fake-mode verifier only; zero provider calls, all outputs under /tmp/work/angle-live.
 // Run: bun test/verify.ts
 
+import { createServer } from "node:http"
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -14,7 +15,7 @@ import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } f
 import { ANGLE_IDS, ARMS, type Arm, type ManagerEventRec, type RawLiveRun, type RequestRec, type ResolvedCaps } from "../src/types"
 import { loadBaselineConstants } from "../src/config"
 import { Budget } from "../src/budget"
-import { categorizeTool, classifySessionTerminalEvent, foldsFromManager, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
+import { categorizeTool, classifySessionTerminalEvent, fetchSessionMessages, foldsFromManager, parseMessages, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
 import { computeAngles, computeRunMetrics, type MetricsContext } from "../src/metrics"
 import { extractShorteningEvidence, parseShorteningMarker, summarizeShorteningForReport } from "../src/shortening"
 import { PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON } from "../src/util"
@@ -2334,6 +2335,32 @@ async function main(): Promise<void> {
     equal(ud.turnAfterFoldCount, 0, "missing pairing evidence must pair 0 turns")
     equal(ud.turnAfterFoldDelivered.length, 0, "missing pairing evidence must emit empty turnAfterFoldDelivered")
     ok(typeof ud.turnAfterFoldReason === "string" && ud.turnAfterFoldReason.length > 0, "unavailable status must include reason")
+  })
+
+  await check("message fetch: every page, oldest first, so the final answer is the last text", async () => {
+    const all = Array.from({ length: 450 }, (_, i) => ({ id: `m${i}`, type: "assistant", content: [
+      { type: "tool", id: `t${i}`, name: "read", state: { status: "completed", input: { path: `f${i}` }, output: "x" } },
+      ...(i === 3 ? [{ type: "text", text: "EARLY" }] : i === 449 ? [{ type: "text", text: "FINAL" }] : []) ] }))
+    // Same contract as OpenCode 2.5.1: newest first by default, 200 per page, order rejected beside a cursor.
+    const server = createServer((req, res) => {
+      const q = new URL(req.url ?? "/", "http://x").searchParams, cursor = q.get("cursor"), limit = Number(q.get("limit") ?? 50)
+      if (limit > 200 || (cursor && q.get("order"))) { res.writeHead(400); res.end("{}"); return }
+      const c = cursor ? JSON.parse(atob(cursor)) as { at: number; order: string } : { at: 0, order: q.get("order") ?? "desc" }
+      const data = (c.order === "asc" ? all : [...all].reverse()).slice(c.at, c.at + limit)
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ data, cursor: data.length > 0 ? { next: btoa(JSON.stringify({ at: c.at + limit, order: c.order })) } : {} }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const address = server.address()
+    const port = typeof address === "object" && address ? address.port : 0
+    try {
+      const got = await fetchSessionMessages(`http://127.0.0.1:${port}`, "ses_x", "none")
+      equal(got.error, null)
+      const parsed = parseMessages(got.messages)
+      equal(parsed.toolCalls.length, 450, "every page must be read")
+      equal(parsed.toolCalls[0]!.id, "t0", "tool calls must be oldest first")
+      equal(parsed.finalOutput, "FINAL", "the final answer is the last text, not the first")
+    } finally { server.close() }
   })
 
   console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)
