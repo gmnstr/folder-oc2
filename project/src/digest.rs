@@ -90,11 +90,12 @@ pub fn text(seq: u64, raw: &str, max_chars: usize) -> Result<String, Refusal> {
             "a row whose tool call has not finished cannot be digested: its output may still change",
         ));
     }
-    let rendered = rows::render(&value);
+    let pieces = rows::render_pieces(&value);
+    let rendered = rows::join_pieces(&pieces);
     if rendered.trim().is_empty() {
         return Err(Refusal::new("the row renders to nothing, so a digest would say less than the row does"));
     }
-    let digest = build(seq, classified.kind.label(), &rendered, raw, max_chars)?;
+    let digest = build(seq, classified.kind.label(), &pieces, raw, max_chars)?;
     if digest.chars().count() >= rendered.chars().count() {
         return Err(Refusal::new("the digest would not be smaller than the row it replaces"));
     }
@@ -180,32 +181,76 @@ fn saved_output_markers(rendered: &str) -> Vec<&str> {
     found
 }
 
-fn build(seq: u64, kind: &str, rendered: &str, raw: &str, max_chars: usize) -> Result<String, Refusal> {
+/// The marker that stands for cut tool output in a row.
+fn tool_marker(seq: u64, cut: usize) -> String {
+    format!("[… {cut} characters of tool output left out; fold_expand({{ handle: \"row:{seq}\" }}) returns the row; a long row comes in parts …]")
+}
+
+/// The marker for a head/tail cut over a row, naming what kind of material was cut.
+///
+/// A mixed row names both kinds, so the reader knows how much of its own text went
+/// as well as how much tool output. A row of one kind names only that kind.
+fn head_tail_marker(seq: u64, cut: usize, prose: usize, tool: usize, has_prose: bool, has_tool: bool) -> String {
+    match (has_prose, has_tool) {
+        (true, true) => format!(
+            "[… {cut} characters left out ({prose} of the row's own text, {tool} of tool output); fold_expand({{ handle: \"row:{seq}\" }}) returns the row; a long row comes in parts …]"
+        ),
+        (false, true) => tool_marker(seq, cut),
+        _ => format!(
+            "[… {cut} characters of the row's own text left out; fold_expand({{ handle: \"row:{seq}\" }}) returns the row; a long row comes in parts …]"
+        ),
+    }
+}
+
+/// How many characters of a row's rendering, from `from` up to `to`, are its own
+/// text and how many are tool material.
+///
+/// A piece owns its text and the newline after it, so every character of the
+/// rendering belongs to exactly one piece and the two counts add up to `to - from`.
+fn kind_counts(pieces: &[(rows::Piece, String)], from: usize, to: usize) -> (usize, usize) {
+    let (mut prose, mut tool) = (0usize, 0usize);
+    let mut offset = 0usize;
+    for (index, (kind, text)) in pieces.iter().enumerate() {
+        let len = text.chars().count() + usize::from(index + 1 < pieces.len());
+        let end = offset + len;
+        let overlap = end.min(to).saturating_sub(offset.max(from));
+        match kind {
+            rows::Piece::Prose => prose += overlap,
+            rows::Piece::Tool => tool += overlap,
+        }
+        offset = end;
+    }
+    (prose, tool)
+}
+
+fn build(seq: u64, kind: &str, pieces: &[(rows::Piece, String)], raw: &str, max_chars: usize) -> Result<String, Refusal> {
+    let rendered = rows::join_pieces(pieces);
     let chars = rendered.chars().count();
     let hash = sha256(raw.as_bytes());
     let mut header = format!(
         "digest — original retained\nrow: {seq}\nretrieve: fold_expand({{ handle: \"row:{seq}\" }})\nkind: {kind}\nchars: {chars}\nsha256: {hash}\n",
     );
+    let has_prose = pieces.iter().any(|(piece, _)| *piece == rows::Piece::Prose);
+    let has_tool = pieces.iter().any(|(piece, _)| *piece == rows::Piece::Tool);
 
-    // The elision line is short but unbounded in principle; reserve room for it
-    // before splitting the remainder between the head and the tail.
-    const ELISION_ROOM: usize = 48;
-    let fixed = header.chars().count() + ELISION_ROOM;
-    // A ceiling that cannot hold the header and the elision line cannot hold a
-    // digest at all. Refusing says so; emitting one past the ceiling would break
-    // the promise the ceiling makes.
-    if max_chars <= fixed {
+    // The room a head/tail cut needs: its marker at the widest count it could state,
+    // with the two newlines around it. Any cut of this row fits in this reserve.
+    let cut_reserve = head_tail_marker(seq, chars, chars, chars, has_prose, has_tool).chars().count() + 2;
+    let header_chars = header.chars().count();
+    // A ceiling that cannot hold the header and a cut's marker cannot hold a digest
+    // at all. Refusing says so; emitting one past the ceiling would break the promise
+    // the ceiling makes.
+    if max_chars <= header_chars + cut_reserve {
         return Err(Refusal::new(
             "the digest ceiling is too small for a digest's own header, so no digest fits inside it",
         ));
     }
-    let budget = max_chars - fixed;
 
     // The markers are inside the ceiling like everything else. Each one costs its
     // text and a newline; when they do not all fit, the earliest are kept (they are
     // the oldest pointers to material the host truncated) and the count of the ones
     // left out is stated, so a reader knows the digest is not naming every pointer.
-    let markers = saved_output_markers(rendered);
+    let markers = saved_output_markers(&rendered);
     let dropped_line = |remaining: usize| -> String {
         if remaining == 0 {
             String::new()
@@ -213,6 +258,7 @@ fn build(seq: u64, kind: &str, rendered: &str, raw: &str, max_chars: usize) -> R
             format!("[… {remaining} saved-output markers dropped …]\n")
         }
     };
+    let budget = max_chars - header_chars - cut_reserve;
     let mut prefix: Vec<usize> = Vec::with_capacity(markers.len() + 1);
     prefix.push(0);
     for marker in &markers {
@@ -230,30 +276,46 @@ fn build(seq: u64, kind: &str, rendered: &str, raw: &str, max_chars: usize) -> R
     }
     marker_text.push_str(&dropped_line(markers.len() - kept));
 
-    let room = max_chars
-        .saturating_sub(header.chars().count() + marker_text.chars().count() + ELISION_ROOM);
     header.push_str(&marker_text);
-    if chars <= room {
-        header.push_str(rendered);
+    let base = header.chars().count();
+    if base + chars <= max_chars {
+        header.push_str(&rendered);
         return Ok(header);
     }
 
     // A head and a tail of characters, not of lines: one tool output can be a
     // single line longer than the whole budget, and a line-based split would then
     // keep nothing at all rather than the first and the last part of it.
+    let room = max_chars.checked_sub(base + cut_reserve).ok_or_else(|| {
+        Refusal::new("the digest ceiling is too small for a digest's own header, so no digest fits inside it")
+    })?;
     let head_budget = room * 3 / 4;
     let tail_budget = room - head_budget;
     let head: String = rendered.chars().take(head_budget).collect();
     let skip = chars.saturating_sub(tail_budget);
     let tail: String = rendered.chars().skip(skip).collect();
-    let elided = chars.saturating_sub(head.chars().count() + tail.chars().count());
+    let head_len = head.chars().count();
+    let tail_len = tail.chars().count();
+    let cut = chars.saturating_sub(head_len + tail_len);
+    let (prose, tool) = kind_counts(pieces, head_len, head_len + cut);
 
     header.push_str(&head);
-    if elided > 0 {
-        header.push_str(&format!("\n[… {elided} characters elided …]\n"));
+    if cut > 0 {
+        header.push('\n');
+        header.push_str(&head_tail_marker(seq, cut, prose, tool, has_prose, has_tool));
+        header.push('\n');
     }
     header.push_str(&tail);
-    Ok(header)
+    within(header, max_chars)
+}
+
+/// The digest, once it is known to be inside the ceiling. A digest that is not is
+/// refused rather than sent: the ceiling is a promise.
+fn within(digest: String, max_chars: usize) -> Result<String, Refusal> {
+    if digest.chars().count() > max_chars {
+        return Err(Refusal::new("the digest would not fit inside the digest ceiling, so it is not emitted"));
+    }
+    Ok(digest)
 }
 
 /// SHA-256, written out because the daemon has no dependency that offers it and
@@ -381,12 +443,7 @@ mod digest_tests {
         let raw = tool_row(200_000, None);
         let text = text(0, &raw, CEILING).expect("digestible");
         assert!(text.chars().count() <= CEILING, "{} characters", text.chars().count());
-        let elided: usize = text
-            .split("characters elided")
-            .next()
-            .and_then(|head| head.rsplit("[… ").next())
-            .and_then(|count| count.trim().parse().ok())
-            .unwrap_or(0);
+        let (elided, _, _) = marker_at(&text);
         assert!(elided > 150_000, "the elision states what it dropped, got {elided}");
     }
 
@@ -519,6 +576,145 @@ mod digest_tests {
             digest.contains(&format!("{dropped} saved-output markers dropped")),
             "the digest says how many pointers it could not keep:\n{digest}"
         );
+    }
+
+    /// A row of parts, the shape a real assistant row has.
+    fn parts_row(parts: Vec<Value>) -> String {
+        serde_json::json!({"type": "assistant", "content": parts}).to_string()
+    }
+
+    fn prose_part(text: &str) -> Value {
+        serde_json::json!({"type": "text", "text": text})
+    }
+
+    fn output_part(text: &str) -> Value {
+        serde_json::json!({
+            "type": "tool",
+            "name": "bash",
+            "state": {
+                "status": "completed",
+                "input": {"command": "cat big.log"},
+                "content": [{"type": "text", "text": text}]
+            }
+        })
+    }
+
+    /// The pieces of a stored row, rendered the way the digest renders them.
+    fn pieces_of(raw: &str) -> Vec<(rows::Piece, String)> {
+        rows::render_pieces(&serde_json::from_str::<Value>(raw).expect("test rows are JSON"))
+    }
+
+    /// Where a digest's body starts: after its header's sha256 line.
+    fn body_of(digest: &str) -> &str {
+        let at = digest.find("sha256: ").expect("the header names the stored bytes");
+        let end = at + digest[at..].find('\n').expect("the sha256 line ends");
+        &digest[end + 1..]
+    }
+
+    /// The first cut marker in `s`: its count, and the byte range it occupies.
+    fn marker_at(s: &str) -> (usize, usize, usize) {
+        for (at, _) in s.match_indices("[… ") {
+            let rest = &s[at + "[… ".len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() && rest[digits.len()..].starts_with(" characters") {
+                let end = at + s[at..].find("…]").expect("a marker closes") + "…]".len();
+                return (digits.parse().expect("the count is a number"), at, end);
+            }
+        }
+        panic!("no cut marker in:\n{s}");
+    }
+
+    /// A head/tail cut of a whole rendering is exact: the head and the tail are the
+    /// rendering's own start and end, and the counts add up to the whole.
+    fn assert_exact_cut(digest: &str, rendering: &str) -> (usize, usize) {
+        let body = body_of(digest);
+        let (count, start, end) = marker_at(body);
+        let head = body[..start].strip_suffix('\n').expect("a newline before the marker");
+        let tail = body[end..].strip_prefix('\n').expect("a newline after the marker");
+        assert!(rendering.starts_with(head), "the head is the rendering's own start");
+        assert!(rendering.ends_with(tail), "the tail is the rendering's own end");
+        let total = rendering.chars().count();
+        assert_eq!(
+            head.chars().count() + count + tail.chars().count(),
+            total,
+            "the marker states exactly what was left out:\n{digest}"
+        );
+        (head.chars().count(), count)
+    }
+
+    #[test]
+    fn a_mixed_row_with_too_much_prose_names_both_kinds_and_counts_them_exactly() {
+        // The row's own text is 30,000 characters: more than the ceiling can keep
+        // whole, so the whole rendering is cut head and tail and the marker names
+        // how much of each kind was left out.
+        let prose = "word ".repeat(6_000);
+        let tool = "Ω".repeat(100_000);
+        let raw = parts_row(vec![prose_part(&prose), output_part(&tool)]);
+        let digest = text(11, &raw, CEILING).expect("digestible");
+        assert!(digest.chars().count() <= CEILING, "{} characters", digest.chars().count());
+        let rendering = join_for_test(&pieces_of(&raw));
+        let (head, count) = assert_exact_cut(&digest, &rendering);
+
+        let body = body_of(&digest);
+        let (_, start, end) = marker_at(body);
+        let marker = &body[start..end];
+        let named: Vec<usize> = marker
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|digits| !digits.is_empty())
+            .map(|digits| digits.parse().expect("a count"))
+            .collect();
+        assert!(marker.contains("(") && marker.contains("of the row's own text, ") && marker.contains("of tool output)"), "{marker}");
+        assert_eq!(named[1] + named[2], count, "the prose and tool counts add up to the total: {marker}");
+
+        // The head is all prose and the tail is all tool output, so the kinds are
+        // exact. The prose piece owns the newline after it, so the prose left out is
+        // the prose past the head plus that newline; the tool output left out is the
+        // tool output before the tail.
+        let prose_len = prose.chars().count();
+        let tool_len = pieces_of(&raw)[1].1.chars().count();
+        let tail_len = rendering.chars().count() - head - count;
+        assert_eq!(named[1], prose_len + 1 - head, "the prose left out is the prose past the head");
+        assert_eq!(named[2], tool_len - tail_len, "the tool output left out is the tool output before the tail");
+    }
+
+    /// The rendering of a row's pieces, joined the way the digest joins them.
+    fn join_for_test(pieces: &[(rows::Piece, String)]) -> String {
+        pieces.iter().map(|(_, text)| text.as_str()).collect::<Vec<&str>>().join("\n")
+    }
+
+    #[test]
+    fn a_prose_only_row_says_its_own_text_was_left_out() {
+        let prose = "é€漢".repeat(10_000);
+        let raw = serde_json::json!({"type": "user", "text": prose}).to_string();
+        let digest = text(2, &raw, CEILING).expect("digestible");
+        assert!(digest.chars().count() <= CEILING);
+        let (_, start, end) = marker_at(body_of(&digest));
+        assert!(body_of(&digest)[start..end].contains("characters of the row's own text left out"), "{digest}");
+        assert_exact_cut(&digest, &prose);
+    }
+
+    #[test]
+    fn a_tool_only_row_says_tool_output_was_left_out() {
+        let tool = "Ω".repeat(100_000);
+        let raw = parts_row(vec![output_part(&tool)]);
+        let digest = text(4, &raw, CEILING).expect("digestible");
+        assert!(digest.chars().count() <= CEILING);
+        let (_, start, end) = marker_at(body_of(&digest));
+        assert!(body_of(&digest)[start..end].contains("characters of tool output left out"), "{digest}");
+        assert!(body_of(&digest)[start..end].contains("fold_expand({ handle: \"row:4\" }) returns the row; a long row comes in parts"), "{digest}");
+        assert_exact_cut(&digest, &join_for_test(&pieces_of(&raw)));
+    }
+
+    #[test]
+    fn a_mixed_row_stays_inside_every_ceiling_with_exact_counts() {
+        let prose = "café — 漢字 €5 ".repeat(200);
+        let tool = "数据Ω".repeat(20_000);
+        let raw = parts_row(vec![output_part(&tool), prose_part(&prose), output_part(&tool)]);
+        for ceiling in [1_000usize, 2_000, 4_000, 8_000, 16_000, 40_000] {
+            let digest = text(7, &raw, ceiling).expect("digestible at every ceiling tested");
+            assert!(digest.chars().count() <= ceiling, "{} characters is past {ceiling}", digest.chars().count());
+            assert!(digest.contains("characters"), "every cut says what it left out at {ceiling}:\n{digest}");
+        }
     }
 
     #[test]

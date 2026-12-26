@@ -57,6 +57,7 @@ fold: a summary to write for a run of rows.
 | `held` | `{"count", "digest"}`, the prefix the caller believes the daemon holds. Only the rows after it are sent. A wrong count or digest gets a `resync` answer that gives the daemon's own `held`. `held` and `base` cannot both be sent. |
 | `fold_token` | A fold token from a commit whose reply was lost. The reply says whether that fold was applied. |
 | `augmentation` | An array of `{"kind", "slot", "text"}`. When present it replaces the whole set. `[]` clears it. |
+| `prompt_in_view` | `true` says the conversation the summary call sends already shows the rows the fold covers. A fold offered in reply carries `prompt_in_view`. Without it the reply is unchanged. |
 | `measured`, `overhead`, `deficit`, `evidence` | The plugin's measurements of the request it dispatched, and the caller's own evidence of overshoot. The daemon keeps them for the next fold decision. The test runs did not exercise them. |
 
 ### Reply
@@ -104,7 +105,9 @@ A move is one of these.
 - `{"kind":"digest","row":…,"seq":…,"chars":…,"accept":…}`: one row longer than `summary_row_chars` was
   replaced by an excerpt of itself, without a model. It is in the projection as a `summary`. The
   last user message, those before it that no answer followed, and other text in the protected tail
-  are never taken.
+  are never taken. Only a row whose content is tool output is digested: an assistant row with its own
+  text beside a tool part is never digested. The digest's cut names the exact number of characters it
+  left out and the `fold_expand` call that returns the whole row.
 - `{"kind":"omit","id":…,"rows":…,"tokens":…}`: that many rows of one tool exchange, from `id` on, are
   withheld from now on. A `marker` stands for them.
 - `{"kind":"decompose","block":…,"parts":…,"accept":…}`: a merged summary over its bound was
@@ -124,6 +127,7 @@ The `fold` object:
 | `output_allowance_tokens` | The cap on what the model may emit. It is `summary_target_tokens` plus a fixed headroom, and never below `fold_output_floor_tokens`. It is not a length to write to. |
 | `units` | One entry per checkpoint: `{"sources", "span", "bound_tokens", "summary_target_tokens"}`. A fold without batching has one unit that repeats the whole fold. |
 | `prompt` | The instruction to the summariser, with the rows it covers. Each row is cut to `summary_row_chars` characters in the prompt. The stored row is not changed. |
+| `prompt_in_view` | Present only when the sync sent `prompt_in_view: true`. The same prompt with each covered row replaced by one pointer line, `(shown above: N characters, starts "…", ends "…")`, which gives the row's size and its first and last 80 characters. A row no longer than its pointer is quoted as it is. A rollup's child summary is named `(shown above as blk:<n>: …)`. One sentence before the first pointer says the rows named below are in the conversation above, so only those rows are summarised. The size and digest decisions are made on `prompt`. A standing fold offers this field to any sync that asks for it, also when the first offer had none. |
 
 A fold is offered only when the gate is open. The gate is reported by `status`.
 
@@ -353,7 +357,7 @@ is not an error. The reason then lists the active blocks, at most 20 of them.
 A block handle with no `depth`:
 
 ```json
-{"items":[{"handle":"b1","kind":"block","stamp":{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"4607e9f8…","template_version":"v4"},"text":"A short summary of the first three rows.","tier":0}],"ok":true,"page":1,"pages":1,"verb":"expand","version":2}
+{"items":[{"handle":"b1","kind":"block","stamp":{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"a14dea97…","template_version":"v4.2"},"text":"A short summary of the first three rows.","tier":0}],"ok":true,"page":1,"pages":1,"verb":"expand","version":2}
 ```
 
 A block handle with a row range:
@@ -452,7 +456,7 @@ Gate codes: `open`, `within_budget`, `below_economic_range`, `too_few_messages`,
 `gate.trigger` is `pressure_threshold`, `pressure_caller`, `pressure_seam`, `economic` or `null`.
 
 ```json
-{"active_blocks":1,"block_list":[{"first_id":"msg_001","handle":"b1","last_id":"msg_003","tier":0,"title":"A short summary of the first three rows"}],"blocks":1,"commit_rev":1,"compaction":null,"epoch":1,"events":{"path":null,"seq":0},"gate":{"code":"within_budget","line":"no fold: 1,044 of 1,500 tokens, under the fold threshold","open":false,"trigger":null},"history_rev":6,"lock":{"held":true,"path":"/tmp/oc2doc-AMKlkK/.lock"},"messages":6,"ok":true,"open":1,"pending_fold":null,"stamps":[{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"4607e9f8…","template_version":"v4"}],"state":"within","state_dir":"/tmp/oc2doc-AMKlkK","tiers":[{"active":true,"children":[],"covers":3,"id":1,"tier":0}],"tokens":1044,"verb":"status","version":2}
+{"active_blocks":1,"block_list":[{"first_id":"msg_001","handle":"b1","last_id":"msg_003","tier":0,"title":"A short summary of the first three rows"}],"blocks":1,"commit_rev":1,"compaction":null,"epoch":1,"events":{"path":null,"seq":0},"gate":{"code":"within_budget","line":"no fold: 1,044 of 1,500 tokens, under the fold threshold","open":false,"trigger":null},"history_rev":6,"lock":{"held":true,"path":"/tmp/oc2doc-AMKlkK/.lock"},"messages":6,"ok":true,"open":1,"pending_fold":null,"stamps":[{"block":1,"commit_rev":1,"policy_digest":"2149d050…","template_digest":"a14dea97…","template_version":"v4.2"}],"state":"within","state_dir":"/tmp/oc2doc-AMKlkK","tiers":[{"active":true,"children":[],"covers":3,"id":1,"tier":0}],"tokens":1044,"verb":"status","version":2}
 ```
 
 While a fold stands, `gate` is open and its `line` gives the seconds left on the lease:

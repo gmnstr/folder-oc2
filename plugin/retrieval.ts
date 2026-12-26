@@ -408,23 +408,51 @@ function targetFor(
  * nothing twice — the editor has no "already added" answer to ask for. */
 const REGISTERED = new WeakSet<object>()
 
-/** Bound each tool result by both bytes and lines without modifying the payload.
- * A digest prevents a continuation from silently joining different daemon pages. */
-function expansionParts(text: string): string[] {
+/** The daemon's token estimate (`CHARS_PER_TOKEN` in its budget module): code points
+ * divided by 4, rounded up. The plugin counts the same unit so a part and a page
+ * are measured alike. */
+const CHARS_PER_TOKEN = 4
+
+/** The daemon's default page budget, `expand_max_tokens`, used when the caller set none. */
+const DEFAULT_EXPAND_TOKENS = 8000
+
+/** The host cuts a tool result at 51,200 bytes or 2,000 lines. A part, with its heading
+ * and continuation line, must stay below both, so each part's text is capped below them. */
+const PART_MAX_BYTES = 48_000
+const PART_MAX_LINES = 1_900
+
+/** Tokens in `text` by the daemon's estimate: code points, not UTF-16 units. */
+function tokensOf(text: string): number {
+  return Math.ceil([...text].length / CHARS_PER_TOKEN)
+}
+
+/** Bound each tool result by tokens, bytes and lines without modifying the payload.
+ * `budgetTokens` is the page budget plus what the page's labels cost, so a page the
+ * daemon counts as one page comes back as one part. Walks code points, so a surrogate
+ * pair is never split, and runs in time linear in the text. A digest prevents a
+ * continuation from silently joining different daemon pages. */
+function expansionParts(text: string, budgetTokens: number): string[] {
+  const maxCodePoints = Math.max(1, budgetTokens) * CHARS_PER_TOKEN
   const parts: string[] = []
   let part = ""
-  let count = 0
+  let codePoints = 0
+  let bytes = 0
   let lines = 0
   for (const char of text) {
-    if (count >= 8000 || lines >= 500) {
+    const size = Buffer.byteLength(char, "utf8")
+    const newline = char === "\n" ? 1 : 0
+    // `codePoints > 0` guarantees progress: a part always takes at least one character.
+    if (codePoints > 0 && (codePoints + 1 > maxCodePoints || bytes + size > PART_MAX_BYTES || lines + newline > PART_MAX_LINES)) {
       parts.push(part)
       part = ""
-      count = 0
+      codePoints = 0
+      bytes = 0
       lines = 0
     }
     part += char
-    count++
-    if (char === "\n") lines++
+    codePoints++
+    bytes += size
+    lines += newline
   }
   parts.push(part)
   return parts
@@ -472,7 +500,12 @@ export async function registerRetrieval(
         const endId = textOf(value.endId)
         const outcome = await expand(targetFor(base, sessionOf(context)), handle, depth, page, { startId, endId })
         if (outcome.ok) {
-          const parts = expansionParts(outcome.text)
+          // The daemon budgets the row texts only; the labels and the page line ride on top,
+          // so the part budget is the page budget plus what those additions cost.
+          const pageTokens = base.maxTokens !== undefined && base.maxTokens > 0 ? base.maxTokens : DEFAULT_EXPAND_TOKENS
+          const itemTokens = outcome.items.reduce((sum, item) => sum + tokensOf(item.text), 0)
+          const overhead = Math.max(0, tokensOf(outcome.text) - itemTokens)
+          const parts = expansionParts(outcome.text, pageTokens + overhead)
           const part = value.part === undefined ? 1 : value.part
           if (typeof part !== "number" || !Number.isSafeInteger(part) || part < 1) {
             return { content: [{ type: "text", text: `Invalid expansion part; this page has ${parts.length} part(s).` }] }

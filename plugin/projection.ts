@@ -28,7 +28,7 @@ export type ProjectionEntry =
   | { kind: "message"; id: string }
   | { kind: "summary"; block: number; text: string; at?: string; covers: string[] }
   /** N8: a factual record that stands in for rows the daemon withheld without
-   * condensing them — the exchange is named, and its `expand(row:<seq>)` handle is
+   * condensing them — the exchange is named, and its `fold_expand({ handle: "row:<seq>" })` handle is
    * given so the material can be fetched. It is not a checkpoint: there are no
    * summary bytes behind it and no envelope around it, so it is placed as an
    * ordinary `user` message and only its `covers` are accounted for. `at` names the
@@ -328,7 +328,7 @@ const placeMarker = (
 ): boolean => {
   // N8: a marker stands for rows the daemon withheld without condensing them.
   // It carries no summary bytes and no handle of its own — its text names the
-  // exchange and the `expand(row:<seq>)` handle that fetches it — so it is
+  // exchange and the `fold_expand({ handle: "row:<seq>" })` handle that fetches it — so it is
   // placed as ordinary `user` text, never inside a checkpoint envelope.
   const text = typeof entry.text === "string" ? entry.text : ""
   if (text.trim().length === 0) return false

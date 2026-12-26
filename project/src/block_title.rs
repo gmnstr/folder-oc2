@@ -35,9 +35,28 @@ pub fn block_title(summary: &str) -> String {
 /// `End constraints.` marker is not relied on, because models often omit it.
 /// Returns an empty string when no line can title the block.
 fn constraints_title(summary: &str) -> String {
+    // The `Files read:` list sits between the constraints and the index. Its file lines
+    // are not a goal, so they are skipped with their heading. The first other line ends
+    // the list, so an index bullet that follows it still titles the block.
+    let mut in_files = false;
+    let mut after_heading = false;
     let lines: Vec<String> = summary
         .lines()
         .map(str::trim)
+        .filter(|line| {
+            if is_files_read_heading(line) {
+                in_files = true;
+                after_heading = true;
+                return false;
+            }
+            if !in_files {
+                return true;
+            }
+            let listed = is_file_list_line(line) || is_files_note(line) || (after_heading && is_none_bullet(line));
+            after_heading = false;
+            in_files = listed;
+            !listed
+        })
         .filter(|line| !line.is_empty() && !is_constraint_or_marker(line))
         .map(clean_constraint_line)
         .filter(|line| !line.is_empty() && !is_bare_heading(line) && !is_end_marker(line))
@@ -126,6 +145,29 @@ fn is_constraint_keyword(rest: &str) -> bool {
 
 fn is_end_marker(line: &str) -> bool {
     closes_constraints(line)
+}
+
+/// The `Files read:` heading, with or without its emphasis marks.
+fn is_files_read_heading(line: &str) -> bool {
+    plain(line).eq_ignore_ascii_case("Files read:")
+}
+
+/// A line of the `Files read:` list, `- <path>: lines <number>...`.
+fn is_file_list_line(line: &str) -> bool {
+    match strip_bullet(line).and_then(|rest| rest.split_once(": lines ")) {
+        Some((path, range)) => !path.trim().is_empty() && range.starts_with(|c: char| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// The `- none` line that stands for an empty `Files read:` list.
+fn is_none_bullet(line: &str) -> bool {
+    strip_bullet(line).is_some_and(|rest| rest.eq_ignore_ascii_case("none"))
+}
+
+/// The note that counts the files a capped `Files read:` list leaves out.
+fn is_files_note(line: &str) -> bool {
+    line.starts_with('(') && line.ends_with(')') && line.contains("earlier files not listed")
 }
 
 /// A label-only line such as `Index:`: no colon inside, 1 to 40 characters, and a
@@ -309,6 +351,27 @@ mod tests {
             assert_eq!(block_title(&plain), "The reader is done", "{header}");
         }
         assert_eq!(block_title("## Constraints:\n- rule: keep x\nEnd constraints.\n\nThe reader is done"), "The reader is done");
+    }
+
+    #[test]
+    fn block_title_skips_the_files_read_list() {
+        let index_only = "Constraints:\n- rule: keep x (user)\nEnd constraints.\nFiles read:\n- src/a.ts: lines 1-120\n- src/b.ts: lines 7\nRefactor the reader";
+        assert_eq!(block_title(index_only), "Refactor the reader");
+        let goal = "Constraints:\n- none\nFiles read:\n- src/a.ts: lines 1-120\nGoal: port block titles\nEnd constraints.";
+        assert_eq!(block_title(goal), "port block titles");
+    }
+
+    #[test]
+    fn block_title_index_bullets_after_the_files_read_list_are_not_lost() {
+        // The list ends at its first line that is not a file line, so the goal bullet is kept.
+        let summary = "Constraints:\n- none\nEnd constraints.\nFiles read:\n- src/a.ts: lines 1-120\n- Goal: port block titles\n- Decided: keep x";
+        assert_eq!(block_title(summary), "port block titles");
+    }
+
+    #[test]
+    fn block_title_the_files_note_does_not_end_the_list() {
+        let summary = "Constraints:\n- none\nFiles read:\n(3 earlier files not listed)\n- src/f9.ts: lines 1-10\nGoal: keep the list";
+        assert_eq!(block_title(summary), "keep the list");
     }
 
     #[test]

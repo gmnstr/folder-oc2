@@ -160,7 +160,7 @@ Context management needs the host's own compaction turned off, because two compa
 about the same transcript. Set the plugin option `nativeCompaction: "off"` (or `false`). Where the host
 has an effective config reader, `compaction.auto: false` is also accepted.
 
-The summary model call is bounded by `summariser_timeout_ms`. A call that fails or runs long changes
+The summary model call is bounded by `summariser_timeout_ms`. A first attempt that shows reasoning and no answer text is given up after a sixth of that bound (20 seconds at the shipped 120000) and asked again at once, so the retry keeps the rest of the bound. A call that fails or runs long changes
 nothing that is already committed: earlier summaries stay in the view, and the rows this fold covered stay
 as they were.
 
@@ -196,7 +196,7 @@ The checks are in `checks/`. Each file opens with a header that says what it che
 `bun checks/<name>.ts`. They fall into these groups:
 
 - wire and envelope: `smoke`, `envelope`, `transport`, `daemon-args`, `settings`;
-- folding: `budget`, `batching`, `groups`, `spans`, `structure`, `tiers`, `bound`, `floor`, `limits`;
+- folding: `budget`, `batching`, `groups`, `spans`, `structure`, `tiers`, `bound`, `floor`, `limits`, `files-read`;
 - projection and digests: `projection`, `projection-digest`, `preserve`, `drift`, `lossless`;
 - durability: `journal`, `lineage`, `recovery`, `durability`, `retry`, `restart`, `lock`, `crash-matrix`;
 - plugin behaviour: `plugin`, `hook`, `accounting`, `handoff-wiring`, `detached-fold`;

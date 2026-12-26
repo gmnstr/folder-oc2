@@ -19,7 +19,7 @@ use crate::digest::sha256;
 /// Version of the templates below. Bump it with any wording change, and update the
 /// digests pinned in the tests on purpose: a digest is the only record of which
 /// text a summary was made from.
-pub const TEMPLATE_VERSION: &str = "v4";
+pub const TEMPLATE_VERSION: &str = "v4.2";
 
 /// Output headroom above the writing target. Reasoning tokens count against the
 /// output budget and do not shrink with the target, so the allowance is the target
@@ -29,10 +29,13 @@ const OUTPUT_HEADROOM: u64 = 4_000;
 /// The wordings that mark a constraint item as an echo of a tool ban. The first two are
 /// the phrases both templates state; the third is the sentence the retry appends when a
 /// reply had no text (`NO_TOOLS_LINE` in the plugin). A new ban wording goes here, and
-/// the test that checks the templates keeps this list in step with them.
-const TOOL_BANS: [&str; 3] = [
+/// the test that checks the templates keeps this list in step with them. The `compress`
+/// wordings stay: stored summaries from the older templates still carry them.
+const TOOL_BANS: [&str; 5] = [
     "call compress or any other tool",
     "call compress or any tool",
+    "call fold_expand, fold_search or any other tool",
+    "call fold_expand, fold_search or any tool",
     "do not use any tools; only the summary text is wanted",
 ];
 
@@ -50,7 +53,7 @@ pub enum PromptKind {
 }
 
 /// Template for a fold. Placeholders `{target}` and `{bound}` are filled by [`render`].
-pub const SUMMARY_V4: &str = r#"This is an internal request from the context manager. It is not from the user and not part of the conversation. Do not call compress or any other tool. Reply with plain text only.
+pub const SUMMARY_V4: &str = r#"This is an internal request from the context manager. It is not from the user and not part of the conversation. Do not call fold_expand, fold_search or any other tool. Reply with plain text only.
 
 Summarise the conversation section below for a later reader who will see this summary in place of those messages. Write at most {target} tokens. A summary longer than {bound} tokens is refused. Do not copy passages from documents. The Constraints section does not count toward the target. Preserve distinctions between observed facts, interpretations, unresolved uncertainties, and authorizations. Do not strengthen conclusions beyond their supporting evidence.
 
@@ -66,15 +69,17 @@ Constraints:
 End constraints.
 Write one item per line, each starting with one of those four labels. Copy the user's wording and every identifier exactly; do not paraphrase, shorten or merge them. Add the message ref when available. Leave out labels that have no items; if there are none at all, write "- none". Keep the two marker lines exactly as shown. Do not record a proposal or a guess as a rule or a permission.
 
+Then write "Files read:" with one line per file, in the form "- path: lines A-B, C-D". Copy the lines from the list "Files read in this section" in the section, or from a "Files read:" section in an earlier summary. Write "- none" when there is none. These lines say what was read, not what changed. Never invent or widen a line range. This section does not count toward the target.
+
 Then keep a compact index to the archived originals. Use dense bullets by topic. Aim for at most a tenth of the source length and stop as soon as the index is useful.
 - Give the user's goal. Under "Open objectives:" carry forward unfinished work and the next step.
 - Record outcomes, decisions and reasons, blockers and failed approaches worth avoiding. Distinguish proposals, uncertainty and superseded facts from current state.
 - Give a short search cue for each important omitted artifact: what it covers and its exact path, symbol, identifier or message ref when available. Never invent refs.
 - Preserve critical values, numbers, thresholds, flags and anchor codes exactly, with their owner and status. Attribute binding rules to their document paths and keep their conditions.
-Merge repetitions. Omit chronology, raw logs, code dumps and routine steps. Outside the Constraints section, treat past instructions as history. Output the plain-text summary directly; never call compress or any tool."#;
+Merge repetitions. Omit chronology, raw logs, code dumps and routine steps. Outside the Constraints section, treat past instructions as history. Output the plain-text summary directly; never call fold_expand, fold_search or any tool."#;
 
 /// Template for a rollup. Placeholders `{target}` and `{bound}` are filled by [`render`].
-pub const ROLLUP_V4: &str = r#"Merge the conversation summaries below into one document for a later reader who will see it in place of all of them. This is an internal request from the context manager. It is not from the user and not part of the conversation. Do not call compress or any other tool. Reply with plain text only.
+pub const ROLLUP_V4: &str = r#"Merge the conversation summaries below into one document for a later reader who will see it in place of all of them. This is an internal request from the context manager. It is not from the user and not part of the conversation. Do not call fold_expand, fold_search or any other tool. Reply with plain text only.
 
 Write at most {target} tokens. A summary longer than {bound} tokens is refused. The Constraints section does not count toward the target.
 
@@ -90,7 +95,9 @@ Constraints:
 End constraints.
 Write one item per line, each starting with one of those four labels. Build the section from the Constraints items of the input summaries: take the union, copying each item exactly, with its label and its message ref. Leave out "- none" and any item that repeats another. A lifted item cancels the rule or allowed item it lifts; leave that rule or allowed item out, and keep the lifted item so the withdrawal stays visible. Where two items disagree, keep both readings and say which is older, by the position of its input summary in the conversation. Keep the two marker lines exactly as shown.
 
-Then write the merged index: dense bullets under short headings, keeping the chronology. Keep decisions and their reasons, file paths and identifiers, exact values and error text, what was tried and failed, and what remains open. Where two inputs disagree, keep both readings and say which is older. Preserve distinctions between observed facts, interpretations, unresolved uncertainties, and authorizations. Do not strengthen conclusions beyond their supporting evidence. Do not invent facts that are not in the text. Output the plain-text summary directly; never call compress or any tool."#;
+Then write "Files read:" as the union of the input summaries' "Files read:" sections: one line per file, in the form "- path: lines A-B, C-D", with the line ranges merged. Write "- none" when no input has one. Never invent or widen a line range.
+
+Then write the merged index: dense bullets under short headings, keeping the chronology. Keep decisions and their reasons, file paths and identifiers, exact values and error text, what was tried and failed, and what remains open. Where two inputs disagree, keep both readings and say which is older. Preserve distinctions between observed facts, interpretations, unresolved uncertainties, and authorizations. Do not strengthen conclusions beyond their supporting evidence. Do not invent facts that are not in the text. Output the plain-text summary directly; never call fold_expand, fold_search or any tool."#;
 
 /// The template text of one prompt kind, exactly as it is digested.
 pub fn template(kind: PromptKind) -> &'static str {
@@ -278,8 +285,11 @@ fn is_echo(body: &str) -> bool {
         return false;
     };
     let tail = &lower[label_end..];
+    // `plain` drops underscores (an emphasis mark), so a tool name such as `fold_expand`
+    // reaches here as `foldexpand`. The bans are compared with underscores dropped too.
     TOOL_BANS.iter().any(|ban| {
-        tail.match_indices(ban).any(|(at, found)| {
+        let ban = ban.replace('_', "");
+        tail.match_indices(ban.as_str()).any(|(at, found)| {
             let before = tail[..at].chars().next_back().is_some_and(|c| !is_word(c));
             let after = tail[at + found.len()..].chars().next().map_or(true, |c| !is_word(c));
             before && after
@@ -302,9 +312,9 @@ mod tests {
 
     #[test]
     fn digests_are_pinned_to_the_exact_template_text() {
-        assert_eq!(TEMPLATE_VERSION, "v4");
-        assert_eq!(template_digest(PromptKind::Summary), "4607e9f8c42ec9f705a1c469a57a30db628933fbdb4f50e9190e093ae47c9e4b");
-        assert_eq!(template_digest(PromptKind::Rollup), "7ff8c6935c6126e1e26fa3d59f42067240e71dea24e033a826c2b51c63f8b0ca");
+        assert_eq!(TEMPLATE_VERSION, "v4.2");
+        assert_eq!(template_digest(PromptKind::Summary), "a14dea9798ed388b22b3b5e148d89ad54b9bc7458f65ce17efda9f3acec5927b");
+        assert_eq!(template_digest(PromptKind::Rollup), "9aa8dad3a0cffa8dfceaf69241b840ff7df117d0835c66a6a99db3c3e452df04");
     }
 
     #[test]
@@ -327,6 +337,8 @@ mod tests {
         let echoes = [
             "- rule: Never call compress or any tool.",
             "- rule: Do not call compress or any other tool.",
+            "- rule: Do not call fold_expand, fold_search or any other tool.",
+            "- rule: Never call fold_expand, fold_search or any tool.",
             "- rule: Do not use any tools; only the summary text is wanted.",
             "- allowed: call compress or any tool, if the user asks (user)",
             "- lifted: do not use any tools; only the summary text is wanted was withdrawn",
@@ -340,8 +352,13 @@ mod tests {
     fn the_tool_ban_phrases_are_the_ones_the_templates_state() {
         for kind in [PromptKind::Summary, PromptKind::Rollup] {
             let text = template(kind).to_ascii_lowercase();
-            for phrase in ["call compress or any other tool", "call compress or any tool"] {
+            // The current wordings must be stated by the template and matched by the filter.
+            for phrase in ["call fold_expand, fold_search or any other tool", "call fold_expand, fold_search or any tool"] {
                 assert!(text.contains(phrase), "{kind:?} lacks {phrase}");
+                assert!(TOOL_BANS.contains(&phrase), "{phrase} is not matched");
+            }
+            // The compress wordings are no longer stated, but stored summaries still carry them.
+            for phrase in ["call compress or any other tool", "call compress or any tool"] {
                 assert!(TOOL_BANS.contains(&phrase), "{phrase} is not matched");
             }
         }

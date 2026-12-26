@@ -353,6 +353,9 @@ export interface SyncReply {
     /** The summariser prompt. PROTOCOL-V2.md does not list it; the brief requires
      * the daemon to supply it, and a fold without one cannot be executed. */
     readonly prompt?: string
+    /** The same prompt with each covered row named by a pointer, because the conversation above
+     * already shows it. Sent only to a request that asked for it (`prompt_in_view`). */
+    readonly prompt_in_view?: string
     /** What the daemon's planner knows about this span, stated so the host can decide
      * whether the ledger already holds the replacement (`plugin/ledger-fold.ts`).
      *
@@ -2543,6 +2546,9 @@ interface ArmedSummary {
   readonly target: ReadonlyArray<ProjectionEntry> | undefined
   /** The rows the projection was planned over, as `rowsAnchor` names them. */
   readonly rows: readonly string[]
+  /** The prompt the request sends in place of the full one, when the view above shows every covered
+   * row. Undefined: the full prompt. */
+  readonly inView: string | undefined
   readonly allowance: number | undefined
   readonly catalog: number
   /** The request this call is making now. */
@@ -2594,8 +2600,20 @@ function summaryRoomLeft(deps: ContextDeps, sessionID: string, messages: Readonl
   }
 }
 
-/** Appended to a summary prompt once, when the answer had no text. */
+/** Appended to every summary prompt, so the first attempt and the retry ask the same thing. */
 const NO_TOOLS_LINE = "\nDo not use any tools; only the summary text is wanted."
+
+/** A summary prompt with the no-tools line on its end, once. A text that already ends with it is
+ * left as it is, so the retry, which passes the line itself, does not carry it twice. */
+function withNoTools(text: string): string {
+  return text.endsWith(NO_TOOLS_LINE) ? text : text + NO_TOOLS_LINE
+}
+
+/** A summary call that shows reasoning and no answer text is given up after this share of
+ * `summariser_timeout_ms`, on the first attempt only. Good summaries end in 3 to 15 seconds, while a
+ * call whose model spends its output on reasoning comes back empty only after 42 to 78 seconds, which
+ * leaves the retry little time. That is 20 seconds at the shipped 120 second bound. */
+const SILENT_REASONING_DIVISOR = 6
 
 function digestOf(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value ?? null) ?? "").digest("hex").slice(0, 16)
@@ -2689,6 +2707,29 @@ function primeTokensOf(answer: unknown, ticket: Ticket, sentPrimed: boolean): nu
   return Math.ceil(JSON.stringify(region).length / 4)
 }
 
+/** The in-view prompt of a fold and the sources it names, which a view must show in full. */
+interface SummaryView {
+  readonly prompt: string
+  readonly sources: ReadonlyArray<string>
+}
+
+/** Whether a view shows every covered source: a row as a message entry with its id, a rollup's child
+ * `b<n>` as a summary entry with its block. A row that only a marker, a section or another summary
+ * states is not shown, so the full prompt has to quote it. No sources means nothing is shown. */
+function viewShows(view: ReadonlyArray<ProjectionEntry>, sources: ReadonlyArray<string>): boolean {
+  if (sources.length === 0) return false
+  const rows = new Set<string>()
+  const blocks = new Set<number>()
+  for (const entry of view) {
+    if (entry.kind === "message") rows.add(entry.id)
+    else if (entry.kind === "summary") blocks.add(entry.block)
+  }
+  return sources.every((source) => {
+    const block = /^b(\d+)$/.exec(source)
+    return block !== null ? blocks.has(Number(block[1])) : rows.has(source)
+  })
+}
+
 /** The projection a session-route summary call carries, and the ticket of the prime it
  * starts when a hold stands. `undefined` when no projection can be shaped over the host
  * rows last dispatched and passes the size gate with the prompt: the call then carries the prompt
@@ -2697,7 +2738,8 @@ function sessionPlan(
   deps: ContextDeps,
   sessionID: string,
   prompt: string,
-): { target: ReadonlyArray<ProjectionEntry>; rows: readonly string[]; ticket: Ticket | undefined } | undefined {
+  view?: SummaryView,
+): { target: ReadonlyArray<ProjectionEntry>; rows: readonly string[]; ticket: Ticket | undefined; inView: string | undefined } | undefined {
   const state = handoffOf(deps)
   const last = state?.last.get(sessionID)
   if (state === undefined || last === undefined) return undefined
@@ -2716,11 +2758,14 @@ function sessionPlan(
   if (entries === undefined) return cannotCarry()
   const shaped = applyProjection(last.messages as Message[], entries)
   if (target.length > 0 && shaped === (last.messages as unknown)) return cannotCarry()
-  const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: prompt }] }
+  // An empty view sends the host's rows, which show every row they hold.
+  const shownBy = target.length === 0 ? last.messages.flatMap((message) => (message.id === undefined ? [] : [{ kind: "message", id: message.id } as ProjectionEntry])) : entries
+  const inView = view !== undefined && viewShows(shownBy, view.sources) ? withNoTools(view.prompt) : undefined
+  const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: inView ?? withNoTools(prompt) }] }
   if (!last.fits([...shaped, promptRow])) return cannotCarry()
   // A prime starts only when a hold stands and the machine accepts its ticket.
   const ticket = current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok ? current.ticket : undefined
-  return { target, rows: last.anchor.rowIds, ticket }
+  return { target, rows: last.anchor.rowIds, ticket, inView }
 }
 
 /** Whether a summary call may be made for this fold now: the turn still waits for it,
@@ -2756,6 +2801,9 @@ async function attemptSummary(wanted: SummaryCall, model: unknown, send: (attemp
   return answer
 }
 
+/** Marks a session call that was given up on, so the race can tell it from an answer. */
+const GAVE_UP = Symbol("gave up")
+
 /** One summary request through the session, and the stateless call when it fails while the fold
  * still waits. An answer that came with a tool call has no text here: the model went on to work
  * instead of answering, so what it wrote is not the summary, and it is asked again as for any
@@ -2770,20 +2818,28 @@ async function askSession(
   armed: ArmedSummary,
   onFallback: () => void,
   wanted: SummaryCall,
+  abandonAfterMs?: number,
 ): Promise<unknown> {
   try {
     // The session serves its own model at its own variant. The host's model hook could change that,
     // but it does not say which request it is asked about, so another request could be changed.
     const answer = await attemptSummary(wanted, sessionModel, async (attempt) => {
       attempt.withheld = true
-      const watch = await watchToolCalls(deps.ctx, sessionID)
+      const watch = await watchToolCalls(deps.ctx, sessionID, abandonAfterMs)
       armed.watch = watch
       try {
         if (!mayAskSummary(deps, sessionID, wanted)) throw new Error("the fold stopped waiting before its summary was asked for")
         attempt.withheld = false
         armed.attempt = attempt
         armed.mark = randomUUID()
-        const given: any = await (deps.ctx as any).session.generate({ sessionID, prompt: `${text}\n[folder-oc2 summary request ${armed.mark}]` })
+        const generated: Promise<any> = Promise.resolve((deps.ctx as any).session.generate({ sessionID, prompt: `${text}\n[folder-oc2 summary request ${armed.mark}]` }))
+        // A call given up on settles later. Its rejection is nobody's to report.
+        generated.catch(() => undefined)
+        const given: any = await Promise.race([generated, watch.whenAbandoned.then(() => GAVE_UP)])
+        if (given === GAVE_UP) {
+          log(`fold summary: reasoning with no answer text after ${Date.now() - attempt.started} ms; the call is given up and asked again at once`)
+          return { text: "" }
+        }
         return watch.called ? { ...given, text: "" } : given
       } finally {
         await watch.stop()
@@ -2803,8 +2859,8 @@ async function askSession(
   }
 }
 
-/** The summary work for one fold: the first attempt, and at most one retry with the
- * no-tools line when the answer had no text. The retry carries the same projection, because
+/** The summary work for one fold: the first attempt, and at most one retry when the answer had no
+ * text. Every attempt carries the no-tools line. The retry carries the same projection, because
  * it is the same call on the same route. A prime is settled when the work settles, and it
  * counts as primed only when the hook wrote the projection and no fallback answered.
  *
@@ -2818,6 +2874,7 @@ export async function summaryWork(
   sessionModel: unknown,
   wanted: SummaryCall,
   allowance?: number,
+  view?: SummaryView,
 ): Promise<unknown> {
   // Every wait comes before the plan and the first call, on both routes: a plan can reserve a prime,
   // and a call started after the fold stopped waiting is a paid request nobody is owed.
@@ -2829,24 +2886,28 @@ export async function summaryWork(
   // The session route serves the session's own model. A summary model that is another one is a choice
   // that route would replace silently, so its call stays on the stateless one.
   if (route === undefined || !own) {
-    const ask = (text: string) => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel))
+    const ask = (text: string) => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, withNoTools(text), summaryModel))
     let answer = await ask(prompt)
     if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) {
       answer = await ask(prompt + NO_TOOLS_LINE)
     }
     return answer
   }
-  const plan = handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt) : undefined
+  const plan = handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt, view) : undefined
   let fellBack = false
   const onFallback = () => {
     fellBack = true
   }
-  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
+  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], inView: plan?.inView, allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
+  // Only the first attempt is given up on early: the retry gets the rest of the bound.
+  let asks = 0
+  const bound = Number(deps.settings?.summariser_timeout_ms)
   const ask = (text: string) => {
-    if (!route.unwatched.has(modelKey(sessionModel))) return askSession(deps, route, sessionID, text, summaryModel, sessionModel, armed, onFallback, wanted)
+    const abandonAfterMs = asks++ === 0 && Number.isFinite(bound) && bound > 0 ? Math.floor(bound / SILENT_REASONING_DIVISOR) : undefined
+    if (!route.unwatched.has(modelKey(sessionModel))) return askSession(deps, route, sessionID, withNoTools(text), summaryModel, sessionModel, armed, onFallback, wanted, abandonAfterMs)
     // The first attempt found that out: another session request would be paid for and not used.
     onFallback()
-    return attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel))
+    return attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, withNoTools(text), summaryModel))
   }
   route.armed.set(sessionID, armed)
   wanted.release = () => {
@@ -2875,6 +2936,13 @@ export async function summaryWork(
   } finally {
     if (route.armed.get(sessionID) === armed) route.armed.delete(sessionID)
   }
+}
+
+/** The in-view prompt and its sources for a fold, when the handoff is on and the daemon sent one. */
+function inViewOf(deps: ContextDeps, fold: NonNullable<SyncReply["fold"]>, prompt: string): SummaryView | undefined {
+  const inView = typeof fold.prompt_in_view === "string" ? fold.prompt_in_view.trim() : ""
+  if (deps.handoffState === undefined || inView.length === 0 || inView === prompt) return undefined
+  return { prompt: inView, sources: fold.sources ?? [] }
 }
 
 /** Report the end of a hold: one `handoff` line, with the held requests and the cached
@@ -3046,11 +3114,16 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const armed = route.armed.get(sessionID)
       // Sent as it is, the request would carry the whole conversation.
       if (armed === undefined || armed.mark !== found.mark) throw new Error("the fold stopped waiting for this summary before it was sent")
-      const prompt = found.prompt
+      // When the view above shows the covered rows, the request names them there and does not quote them again.
+      const prompt = armed.inView === undefined ? found.prompt : ({ ...found.prompt, content: [{ type: "text", text: armed.inView }] } as unknown as Message)
       const attempt = armed.attempt
       // Cleared at the end: a throw below means this request never left.
       if (attempt !== undefined) attempt.withheld = true
-      const shaped = armed.target === undefined ? [prompt] : [...summaryView(armed.target, armed.rows, messages.slice(0, -1)), prompt]
+      const hostRows = messages.slice(0, -1)
+      // The in-view prompt names the planned rows as shown above it. An empty projection sends the host rows
+      // as they are, so a row removed or edited since planning would be in neither the request nor the prompt.
+      if (armed.inView !== undefined && !extendsRows(armed.rows, rowsAnchor(hostRows))) throw new Error("the conversation changed since the summary request was planned")
+      const shaped = armed.target === undefined ? [prompt] : [...summaryView(armed.target, armed.rows, hostRows), prompt]
       const limit = outputAllowanceOf(armed.allowance, armed.catalog)
       // The size is judged here, on the messages that are sent and with this answer's own limit. The
       // throw rejects this one call (OpenCode runs the hook inside the request, as with `context`),
@@ -3197,7 +3270,7 @@ async function foldOnce(
       sessionID,
       fold.token,
       foldCoverage(fold),
-      summaryWork(deps, sessionID, prompt, () => summariserModel(deps, model), model, wanted, fold.output_allowance_tokens),
+      summaryWork(deps, sessionID, prompt, () => summariserModel(deps, model), model, wanted, fold.output_allowance_tokens, inViewOf(deps, fold, prompt)),
     )
     let generated: any
     try {
@@ -4649,6 +4722,9 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
 
     confirmed = messages
     const request: Record<string, unknown> = { verb: "sync", session: sessionID, target_tokens: target, deficit, rows }
+    // With the handoff on, the summary call may carry the conversation above it, so the fold can name
+    // its rows there instead of quoting them again (`prompt_in_view`).
+    if (deps.handoffState !== undefined) request.prompt_in_view = true
     // T8: a caller that already builds this context may name a file whose text
     // rides the head of the request as one augmentation entry. It is read here
     // and nowhere else — never from the environment, never merged from operator

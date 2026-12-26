@@ -168,6 +168,18 @@ async function expand(handle: string, depth: string | undefined, page: number, b
   return call({ verb: "expand", handle, ...(depth === undefined ? {} : { depth }), page, max_tokens: budget })
 }
 
+/** The whole answer for one page: every part the tool named, joined in order. */
+async function allPartsOf(spec: any, args: Record<string, unknown>): Promise<string> {
+  const first = await spec.execute(args, { sessionID: SESSION })
+  const parts = Number(first?.structured?.parts ?? 1)
+  let text = String(first?.content?.[0]?.text ?? "")
+  for (let part = 2; part <= parts; part++) {
+    const next = await spec.execute({ ...args, part, digest: first?.structured?.digest }, { sessionID: SESSION })
+    text += String(next?.content?.[0]?.text ?? "")
+  }
+  return text
+}
+
 /** The registered `fold_expand` spec, obtained the way the host obtains it, with
  * its backend pointed at this check's real daemon — so the `structured` answer
  * under test comes from the same bytes the wire assertions read. */
@@ -318,7 +330,9 @@ try {
   //     the same thing in words.
   const spec = await expandSpec()
   const asTool = spec === undefined ? undefined : await spec.execute({ handle: "blk:1", depth: "full", page: 1 }, { sessionID: SESSION })
-  const asToolText: string = asTool?.content?.[0]?.text ?? ""
+  // A page over the part budget is cut into parts, and the page line sits in the last one,
+  // so the content is read across every part the tool named.
+  const asToolText: string = spec === undefined ? "" : await allPartsOf(spec, { handle: "blk:1", depth: "full", page: 1 })
   check(
     "the registered tool reports the served block in its structured answer",
     asTool?.structured?.served === `b${top}` && Number(asTool?.structured?.pages) === widenedPages,

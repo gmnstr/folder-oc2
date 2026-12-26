@@ -81,6 +81,7 @@ mod config;
 // `structure()` when a row is larger than a summary prompt should carry.
 mod digest;
 mod expand_range;
+mod files_read;
 mod fold_gate;
 mod fold_prompt;
 mod former;
@@ -835,6 +836,11 @@ impl Daemon {
                 req.get("evidence"),
             )?
         };
+        // A request that shows the covered rows above it asks for the in-view prompt. It rides on
+        // the offered fold, whether the fold was made now or stands from an earlier sync.
+        if req.get("prompt_in_view").and_then(|v| v.as_bool()).unwrap_or(false) {
+            session.offer_in_view(&mut reply);
+        }
         // N10: the held record is not rewritten here. It used to be — every sync
         // re-serialised the whole history and wrote it with an fsync, which made a
         // turn's cost linear in the session and the session's cost quadratic (733 MB
@@ -1216,6 +1222,9 @@ struct Pending {
     trigger: FoldTrigger,
     /// The provenance the commit's stamps carry, as the proposal record holds it.
     stamp: serde_json::Value,
+    /// The prompt for a request that shows the covered rows above it (`prompt_in_view`), built with
+    /// the proposal so a standing offer can carry it whichever sync asks for it.
+    in_view: String,
 }
 
 /// Why a fold was proposed: the projection reached the pressure band, or the eligible
@@ -2945,6 +2954,15 @@ impl Session {
         evidence: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, Failure> {
         self.sync_turn(rows, measured, overhead, deficit, evidence, true)
+    }
+
+    /// Adds `prompt_in_view` to the fold a reply offers, when that fold is the pending proposal.
+    fn offer_in_view(&self, reply: &mut serde_json::Value) {
+        let Some(pending) = self.pending.as_ref() else { return };
+        let Some(fold) = reply.get_mut("fold").and_then(|fold| fold.as_object_mut()) else { return };
+        if fold.get("token").and_then(|token| token.as_str()) == Some(pending.token.as_str()) {
+            fold.insert("prompt_in_view".into(), serde_json::Value::from(pending.in_view.clone()));
+        }
     }
 
     /// The sync a shim sends while it carries a `fold_token`: reconcile, report
@@ -6035,7 +6053,7 @@ impl Session {
             }
         } else {
             // A row handle is `row:<seq>`, `m<seq>`, a bare seq (the digest leaf's
-            // `retrieve: expand(<seq>)`) or the caller's own id for the row. The
+            // `retrieve: fold_expand({ handle: "<seq>" })`) or the caller's own id for the row. The
             // prefix decides the namespace; a form that names neither is answered
             // with the empty page and a reason, never an error.
             //
@@ -6951,14 +6969,14 @@ impl Session {
                 let mut allowed = policy.prompt_chars;
                 let mut body_budget = policy.prompt_chars.saturating_sub(header.saturating_add(1));
                 if can_lift {
-                    let (_, full_body) = self.excerpt(host, &candidate, &units, u64::MAX)?;
+                    let (_, full_body) = self.excerpt(host, &candidate, &units, u64::MAX, Shown::Full)?;
                     let full_length = header.saturating_add(full_body.chars().count() as u64);
                     if full_length > policy.prompt_chars {
                         allowed = self.whole_group_prompt_limit(&policy, target, full_length);
                         body_budget = allowed.saturating_sub(header);
                     }
                 }
-                let (shown, body) = self.excerpt(host, &candidate, &units, body_budget)?;
+                let (shown, body) = self.excerpt(host, &candidate, &units, body_budget, Shown::Full)?;
                 let prompt = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), &body);
                 let length = prompt.chars().count() as u64;
                 let fits = length <= allowed;
@@ -6987,7 +7005,7 @@ impl Session {
                 )
                 .chars()
                 .count() as u64;
-                let (_, full_body) = self.excerpt(host, &candidate.0, &candidate.6, u64::MAX)?;
+                let (_, full_body) = self.excerpt(host, &candidate.0, &candidate.6, u64::MAX, Shown::Full)?;
                 let full_length = header.saturating_add(full_body.chars().count() as u64);
                 if full_length > policy.prompt_chars {
                     // Only a raised cap is bounded by the window room; an ordinary
@@ -7193,6 +7211,11 @@ impl Session {
             None
         };
         let trigger = if economic.is_some() { FoldTrigger::Economic } else { FoldTrigger::Pressure };
+        // The prompt a sync that asks for `prompt_in_view` is offered with: the same template and
+        // sections, each covered row named by a pointer because the conversation above shows it.
+        // The size and digest decisions above keep using `prompt`.
+        let (_, in_view_body) = self.excerpt(host, &plan, &units, u64::MAX, Shown::InView)?;
+        let in_view = fold_prompt::render(plan.kind(), target, bound, replaced, units.len(), &in_view_body);
         self.fold_state = FoldState::Due;
         let mut fold = serde_json::json!({
             // Protocol v2 names the proposal by its token and by the ids it
@@ -7242,6 +7265,7 @@ impl Session {
             detached,
             trigger,
             stamp,
+            in_view,
         });
         Ok(Some(fold))
     }
@@ -7450,12 +7474,14 @@ impl Session {
     /// The material a proposal hands the model.
     ///
     /// Every covered row and every summary section is in it. A row longer than
-    /// `summary_row_chars` is cut to its start and end (`clip_chars`), so one large tool
+    /// `summary_row_chars` is cut to its start and end (`clip_chars_counted`), so one large tool
     /// output does not stop the rest of the history from folding. The stored row keeps its
     /// text, and `expand` returns it.
-    fn excerpt(&self, host: &DurableHost, plan: &Plan, units: &[Unit], body_budget: u64) -> Result<(Vec<String>, String), Failure> {
+    fn excerpt(&self, host: &DurableHost, plan: &Plan, units: &[Unit], body_budget: u64, mode: Shown) -> Result<(Vec<String>, String), Failure> {
         let mut shown = Vec::new();
         let mut body = String::new();
+        // Set once the in-view sentence has gone out, so it stands before the first pointer only.
+        let mut lead = true;
         // Only an atomic, complete span of groups that `fit_span` could not drop is
         // split across rows under the prompt cap. It may be one group or a roamed
         // span of adjacent whole groups: both are indivisible in the projection and
@@ -7470,7 +7496,7 @@ impl Session {
                 // The third element names the retrieval route for a row the
                 // above-share path is allowed to shorten: only tool output may be
                 // clipped, never a user message or the agent's own words, and the
-                // marker carries `expand(row:<seq>)` so the original is reachable.
+                // marker carries `fold_expand({ handle: "row:<seq>" })` so the original is reachable.
                 let mut pieces: Vec<(String, String, Option<u64>)> = Vec::new();
                 for (index, unit) in units.iter().enumerate() {
                     // A batched fold's sections have to be addressable in the answer,
@@ -7494,10 +7520,24 @@ impl Session {
                     } else {
                         String::new()
                     };
-                    let mut first_row = true;
+                    // The reads this unit's rows make, listed so the summary can copy them under
+                    // `Files read:`. The list follows the section header, so it counts toward the
+                    // budget as the header does. It is held to an eighth of the unit's bound
+                    // (bound tokens x 4 characters), and is empty when no file was read, which
+                    // keeps those prompts unchanged.
+                    let unit_reads: Vec<serde_json::Value> = unit
+                        .covered
+                        .iter()
+                        .filter_map(|id| host.history.position(*id))
+                        .filter_map(|position| parse_raw(stored_text(&host.history.items()[position].content)))
+                        .collect();
+                    let files = files_read::section_block(
+                        &files_read::from_rows(&unit_reads),
+                        (unit.bound.saturating_mul(4) / 8) as usize,
+                    );
+                    let mut pending_heading = format!("{section_header}{files}");
                     for id in &unit.covered {
-                    let heading = if first_row { section_header.as_str() } else { "" };
-                    first_row = false;
+                    let heading = std::mem::take(&mut pending_heading);
                     // A span is planned from the history the view was issued for, so
                     // an entry that no longer maps to a host id means the id map and
                     // the history disagree. Summarising a shorter set than the model
@@ -7547,10 +7587,13 @@ impl Session {
                         let letter = host.history.items()[position].seq.0;
                         let prefix = format!("{heading}\n### row:{letter} ({})\n", kind_of(&mine.content));
                         let rendered = render_content(&mine.content);
-                        let text = if split_whole_group {
-                            rendered
-                        } else {
-                            clip_chars(&rendered, self.summary_row_chars())
+                        // The result has no id of its own, so the view keeps it with its call, which is a
+                        // named source. In the in-view prompt it is named by a pointer like any row.
+                        let pointer = if mode == Shown::InView { in_view_pointer(&rendered, "above", &mut lead) } else { None };
+                        let text = match pointer {
+                            Some(pointer) => pointer,
+                            None if split_whole_group => rendered,
+                            None => clip_chars_counted(&rendered, self.summary_row_chars() as usize, letter),
                         };
                         let route = if split_whole_group && carries_tool_output(&mine.content) {
                             Some(letter)
@@ -7570,10 +7613,13 @@ impl Session {
                     // never offered, so each row contributes at most the same number of
                     // characters a digest may read; the row itself is untouched and the
                     // summary says it stands for the whole answer.
-                    let text = if split_whole_group {
-                        rendered
-                    } else {
-                        clip_chars(&rendered, self.summary_row_chars())
+                    // In the in-view prompt a row the conversation above already shows is named by a
+                    // pointer instead of quoted again. The row stays whole, so it is not clipped.
+                    let pointer = if mode == Shown::InView { in_view_pointer(&rendered, "above", &mut lead) } else { None };
+                    let text = match pointer {
+                        Some(pointer) => pointer,
+                        None if split_whole_group => rendered,
+                        None => clip_chars_counted(&rendered, self.summary_row_chars() as usize, host.history.items()[position].seq.0),
                     };
                     let route = if split_whole_group && carries_tool_output(content) {
                         Some(host.history.items()[position].seq.0)
@@ -7651,7 +7697,10 @@ impl Session {
                     // search (`b<n>`). Naming them here is what makes `sources`
                     // state what a rollup covers instead of an empty list.
                     shown.push(format!("b{}", block.0));
-                    let section = summary_section(host, *block);
+                    let section = match mode {
+                        Shown::Full => summary_section(host, *block),
+                        Shown::InView => summary_section_in_view(host, *block, &mut lead),
+                    };
                     body.push_str(&section);
                 }
             }
@@ -8123,7 +8172,7 @@ impl Session {
     /// prompt would carry the row in full, which is the cost the fold exists to
     /// remove, and at the host's 50 KiB truncation one ordinary tool call is enough
     /// to make a conversation irreducible. A digest costs no model call and loses
-    /// nothing: the kernel keeps the row, and `expand(row:<seq>)` still returns it.
+    /// nothing: the kernel keeps the row, and `fold_expand({ handle: "row:<seq>" })` still returns it.
     /// Only a large tool result is digested, oldest first: never a user message,
     /// never an agent's own text, and an assistant row that carries text or
     /// reasoning beside a tool part is not a pure tool result (a whole-row digest
@@ -9976,7 +10025,7 @@ fn parse_raw(raw: &str) -> Option<serde_json::Value> {
 /// A bounded window around the first match, with ellipses where text was cut.
 /// Clips rendered row text to a character budget, keeping the head and the tail so a
 /// summary of an oversized answer still sees both what it opened with and how it
-/// ended. Nothing is lost: the row stays in the history and `expand(row:<seq>)`
+/// ended. Nothing is lost: the row stays in the history and `fold_expand({ handle: "row:<seq>" })`
 /// returns it verbatim — the clip only bounds what the summariser is asked to read.
 fn clip_at_safe_boundary(text: &str, limit: usize) -> String {
     if limit == 0 {
@@ -10011,27 +10060,12 @@ fn clip_at_safe_boundary(text: &str, limit: usize) -> String {
     out
 }
 
-fn clip_chars(text: &str, limit: u64) -> String {
-    let limit = limit.max(1) as usize;
-    let count = text.chars().count();
-    if count <= limit {
-        return text.to_string();
-    }
-    let head = (limit * 3) / 4;
-    let tail = limit.saturating_sub(head).saturating_sub(1);
-    let mut out: String = text.chars().take(head).collect();
-    out.push('…');
-    if tail > 0 {
-        let skip = count.saturating_sub(tail);
-        out.extend(text.chars().skip(skip));
-    }
-    out
-}
-
 /// Clip a row's text to its room, keeping both its start and its end and stating
-/// exactly how many characters are left out. This is the above-share path for a
-/// whole group too large to fit even at the summariser input share; under the
-/// share a group is never clipped, its prompt cap is lifted instead.
+/// exactly how many characters are left out, and the marker names the row's
+/// `fold_expand` handle so the cut can be recovered. Used for a row over
+/// `summary_row_chars` in a fold prompt, and for a whole group above the share
+/// (where the room is split across its rows). Under the share a group is never
+/// clipped, its prompt cap is lifted instead.
 fn clip_chars_counted(text: &str, limit: usize, seq: u64) -> String {
     let count = text.chars().count();
     if count <= limit {
@@ -11369,6 +11403,7 @@ mod lease_tests {
             detached: None,
             trigger: FoldTrigger::Pressure,
             stamp: serde_json::Value::Null,
+            in_view: String::new(),
             bound: u64::MAX,
             target: u64::MAX,
         }
@@ -12735,6 +12770,47 @@ fn block_ref(host: &mut DurableHost, block: BlockId) -> Result<BlockRef, Failure
 fn summary_section(host: &DurableHost, block: BlockId) -> String {
     let text = host.kernel.state().blocks.get(&block).map(|block| block.summary.clone()).unwrap_or_default();
     format!("\n### earlier summary (block {})\n{}\n", block.0, text)
+}
+
+/// Which text an excerpt quotes. `InView` is for a request whose conversation already shows the
+/// covered rows: each one is named by a pointer, not quoted a second time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Full,
+    InView,
+}
+
+/// The sentence that stands before the first pointer of an in-view prompt.
+const IN_VIEW_LEAD: &str = "The rows named below are in the conversation above; summarise exactly those rows and no others.";
+
+/// The pointer that stands for a row the conversation above shows: its size and its first and last
+/// 80 characters, with line breaks as spaces. `None` when the row is no longer than the pointer, so
+/// the row is quoted as it is. `lead` is cleared by the first pointer, which carries the sentence.
+fn in_view_pointer(text: &str, label: &str, lead: &mut bool) -> Option<String> {
+    const EDGE: usize = 80;
+    let chars: Vec<char> = text.chars().collect();
+    let flat = |part: &[char]| -> String { part.iter().map(|c| if *c == '\n' || *c == '\r' { ' ' } else { *c }).collect() };
+    let head = flat(&chars[..EDGE.min(chars.len())]);
+    let tail = flat(&chars[chars.len().saturating_sub(EDGE)..]);
+    let pointer = format!("(shown {label}: {} characters, starts \"{head}\", ends \"{tail}\")", chars.len());
+    if chars.len() <= pointer.chars().count() {
+        return None;
+    }
+    let mut out = String::new();
+    if std::mem::replace(lead, false) {
+        out.push_str(IN_VIEW_LEAD);
+        out.push('\n');
+    }
+    out.push_str(&pointer);
+    Some(out)
+}
+
+/// A rollup's child summary as the in-view prompt states it: the block's summary is named by its
+/// checkpoint handle, `blk:<n>`, which the conversation above shows.
+fn summary_section_in_view(host: &DurableHost, block: BlockId, lead: &mut bool) -> String {
+    let text = host.kernel.state().blocks.get(&block).map(|block| block.summary.clone()).unwrap_or_default();
+    let quoted = in_view_pointer(&text, &format!("above as blk:{}", block.0), lead).unwrap_or(text);
+    format!("\n### earlier summary (block {})\n{}\n", block.0, quoted)
 }
 
 /// Tokens of the rows a block stands for, counted once per row.
@@ -14828,6 +14904,47 @@ mod digest_leaf_tests {
         );
     }
 
+    /// A row over `summary_row_chars` that a fold carries is cut to its start and end.
+    /// The prompt then states exactly how many characters it left out and the call that
+    /// returns the whole row, so the cut is never silent (issue 99).
+    #[test]
+    fn a_fold_prompt_states_the_exact_count_it_cut_from_a_long_row() {
+        let long = "Ω".repeat(60_000);
+        let mut rows = vec![Row {
+            id: "msg_000".to_string(),
+            raw: serde_json::json!({"type": "user", "text": long}),
+        }];
+        rows.extend(material(4).into_iter().enumerate().map(|(i, mut row)| {
+            row.id = format!("msg_{:03}", 100 + i);
+            row
+        }));
+        let mut session = plain_session(scratch("long-row-marker"), "ses_long_row_marker", 900);
+        // No structural pass: the turn asks what the proposal would carry.
+        session.move_cap = Some(0);
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let prompt = reply["fold"]["prompt"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a fold is offered over the long row: {reply}"));
+        let at = prompt
+            .find("characters left out; fold_expand({ handle: \"row:")
+            .expect("the cut says what it left out and how to get it");
+        let counted: usize = prompt[..at]
+            .rsplit("…[")
+            .next()
+            .and_then(|count| count.trim().parse().ok())
+            .expect("the cut states a count");
+        let kept = prompt.matches('Ω').count();
+        assert_eq!(
+            kept + counted,
+            long.chars().count(),
+            "the kept characters and the count left out add up to the row: kept {kept}, left out {counted}"
+        );
+        assert!(
+            prompt[at..].contains("\" }) returns the original]…"),
+            "the cut names the call that returns the whole row"
+        );
+    }
+
     /// `views` counts the render views this session has asked the kernel for
     /// (`PROTOCOL-V2.md:57`): a view that was never issued is not counted, and
     /// the reply carries the count as it stands when the reply is built.
@@ -15533,7 +15650,7 @@ mod incremental_tests {
         assert_eq!(lines.len(), 1, "one block was made, so one stamp: {text}");
         let stamp: serde_json::Value = serde_json::from_str(lines[0]).expect("a JSON line");
         assert_eq!(stamp["commit_rev"], committed["commit_rev"], "{stamp}");
-        assert_eq!(stamp["template_version"], serde_json::Value::from("v4"), "{stamp}");
+        assert_eq!(stamp["template_version"], serde_json::Value::from("v4.2"), "{stamp}");
         assert_eq!(
             stamp["template_digest"],
             serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)),
@@ -15901,7 +16018,7 @@ mod incremental_tests {
         assert_eq!(lines.len(), 1, "one block was made, so one stamp, and it is written once: {text}");
         let stamp: serde_json::Value = serde_json::from_str(lines[0]).expect("a JSON line");
         assert_eq!(stamp["commit_rev"], commit_rev, "{stamp}");
-        assert_eq!(stamp["template_version"], serde_json::Value::from("v4"), "{stamp}");
+        assert_eq!(stamp["template_version"], serde_json::Value::from("v4.2"), "{stamp}");
         assert_eq!(
             stamp["template_digest"],
             serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)),
@@ -16112,6 +16229,7 @@ mod incremental_tests {
             detached: None,
             trigger: FoldTrigger::Pressure,
             stamp: serde_json::Value::Null,
+            in_view: String::new(),
             bound: u64::MAX,
             target: u64::MAX,
         }
@@ -18213,7 +18331,7 @@ mod rollup_identity_tests {
     }
 
     /// `m01023` (1): a rollup retires the blocks it consumes, and the model's own
-    /// history still carries their checkpoint handles. `expand(blk:<leaf>)` must
+    /// history still carries their checkpoint handles. `fold_expand({ handle: "blk:<leaf>" })` must
     /// follow the provenance chain to the block that replaced it — the rows are
     /// still held, so "retired" is a false answer to a question the system itself
     /// put in the model's mouth. G9's `tools-60k` arm found 36 such handles dead in
@@ -23662,5 +23780,32 @@ mod cache_zone_and_rollup_tests {
             );
             prev_at = at;
         }
+    }
+}
+
+#[cfg(test)]
+mod in_view_pointer_tests {
+    use super::{in_view_pointer, IN_VIEW_LEAD};
+
+    #[test]
+    fn a_long_row_is_named_by_size_and_edges_and_the_first_pointer_carries_the_lead() {
+        // 308 characters: 150 a, a line break, "middle", a line break, 150 z.
+        let text = format!("{}\nmiddle\n{}", "a".repeat(150), "z".repeat(150));
+        let mut lead = true;
+        let first = in_view_pointer(&text, "above", &mut lead).expect("longer than its pointer");
+        let expected_start = format!("{IN_VIEW_LEAD}\n(shown above: 308 characters, starts \"{}\", ends \"", "a".repeat(80));
+        assert!(first.starts_with(&expected_start), "{first}");
+        assert!(first.ends_with(&format!("{}\")", "z".repeat(80))), "{first}");
+        assert_eq!(first.lines().count(), 2, "the lead, then one pointer line: {first}");
+        assert!(!lead, "the sentence is said once");
+        let second = in_view_pointer(&text, "above", &mut lead).expect("pointer");
+        assert!(second.starts_with("(shown above:"), "{second}");
+    }
+
+    #[test]
+    fn a_row_no_longer_than_its_pointer_is_quoted_as_it_is() {
+        let mut lead = true;
+        assert_eq!(in_view_pointer("short row", "above", &mut lead), None);
+        assert!(lead, "a quoted row does not use up the sentence");
     }
 }

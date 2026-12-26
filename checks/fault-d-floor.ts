@@ -1264,7 +1264,8 @@ try {
     )
     const handleMatch = /retrieve:\s*fold_expand\(\{\s*handle:\s*"([^"]+)"\s*\}\)/.exec(markerText)
     check("T3: the marker's retrieval handle can be parsed", Boolean(handleMatch?.[1]), handleMatch?.[0] ?? "missing")
-    const namedChars = /(\d[\d,_]*)\s*characters?\b[^\n]{0,24}(elided|removed|dropped|omitted)|\b(elided|removed|dropped|omitted)\b[^\n]{0,24}(\d[\d,_]*)\s*characters?/i.test(markerText)
+    // "left out" is the digest's wording for a cut (see project/src/digest.rs build).
+    const namedChars = /(\d[\d,_]*)\s*characters?\b[^\n]{0,24}(elided|removed|dropped|omitted|left out)|\b(elided|removed|dropped|omitted|left out)\b[^\n]{0,24}(\d[\d,_]*)\s*characters?/i.test(markerText)
     check("T3: the marker states chars removed by the cut", namedChars, markerText.slice(0, 180))
     const namedRow = /\brow:\s*\d+\b/i.test(markerText)
     const namedSha = /\bsha256:\s*[0-9a-f]{16,}\b/i.test(markerText)
