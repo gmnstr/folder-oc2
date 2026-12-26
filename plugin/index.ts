@@ -2617,7 +2617,8 @@ interface ArmedSummary {
   readonly target: ReadonlyArray<ProjectionEntry> | undefined
   /** The rows the projection was planned over, as `rowsAnchor` names them. */
   readonly rows: readonly string[]
-  /** True when the plan is over the view last sent: the request carries exactly the rows of that dispatch. */
+  /** The request carries exactly the rows of the planned dispatch: always without holds, and for a plan
+   * over the view last sent. */
   readonly exact: boolean
   /** The prompt the request sends in place of the full one, when the view above shows every covered
    * row. Undefined: the full prompt. */
@@ -2721,6 +2722,8 @@ function noteSent(
 ): void {
   const state = handoffOf(deps)
   if (state === undefined) return
+  // The machine owns the session's records: one it does not know would never be forgotten.
+  state.machine.observe(sessionID)
   if (view === undefined) {
     state.sent.delete(sessionID)
     return
@@ -2822,6 +2825,31 @@ function viewShows(view: ReadonlyArray<ProjectionEntry>, sources: ReadonlyArray<
   })
 }
 
+/** A view up to the end of the rows a fold covers: the entries to the last covered one, and the host rows
+ * to the last result of that row. Undefined when the covered sources are not all rows, as in a rollup, or
+ * when a later entry stands for one of the rows kept: the start would then not say what the view said. */
+function throughCovered(
+  entries: ReadonlyArray<ProjectionEntry>,
+  shownBy: ReadonlyArray<ProjectionEntry>,
+  messages: ReadonlyArray<Message>,
+  sources: ReadonlyArray<string>,
+): { entries: ProjectionEntry[]; messages: ReadonlyArray<Message> } | undefined {
+  const covered = new Set(sources)
+  const at = messages.findLastIndex((message) => message.id !== undefined && covered.has(message.id))
+  if (at < 0 || !sources.every((source) => messages.some((message) => message.id === source))) return undefined
+  let end = at + 1
+  while (end < messages.length && messages[end]?.id === undefined) end++
+  const kept = messages.slice(0, end)
+  // The host's own array was sent: its start needs no entries.
+  if (entries.length === 0) return { entries: [], messages: kept }
+  const last = shownBy.findLastIndex((entry) => entry.kind === "message" && covered.has(entry.id))
+  const keptIds = new Set(kept.flatMap((message) => (message.id === undefined ? [] : [message.id])))
+  const names = (entry: any): string[] => [...(typeof entry.id === "string" ? [entry.id] : []), ...(entry.covers ?? [])]
+  if (entries.slice(0, last + 1).some((entry) => names(entry).some((id) => !keptIds.has(id)))) return undefined
+  if (entries.slice(last + 1).some((entry) => names(entry).some((id) => keptIds.has(id)))) return undefined
+  return { entries: entries.slice(0, last + 1), messages: kept }
+}
+
 /** The projection a session-route summary call carries, and the ticket of the prime it
  * starts when a hold stands. `undefined` when no projection can be shaped over the host
  * rows last dispatched and passes the size gate with the prompt: the call then carries the prompt
@@ -2858,10 +2886,23 @@ function sessionPlan(
   const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: inView ?? withNoTools(prompt) }] }
   // A candidate that does not fit is replaced by the view last sent, when no hold stands: that view is
   // what the provider holds, and a request over it is the one that can reuse the cache.
-  if (!last.fits([...shaped, promptRow])) return useSent || current !== undefined ? cannotCarry() : sessionPlan(deps, sessionID, prompt, view, true)
+  if (!last.fits([...shaped, promptRow])) {
+    if (current !== undefined) return cannotCarry()
+    if (!useSent) return sessionPlan(deps, sessionID, prompt, view, true)
+    // The view alone nearly fills the window. Its start, to the end of the covered rows, is all the
+    // summary needs, and it is a prefix of what was sent.
+    const start = inView === undefined || view === undefined ? undefined : throughCovered(entries, shownBy, last.messages, view.sources)
+    if (start === undefined) return undefined
+    const cut = start.entries.length === 0 ? start.messages : applyProjection(start.messages as Message[], start.entries)
+    if (start.entries.length > 0 && cut === (start.messages as unknown)) return undefined
+    if (!last.fits([...cut, promptRow])) return undefined
+    return { target: start.entries, rows: last.anchor.rowIds.slice(0, start.messages.length), ticket: undefined, inView, exact: true }
+  }
   // A prime starts only when a hold stands and the machine accepts its ticket.
   const ticket = current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok ? current.ticket : undefined
-  return { target, rows: last.anchor.rowIds, ticket, inView, exact: useSent }
+  // Without holds the request carries the dispatched rows alone. The turn may still be answering, and its
+  // unfinished answer, or a tool call without its result, must not go into a request of its own.
+  return { target, rows: last.anchor.rowIds, ticket, inView, exact: useSent || !state.holds }
 }
 
 /** Whether a summary call may be made for this fold now: the turn still waits for it,
@@ -3218,7 +3259,7 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const attempt = armed.attempt
       // Cleared at the end: a throw below means this request never left.
       if (attempt !== undefined) attempt.withheld = true
-      // A plan over the view last sent carries exactly the rows of that dispatch: rows that arrived since are left out.
+      // An exact plan carries the rows of its dispatch: rows that arrived since are left out.
       const hostRows = armed.exact ? messages.slice(0, armed.rows.length) : messages.slice(0, -1)
       // The in-view prompt names the planned rows as shown above it. An empty projection sends the host rows
       // as they are, so a row removed or edited since planning would be in neither the request nor the prompt.

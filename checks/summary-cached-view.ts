@@ -74,7 +74,7 @@ const VIEW_PROMPT = "Condense the rows u1 and u2 shown above."
 const PROJ = [{ kind: "summary", block: 7, at: "u1", covers: ["u1", "u2"], text: "Two early rows condensed." }]
 
 /** A daemon that offers a fold when `offerWhen` says so for the rows sent, and projects it once committed. */
-function daemon(offerWhen: (rows: string[]) => boolean) {
+function daemon(offerWhen: (rows: string[]) => boolean, viewPrompt = VIEW_PROMPT) {
   const offering = new Map<string, boolean>()
   const state = {
     commits: 0,
@@ -103,7 +103,7 @@ function daemon(offerWhen: (rows: string[]) => boolean) {
           state: "over",
           tokens: 26_224,
           moves: [{ kind: "fold", span: ["u1", "u2"] }],
-          fold: { token: "f1", sources: ["u1", "u2"], span: ["u1", "u2"], prompt: FULL_PROMPT, prompt_in_view: VIEW_PROMPT, output_allowance_tokens: 12_000 },
+          fold: { token: "f1", sources: ["u1", "u2"], span: ["u1", "u2"], prompt: FULL_PROMPT, prompt_in_view: viewPrompt, output_allowance_tokens: 12_000 },
         }
       }
       return { ...base, state: "within", tokens: 300, moves: [], ...(committed ? { projection: PROJ } : {}) }
@@ -161,11 +161,11 @@ function host() {
   return h
 }
 
-function world(name: string, options: { handoff: "view" | "on" | "off" | null; settings?: unknown; windowTokens?: number; offerWhen?: (rows: string[]) => boolean }) {
+function world(name: string, options: { handoff: "view" | "on" | "off" | null; settings?: unknown; windowTokens?: number; offerWhen?: (rows: string[]) => boolean; viewPrompt?: string }) {
   const dir = join(root, name)
   mkdirSync(dir, { recursive: true })
   const events = EventLog.open(dir)
-  const backend = daemon(options.offerWhen ?? ((rows) => rows.length >= 3))
+  const backend = daemon(options.offerWhen ?? ((rows) => rows.length >= 3), options.viewPrompt)
   const stub = host()
   const deps: any = {
     backend,
@@ -223,6 +223,20 @@ await scenario("(a)", async () => {
   check("(a) the daemon was asked for the in-view prompt", w.backend.requests.some((r: any) => r.verb === "sync" && r.prompt_in_view === true))
 })
 
+// The turn is still answering when the summary is asked: its unfinished answer is not in the request.
+await scenario("(a)", async () => {
+  const w = world("a-live", { handoff: "view" })
+  await wire(w, "view")
+  const sent = await turn(w, FITS())
+  w.stub.current = [...FITS(), { id: "live", role: "assistant", content: [{ type: "tool-call", id: "call_live", name: "read", input: {} }] }]
+  await w.stub.answerTurn(w.sid)
+  await w.deps.detached?.running.get(w.sid)?.done
+  await settle()
+  const [request] = w.stub.sessionCalls
+  check("(a) an unfinished answer is left out of the summary request", request !== undefined && JSON.stringify(request.after.slice(0, -1)) === JSON.stringify(sent), `rows ${request?.after.map((m: any) => m.id).join(",")}`)
+  check("(a) and the prompt is still the in-view prompt", request?.after.at(-1)?.content?.[0]?.text === VIEW_PROMPT + NO_TOOLS)
+})
+
 // ---- (b) the wait ends on the next context call, and on dispose --------------------------------
 
 await scenario("(b)", async () => {
@@ -271,6 +285,22 @@ await scenario("(c)", async () => {
   const prompt = JSON.stringify(request?.after.at(-1) ?? null)
   check("(c) the new row is not in the request", !JSON.stringify(request?.after ?? null).includes(big.slice(0, 200)))
   check("(c) the prompt quotes no covered row", countOf(prompt, bodyOf("u1")) === 0 && countOf(prompt, bodyOf("u2")) === 0)
+})
+
+// The view sent nearly fills the window: with the prompt it no longer fits, its start to the covered rows does.
+await scenario("(c)", async () => {
+  const viewPrompt = `${VIEW_PROMPT}${" Keep every decision.".repeat(1_000)}`
+  const w = world("c-full", { handoff: "view", settings: OFF, windowTokens: 100_000, offerWhen: (rows) => rows.includes("x1"), viewPrompt })
+  await wire(w, "view")
+  const rows = [user("u1", bodyOf("u1")), user("u2", bodyOf("u2")), idless("a result of u2"), user("u3", "z".repeat(60_000))]
+  const first = await turn(w, rows)
+  check("(c) the nearly full turn was sent whole", first.length === 4)
+  await turn(w, [...rows, user("x1", "x".repeat(400_000))])
+  await settle()
+  const [request] = w.stub.sessionCalls
+  const head = request?.after.slice(0, -1) ?? []
+  check("(c) a view too full for the prompt is carried to the end of the covered rows", JSON.stringify(head) === JSON.stringify(first.slice(0, 3)), `rows ${head.length} stateless ${w.stub.statelessPrompts.length}`)
+  check("(c) and the prompt is the in-view prompt", request?.after.at(-1)?.content?.[0]?.text === viewPrompt + NO_TOOLS)
 })
 
 // ---- (d) a row edited since the view was sent: the full prompt, and no wrong view ---------------

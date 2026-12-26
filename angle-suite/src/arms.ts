@@ -393,7 +393,7 @@ export function generateArmConfig(input: ConfigPlanInput): {
       stateDir: layout.stateDir,
       contextLimit: windowTokens,
       nativeCompaction: "off",
-      handoff: "off",
+      handoff: "view",
       ...(input.folderSettingsFile ? { settingsFile: input.folderSettingsFile } : { profile: "bili" }),
     }
     opencodeConfig.plugins = [{ package: found.folder_plugin, options }, { package: toolPluginDir }]

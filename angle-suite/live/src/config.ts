@@ -309,7 +309,8 @@ export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
       stateDir: dirs.stateDir,
       contextLimit,
       nativeCompaction: "off",
-      handoff: "off",
+      // The pinned plugin of the frozen arm knows only "on" and "off".
+      handoff: frozen ? "off" : "view",
       profile: "bili",
     }
     const folderBaseline = options.arm === "folder-frozen" ? baseline.folder_frozen : baseline.folder

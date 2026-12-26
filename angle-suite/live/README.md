@@ -117,7 +117,7 @@ pointing only there. Generated `opencode.json` contains only:
   by config normalize; model `limit.context = task.window_tokens`, `limit.output =
   manifest.model.output_limit`, costs from `pricing.json`),
 - the arm plugin (`folder` options with `profile: "bili"`, `nativeCompaction: "off"`,
-  `handoff: "off"`; `bili` compress settings from `baseline.json`; `control` = vanilla),
+  `handoff: "view"` (`"off"` for the pinned `folder-frozen` plugin); `bili` compress settings from `baseline.json`; `control` = vanilla),
 - `compaction: { auto: false }`,
 - `mcp: {}` (no MCP servers/plugins),
 - restrictive `permissions`: deny `*` first, then allow only task-needed tools

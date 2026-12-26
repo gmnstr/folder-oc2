@@ -12,7 +12,8 @@
 //   - resent share: text the conversation sent before and paid again, over everything
 //     the conversation could have reused (resent / (cached + resent)). The shipped
 //     profile must keep it under 15%.
-// The uncached share of the summary requests is printed and not asserted yet.
+//   - summary share: the uncached part of the summary requests. A summary asks its short prompt
+//     on top of the view the conversation already sent, so it must stay under 10%.
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -36,6 +37,7 @@ const LIMIT = 128000
 const SYS = "S".repeat(15300) // the constant prefix of every request: 3,828 tokens
 const STEPS = 35
 const RESENT_LIMIT = 0.15
+const SUMMARY_LIMIT = 0.1
 
 // The prior numbers of the bili profile, before the larger folds. They are stated here
 // so the same run can show what the 15% figure does on them; nothing else reads them.
@@ -155,7 +157,11 @@ async function runArm(arm: Arm): Promise<Figures> {
     return `Constraints:\n- none\nEnd constraints.\nGoal: part ${asked}\n` + unit.repeat(Math.ceil(sizeChars / unit.length)).slice(0, sizeChars)
   }
 
-  const hooks = new Map<string, any>()
+  // Every hook a name has, as the host keeps them: the turn's response hook and a summary's own watch.
+  const hooks = new Map<string, any[]>()
+  const fire = (name: string) => (event: any) => {
+    for (const handler of hooks.get(name) ?? []) handler(event)
+  }
   // The plugin keeps per-session state for the life of the process, so every arm
   // gets a session of its own.
   const SID = `cache-reuse-${arm.label.replace(/\W+/g, "-")}`
@@ -166,8 +172,8 @@ async function runArm(arm: Arm): Promise<Figures> {
     session: {
       context: async () => ({ messages: structuredClone(history) }),
       hook: async (name: string, handler: any) => {
-        hooks.set(name, handler)
-        return { dispose: async () => hooks.delete(name) }
+        hooks.set(name, [...(hooks.get(name) ?? []), handler])
+        return { dispose: async () => hooks.set(name, (hooks.get(name) ?? []).filter((one) => one !== handler)) }
       },
       generate: async (input: any) => {
         const event: any = {
@@ -177,11 +183,12 @@ async function runArm(arm: Arm): Promise<Figures> {
           system: [],
           tools: {},
           options: {},
-          messages: [...structuredClone(history), { id: "prompt", role: "user", content: [{ type: "text", text: input.prompt }] }],
+          // The turn is still answering, so the host holds an unfinished answer behind its rows.
+          messages: [...structuredClone(history), { id: "msg_live", role: "assistant", content: [{ type: "tool-call", id: "live", name: "read", input: {} }] }, { id: "prompt", role: "user", content: [{ type: "text", text: input.prompt }] }],
         }
-        hooks.get("generate")?.(event)
+        fire("generate")(event)
         const text = await answer(SYS + JSON.stringify(event.messages))
-        await throughResponseHook(hooks.get("http.response"), SID, text, {})
+        await throughResponseHook(fire("http.response"), SID, text, {})
         return { text, tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 1, write: 0 } }, cost: 0 }
       },
     },
@@ -207,6 +214,8 @@ async function runArm(arm: Arm): Promise<Figures> {
       },
     },
   }
+
+  await P.wireHandoff(deps, ctx, { holds: false })
 
   const settle = async () => {
     for (let i = 0; i < 4; i++) await Bun.sleep(8)
@@ -249,13 +258,15 @@ async function runArm(arm: Arm): Promise<Figures> {
     await run
     if (event.refused) continue
 
-    hooks.get("http.request")?.({ sessionID: SID })
+    fire("http.request")({ sessionID: SID })
     const wire = SYS + JSON.stringify(event.messages)
     const hit = cacheOf(wire)
     const added = JSON.stringify(history.slice(-1 - steps[i].length)).length
     figures.sent += wire.length
     figures.cached += hit
     figures.resent += Math.max(0, wire.length - hit - added)
+    // The answer begins: a background fold may now ask for its summary.
+    await throughResponseHook(fire("http.response"), SID, "Reading on.", { kind: "primary" })
     await settle()
   }
 
@@ -294,6 +305,10 @@ for (const arm of ARMS) {
     if (share >= RESENT_LIMIT) {
       failures++
       console.log(`FAIL the shipped profile resends ${pct(f.resent, f.cached + f.resent)}% of what could be reused; the limit is ${RESENT_LIMIT * 100}%`)
+    }
+    if (f.summaries === 0 || uncached >= SUMMARY_LIMIT * f.summariesSent) {
+      failures++
+      console.log(`FAIL ${pct(uncached, f.summariesSent)}% of the summary requests missed the cache; the limit is ${SUMMARY_LIMIT * 100}%`)
     }
   }
 }

@@ -182,7 +182,9 @@ a 30-second timer. Each of these opens every waiter of the session and clears th
 
 `"view"` never begins a hold. A commit switches the conversation on its next request. `"on"` begins the hold as
 before. Both record what each dispatch sent, per session, in `HandoffState.sent`. A summary planned over that record
-carries exactly the rows of that dispatch. A dispatch whose array cannot be stated as rows and entries clears the record.
+carries exactly the rows of that dispatch, or, when they leave no room for the prompt, the rows to the end of the
+covered ones. In `"view"` every summary request is cut to the rows of its dispatch, so the answer the turn is still
+writing stays out of it. A dispatch whose array cannot be stated as rows and entries clears the record.
 
 ## Former names
 
