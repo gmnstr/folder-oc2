@@ -56,6 +56,9 @@ const { handleContext, parseSettings } = (await import("../plugin/index.ts")) as
 }
 
 const CANONICAL = JSON.parse(readFileSync(join(import.meta.dir, "..", "project", "settings-v3.json"), "utf8"))
+const HOST_RESULT_MESSAGES: any[] = JSON.parse(
+  readFileSync(join(import.meta.dir, "fixtures", "captures", "host-2.5.1-tool-result", "hook-host-2.5.1-tool-result.jsonl"), "utf8").trim(),
+).messages
 const SHIPPED_FLOOR = Number(CANONICAL.output_floor_tokens)
 const KEY = "anthropic/claude-opus-4-6"
 
@@ -1096,6 +1099,80 @@ try {
             result.event.messages.slice(12).every((m: any) => m.content[0].result.output.includes("expand(row:"))
             : !result.ok && Boolean(result.refusal), String(result.error ?? "").slice(0, 180))
       }
+    }
+
+    // D2 host shapes: real OpenCode 2.5.1 results arrive as {type:"text",value}
+    // or, truncated, {type:"content",value:[{type:"text",text}, note]}. The
+    // fixture is the captured host request body (hook-host-2.5.1-tool-result).
+    {
+      resetClock()
+      const session = "ses_d2_host_result_shapes"
+      const messages = clone(HOST_RESULT_MESSAGES)
+      const originalText = messages[3].content[0].result.value as string
+      const originalParts = messages[4].content[0].result.value as Array<{ type: string; text: string }>
+      const originalBody = originalParts[0]!.text
+      const originalNote = originalParts[1]!.text
+      const stored = messages.map((message) => ({
+        id: String(message.id ?? ""),
+        type: message.role === "assistant" ? "assistant" : "user",
+        raw: message,
+      }))
+      const seed = await call({ version: 2, verb: "sync", session, target_tokens: 1_000_000, deficit: 0, rows: stored })
+      check("D2 host shapes: real daemon accepts captured host rows", seed.ok === true, JSON.stringify(seed.terminal ?? seed.reason ?? ""))
+      const contextLimit = 12_000
+      const model = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: contextLimit, output: 8192 } }
+      const settings = policy({ output_floor_tokens: SHIPPED_FLOOR, output_reserve_floor: 8192, admission_margin: 0 })
+      const run = await attempt({
+        settings, model, messages,
+        expandFn: (request) => call({ version: 2, ...request }),
+        syncFn: () => ({ version: 2, ok: true, verb: "sync", state: "over",
+          tokens: estOf(messages), moves: [], projection: [],
+          terminal: { kind: "irreducible", certificate: { reason: "no group of rows is left that a fold could take whole" } } }),
+      }, session)
+      const admission = run.events.find((event) => event.kind === "admission")
+      const uses: any[] = admission?.detail?.shorteningUses ?? []
+      check("D2 host shapes: terminal refusal admits after last-resort shortening", run.ok, String(run.error ?? "").slice(0, 180))
+      check("D2 host shapes: both uses are logged oldest first with token estimates",
+        uses.length === 2 && uses.every((use, i) => Number.isFinite(use.estimatedTokensRemoved) &&
+          use.estimatedTokensRemoved > 0 && use.messageIndex === 3 + i),
+        JSON.stringify(uses.map((u) => [u.messageIndex, u.row, u.estimatedTokensRemoved])))
+      const textPart = run.event.messages[3]?.content?.[0]
+      const contentPart = run.event.messages[4]?.content?.[0]
+      const textValue = String(textPart?.result?.value ?? "")
+      const textMarker = /…\[(\d+) characters left out; expand\(row:(\d+)\) returns the original\]…/.exec(textValue)
+      const contentValue = contentPart?.result?.value
+      const contentMarker = Array.isArray(contentValue)
+        ? /…\[(\d+) characters left out; expand\(row:(\d+)\) returns the original\]…/.exec(String(contentValue[0]?.text ?? ""))
+        : null
+      check("D2 host shapes: text result body is shortened with a visible marker",
+        textPart?.type === "tool-result" && textPart?.id === "toolu_text_large" &&
+          textPart?.result?.type === "text" && Boolean(textMarker) && textValue.length === 1865 &&
+          !textValue.includes(originalText),
+        `type=${textPart?.result?.type} len=${textValue.length} marker=${Boolean(textMarker)}`)
+      check("D2 host shapes: content result shortens the body and keeps the note verbatim",
+        contentPart?.type === "tool-result" && contentPart?.id === "toolu_large" &&
+          contentPart?.result?.type === "content" && Array.isArray(contentValue) && contentValue.length === 2 &&
+          contentValue[0]?.type === "text" && Boolean(contentMarker) &&
+          String(contentValue[0]?.text ?? "").length === 1865 &&
+          contentValue[1]?.type === "text" && contentValue[1]?.text === originalNote,
+        `type=${contentPart?.result?.type} len=${contentValue?.[0]?.text?.length} noteEqual=${contentValue?.[1]?.text === originalNote}`)
+      check("D2 host shapes: the host messages and the 236-char note are unmodified",
+        messages[3].content[0].result.value === originalText &&
+          messages[4].content[0].result.value[0].text === originalBody &&
+          messages[4].content[0].result.value[1].text === originalNote &&
+          originalNote.length === 236 && originalBody.length === 51_200 && originalText.length === 50_000)
+      let recovered = Boolean(textMarker && contentMarker)
+      if (textMarker) {
+        const expanded = await call({ version: 2, verb: "expand", session, handle: `row:${textMarker[2]}`, depth: "full", max_tokens: 200_000 })
+        const rendered = String(expanded.items?.[0]?.text ?? "")
+        recovered &&= expanded.ok === true && rendered.includes(originalText)
+      }
+      if (contentMarker) {
+        const expanded = await call({ version: 2, verb: "expand", session, handle: `row:${contentMarker[2]}`, depth: "full", max_tokens: 200_000 })
+        const rendered = String(expanded.items?.[0]?.text ?? "")
+        recovered &&= expanded.ok === true && rendered.includes(originalBody) && rendered.includes(originalNote)
+      }
+      check("D2 host shapes: each marker expands through the daemon to the exact original bytes", recovered)
     }
 
     // T2: mixed rows; only large tool results may be shortened, oldest first.

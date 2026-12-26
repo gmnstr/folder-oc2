@@ -28,6 +28,36 @@ function bodyOf(part: Record<string, unknown>): Body | null {
       if (typeof result.output === "string") {
         return { text: result.output, replace: (text) => ({ ...part, result: { ...result, output: text } }) }
       }
+      // OpenCode 2.5.x host shapes: a short result is `{type:"text", value}`;
+      // a host-truncated result is `{type:"content", value:[bodyItem, noteItem]}`.
+      // Only the first item is the body; the host's truncation note and every
+      // other item stay verbatim.
+      if (result.type === "text" && typeof result.value === "string") {
+        return {
+          text: result.value,
+          replace: (text) => ({ ...part, result: { ...result, value: text } }),
+        }
+      }
+      if (result.type === "content" && Array.isArray(result.value) && result.value.length > 0) {
+        const items = result.value
+        const first = items[0]
+        if (first !== null && typeof first === "object" && !Array.isArray(first)) {
+          const item = first as Record<string, unknown>
+          if (item.type === "text" && typeof item.text === "string") {
+            const rest = items.slice(1)
+            return {
+              text: item.text,
+              replace: (text) => ({
+                ...part,
+                result: {
+                  ...result,
+                  value: [ { ...item, text }, ...rest ],
+                },
+              }),
+            }
+          }
+        }
+      }
     }
     // A present, unsupported primary payload is not permission to change
     // a secondary field that may have a different meaning.
