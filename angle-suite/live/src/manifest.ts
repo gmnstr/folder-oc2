@@ -7,7 +7,7 @@ import type { Arm, FactDef, ManifestDoc, PriceSheet, ProbeDef, QualityItem, Scor
 import { ARMS } from "./types"
 import { asNumber, asRecord, asString, asStringArray, sha256Hex } from "./util"
 
-const DEFAULT_MODEL_ROUTE = "commandcode/deepseek/deepseek-v4.1-flash"
+const DEFAULT_MODEL_ROUTE = "commandcode/meta/muse-ember-1.1"
 
 export interface ManifestOptions {
   suiteDir: string
@@ -183,22 +183,22 @@ function parsePrices(path: string, fallback: PriceSheet): PriceSheet {
 function defaultPrices(liveDir: string, pricesPath: string | null): { prices: PriceSheet; source: string } {
   const fallback: PriceSheet = {
     schema_version: "angle-suite.live.pricing.v1",
-    name: "commandcode-deepseek-v4.1-flash-fallback-route",
+    name: "commandcode-muse-ember-1.1-fallback-route",
     currency: "USD",
     route: DEFAULT_MODEL_ROUTE,
-    canonical_route: "deepseek/deepseek-v4.1-flash",
+    canonical_route: "meta/muse-ember-1.1",
     source: "builtin fallback price record (pricing.json not found next to live root)",
     provider: "commandcode",
-    model: "deepseek/deepseek-v4.1-flash",
-    limits: { context: 1_000_000, output: 384_000 },
+    model: "meta/muse-ember-1.1",
+    limits: { context: 1_048_576, output: 524_288 },
     per_million: {
-      input_uncached: 0.15,
-      input_cached: 0.003,
+      input_uncached: 0.07,
+      input_cached: 0.002,
       cache_write: null,
-      output: 0.6,
-      reasoning: 0.6,
-      summariser_input: 0.15,
-      summariser_output: 0.6,
+      output: 0.35,
+      reasoning: 0.35,
+      summariser_input: 0.07,
+      summariser_output: 0.35,
     },
     cache_write_price_status: "unknown; flag if cache_write tokens > 0",
   }

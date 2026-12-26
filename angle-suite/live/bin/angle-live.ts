@@ -94,7 +94,7 @@ run options:
   --suite-dir DIR            suite root (default: two levels above this CLI)
   --manifest FILE            manifest path (default: spec/manifest.json)
   --prices FILE              price sheet JSON
-  --model ROUTE              provider/model route (default from price sheet: commandcode/deepseek/deepseek-v4.1-flash)
+  --model ROUTE              provider/model route (default from price sheet: commandcode/meta/muse-ember-1.1)
   --arms a,b,c,d             default folder-frozen,folder,bili,control
   --tasks a,b,c              default all manifest tasks
   --repeats N                default 3; values <3 refused unless --allow-fewer-repeats

@@ -1179,7 +1179,7 @@ async function main(): Promise<void> {
         detail: {
           call: "summary", fold: "f1", outcome: "answered", promptChars: 22987, ms: 25714,
           usage: { input: 8004, output: 1759, reasoning: 2946, cacheRead: 1792, cacheWrite: 0 },
-          costUsd: 0.004028976,
+          costUsd: 0.002210614,
         },
       }),
       JSON.stringify({ kind: "refusal", detail: { code: "irreducible", rows: 41 } }),
@@ -1197,8 +1197,8 @@ async function main(): Promise<void> {
     equal(folderSummaries[0]!.promptTokens, 9796)
     equal(folderSummaries[0]!.promptChars, 22987)
     equal(folderSummaries[0]!.chars4Estimate, 5747)
-    equal(folderSummaries[0]!.costRecordedUsd, 0.004028976)
-    ok(folderSummaries[0]!.costFormulaUsd !== null && Math.abs(folderSummaries[0]!.costFormulaUsd! - 0.004028976) < 1e-9, "folder recorded summary cost reconciles with formula")
+    equal(folderSummaries[0]!.costRecordedUsd, 0.002210614)
+    ok(folderSummaries[0]!.costFormulaUsd !== null && Math.abs(folderSummaries[0]!.costFormulaUsd! - 0.002210614) < 1e-9, "folder recorded summary cost reconciles with formula")
     equal(folderSummaries[0]!.durationMs, 25714)
 
     // Bili proxy cleanup recognises the real listener cmdline and only that one; free ports wait cleanly (no false warning).
@@ -1213,11 +1213,11 @@ async function main(): Promise<void> {
   await check("request cost accounting handles cached vs uncached and summariser rates", () => {
     const usage = { inputTokens: 600, cacheReadTokens: 400, cacheWriteTokens: 0, outputTokens: 100, reasoningTokens: 50 }
     const fg = computeRequestCost(usage, "main", manifest.prices, null)
-    // uncached = 1000-400=600 → 600*0.15/1e6 + 150*0.6/1e6 + 400*0.003/1e6
-    const expectedFg = (600 * 0.15 + 150 * 0.6 + 400 * 0.003) / 1e6
+    // uncached = 1000-400=600 → 600*0.07/1e6 + 150*0.35/1e6 + 400*0.002/1e6
+    const expectedFg = (600 * 0.07 + 150 * 0.35 + 400 * 0.002) / 1e6
     ok(fg.usd !== null && Math.abs(fg.usd - expectedFg) < 1e-12, `${fg.usd} vs ${expectedFg}`)
     const sg = computeRequestCost(usage, "summary", manifest.prices, null)
-    const expectedSg = (600 * 0.15 + 150 * 0.6 + 400 * 0.003) / 1e6
+    const expectedSg = (600 * 0.07 + 150 * 0.35 + 400 * 0.002) / 1e6
     ok(sg.usd !== null && Math.abs(sg.usd - expectedSg) < 1e-12)
     equal(fg.complete, true)
   })
@@ -1950,14 +1950,14 @@ async function main(): Promise<void> {
   // --- issue 105 red-first checks: four arms, shared caps, provenance, route/effort, credential, quota, blind ---
 
   await check("issue105: dry-run lists four interleaved arms and 36 runs on commandcode medium route without credential", () => {
-    const cli = runCli(["run", "--mode", "live", "--model", "commandcode/deepseek/deepseek-v4.1-flash", "--max-requests", "30", "--max-tokens", "200000"])
+    const cli = runCli(["run", "--mode", "live", "--model", "commandcode/meta/muse-ember-1.1", "--max-requests", "30", "--max-tokens", "200000"])
     equal(cli.code, 0, `dry-run exit ${cli.code}: ${cli.stderr}`)
     const out = cli.stdout
     ok(out.includes("folder-frozen"), `dry-run must name frozen Folder arm:\n${out}`)
     ok(out.includes("planned runs: 36"), `dry-run must plan 3 tasks x 4 arms x 3 repeats = 36 runs:\n${out}`)
     ok(!/CMD_API_KEY|api[_-]?key\s*[:=]\s*\S+/i.test(out), "dry-run output must not print credential or key values")
     ok(out.includes("schedule_id") && out.includes("order_digest") && out.includes("interleaved"), "dry-run schedule digest and interleaving summary present")
-    ok(out.includes("canonical deepseek/deepseek-v4.1-flash)"), "dry-run canonical route comes from pricing.json")
+    ok(out.includes("canonical meta/muse-ember-1.1)"), "dry-run canonical route comes from pricing.json")
   })
 
   await check("issue105: four-arm schedule rotates four distinct arms per repeat and is globally interleaved", () => {
@@ -2018,7 +2018,7 @@ async function main(): Promise<void> {
 
   await check("issue105: commandcode route package, base URL, price sheet, and medium effort are identical in every arm including summariser", () => {
     const task = manifest.tasks.find((t) => t.id === "long-coding")!
-    const route = "commandcode/deepseek/deepseek-v4.1-flash"
+    const route = "commandcode/meta/muse-ember-1.1"
     const workRoot = join(root, "issue105-route-config")
     mkdirSync(workRoot, { recursive: true })
     const stubs = makeStubArtifacts("issue105-route-stubs")
@@ -2027,7 +2027,7 @@ async function main(): Promise<void> {
       const plan = buildCleanEnv({
         arm,
         task,
-        manifest: { ...manifest, model: { ...manifest.model, route, provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", canonical_route: "deepseek/deepseek-v4.1-flash" } },
+        manifest: { ...manifest, model: { ...manifest.model, route, provider: "commandcode", id: "meta/muse-ember-1.1", canonical_route: "meta/muse-ember-1.1" } },
         runId: `route-${arm}`,
         workRoot,
         modelRoute: route,
@@ -2049,7 +2049,7 @@ async function main(): Promise<void> {
       const options = providerEntry.options as Record<string, unknown>
       equal(options.baseURL, "https://api.commandcode.ai/provider/v1", `${arm}: commandcode base URL`)
       ok(typeof options.apiKey === "string" && options.apiKey.includes("{env:CMD_API_KEY}"), `${arm}: apiKey must be env placeholder, never literal`)
-      const modelEntry = (providerEntry.models as Record<string, Record<string, unknown>>)["deepseek/deepseek-v4.1-flash"]!
+      const modelEntry = (providerEntry.models as Record<string, Record<string, unknown>>)["meta/muse-ember-1.1"]!
       const variants = modelEntry.variants as Record<string, any>
       ok(variants && typeof variants === "object" && !Array.isArray(variants) && variants.medium?.reasoningEffort === "medium", `${arm}: medium model variant must be a map entry`)
       const agents = cfg.agent as Record<string, Record<string, unknown>>
@@ -2066,8 +2066,8 @@ async function main(): Promise<void> {
     const prices = JSON.parse(readFileSync(join(liveDir, "pricing.json"), "utf8")) as Record<string, any>
     equal(prices.route, route)
     equal(prices.provider, "commandcode")
-    equal(prices.per_million.input_uncached, 0.15)
-    equal(prices.per_million.output, 0.6)
+    equal(prices.per_million.input_uncached, 0.07)
+    equal(prices.per_million.output, 0.35)
   })
 
   await check("issue105: missing commandcode credential refuses fail-closed before any run starts", async () => {
@@ -2077,7 +2077,7 @@ async function main(): Promise<void> {
     try {
       await runSuite({
         suiteDir, outDir: out, tasks: ["long-coding"], arms: [...ARMS], repeats: 1, allowFewerRepeats: true, seed: "no-cred",
-        caps: highCaps, mode: "live", model: "commandcode/deepseek/deepseek-v4.1-flash",
+        caps: highCaps, mode: "live", model: "commandcode/meta/muse-ember-1.1",
         credentialSource: "env", parentEnv: {} as Record<string, string>, credentialDbPath: join(root, "absent-opencode.db"),
         opencodeBin: stubs.opencodeBin, folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin,
         folderFrozenPlugin: join(suiteDir, "pinned-arm", "plugin"), folderFrozenDaemon: join(suiteDir, "pinned-arm", "daemon", "folder-oc2d"),
@@ -2089,7 +2089,7 @@ async function main(): Promise<void> {
 
   await check("issue105: resolved commandcode credential stays out of all files and logs (sentinel scan)", () => {
     const task = manifest.tasks.find((t) => t.id === "long-coding")!
-    const route = "commandcode/deepseek/deepseek-v4.1-flash"
+    const route = "commandcode/meta/muse-ember-1.1"
     const sentinel = "SENTINEL_CMD_KEY_DO_NOT_LEAK_105"
     const workRoot = join(root, "issue105-sentinel-config")
     mkdirSync(workRoot, { recursive: true })
@@ -2097,7 +2097,7 @@ async function main(): Promise<void> {
     const plan = buildCleanEnv({
       arm: "control",
       task,
-      manifest: { ...manifest, model: { ...manifest.model, route, provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", canonical_route: "deepseek/deepseek-v4.1-flash" } },
+      manifest: { ...manifest, model: { ...manifest.model, route, provider: "commandcode", id: "meta/muse-ember-1.1", canonical_route: "meta/muse-ember-1.1" } },
       runId: "sentinel-run",
       workRoot,
       modelRoute: route,
@@ -2249,7 +2249,7 @@ async function main(): Promise<void> {
         usage: { inputTokens: prompt - cached, outputTokens: 100, reasoningTokens: 0, cacheReadTokens: cached, cacheWriteTokens: 0 },
         contentClass: "foreground", overflow: false, managerEstimateTokens: null, chars4Estimate: null,
         calibration: null, costRecordedUsd: null, costFormulaUsd: 0.001, costUsd: 0.001, costComplete: true,
-        modelRoute: "commandcode/deepseek/deepseek-v4.1-flash", responseId: `msg_${seq}`, error: null,
+        modelRoute: "commandcode/meta/muse-ember-1.1", responseId: `msg_${seq}`, error: null,
       }
     }
     // 15 main requests: req 1..9 have 0.90 cache hit; req 10 has 0.25; req 14 has 0.60.
@@ -2279,7 +2279,7 @@ async function main(): Promise<void> {
         run_id: `issue118-${arm}`, schedule_id: "sched-118", task: "needle", arm, repeat: 1, order_index: 0,
         mode: "fake", status: "ok", reason: null, startedAt: new Date(t0).toISOString(), endedAt: new Date(t0 + 80000).toISOString(),
         wallMs: 80000, providerMs: 30000, foldBlockedMs: 0, foldBlockedBuckets: {}, localMs: 50000,
-        model: { route: "commandcode/deepseek/deepseek-v4.1-flash", provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", canonicalRoute: null, recordedRoute: null },
+        model: { route: "commandcode/meta/muse-ember-1.1", provider: "commandcode", id: "meta/muse-ember-1.1", canonicalRoute: null, recordedRoute: null },
         requests, toolCalls: [], transcript: [], finalOutput: "ok", errors: [],
         managerEvents: evs, folds, rawEventsPath: null, env: {}, configSummary: {},
       } as unknown as RawLiveRun
@@ -2324,7 +2324,7 @@ async function main(): Promise<void> {
       run_id: "issue118-unavailable", schedule_id: "sched-118", task: "needle", arm: "folder", repeat: 1, order_index: 0,
       mode: "fake", status: "ok", reason: null, startedAt: new Date(t0).toISOString(), endedAt: new Date(t0 + 80000).toISOString(),
       wallMs: 80000, providerMs: 30000, foldBlockedMs: 0, foldBlockedBuckets: {}, localMs: 50000,
-      model: { route: "commandcode/deepseek/deepseek-v4.1-flash", provider: "commandcode", id: "deepseek/deepseek-v4.1-flash", canonicalRoute: null, recordedRoute: null },
+      model: { route: "commandcode/meta/muse-ember-1.1", provider: "commandcode", id: "meta/muse-ember-1.1", canonicalRoute: null, recordedRoute: null },
       requests, toolCalls: [], transcript: [], finalOutput: "ok", errors: [],
       managerEvents: unpEvs, folds: unpFolds, rawEventsPath: null, env: {}, configSummary: {},
     } as unknown as RawLiveRun

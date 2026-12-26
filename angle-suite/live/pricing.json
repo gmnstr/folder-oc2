@@ -1,27 +1,27 @@
 {
   "schema_version": "angle-suite.live.pricing.v1",
-  "name": "commandcode-deepseek-v4.1-flash-price-snapshot-2026-12-26",
+  "name": "commandcode-muse-ember-1.1-price-snapshot-2026-12-26",
   "currency": "USD",
-  "snapshot": "2026-12-26T05:48:59+01:00",
-  "source": "Local models.dev cache /root/.cache/billion-context/models-dev.json costs[\"commandcode/deepseek/deepseek-v4.1-flash\"] (file mtime 2026-12-26 05:48:59 +0100): input 0.15, output 0.6, cache_read 0.003; model limits deepseek/deepseek-v4.1-flash context 1000000/output 384000. Provider package @ai-sdk/openai-compatible and base URL https://api.commandcode.ai/provider/v1 recorded from Vault report manifest REP-20260811-muse-spark-commandcode-provider.json.",
-  "route": "commandcode/deepseek/deepseek-v4.1-flash",
-  "canonical_route": "deepseek/deepseek-v4.1-flash",
+  "snapshot": "2026-12-26",
+  "source": "Local models.dev cache /root/.cache/billion-context/models-dev.json costs[\"commandcode/meta/muse-ember-1.1\"], read 2026-12-26: input 0.07, output 0.35, cache_read 0.002; model limits meta/muse-ember-1.1 context 1048576/output 524288. Provider package @ai-sdk/openai-compatible and base URL https://api.commandcode.ai/provider/v1 recorded from Vault report manifest REP-20260811-muse-spark-commandcode-provider.json.",
+  "route": "commandcode/meta/muse-ember-1.1",
+  "canonical_route": "meta/muse-ember-1.1",
   "provider": "commandcode",
-  "model": "deepseek/deepseek-v4.1-flash",
+  "model": "meta/muse-ember-1.1",
   "limits": {
-    "context": 1000000,
-    "output": 384000
+    "context": 1048576,
+    "output": 524288
   },
   "per_million": {
-    "input_uncached": 0.15,
-    "input_cached": 0.003,
+    "input_uncached": 0.07,
+    "input_cached": 0.002,
     "cache_write": null,
-    "output": 0.6,
-    "reasoning": 0.6,
-    "summariser_input": 0.15,
-    "summariser_output": 0.6
+    "output": 0.35,
+    "reasoning": 0.35,
+    "summariser_input": 0.07,
+    "summariser_output": 0.35
   },
-  "cache_write_price_status": "cache write price absent from commandcode/deepseek/deepseek-v4.1-flash row; cost formula flags cache_write tokens as incomplete rather than zero",
+  "cache_write_price_status": "cache write price absent from commandcode/meta/muse-ember-1.1 row; cost formula flags cache_write tokens as incomplete rather than zero",
   "notes": [
     "input_uncached = request_prompt_tokens - cached_request_tokens",
     "foreground requests: cost = (uncached*input_uncached + (output+reasoning)*output + cache_read*input_cached)/1e6; cache_write is an additional term only when its price is known",
