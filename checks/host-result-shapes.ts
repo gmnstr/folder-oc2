@@ -126,7 +126,7 @@ check(
     uses[0]?.messageIndex === 3 &&
     uses[0]?.partIndex === 0 &&
     uses[0]?.row === 0 &&
-    uses[0]?.route === "expand(row:0)" &&
+    uses[0]?.route === 'fold_expand({ handle: "row:0" })' &&
     uses[0]?.charsRemoved === textBody.length - settings.digest_tool_head_chars - settings.digest_tool_tail_chars &&
     uses[0]?.tokenBasis === "estimate" &&
     Number.isFinite(uses[0]?.estimatedTokensRemoved) &&
@@ -134,7 +134,7 @@ check(
     uses[1]?.messageIndex === 4 &&
     uses[1]?.partIndex === 0 &&
     uses[1]?.row === 1 &&
-    uses[1]?.route === "expand(row:1)" &&
+    uses[1]?.route === 'fold_expand({ handle: "row:1" })' &&
     uses[1]?.charsRemoved === contentBody.length - settings.digest_tool_head_chars - settings.digest_tool_tail_chars &&
     uses[1]?.tokenBasis === "estimate" &&
     Number.isFinite(uses[1]?.estimatedTokensRemoved) &&
@@ -150,8 +150,8 @@ const contentOutValue = outContent?.result?.value as Array<{ type: string; text:
 const bodyShortened = String(contentOutValue?.[0]?.text ?? "")
 const noteKept = String(contentOutValue?.[1]?.text ?? "")
 
-const textMarker = /…\[(\d+) characters left out; expand\(row:(\d+)\) returns the original\]…/.exec(textShortened)
-const contentMarker = /…\[(\d+) characters left out; expand\(row:(\d+)\) returns the original\]…/.exec(bodyShortened)
+const textMarker = /…\[(\d+) characters left out; fold_expand\(\{ handle: "row:(\d+)" \}\) returns the original\]…/.exec(textShortened)
+const contentMarker = /…\[(\d+) characters left out; fold_expand\(\{ handle: "row:(\d+)" \}\) returns the original\]…/.exec(bodyShortened)
 const head = settings.digest_tool_head_chars
 const tail = settings.digest_tool_tail_chars
 
@@ -278,7 +278,7 @@ check(
   }
   const out = await shortenToolResults(parallel, parallelResolve, () => false, estimate, settings)
   const rows = out.uses.map((u) => u.row)
-  const order = rows.every((row, i) => row === i && out.uses[i]?.messageIndex === i && out.uses[i]?.route === `expand(row:${row})`)
+  const order = rows.every((row, i) => row === i && out.uses[i]?.messageIndex === i && out.uses[i]?.route === `fold_expand({ handle: "row:${row}" })`)
   const notes = out.messages.every((message, i) => {
     const part = message.content?.[0] as any
     const value = part?.result?.value
@@ -289,7 +289,7 @@ check(
       value[0]?.type === "text" &&
       value[1]?.type === "text" &&
       value[1]?.text === note &&
-      String(value[0]?.text).includes(`expand(row:${i})`) &&
+      String(value[0]?.text).includes(`fold_expand({ handle: "row:${i}" })`) &&
       String(value[0]?.text).includes(bodies[i].slice(0, head)) &&
       String(value[0]?.text).includes(bodies[i].slice(-tail))
     )

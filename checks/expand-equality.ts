@@ -279,7 +279,7 @@ function journalledTexts(): Map<string, string> {
 function digestLeafTemplate(): string | null {
   try {
     const source = readFileSync(`${import.meta.dir}/../project/src/digest.rs`, "utf8")
-    const match = /retrieve: expand\((\{seq\})\)/.exec(source)
+    const match = /retrieve: fold_expand\(\{\{ handle: \\"row:(\{seq\})\\" \}\}\)/.exec(source)
     return match === null ? null : match[0]
   } catch {
     return null

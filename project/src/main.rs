@@ -5585,7 +5585,7 @@ impl Session {
             }
             let label = if covers[0].is_empty() { format!("the exchange at order {}", items[first].seq.0) } else { covers[0].clone() };
             // A row handle answers with one row, so the marker names each of them.
-            let handles: Vec<String> = members.iter().map(|index| format!("expand(row:{})", items[*index].seq.0)).collect();
+            let handles: Vec<String> = members.iter().map(|index| format!("fold_expand({{ handle: \"row:{}\" }})", items[*index].seq.0)).collect();
             found.push((items[anchor].id, serde_json::json!({
                 "kind": "marker",
                 "at": self.oc2_id(host, items[anchor].id)?,
@@ -9908,7 +9908,7 @@ fn clip_chars_counted(text: &str, limit: usize, seq: u64) -> String {
     if count <= limit {
         return text.to_string();
     }
-    let marker = format!(" characters left out; expand(row:{seq}) returns the original]…");
+    let marker = format!(" characters left out; fold_expand({{ handle: \"row:{seq}\" }}) returns the original]…");
     let base = "…[".chars().count() + marker.chars().count();
     let mut digits = 1usize;
     loop {
@@ -19471,7 +19471,7 @@ mod withheld_tests {
         assert_eq!(marker["covers"], serde_json::json!(["msg_call", "msg_result"]), "{marker}");
         let text = marker["text"].as_str().expect("a marker states its fact");
         let handles: Vec<&str> =
-            text.split("expand(").skip(1).filter_map(|rest| rest.split_once(')').map(|(handle, _)| handle)).collect();
+            text.split("fold_expand({ handle: \"").skip(1).filter_map(|rest| rest.split_once("\" })").map(|(handle, _)| handle)).collect();
         assert_eq!(handles, ["row:3", "row:5"], "{text}");
         let read: String = handles
             .iter()
@@ -19584,7 +19584,7 @@ mod withheld_tests {
         // plainly that the rows are retained rather than reconstructable from it.
         let text = marker["text"].as_str().expect("a marker states its fact");
         assert!(
-            text.contains("expand(row:1)"),
+            text.contains("fold_expand({ handle: \"row:1\" })"),
             "the marker names the handle the daemon answers: {text}"
         );
         assert!(
@@ -22773,7 +22773,7 @@ mod review_fault_ab_tests {
         assert_eq!(s.policy().prompt_share_chars, 600_000);
         assert_eq!(s.policy().prompt_chars, 120_000);
         assert!(prompt.contains("characters left out"), "a cut must state what was removed");
-        assert!(prompt.contains("expand(row:"), "a cut must state how to retrieve the original");
+        assert!(prompt.contains("fold_expand({ handle: \"row:"), "a cut must state how to retrieve the original");
         assert!(prompt.contains("returns the original"), "the marker names the retrieval route");
         for i in 0..16 {
             assert!(prompt.contains(&format!("### msg_gb600000_{i}")), "row {i} heading is present");
@@ -22784,7 +22784,7 @@ mod review_fault_ab_tests {
         assert!(!prompt.contains("START_gf"), "the fold stops before the following group");
         let user_text = format!("USERSTART {} USEREND", "u".repeat(5_000));
         assert!(prompt.contains(&user_text), "a user message in the span is never shortened");
-        let marker = "expand(row:";
+        let marker = "fold_expand({ handle: \"row:";
         let at = prompt.find(marker).expect("retrieval marker") + marker.len();
         let seq: u64 = prompt[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().expect("row sequence in marker");
         let page = s.expand(&serde_json::json!({"handle": format!("row:{seq}"), "depth": "full"})).expect("expand answers");
@@ -22813,7 +22813,7 @@ mod review_fault_ab_tests {
         assert!(len + answer_chars <= window_chars, "prompt {len} plus answer {answer_chars} exceeds the {window_chars}-character window at {limit} tokens");
         assert!(prompt_tokens <= limit.saturating_sub(allowance), "prompt {prompt_tokens} tokens plus answer allowance {allowance} (fold_prompt::output_allowance with fold_output_floor_tokens) exceeds the {limit}-token window");
         assert!(prompt.contains("characters left out"), "the prompt must state what was left out");
-        assert!(prompt.contains("expand(row:") && prompt.contains("returns the original"), "the prompt must state how to retrieve the original");
+        assert!(prompt.contains("fold_expand({ handle: \"row:") && prompt.contains("returns the original"), "the prompt must state how to retrieve the original");
         println!("REVIEW window{limit}: prompt_chars={len} prompt_tokens={prompt_tokens} allowance={allowance} answer_chars={answer_chars} window_chars={window_chars}");
         (prompt, reply, s, originals)
     }
@@ -22824,7 +22824,7 @@ mod review_fault_ab_tests {
             assert!(prompt.contains(&format!("START_w_{i}_")), "start of result {i} is kept at window {limit}");
             assert!(prompt.contains(&format!("_END_w_{i}")), "end of result {i} is kept at window {limit}");
         }
-        let marker = "expand(row:";
+        let marker = "fold_expand({ handle: \"row:";
         let at = prompt.find(marker).expect("retrieval marker") + marker.len();
         let seq: u64 = prompt[at..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().expect("row sequence");
         let page = s.expand(&serde_json::json!({"handle": format!("row:{seq}"), "depth": "full"})).expect("expand answers");
@@ -22862,7 +22862,7 @@ mod review_fault_ab_tests {
         assert!(out.ends_with(&after));
         assert_eq!(omitted, text.chars().count() - before.chars().count() - after.chars().count(), "the marker states exactly what was removed");
         assert!(before.ends_with(' ') || before.ends_with('D') || before.chars().all(|c| !c.is_whitespace() || c == ' '), "the head stays on its whitespace boundary");
-        assert!(out.contains("expand(row:42)"));
+        assert!(out.contains("fold_expand({ handle: \"row:42\" })"));
         assert!(out.ends_with("TAIL"), "the end of the original stays visible");
     }
 

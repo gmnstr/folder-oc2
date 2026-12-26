@@ -1066,7 +1066,7 @@ try {
         const assistantPart = run.event.messages[1 + i]?.content?.[0]
         const toolPart = run.event.messages[12 + i]?.content?.[0]
         const shortened = String(toolPart?.result?.output ?? "")
-        const marker = /…\[(\d+) characters left out; expand\(row:(\d+)\) returns the original\]…/.exec(shortened)
+        const marker = /…\[(\d+) characters left out; fold_expand\(\{ handle: "row:(\d+)" \}\) returns the original\]…/.exec(shortened)
         intact &&= run.event.messages[1 + i]?.role === "assistant" && run.event.messages[12 + i]?.role === "tool" &&
           assistantPart?.type === "tool-call" && assistantPart?.id === `call_parallel_${i}` &&
           toolPart?.type === "tool-result" && toolPart?.id === `call_parallel_${i}` &&
@@ -1096,7 +1096,7 @@ try {
           pending.store?.get(session)?.fold_token === "f_pending" && result.abandonRequests.length === 0)
         check("D2 unresolved: dispatch requires retrievable originals, expand=" + available,
           available ? result.ok && detail?.fold_token === "f_pending" && detail.shorteningUses?.length === 11 &&
-            result.event.messages.slice(12).every((m: any) => m.content[0].result.output.includes("expand(row:"))
+            result.event.messages.slice(12).every((m: any) => m.content[0].result.output.includes('fold_expand({ handle: "row:'))
             : !result.ok && Boolean(result.refusal), String(result.error ?? "").slice(0, 180))
       }
     }
@@ -1139,21 +1139,21 @@ try {
       const textPart = run.event.messages[3]?.content?.[0]
       const contentPart = run.event.messages[4]?.content?.[0]
       const textValue = String(textPart?.result?.value ?? "")
-      const textMarker = /…\[(\d+) characters left out; expand\(row:(\d+)\) returns the original\]…/.exec(textValue)
+      const textMarker = /…\[(\d+) characters left out; fold_expand\(\{ handle: "row:(\d+)" \}\) returns the original\]…/.exec(textValue)
       const contentValue = contentPart?.result?.value
       const contentMarker = Array.isArray(contentValue)
-        ? /…\[(\d+) characters left out; expand\(row:(\d+)\) returns the original\]…/.exec(String(contentValue[0]?.text ?? ""))
+        ? /…\[(\d+) characters left out; fold_expand\(\{ handle: "row:(\d+)" \}\) returns the original\]…/.exec(String(contentValue[0]?.text ?? ""))
         : null
       check("D2 host shapes: text result body is shortened with a visible marker",
         textPart?.type === "tool-result" && textPart?.id === "toolu_text_large" &&
-          textPart?.result?.type === "text" && Boolean(textMarker) && textValue.length === 1865 &&
+          textPart?.result?.type === "text" && Boolean(textMarker) && textValue.length === 1884 &&
           !textValue.includes(originalText),
         `type=${textPart?.result?.type} len=${textValue.length} marker=${Boolean(textMarker)}`)
       check("D2 host shapes: content result shortens the body and keeps the note verbatim",
         contentPart?.type === "tool-result" && contentPart?.id === "toolu_large" &&
           contentPart?.result?.type === "content" && Array.isArray(contentValue) && contentValue.length === 2 &&
           contentValue[0]?.type === "text" && Boolean(contentMarker) &&
-          String(contentValue[0]?.text ?? "").length === 1865 &&
+          String(contentValue[0]?.text ?? "").length === 1884 &&
           contentValue[1]?.type === "text" && contentValue[1]?.text === originalNote,
         `type=${contentPart?.result?.type} len=${contentValue?.[0]?.text?.length} noteEqual=${contentValue?.[1]?.text === originalNote}`)
       check("D2 host shapes: the host messages and the 236-char note are unmodified",
@@ -1258,11 +1258,11 @@ try {
     const markerText = String(t3ToolSummary?.text ?? "")
     check("T3: the shortened tool result carries a visible marker in the projection", Boolean(t3ToolSummary) && markerText.length > 0, `summaries=${t3Summaries.length}`)
     check(
-      "T3: the marker states the retrieval route expand(<handle>)",
-      /retrieve:\s*expand\(/.test(markerText),
+      'T3: the marker states the retrieval route fold_expand({ handle: "<handle>" })',
+      /retrieve:\s*fold_expand\(\{\s*handle:\s*"[^"]+"\s*\}\)/.test(markerText),
       markerText.slice(0, 140),
     )
-    const handleMatch = /retrieve:\s*expand\(([^)]+)\)/.exec(markerText)
+    const handleMatch = /retrieve:\s*fold_expand\(\{\s*handle:\s*"([^"]+)"\s*\}\)/.exec(markerText)
     check("T3: the marker's retrieval handle can be parsed", Boolean(handleMatch?.[1]), handleMatch?.[0] ?? "missing")
     const namedChars = /(\d[\d,_]*)\s*characters?\b[^\n]{0,24}(elided|removed|dropped|omitted)|\b(elided|removed|dropped|omitted)\b[^\n]{0,24}(\d[\d,_]*)\s*characters?/i.test(markerText)
     check("T3: the marker states chars removed by the cut", namedChars, markerText.slice(0, 180))

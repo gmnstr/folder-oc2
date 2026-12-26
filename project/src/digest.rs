@@ -184,7 +184,7 @@ fn build(seq: u64, kind: &str, rendered: &str, raw: &str, max_chars: usize) -> R
     let chars = rendered.chars().count();
     let hash = sha256(raw.as_bytes());
     let mut header = format!(
-        "digest — original retained\nrow: {seq}\nretrieve: expand({seq})\nkind: {kind}\nchars: {chars}\nsha256: {hash}\n",
+        "digest — original retained\nrow: {seq}\nretrieve: fold_expand({{ handle: \"row:{seq}\" }})\nkind: {kind}\nchars: {chars}\nsha256: {hash}\n",
     );
 
     // The elision line is short but unbounded in principle; reserve room for it
@@ -359,7 +359,7 @@ mod digest_tests {
     fn a_digest_states_what_it_stands_for() {
         let raw = tool_row(30_000, None);
         let text = text(4, &raw, CEILING).expect("a 30,000-character row is digestible");
-        assert!(text.starts_with("digest — original retained\nrow: 4\nretrieve: expand(4)\n"), "{text}");
+        assert!(text.starts_with("digest — original retained\nrow: 4\nretrieve: fold_expand({ handle: \"row:4\" })\n"), "{text}");
         assert!(text.contains("\nkind: assistant\n"), "{text}");
         assert!(text.contains("\nchars: "), "{text}");
         let hash = sha256(raw.as_bytes());

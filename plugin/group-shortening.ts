@@ -95,7 +95,7 @@ export async function shortenToolResults(
       const tail = settings.digest_tool_tail_chars
       const removed = chars.length - head - tail
       if (removed <= 0) continue
-      const route = `expand(row:${row})`
+      const route = `fold_expand({ handle: "row:${row}" })`
       const shortened = chars.slice(0, head).join("") +
         `…[${removed} characters left out; ${route} returns the original]…` +
         chars.slice(chars.length - tail).join("")

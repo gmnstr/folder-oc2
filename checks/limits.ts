@@ -538,7 +538,7 @@ const shownIds = (reply: any) =>
     "the digest states what it stands for",
     text.startsWith("digest — original retained") &&
       text.includes("row:") &&
-      text.includes("retrieve: expand(") &&
+      text.includes('retrieve: fold_expand({ handle: "row:') &&
       /chars: \d+/.test(text) &&
       /sha256: [0-9a-f]{64}/.test(text),
     text.slice(0, 120),

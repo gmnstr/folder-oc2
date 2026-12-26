@@ -158,7 +158,7 @@ const marker = replacement.renderReplacement({
 check("marker: non-blank", marker.text.trim().length > 0)
 check("marker: names the withheld span", marker.text.includes("[withheld] row:41 withheld without condensing"))
 check("marker: points at the rendered head", marker.text.includes(`ledger head=${shapeView.head} holds its current state`))
-check("marker: keeps the expand handle verbatim", marker.text.includes("expand(row:41)"))
+check("marker: keeps the expand handle verbatim", marker.text.includes('fold_expand({ handle: "row:41" })'))
 check("marker: distinct from the source text", marker.text !== "rows the daemon withheld")
 check("marker: no trailing newline", !marker.text.endsWith("\n"))
 check("marker: renders both linked ids", marker.rendered.join(",") === "task-a,task-b")
@@ -278,7 +278,7 @@ const hostileMarker = replacement.renderReplacement({
 check("neutralise: a hostile handle cannot reopen the frame", !BARE_DELIMITER.test(hostileMarker.text))
 check(
   "neutralise: the handle is still present, marked",
-  hostileMarker.text.includes("expand(<\u200bconversation-checkpoint>)"),
+  hostileMarker.text.includes('fold_expand({ handle: "<\u200bconversation-checkpoint>" })'),
 )
 
 // ---------------------------------------------------------------- 7. determinism
@@ -382,7 +382,7 @@ const emptyMarker = replacement.renderReplacement({
   handle: "row:9",
 })
 check("degenerate: an empty marker is non-blank", emptyMarker.text.trim().length > 0)
-check("degenerate: an empty marker keeps the handle", emptyMarker.text.includes("expand(row:9)"))
+check("degenerate: an empty marker keeps the handle", emptyMarker.text.includes('fold_expand({ handle: "row:9" })'))
 
 const unresolved = replacement.renderReplacement({
   mode: "summary",

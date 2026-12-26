@@ -13,13 +13,15 @@ import type { Arm, ManagerEventRec, RawLiveRun, ShorteningEvidenceRec, Shortenin
 import { asRecord, asString } from "./util"
 
 const MAX_DEPTH = 8
-// D2's emitted marker shape is exact (project/src/main.rs clip_chars_counted):
-//   …[<count> characters left out; expand(row:<seq>) returns the original]…
-// The retrieval route must be the paired `expand(row:<n>)` inside that bracketed
-// marker; ordinary prose, a bare `row:<n>`, `expand row n`, or mismatched rows are
-// not shortening uses.
-const D2_MARKER_RE = /…\[(\d+) characters left out; expand\(row:(\d+)\) returns the original\]…/g
-const ROUTE_RE = /expand\(row:(\d+)\)/
+// D2's emitted marker shape (project/src/main.rs clip_chars_counted and
+// plugin/group-shortening.ts):
+//   …[<count> characters left out; fold_expand({ handle: "row:<seq>" }) returns the original]…
+//   …[<count> characters left out; expand(row:<seq>) returns the original]…  (legacy / frozen arm)
+// The retrieval route must be the paired `fold_expand({ handle: "row:<n>" })` or
+// legacy `expand(row:<n>)` inside that bracketed marker; ordinary prose, a bare
+// `row:<n>`, `expand row n`, or mismatched rows are not shortening uses.
+const D2_MARKER_RE = /…\[(\d+) characters left out; (expand\(row:(\d+)\)|fold_expand\(\{\s*handle:\s*"row:(\d+)"\s*\}\)) returns the original\]…/g
+const ROUTE_RE = /(?:expand\(row:(\d+)\)|fold_expand\(\{\s*handle:\s*"row:(\d+)"\s*\}\))/
 
 const CHARS_KEYS = [
   "charsremoved", "removedchars", "charactersremoved", "removedcharacters",
@@ -106,12 +108,13 @@ function parseMarkers(text: string): ParsedMarker[] {
   const out: ParsedMarker[] = []
   for (const m of matches) {
     const charsRemoved = finiteNonNeg(m[1])
-    const seq = finiteNonNeg(m[2])
+    const route = m[2] ?? null
+    const seq = finiteNonNeg(m[3] ?? m[4])
     out.push({
       charsRemoved,
       seq,
       row: null,
-      route: seq !== null ? `expand(row:${seq})` : null,
+      route: seq !== null ? route : null,
       retrievalPresent: true,
       markerText: m[0],
     })

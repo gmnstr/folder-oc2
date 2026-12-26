@@ -249,7 +249,7 @@ fn render(observation: &Observation, pointers: &[Pointer], covered: &[bool]) -> 
                 pointer.from, pointer.to
             ));
         }
-        text.push_str(&format!("; fold_expand(\"{handle}\")\n"));
+        text.push_str(&format!("; fold_expand({{ handle: \"{handle}\" }})\n"));
     }
     text.push_str("</coverage>\n<content>\n");
     for (index, line) in observation.lines.iter().enumerate() {

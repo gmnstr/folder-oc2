@@ -121,7 +121,7 @@ function compose(
   if (missing.length > 0) {
     body.push(`not recorded at ledger head=${view.head}: ${missing.join(", ")}`)
   }
-  if (mode === "marker") body.push(`the original rows are retained: expand(${handle})`)
+  if (mode === "marker") body.push(`the original rows are retained: fold_expand({ handle: "${handle}" })`)
 
   let text = neutraliseDelimiters(body.join("\n"))
   // The one rule the caller cannot see in the lines themselves: a summary that happened
