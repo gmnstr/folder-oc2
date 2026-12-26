@@ -108,6 +108,7 @@ interface Outcome {
   commitRequests: any[]
   abandonRequests: any[]
   generateCalls: number
+  events: Array<{ kind: string; session: string; detail: Record<string, unknown> }>
 }
 
 async function attempt(world: World, sessionID: string): Promise<Outcome> {
@@ -115,7 +116,13 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
   const commitRequests: any[] = []
   const abandonRequests: any[] = []
   let generateCalls = 0
+  const events: Outcome["events"] = []
   const deps = {
+    events: {
+      append(kind: string, session: string, detail: Record<string, unknown>) {
+        events.push({ kind, session, detail: clone(detail) })
+      },
+    },
     backend: {
       async call(request: any) {
         if (request.verb === "commit") {
@@ -166,7 +173,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
   const before = JSON.stringify(world.messages)
   try {
     await handleContext(deps, event)
-    return { ok: true, event, syncRequests, commitRequests, abandonRequests, generateCalls }
+    return { ok: true, event, syncRequests, commitRequests, abandonRequests, generateCalls, events }
   } catch (error) {
     const refusal = error as any
     return {
@@ -178,6 +185,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
       commitRequests,
       abandonRequests,
       generateCalls,
+      events,
     }
   } finally {
     // The host's own array is never the shim's to edit in place.
@@ -474,8 +482,9 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
 }
 
 // ---------------------------------------------------------------------------
-// S6 — a commit whose reply is lost: the next attempt reconciles first, and never
-// admits on an unknown state.
+// S6 — a commit whose reply is lost: the next attempt reconciles first.
+// D1 permits the unchanged host array when reconciliation fails and the array
+// fits with its answer floor. The token remains outstanding for a later sync.
 //
 // Negative control: attempt 2's first request must carry `fold_token`, and the same
 // attempt with a reconciling answer that says the fold did *not* land must clear the
@@ -588,9 +597,9 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
   check("S6: the retried span is proposed to the summariser again", replayed.commitRequests.length === 1 && replayed.commitRequests[0].fold === "f2", replayed.commitRequests.map((request) => request.fold).join(","))
   check("S6: the third attempt converges", replayed.ok && JSON.stringify(replayed.event.messages).includes("Condensed."), replayed.ok ? "" : replayed.error)
 
-  // Attempt 4: the reconciling sync itself fails. Nothing may be admitted, even
-  // though the host's array here is small enough to pass the gate on its own — that
-  // is the negative control: without the guard this attempt returns admitted.
+  // Attempt 4: a failed reconciling sync may dispatch only a fitting host
+  // array. Record the deferred obligation and its cause without exposing the
+  // backend error. An oversized control must still refuse and retain the token.
   const small = [user("u1", "hello"), assistant("a1", "noted")]
   store.set("ses_dark", { fold_token: "f9", span: ["u1"] })
   const dark: World = {
@@ -601,10 +610,25 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     },
   }
   const unavailable = await attempt(dark, "ses_dark")
-  check("S6: a failed reconciliation refuses instead of admitting", !unavailable.ok && unavailable.refusal?.code === "daemon_unavailable_over_budget", String(unavailable.refusal?.code ?? "admitted"))
-  check("S6: reconciliation refusal excludes untrusted error body", !String(unavailable.refusal?.message ?? "").includes("secret-fixture-reconcile"))
-  check("S6: the refusal says the record is still outstanding", unavailable.refusal?.evidence?.outstanding === true && unavailable.refusal?.evidence?.fold_token === "f9", JSON.stringify(unavailable.refusal?.evidence?.fold_token ?? null))
-  check("S6: the record survives the failed attempt", store.has("ses_dark"), JSON.stringify([...store.keys()]))
+  check("S6: failed reconciliation dispatches a fitting host", unavailable.ok, unavailable.error ?? "")
+  check("S6: the fitting host is dispatched unchanged", JSON.stringify(unavailable.event.messages) === JSON.stringify(small))
+  check("S6: the failed sync requested the outstanding token", unavailable.syncRequests.length === 1 && unavailable.syncRequests[0]?.fold_token === "f9")
+  check("S6: no new fold is prepared while reconciliation is unavailable", unavailable.generateCalls === 0 && unavailable.commitRequests.length === 0 && unavailable.abandonRequests.length === 0)
+  const deferred = unavailable.events.find((event) => event.kind === "unmanaged" && event.session === "ses_dark" && event.detail.kind === "unreconciled_commit")
+  check("S6: the deferred reconciliation records the token and dispatch", deferred?.detail.fold_token === "f9" && deferred?.detail.dispatch === "host" && deferred?.detail.code === "unavailable", JSON.stringify(deferred?.detail ?? null))
+  check("S6: the deferred record excludes the untrusted error body", !JSON.stringify(unavailable.events).includes("secret-fixture-reconcile"))
+  check("S6: the record survives the failed attempt", store.get("ses_dark")?.fold_token === "f9" && JSON.stringify(store.get("ses_dark")?.span) === JSON.stringify(["u1"]))
+  const tooLarge = await attempt({ ...dark, messages }, "ses_dark")
+  check("S6: an oversized host still refuses on failed reconciliation", !tooLarge.ok && tooLarge.refusal?.code === "daemon_unavailable_over_budget", String(tooLarge.refusal?.code ?? "admitted"))
+  check("S6: the refusal retains token and outstanding evidence", tooLarge.refusal?.evidence?.outstanding === true && tooLarge.refusal?.evidence?.fold_token === "f9" && JSON.stringify(tooLarge.refusal?.evidence?.span) === JSON.stringify(["u1"]))
+  check("S6: refusal excludes the untrusted error body", !String(tooLarge.refusal?.message ?? "").includes("secret-fixture-reconcile"))
+  check("S6: refusal leaves the host and outstanding record unchanged", JSON.stringify(tooLarge.event.messages) === JSON.stringify(messages) && store.get("ses_dark")?.fold_token === "f9")
+  const recovered = await attempt({
+    ...dark,
+    syncFn: () => ({ version: 2, ok: true, verb: "sync", state: "within", moves: [], reconciliation: { fold_token: "f9", applied: false }, projection: [{ kind: "message", id: "u1" }, { kind: "message", id: "a1" }], terminal: { kind: "within" } }),
+  }, "ses_dark")
+  check("S6: the next attempt reconciles the deferred token", recovered.syncRequests[0]?.fold_token === "f9" && recovered.ok && !store.has("ses_dark"), recovered.error ?? "")
+
 }
 
 // ---------------------------------------------------------------------------

@@ -50,9 +50,8 @@ Bun.plugin({
   },
 })
 
-const { handleContext, measure, parseSettings } = (await import("../plugin/index.ts")) as {
+const { handleContext, parseSettings } = (await import("../plugin/index.ts")) as {
   handleContext(deps: any, event: any): Promise<void>
-  measure(messages: ReadonlyArray<unknown>): { chars: number; tokens: number; messages: number }
   parseSettings(value: unknown): any
 }
 
@@ -113,6 +112,7 @@ interface World {
   commitFn?: (request: any) => any
   store?: Map<string, any>
   detached?: any
+  expandFn?: (request: any) => Promise<any>
 }
 
 interface Outcome {
@@ -142,6 +142,7 @@ async function attempt(world: World, sessionID: string): Promise<Outcome> {
     },
     backend: {
       async call(request: any) {
+        if (request.verb === "expand" && world.expandFn) return world.expandFn(request)
         if (request.verb === "commit") {
           commitRequests.push(clone(request))
           if (world.commitFn) return world.commitFn(request)
@@ -958,7 +959,6 @@ try {
   // ---------------------------------------------------------------------------
   // T2/T3 — daemon-side D2 shortening, marker and retrieval round-trip.
   // ---------------------------------------------------------------------------
-  const BIN = daemonArgv("x", [], policyFile())[0]
   const stateDir = mkdtempSync(join(tmpdir(), "acp-fault-d-"))
   let daemon: ReturnType<typeof startDaemon> | undefined
   try {
@@ -1011,7 +1011,92 @@ try {
       id,
       type: "tool",
       raw: { type: "tool", content: [{ type: "tool-result", id: callId, result: { output: text } }] },
-    })
+    });
+
+    // D2 last resort: a protected parallel exchange. The daemon stores each
+    // completed tool part on its assistant row. Lowered results lack row IDs.
+    {
+      resetClock()
+      const session = "ses_d2_parallel_last_resort"
+      const bodies = Array.from({ length: 11 }, (_, i) => `RESULT-${i}-"quoted"\n` + String.fromCharCode(65 + i).repeat(45_000))
+      const stored = [
+        { id: "msg_parallel_user", type: "user", raw: user("msg_parallel_user", "read the files") },
+        ...bodies.map((body, i) => ({
+          id: `msg_parallel_${i}`, type: "assistant",
+          raw: {
+            id: `msg_parallel_${i}`, type: "assistant", role: "assistant",
+            content: [{ type: "tool", name: "read", callID: `call_parallel_${i}`,
+              state: { status: "completed", input: { path: `file-${i}` }, content: [{ type: "text", text: body }] } }],
+          },
+        })),
+      ]
+      const seed = await call({ version: 2, verb: "sync", session, target_tokens: 1_000_000, deficit: 0, rows: stored })
+      check("D2 parallel: real daemon accepts original rows", seed.ok === true, JSON.stringify(seed.terminal ?? seed.reason ?? ""))
+      const messages: any[] = [user("msg_parallel_user", "read the files")]
+      bodies.forEach((_, i) => {
+        messages.push({ id: `msg_parallel_${i}`, role: "assistant",
+          content: [{ type: "tool-call", id: `call_parallel_${i}`, name: "read", input: { path: `file-${i}` } }] })
+      })
+      bodies.forEach((body, i) => {
+        messages.push({ role: "tool", content: [{ type: "tool-result", id: `call_parallel_${i}`,
+          result: { output: body, status: "completed" }, extra: i }] })
+      })
+      const contextLimit = 16_000
+      const model = { providerID: "anthropic", id: "claude-opus-4-6", limit: { context: contextLimit, output: 8192 } }
+      const settings = policy({ output_floor_tokens: SHIPPED_FLOOR, output_reserve_floor: 8192, admission_margin: 0 })
+      const run = await attempt({
+        settings, model, messages,
+        expandFn: (request) => call({ version: 2, ...request }),
+        syncFn: () => ({ version: 2, ok: true, verb: "sync", state: "over",
+          tokens: estOf(messages), moves: [], projection: [],
+          terminal: { kind: "irreducible", certificate: { reason: "no group of rows is left that a fold could take whole" } } }),
+      }, session)
+      const admission = run.events.find((event) => event.kind === "admission")
+      const uses: any[] = admission?.detail?.shorteningUses ?? []
+      check("D2 parallel: terminal refusal admits after last-resort shortening", run.ok, String(run.error ?? "").slice(0, 180))
+      check("D2 parallel: all uses logged oldest first with token estimates",
+        uses.length === 11 && uses.every((use, i) => Number.isFinite(use.estimatedTokensRemoved) && use.estimatedTokensRemoved > 0 &&
+          use.messageIndex === 12 + i), JSON.stringify(uses.map((u) => [u.messageIndex, u.estimatedTokensRemoved])))
+      let intact = true
+      let recovered = true
+      for (let i = 0; i < bodies.length; i++) {
+        const assistantPart = run.event.messages[1 + i]?.content?.[0]
+        const toolPart = run.event.messages[12 + i]?.content?.[0]
+        const shortened = String(toolPart?.result?.output ?? "")
+        const marker = /…\[(\d+) characters left out; expand\(row:(\d+)\) returns the original\]…/.exec(shortened)
+        intact &&= run.event.messages[1 + i]?.role === "assistant" && run.event.messages[12 + i]?.role === "tool" &&
+          assistantPart?.type === "tool-call" && assistantPart?.id === `call_parallel_${i}` &&
+          toolPart?.type === "tool-result" && toolPart?.id === `call_parallel_${i}` &&
+          toolPart?.result?.status === "completed" && toolPart?.extra === i && Boolean(marker)
+        if (!marker) { recovered = false; continue }
+        const expanded = await call({ version: 2, verb: "expand", session, handle: `row:${marker[2]}`, depth: "full", max_tokens: 200_000 })
+        const rendered = String(expanded.items?.[0]?.text ?? "")
+        recovered &&= expanded.ok === true && rendered.includes(JSON.stringify(bodies[i]!))
+      }
+      check("D2 parallel: roles, call/result pairing and metadata survive",
+        intact && run.event.messages.length === messages.length)
+      check("D2 parallel: each marker expands to the original daemon row", recovered)
+      for (const available of [true, false]) {
+        resetClock()
+        const span = ["msg_parallel_user", "msg_parallel_0"]
+        const pending: World = {
+          settings, model, messages, store: new Map(),
+          syncFn: () => ({ version: 2, ok: true, verb: "sync", state: "over",
+            tokens: estOf(messages), moves: [{ kind: "fold", span }], projection: [],
+            fold: { token: "f_pending", sources: span, span, prompt: "Condense both rows." } }),
+          commitFn: () => { throw new Error("lost reply") },
+          expandFn: async request => available ? call({ version: 2, ...request }) : { ok: false },
+        }
+        const result = await attempt(pending, session)
+        const detail = result.events.find(event => event.kind === "admission")?.detail
+        check("D2 unresolved: retains pending token with expand=" + available,
+          pending.store?.get(session)?.fold_token === "f_pending" && result.abandonRequests.length === 0)
+        check("D2 unresolved: dispatch requires retrievable originals, expand=" + available,
+          available ? result.ok && detail?.fold_token === "f_pending" && detail.shorteningUses?.length === 11 &&
+            result.event.messages.slice(12).every((m: any) => m.content[0].result.output.includes("expand(row:"))
+            : !result.ok && Boolean(result.refusal), String(result.error ?? "").slice(0, 180))
+      }
+    }
 
     // T2: mixed rows; only large tool results may be shortened, oldest first.
     const t2Rows = [

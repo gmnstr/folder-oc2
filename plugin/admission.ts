@@ -1102,9 +1102,11 @@ export function classifyFailure(error: unknown): Failure {
   const name = typeof record.name === "string" ? record.name : ""
   const code = typeof record.code === "string" ? record.code : ""
   const detail = String(record.message ?? record.detail ?? error)
+  const status = record.status ?? record.statusCode
   const klass: FailureClass = isAbort(name, code)
     ? "aborted"
-    : (classOf(NAMED_CLASSES, detail) ??
+    : ((typeof status === "number" ? classOf(STATUS_CLASSES, String(status)) : null) ??
+      classOf(NAMED_CLASSES, detail) ??
       classOf(STATUS_CLASSES, detail) ??
       (TRANSPORT_SIGNAL.test(detail) ? "provider.transport" : "unknown"))
   return { class: klass, provider_overflow: OVERFLOW_MESSAGE.test(detail), detail }

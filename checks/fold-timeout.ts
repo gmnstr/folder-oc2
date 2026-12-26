@@ -417,9 +417,12 @@ for (const mode of ["fits", "detached", "forced", "never"] as const) {
     await until(() => deps.detached?.late.has("ses_kept"), 1_000)
     deps.windows.set(KEY, 40_000)
     backend.fault.abandon = true
-    for (const text of ["a question", "another question"]) {
+    // A fitting host keeps its answer floor even while the old fold stands.
+    // A smaller window still refuses. Neither attempt buys a second call.
+    for (const [text, window, expected] of [["a question", 40_000, "admitted"], ["another question", 33_000, "over_budget"]] as const) {
+      deps.windows.set(KEY, window)
       const outcome = await turn(deps, "ses_kept", [...rows(), user("u4", text)]).then(() => "admitted", (error: any) => error.code)
-      check(`a proposal that could not be given back buys no second call (${text})`, summariser.calls.length === 1 && outcome === "over_budget", `${summariser.calls.length} call(s), ${outcome}`)
+      check(`a proposal that could not be given back buys no second call (${text})`, summariser.calls.length === 1 && outcome === expected, `${summariser.calls.length} call(s), ${outcome}`)
     }
     summariser.answer("THE FIRST ANSWER")
     await until(() => backend.commits.length > 0)
