@@ -3070,7 +3070,11 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const attempt = armed.attempt
       // Cleared at the end: a throw below means this request never left.
       if (attempt !== undefined) attempt.withheld = true
-      const shaped = armed.target === undefined ? [prompt] : [...summaryView(armed.target, armed.rows, messages.slice(0, -1)), prompt]
+      const hostRows = messages.slice(0, -1)
+      // The in-view prompt names the planned rows as shown above it. An empty projection sends the host rows
+      // as they are, so a row removed or edited since planning would be in neither the request nor the prompt.
+      if (armed.inView !== undefined && !extendsRows(armed.rows, rowsAnchor(hostRows))) throw new Error("the conversation changed since the summary request was planned")
+      const shaped = armed.target === undefined ? [prompt] : [...summaryView(armed.target, armed.rows, hostRows), prompt]
       const limit = outputAllowanceOf(armed.allowance, armed.catalog)
       // The size is judged here, on the messages that are sent and with this answer's own limit. The
       // throw rejects this one call (OpenCode runs the hook inside the request, as with `context`),

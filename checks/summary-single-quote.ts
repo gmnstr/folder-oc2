@@ -317,6 +317,44 @@ if (toolFold === undefined) {
   check("(g) each covered row is once in each session request", sent.length === 2 && covered.every((id) => [first, second].every((request) => countOf(requestText(request), quoted(Number(id.slice(4)))) === 1)))
 }
 
+// ---- (h) an empty projection, the view in the prompt, and the rows changed after planning ----
+// The view was planned over the host rows of `leafRows`. The rows sent differ: a covered row is either
+// gone or edited. The in-view prompt must not go out then, because the covered row would be in neither
+// the request nor the prompt. The call falls back to the full prompt, which quotes each covered row once.
+
+async function sentAfterPlanning(sendMessages: any[]) {
+  const stub = host(sendMessages)
+  const deps: any = { backend: {}, ctx: stub.ctx, outputs: new Map() }
+  await wireSummaryRoute(deps, stub.ctx)
+  await wireHandoff(deps, stub.ctx)
+  deps.handoffState.routes.add(SID)
+  // The planned rows: each host row's id with a digest of its content, as the plugin's `rowsAnchor` names them.
+  const planned = hostMessages(leafRows)
+  const rowIds = planned.map((message) => `${message.id}#${digest(message)}`)
+  deps.handoffState.last.set(SID, { anchor: { rowIds }, entries: [], messages: planned, fits: () => true })
+  const view = { prompt: leaf.prompt_in_view, sources: covered }
+  await summaryWork(deps, SID, leaf.prompt, LOW, HIGH, { live: true }, leaf.output_allowance_tokens, view)
+  const finalText = stub.sent.length > 0 ? requestText(stub.sent.at(-1)) : String(stub.stateless[0]?.prompt ?? "")
+  return { sent: stub.sent.length, stateless: stub.stateless.length, finalText }
+}
+const coveredIndex = Number(covered[0].slice(4))
+{
+  const removed = hostMessages(leafRows).filter((message) => message.id !== covered[0])
+  const r = await sentAfterPlanning(removed)
+  check("(h) a covered row removed after planning: the call falls back to the full prompt", r.sent === 0 && r.stateless === 1, `sent=${r.sent} stateless=${r.stateless}`)
+  check("(h) a covered row removed after planning: the final request quotes every covered row once", covered.every((id) => countOf(r.finalText, quoted(Number(id.slice(4)))) === 1))
+}
+{
+  const edited = hostMessages(leafRows).map((message) =>
+    message.id === covered[0]
+      ? { ...message, content: [{ type: "text", text: textOf(coveredIndex).replace(quoted(coveredIndex), `EDITED-${coveredIndex}-ZQ`) }] }
+      : message,
+  )
+  const r = await sentAfterPlanning(edited)
+  check("(h) a covered row edited after planning: the call falls back to the full prompt", r.sent === 0 && r.stateless === 1, `sent=${r.sent} stateless=${r.stateless}`)
+  check("(h) a covered row edited after planning: the final request quotes every covered row once", covered.every((id) => countOf(r.finalText, quoted(Number(id.slice(4)))) === 1))
+}
+
 proc.kill()
 rmSync(dir, { recursive: true, force: true })
 console.log(failures === 0 ? "all checks passed" : `${failures} check(s) failed`)
