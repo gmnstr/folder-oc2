@@ -141,6 +141,7 @@ function harness(stateDir: string, backend: any, notify: any) {
       settings,
       requests: new Map(),
       calibration: new Map(),
+      unresolved: new Map(),
       enabled: true,
       events,
       ...(notify === undefined ? {} : { notify }),
@@ -449,8 +450,25 @@ function commitFails(fault: unknown) {
 }
 
 for (const fault of [daemonFault("commit_unresolved", SECRET), new Error(SECRET)]) {
-  const run = await turnThrough(join(root, `unresolved-secret-${fault.name}`), commitFails(fault), undefined, `ses_unresolved_${fault.name}`)
-  check("unresolved refusal never carries daemon error details", run.error?.code === "commit_unresolved" && !JSON.stringify(run.error.evidence).includes(SECRET), JSON.stringify(run.error?.evidence))
+  const sessionID = `ses_unresolved_${fault.name}`
+  const run = await turnThrough(join(root, `unresolved-secret-${fault.name}`), commitFails(fault), undefined, sessionID)
+  const eventLines = lines(run.events.status().path)
+  const unmanaged = eventLines.filter((line) => line.kind === "unmanaged")
+  const hostRows = (run.turn.messages as Array<{ id: string }>).map((row) => row.id)
+  check(
+    "an unresolved fitting commit never carries daemon error details",
+    run.error === null &&
+      run.deps.unresolved.get(sessionID)?.fold_token === "f1" &&
+      JSON.stringify(hostRows) === JSON.stringify(["u1", "u2", "u3"]) &&
+      unmanaged.length === 1 &&
+      unmanaged[0]?.detail.kind === "unreconciled_commit" &&
+      unmanaged[0]?.detail.fold_token === "f1" &&
+      unmanaged[0]?.detail.dispatch === "host" &&
+      !JSON.stringify(eventLines).includes(SECRET) &&
+      !JSON.stringify(run.turn).includes(SECRET) &&
+      !JSON.stringify(run.error?.evidence ?? {}).includes(SECRET),
+    JSON.stringify({ error: run.error?.code ?? null, unresolved: run.deps.unresolved.get(sessionID)?.fold_token ?? null, unmanaged: unmanaged.map((line) => line.detail) }),
+  )
 }
 
 {
@@ -600,9 +618,12 @@ for (const fault of [daemonFault("commit_unresolved", SECRET), new Error(SECRET)
     JSON.stringify(noticeTexts(run.events)),
   )
   check(
-    "and the turn still refuses rather than pretending it settled",
-    run.error?.code === "commit_unresolved",
-    `${run.error?.name} ${run.error?.code}`,
+    "and the fitting turn dispatches the host rows once rather than pretending it settled",
+    run.error === null &&
+      JSON.stringify((run.turn.messages as Array<{ id: string }>).map((row) => row.id)) === JSON.stringify(["u1", "u2", "u3"]) &&
+      run.deps.unresolved.get("ses_unconfirmed")?.fold_token === "f1" &&
+      lines(run.events.status().path).filter((line) => line.kind === "unmanaged" && line.detail.kind === "unreconciled_commit" && line.detail.fold_token === "f1" && line.detail.dispatch === "host").length === 1,
+    JSON.stringify({ error: run.error?.code ?? null, rows: (run.turn.messages as Array<{ id: string }>).map((row) => row.id), unresolved: run.deps.unresolved.get("ses_unconfirmed")?.fold_token ?? null }),
   )
 }
 
@@ -680,9 +701,10 @@ for (const fault of [daemonFault("commit_unresolved", SECRET), new Error(SECRET)
 }
 
 // ---------------------------------------------------------------------------
-// 10. Two model calls in one turn — a first commit whose projection the turn
-// could not use, then a second fold that lands: one start line for each call,
-// and still the single completion line that turn owes, never one per sync.
+// 10. A turn that has already committed a fold will not start a second model
+// call even when the next sync offers another span: it says once that the
+// committed fold was not used, finishes the turn once, and dispatches the
+// fitting host rows unchanged (the committed-fold guard, a1328a0).
 // ---------------------------------------------------------------------------
 {
   const chat = fakeChat()
@@ -740,15 +762,22 @@ for (const fault of [daemonFault("commit_unresolved", SECRET), new Error(SECRET)
   const completions = noticeLines(events).filter((line) => line.detail.kind === "fold")
   const stops = noticeLines(events).filter((line) => line.detail.kind === "fold_stopped")
   check(
-    "two model calls in one turn say folding once and finish the turn once",
-    commits === 2 && starts.length === 1 && completions.length === 1 && stops.length === 0,
+    "a committed fold is named once even when the next sync offers another",
+    commits === 1 && syncs >= 2 && starts.length === 1 && completions.length === 0 && stops.length === 1,
     `${commits} commits, ${starts.length} start, ${completions.length} completion, ${stops.length} stop — ${error?.code ?? "no refusal"}`,
   )
   check(
-    "and that one completion line names the checkpoint it used",
-    String(completions[0]?.detail.text ?? "").includes("blk:8") &&
-      (completions[0]?.detail.rows ?? 0) === 2,
-    JSON.stringify(noticeLines(events).map((line) => line.detail.text)),
+    "and the turn says the committed fold was not used instead of claiming a second fold",
+    noticeTexts(events)[1] === "Context folding stopped: the fold was committed but not used for this request." &&
+      noticeLines(events).length === 2 &&
+      error === null &&
+      JSON.stringify((turn.messages as Array<{ id: string }>).map((row) => row.id)) === JSON.stringify(["u1", "u2", "u3", "u4", "u5"]),
+    JSON.stringify({ notices: noticeLines(events).map((line) => line.detail.text), error: error?.code ?? null, rows: (turn.messages as Array<{ id: string }>).map((row) => row.id) }),
+  )
+  check(
+    "and no second fold reaches the model after the commit",
+    starts.length === 1 && completions.length === 0 && syncs >= 2,
+    `${syncs} syncs, ${starts.length} start, ${completions.length} completion`,
   )
 }
 

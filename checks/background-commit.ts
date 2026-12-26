@@ -230,30 +230,55 @@ function harness(name: string, settings: unknown, backend: any, model: any, ctx?
 }
 
 // ---------------------------------------------------------------------------
-// 1. A turn that waited for a background commit reconciles it before its next sync.
+// 1. A turn that waited for a background commit reconciles it before its next sync
+//    when the host no longer fits; when the host fits under D1 the fitting array
+//    is dispatched unchanged and the unresolved token stays recorded.
 // ---------------------------------------------------------------------------
-{
+async function waitedScenario(name: string, windowSize: number) {
   const model = scriptedModel()
   const backend = daemon({ fault: { on: 1, error: new Error("the socket closed before the reply"), landed: false } })
-  const { deps } = harness("waited-commit", ON, backend, model)
-  const sid = "ses_waited"
+  const { deps } = harness(name, ON, backend, model)
+  const sid = `ses_${name}`
   // The admitted turn starts the background fold and returns while the model call is pending.
   await handleContext(deps, event(FITS(), sid))
   await settle()
-  // A window the host's array does not fit, so the next turn must move: it waits for the fold.
-  deps.windows.set(KEY, 50_000)
-  const forced = handleContext(deps, event(FITS(), sid)).catch((error: unknown) => error)
+  deps.windows.set(KEY, windowSize)
+  const forced = event(FITS(), sid)
+  const running = handleContext(deps, forced).catch((error: unknown) => error)
   await settle()
   model.answer(SUMMARY)
-  await forced
+  const result = await running
   await deps.detached?.running.get(sid)?.done
   await settle()
-  const afterCommit = backend.events.slice(backend.events.indexOf("commit"))
+  return { backend, deps, result, forced, sid }
+}
+{
+  const fitting = await waitedScenario("waited-commit-fitting", 50_000)
+  const afterCommit = fitting.backend.events.slice(fitting.backend.events.indexOf("commit"))
+  const syncs = fitting.backend.events.filter((event) => event.startsWith("sync"))
+  check(
+    "a fitting host array is dispatched unchanged while the background commit is unresolved",
+    !(fitting.result instanceof Error) &&
+      JSON.stringify(fitting.forced.messages) === JSON.stringify(FITS()) &&
+      fitting.deps.unresolved.get(fitting.sid)?.fold_token === "f1" &&
+      syncs.length === 1 &&
+      afterCommit.join(" ") === "commit",
+    `result ${fitting.result instanceof Error ? fitting.result.message : "admitted"}, events ${fitting.backend.events.join(" ")}, record ${JSON.stringify(fitting.deps.unresolved.get(fitting.sid) ?? null)}`,
+  )
+  check(
+    "the fitting unresolved turn keeps the configured answer floor",
+    Number(fitting.forced.options.maxTokens) >= baseSettings.output_floor_tokens,
+    `maxTokens=${fitting.forced.options.maxTokens} floor=${baseSettings.output_floor_tokens}`,
+  )
+}
+{
+  const narrow = await waitedScenario("waited-commit-narrow", 30_000)
+  const afterCommit = narrow.backend.events.slice(narrow.backend.events.indexOf("commit"))
   const nextSync = afterCommit.find((event) => event.startsWith("sync"))
   check(
     "a turn that waited for a background commit that lost its reply sends its token on the next sync",
-    nextSync === "sync:f1",
-    `events ${backend.events.join(" ")}`,
+    nextSync === "sync:f1" && narrow.backend.commits === 1,
+    `events ${narrow.backend.events.join(" ")}, commits ${narrow.backend.commits}`,
   )
 }
 
@@ -570,8 +595,9 @@ for (const [label, failTokenlessSync] of [
 }
 
 // ---------------------------------------------------------------------------
-// 5b. A retry that carries the token and also fails leaves the turn refused, even when the
-//     host's own array fits: the outcome of the commit is still unknown.
+// 5b. Under D1 a retry that carries the token and also fails leaves the fitting
+//     host array dispatchable unchanged while the token stays outstanding: the
+//     outcome of the commit is still unknown, and no second paid fold starts.
 // ---------------------------------------------------------------------------
 for (const [label, failure] of [
   ["transport error", () => new Error("the socket closed before the reply")],
@@ -591,51 +617,86 @@ for (const [label, failure] of [
     return generate()
   }
   const backend = serialised(inner)
-  const { deps } = harness(`refused-retry-${label.replace(" ", "-")}`, ON, backend, model)
-  const sid = `ses_refused_${label.replace(" ", "_")}`
+  const { deps } = harness(`fitting-retry-${label.replace(" ", "-")}`, ON, backend, model)
+  const sid = `ses_fitting_${label.replace(" ", "_")}`
   await handleContext(deps, event(FITS(), sid))
   await settle()
   model.answer(SUMMARY)
   await settle()
-  const foreground = handleContext(deps, event([...FITS(), user("u4", "a later row")], sid)).catch((error: unknown) => error)
+  const retryRows = [...FITS(), user("u4", "a later row")]
+  const retryEvent = event(structuredClone(retryRows), sid)
+  const foreground = handleContext(deps, retryEvent).catch((error: unknown) => error)
   await settle()
   release()
   const result = await foreground
   await deps.detached?.running.get(sid)?.done
   await settle()
+  const afterCommit = inner.events.slice(inner.events.indexOf("commit") + 1)
+  const retryRowsAfter = retryEvent.messages as any[]
   check(
-    `a retry that carries the token and fails (${label}) refuses the turn even though the host array fits`,
-    result instanceof Error && (result as any).code === "daemon_unavailable_over_budget",
-    `result ${result instanceof Error ? `${(result as any).code}: ${result.message}` : "admitted"}`,
+    `a retry that carries the token and fails (${label}) dispatches the fitting host array unchanged and does not refuse`,
+    !(result instanceof Error) &&
+      JSON.stringify(retryEvent.messages) === JSON.stringify(retryRows) &&
+      new Set(retryRowsAfter.map((message: any) => message.id)).size === retryRows.length &&
+      retryRowsAfter.map((message: any) => message.id).join(",") === "u1,u2,u3,u4",
+    `result ${result instanceof Error ? `${(result as any).code}: ${result.message}` : "admitted"}, rows ${(retryRowsAfter ?? []).map((message: any) => message.id).join(",")}`,
   )
   check(
-    `the unresolved record stays outstanding after the refused turn (${label})`,
+    `the fitting unresolved retry sends one token-carrying sync (${label}) and starts no second fold`,
+    afterCommit.filter((event) => event === "sync:f1").length === 1 &&
+      inner.commits === 1 &&
+      !afterCommit.includes("model"),
+    `events ${inner.events.join(" ")}, commits ${inner.commits}`,
+  )
+  check(
+    `the unresolved record stays outstanding after the fitting turn (${label})`,
     deps.unresolved.get(sid)?.fold_token === "f1",
     `record ${JSON.stringify(deps.unresolved.get(sid) ?? null)}`,
+  )
+  check(
+    `the fitting unresolved retry keeps the configured answer floor (${label})`,
+    Number(retryEvent.options.maxTokens) >= baseSettings.output_floor_tokens,
+    `maxTokens=${retryEvent.options.maxTokens} floor=${baseSettings.output_floor_tokens}`,
   )
 }
 
 // ---------------------------------------------------------------------------
-// 5c. A sync is sent at most three times in a turn while the unresolved token keeps changing.
+// 5c. A sync is sent at most three times in a turn while the unresolved token keeps changing;
+//     the fitting host array then dispatches unchanged with the newest token outstanding.
 // ---------------------------------------------------------------------------
 {
   const model = scriptedModel()
   const inner = daemon({})
   let next = 0
+  let deps: any
+  const sid = "ses_bound_sends"
   // Each sync that is in flight finds a new commit has lost its reply.
   inner.onSync = () => {
     next++
     deps.unresolved.set(sid, { fold_token: `g${next}`, span: ["u1"], count: 1 })
     return undefined
   }
-  const { deps } = harness("send-bound", ON, serialised(inner), model)
-  const sid = "ses_bound_sends"
-  const result = await handleContext(deps, event(FITS(), sid)).catch((error: unknown) => error)
+  const opened = harness("send-bound", ON, serialised(inner), model)
+  deps = opened.deps
+  const turnEvent = event(FITS(), sid)
+  const result = await handleContext(deps, turnEvent).catch((error: unknown) => error)
   const syncs = inner.events.filter((event) => event.startsWith("sync"))
+  const turnRowsAfter = turnEvent.messages as any[]
   check(
-    "a turn sends at most three syncs while the unresolved token keeps changing, then refuses",
-    syncs.length === 3 && result instanceof Error && (result as any).code === "commit_unresolved",
-    `syncs ${syncs.join(" ")}, result ${result instanceof Error ? (result as any).code : "admitted"}`,
+    "a turn sends at most three syncs while the unresolved token keeps changing, then dispatches the fitting host array",
+    syncs.length === 3 &&
+      syncs.join(" ") === "sync:- sync:g1 sync:g2" &&
+      !(result instanceof Error) &&
+      JSON.stringify(turnEvent.messages) === JSON.stringify(FITS()) &&
+      new Set(turnRowsAfter.map((message: any) => message.id)).size === FITS().length &&
+      turnRowsAfter.map((message: any) => message.id).join(",") === "u1,u2,u3" &&
+      deps.unresolved.get(sid)?.fold_token === "g3",
+    `syncs ${syncs.join(" ")}, result ${result instanceof Error ? (result as any).code : "admitted"}, record ${JSON.stringify(deps.unresolved.get(sid) ?? null)}`,
+  )
+  check(
+    "the bounded-sync fitting turn keeps the configured answer floor",
+    Number(turnEvent.options.maxTokens) >= baseSettings.output_floor_tokens,
+    `maxTokens=${turnEvent.options.maxTokens} floor=${baseSettings.output_floor_tokens}`,
   )
 }
 

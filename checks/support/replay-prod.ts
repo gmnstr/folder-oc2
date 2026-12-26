@@ -578,7 +578,14 @@ function lower(row: Row): Record<string, unknown>[] {
 /** The hard admission requirement, restated from the settings file and the
  * catalogue with no shim code: `est(messages) + est(system+tools) <= context -
  * max(output, reserve_floor) - margin`, where `est` is the shipped static estimator
- * `ceil(ascii * min(1, prior * safety)) + nonAsciiBytes`. */
+ * `ceil(ascii * min(1, prior * safety)) + nonAsciiBytes`.
+ *
+ * The planning bound is the normal dispatch budget. D1's recovery path may
+ * dispatch an otherwise valid host/projection array after every reduction is
+ * exhausted as long as it still fits the window and leaves the configured
+ * answer floor: `est(messages) + overhead <= context - margin - floor`. R3
+ * grades that weaker boundary and the answer floor separately, so a dispatch
+ * between the two bounds is accounted for instead of hidden. */
 const RATIO = Math.min(1, settings.estimator_prior_tokens_per_char * settings.estimator_safety_factor)
 function estText(text: string): number {
   let ascii = 0
@@ -1384,6 +1391,8 @@ const steps = ROWS_FILE.length > 0 ? await stepsFromFile(ROWS_FILE) : workload(W
 const overheadEst = est(SYSTEM) + est(TOOLS)
 const reserve = Math.max(OUTPUT, Number(settings.output_reserve_floor))
 const HARD = CONTEXT - reserve - Number(settings.admission_margin) - overheadEst
+const answerFloor = Number(settings.output_floor_tokens)
+const FLOOR_BUDGET = CONTEXT - Number(settings.admission_margin) - overheadEst - answerFloor
 // The daemon bills `chars / 4`, while the shim's estimator bills `RATIO`
 // tokens per ASCII char, so a daemon token is worth `4 * RATIO` estimated
 // tokens. That conversion is used only where the daemon's own units are the
@@ -1436,6 +1445,7 @@ interface Record_ {
   dispatched?: number
   dispatchedEst?: number
   dispatchedFits?: boolean
+  dispatchedFloorFits?: boolean
   /** Estimated tokens of the dispatched rows that follow the last checkpoint
    *  envelope — the unchanged tail `T_tail` of the cache-break-even formula in
    *  `2026-11-30-acp-oc2-ledger-context-projections` spec § Cost model. Emitted
@@ -1701,6 +1711,7 @@ for (const step of steps) {
     record.dispatchedEst = estMessages(dispatched)
     record.dispatchedDaemon = Math.round(daemonOfEst(record.dispatchedEst))
     record.dispatchedFits = record.dispatchedEst <= HARD
+    record.dispatchedFloorFits = record.dispatchedEst <= FLOOR_BUDGET
     // T8: the augmentation is a property of what leaves the hook, so it is read
     // off the dispatched array rather than off the file that was handed in. The
     // sha256 is kept per invocation so text that changed between invocations is
@@ -1733,9 +1744,12 @@ for (const step of steps) {
     record.maxTokens = Number(event.options?.maxTokens ?? 0)
     record.managed = record.logs.every((line) => !/left the request untouched|could not be materialised|discarding it/.test(line))
     record.problems.push(...shape.problems)
-    if (!record.dispatchedFits) record.problems.push(`dispatched ${record.dispatchedEst} est tokens over the hard budget ${HARD}`)
+    if (!record.dispatchedFloorFits) record.problems.push(`dispatched ${record.dispatchedEst} est tokens over the answer-floor budget ${FLOOR_BUDGET} (planning budget ${HARD}, answer floor ${answerFloor})`)
     if (record.dispatchedEst + overheadEst + record.maxTokens > CONTEXT) {
       record.problems.push(`input ${record.dispatchedEst}+${overheadEst} plus max_tokens ${record.maxTokens} exceeds the ${CONTEXT} window`)
+    }
+    if (record.maxTokens < answerFloor) {
+      record.problems.push(`dispatch asks for ${record.maxTokens} max_tokens, below the ${answerFloor} answer floor`)
     }
     envelopeViolations.push(...shape.envelopeViolations.map((entry) => `invocation ${invocation}: ${entry}`))
     if (daemonArgvSeen.length === 0) {
@@ -2423,7 +2437,7 @@ const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
   },
   { id: "R1 no fault escapes the hook", ok: faults.length === 0, detail: faults.map((entry) => `invocation ${entry.invocation}: ${entry.message}`).join("; ") || "none" },
   { id: "R2 no avoidable refusal", ok: avoidable.length === 0, detail: `${avoidable.length} of ${refused.length} refusal(s) avoidable; codes ${JSON.stringify(byCode)}` },
-  { id: "R3 every dispatched request is structurally valid, fits and is accounted", ok: violations.length === 0, detail: `${violations.length} violation(s)${violations.length > 0 ? `; first: ${violations[0]}` : ""}` },
+  { id: "R3 every dispatched request is structurally valid, fits the answer-floor budget and is accounted", ok: violations.length === 0, detail: `${violations.length} violation(s)${violations.length > 0 ? `; first: ${violations[0]}` : ""}; ${records.filter((entry) => entry.dispatchedFits === false && entry.dispatchedFloorFits === true).length} dispatch(es) above the ${HARD} planning budget but within the ${FLOOR_BUDGET} answer-floor budget` },
   { id: "R4 the session stays managed", ok: unmanaged.length === 0, detail: `${unmanaged.length} of ${admitted.length} admitted request(s) went out unmanaged` },
   { id: "R5 folding continues past the first generations under pressure", ok: pressured.length === 0 || (folds.length >= 3 && maxBlock >= 3 && rollups.length >= EXPECT_ROLLUPS), detail: `${pressured.length} pressured request(s), ${folds.length} fold(s), ${rollups.length} rollup(s) (expected at least ${EXPECT_ROLLUPS}), highest block ${maxBlock}` },
   // REVIEW-2026-11-13 F2/F7: the ask must leave headroom below the bound the daemon
@@ -2467,6 +2481,8 @@ const summary = {
   context: CONTEXT,
   output: OUTPUT,
   hard_budget_est_tokens: HARD,
+  answer_floor_budget_est_tokens: FLOOR_BUDGET,
+  answer_floor_tokens: answerFloor,
   overhead_est_tokens: overheadEst,
   rows: visible.length,
   invocations: records.length,
