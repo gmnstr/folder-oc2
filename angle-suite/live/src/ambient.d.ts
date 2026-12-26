@@ -160,7 +160,18 @@ declare module "node:net" {
     on(event: string, listener: (...args: unknown[]) => void): Server
     unref(): void
   }
+  export interface Socket {
+    setTimeout(ms: number, callback: () => void): void
+    on(event: "connect" | "error", listener: (...args: unknown[]) => void): Socket
+    destroy(): void
+  }
   export function createServer(): Server
+  export function connect(options: { host: string; port: number }): Socket
+}
+
+declare module "node:https" {
+  import type { IncomingMessage, ServerResponse, Server } from "node:http"
+  export function createServer(options: { key: string | Uint8Array; cert: string | Uint8Array }, handler?: (req: IncomingMessage, res: ServerResponse) => void): Server
 }
 
 declare module "bun:sqlite" {

@@ -238,7 +238,8 @@ export function providerConfig(route: string, prices: PriceSheet, contextLimit: 
     // https://api.commandcode.ai/provider/v1 (Vault REP-20260811-muse-spark-commandcode-provider.json).
     // Effort vocabulary and variant settings.reasoningEffort match Vault opencode.oc2.json commandcode model.
     const efforts = ["off", "low", "medium", "high", "xhigh"]
-    modelEntry.variants = efforts.map((effort) => ({ id: effort, settings: { reasoningEffort: effort } }))
+    // Legacy provider config expects variants as a map keyed by variant id; an array makes the provider block invalid.
+    modelEntry.variants = Object.fromEntries(efforts.map((effort) => [effort, { reasoningEffort: effort }]))
     providerEntry.npm = "@ai-sdk/openai-compatible"
     providerEntry.options = {
       baseURL: "https://api.commandcode.ai/provider/v1",

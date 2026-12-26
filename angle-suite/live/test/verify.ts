@@ -2049,7 +2049,8 @@ async function main(): Promise<void> {
       equal(options.baseURL, "https://api.commandcode.ai/provider/v1", `${arm}: commandcode base URL`)
       ok(typeof options.apiKey === "string" && options.apiKey.includes("{env:CMD_API_KEY}"), `${arm}: apiKey must be env placeholder, never literal`)
       const modelEntry = (providerEntry.models as Record<string, Record<string, unknown>>)["deepseek/deepseek-v4.1-flash"]!
-      ok(Array.isArray(modelEntry.variants) && modelEntry.variants.some((v: any) => v.id === "medium" && v.settings?.reasoningEffort === "medium"), `${arm}: medium model variant`)
+      const variants = modelEntry.variants as Record<string, any>
+      ok(variants && typeof variants === "object" && !Array.isArray(variants) && variants.medium?.reasoningEffort === "medium", `${arm}: medium model variant must be a map entry`)
       const agents = cfg.agent as Record<string, Record<string, unknown>>
       for (const agentName of ["build", "general", "summary", "title", "compaction"]) {
         const a = agents[agentName]
@@ -2148,7 +2149,7 @@ async function main(): Promise<void> {
     const prep = createGradingPackets({ outDir: out, suiteDir, seed: "blind4-seed" })
     equal(prep.leaks.length, 0, prep.leaks.join("; "))
     equal(prep.packetIds.length, 12)
-    const forbidden = /\b(folder-frozen|folder-fixed|folder|bili|control|arm|frozen|run_id|order_index)\b/i
+    const forbidden = /\b(folder-frozen|folder-fixed|folder-oc2d?|folder_oc2|bili|context-arm|order_index|run_id)\b/i
     for (const id of prep.packetIds) ok(!forbidden.test(id), `packet id leaks: ${id}`)
     for (const f of walkFiles(join(out, "grading", "packets"))) {
       ok(!forbidden.test(f), `packet filename leaks: ${f}`)
@@ -2158,6 +2159,67 @@ async function main(): Promise<void> {
     const manifestDoc = JSON.parse(readFileSync(join(out, "grading", "manifest.json"), "utf8")) as { packet_ids_in_presentation_order: string[]; leak_check_passed: boolean }
     equal(manifestDoc.leak_check_passed, true)
     ok(!forbidden.test(JSON.stringify(manifestDoc)), "grading manifest metadata leaks arm token")
+  })
+
+  await check("issue105: blind packets tolerate ordinary folder/arm/repeat words in prompt and output while genuine arm leaks still fail", async () => {
+    const stubs = makeStubArtifacts("issue105-blind-ords")
+    const out = join(root, "issue105-blind-ordinary-run")
+    await runSuite({
+      suiteDir, outDir: out, tasks: ["needle"], arms: ["control"], repeats: 1, allowFewerRepeats: true, seed: "blindord",
+      caps: highCaps, mode: "fake", credentialSource: "none",
+      folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin,
+      folderFrozenPlugin: join(suiteDir, "pinned-arm", "plugin"), folderFrozenDaemon: join(suiteDir, "pinned-arm", "daemon", "folder-oc2d"),
+    } as any)
+    const runDir = join(out, "runs", readdirSync(join(out, "runs")).sort()[0]!)
+    const rawPath = join(runDir, "raw.json")
+    const raw = JSON.parse(readFileSync(rawPath, "utf8")) as RawLiveRun
+    const ordinary = "The folder layout is documented; arm the retry handler; repeat the check."
+    raw.finalOutput = `${String(raw.finalOutput ?? "")}\n${ordinary}\n`
+    writeFileSync(rawPath, JSON.stringify(raw, null, 2))
+    // Scratch suite keeps scoring, replaces only the prompt with ordinary target words.
+    const ordinarySuite = join(root, "issue105-blind-ordinary-suite")
+    mkdirSync(join(ordinarySuite, "tasks", "needle"), { recursive: true })
+    mkdirSync(join(ordinarySuite, "spec"), { recursive: true })
+    const rawManifest = JSON.parse(readFileSync(join(suiteDir, "spec", "manifest.json"), "utf8")) as Record<string, any>
+    const tasks = Array.isArray(rawManifest.tasks) ? rawManifest.tasks : []
+    rawManifest.tasks = tasks.filter((t: any) => t.id === "needle").map((t: any) => {
+      const next = { ...t, prompt: "tasks/needle/prompt.md", scoring: join(suiteDir, "scoring", "needle.json") }
+      delete next.prompt_sha256
+      delete next.scoring_sha256
+      delete next.fixture_sha256
+      return next
+    })
+    writeFileSync(join(ordinarySuite, "spec", "manifest.json"), JSON.stringify(rawManifest, null, 2))
+    const promptText = `# Needle ordinary wording\n\nKeep this folder in order. Arm the tool only once, and repeat the format.\n`
+    writeFileSync(join(ordinarySuite, "tasks", "needle", "prompt.md"), promptText)
+    const prep = createGradingPackets({ outDir: out, suiteDir: ordinarySuite, seed: "ord-seed" })
+    equal(prep.leaks.length, 0, prep.leaks.join("; "))
+    equal(prep.packetIds.length, 1)
+    const packetJson = JSON.parse(readFileSync(join(prep.packetsDir, prep.packetIds[0]!, "packet.json"), "utf8")) as { prompt: string; final_output: string }
+    ok(packetJson.prompt.includes("folder") && packetJson.prompt.includes("repeat"), "ordinary prompt words preserved")
+    ok(packetJson.final_output.includes("arm") && packetJson.final_output.includes("repeat"), "ordinary output words allowed")
+    const genuineSignal = /\b(folder-frozen|folder-fixed|folder-oc2d?|folder_oc2|bili|context-arm|order_index|run_id)\b/i
+    for (const f of walkFiles(join(out, "grading"))) {
+      if (f.endsWith("mapping.json") || f.endsWith("mapping.key")) continue
+      ok(!genuineSignal.test(readFileSync(f, "utf8")), `blind grading file ${f} leaks genuine arm signal`)
+    }
+    // Genuine arm-revealing signal in output must still fail packets.
+    const leakOut = join(root, "issue105-blind-true-leak-out")
+    mkdirSync(join(leakOut, "runs", "run-leak"), { recursive: true })
+    const leakRaw = { ...raw, finalOutput: `${ordinary}\nThis came from the context-arm configuration.\n` }
+    writeFileSync(join(leakOut, "runs", "run-leak", "raw.json"), JSON.stringify(leakRaw, null, 2))
+    let leakMsg = ""
+    try { createGradingPackets({ outDir: leakOut, suiteDir: ordinarySuite, seed: "leak-seed" }) } catch (e) { leakMsg = e instanceof Error ? e.message : String(e) }
+    ok(/blind packet leak check failed/.test(leakMsg) && /context-arm/.test(leakMsg), `genuine output leak must fail packets (got: ${leakMsg || "no error"})`)
+    // Genuine arm-revealing signal in the task prompt must still fail packets.
+    const leakPromptSuite = join(root, "issue105-blind-leak-prompt-suite")
+    mkdirSync(join(leakPromptSuite, "tasks", "needle"), { recursive: true })
+    mkdirSync(join(leakPromptSuite, "spec"), { recursive: true })
+    writeFileSync(join(leakPromptSuite, "spec", "manifest.json"), JSON.stringify(rawManifest, null, 2))
+    writeFileSync(join(leakPromptSuite, "tasks", "needle", "prompt.md"), "This prompt must never mention the folder-frozen arm.\n")
+    let promptLeakMsg = ""
+    try { createGradingPackets({ outDir: out, suiteDir: leakPromptSuite, seed: "prompt-leak-seed" }) } catch (e) { promptLeakMsg = e instanceof Error ? e.message : String(e) }
+    ok(/blind packet leak check failed/.test(promptLeakMsg) && /folder arm|folder-frozen/.test(promptLeakMsg), `genuine prompt leak must fail packets (got: ${promptLeakMsg || "no error"})`)
   })
 
   console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)

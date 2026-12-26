@@ -392,7 +392,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
       headers: { Authorization: auth, "Content-Type": "application/json" },
       body: JSON.stringify({
         title: `angle-live-${options.runId}`,
-        model: { providerID: options.model.provider, id: options.model.id },
+        model: { providerID: options.model.provider, id: options.model.id, variant: "medium" },
         location: { directory: options.repoDir },
       }),
     })

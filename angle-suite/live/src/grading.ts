@@ -114,6 +114,7 @@ export function rebuildRubric(sheet: ScoringSheet): { rubric: string; quality_it
 
 export function sanitizeForBlind(text: string): { text: string; replacements: Array<{ from: string; to: string }> } {
   const rules: Array<[RegExp, string]> = [
+    [/\b(?:folder|control|frozen|vanilla)\s+arm\b/gi, "baseline configuration"],
     [/folder-frozen/gi, "context-configuration"],
     [/folder-fixed/gi, "context-configuration"],
     [/folder-oc2d/gi, "context-manager"],
@@ -122,7 +123,6 @@ export function sanitizeForBlind(text: string): { text: string; replacements: Ar
     [/billion-context/gi, "context-manager"],
     [/bili-compress/gi, "context-settings"],
     [/\bbili\b/gi, "context-manager"],
-    [/control arm/gi, "baseline configuration"],
     [/\bcontrol\b/gi, "baseline configuration"],
     [/\bfrozen\b/gi, "fixed-snapshot"],
     [/\bvanilla\b/gi, "baseline"],
@@ -205,19 +205,18 @@ export function createGradingPackets(input: { outDir: string; suiteDir: string; 
       ["folder_oc2", /folder_oc2/i],
       ["billion-context", /billion-context/i],
       ["bili", /\bbili\b/i],
+      ["bili-compress", /bili-compress/i],
       ["fold_search", /fold_search/i],
       ["fold_expand", /fold_expand/i],
       ["fold_ledger", /fold_ledger/i],
       ["context-arm", /context-arm/i],
-      ["arm", /\barm\b/i],
-      ["folder", /\bfolder\b/i],
-      ["frozen", /\bfrozen\b/i],
-      ["control", /\bcontrol\b/i],
+      ["folder arm", /\bfolder(?:-frozen|-fixed|-oc2d?)?\s+arm\b/i],
+      ["control arm", /\bcontrol\s+arm\b/i],
+      ["frozen/vanilla arm", /\b(?:frozen|vanilla)\s+arm\b/i],
       ["folder-frozen", /folder-frozen/i],
       ["folder-fixed", /folder-fixed/i],
       ["order_index", /order_index/i],
       ["run_id", /run_id/i],
-      ["repeat", /\brepeat\b/i],
     ]
     for (const [term, re] of leakPatterns) {
       if (re.test(leakText)) leaks.push(`${packetId}: contains ${term}`)
