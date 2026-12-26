@@ -183,7 +183,7 @@ fn saved_output_markers(rendered: &str) -> Vec<&str> {
 
 /// The marker that stands for cut tool output in a row.
 fn tool_marker(seq: u64, cut: usize) -> String {
-    format!("[… {cut} characters of tool output left out; fold_expand({{ handle: \"row:{seq}\" }}) returns the whole row …]")
+    format!("[… {cut} characters of tool output left out; fold_expand({{ handle: \"row:{seq}\" }}) returns the row; a long row comes in parts …]")
 }
 
 /// The marker for a head/tail cut over a row, naming what kind of material was cut.
@@ -193,11 +193,11 @@ fn tool_marker(seq: u64, cut: usize) -> String {
 fn head_tail_marker(seq: u64, cut: usize, prose: usize, tool: usize, has_prose: bool, has_tool: bool) -> String {
     match (has_prose, has_tool) {
         (true, true) => format!(
-            "[… {cut} characters left out ({prose} of the row's own text, {tool} of tool output); fold_expand({{ handle: \"row:{seq}\" }}) returns the whole row …]"
+            "[… {cut} characters left out ({prose} of the row's own text, {tool} of tool output); fold_expand({{ handle: \"row:{seq}\" }}) returns the row; a long row comes in parts …]"
         ),
         (false, true) => tool_marker(seq, cut),
         _ => format!(
-            "[… {cut} characters of the row's own text left out; fold_expand({{ handle: \"row:{seq}\" }}) returns the whole row …]"
+            "[… {cut} characters of the row's own text left out; fold_expand({{ handle: \"row:{seq}\" }}) returns the row; a long row comes in parts …]"
         ),
     }
 }
@@ -701,7 +701,7 @@ mod digest_tests {
         assert!(digest.chars().count() <= CEILING);
         let (_, start, end) = marker_at(body_of(&digest));
         assert!(body_of(&digest)[start..end].contains("characters of tool output left out"), "{digest}");
-        assert!(body_of(&digest)[start..end].contains("fold_expand({ handle: \"row:4\" }) returns the whole row"), "{digest}");
+        assert!(body_of(&digest)[start..end].contains("fold_expand({ handle: \"row:4\" }) returns the row; a long row comes in parts"), "{digest}");
         assert_exact_cut(&digest, &join_for_test(&pieces_of(&raw)));
     }
 

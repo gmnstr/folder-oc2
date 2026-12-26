@@ -16,8 +16,10 @@ const REASONING =
   /"type"\s*:\s*"thinking_delta"|"(?:reasoning_content|reasoning)"\s*:\s*"[^"]|"type"\s*:\s*"response\.reasoning[\w.]*delta"/
 
 /** The visible answer text, per format: Anthropic text deltas, OpenAI chat content with text in it,
- * and OpenAI responses output text deltas. */
-const ANSWER_TEXT = /"type"\s*:\s*"text_delta"|"content"\s*:\s*"[^"]|"type"\s*:\s*"response\.output_text\.delta"/
+ * OpenAI responses output text deltas, and a content part `{"type":"text","text":"..."}` with text in
+ * it, in either key order. A reasoning part (`"reasoning.text"`) is not `"text"`, so it does not match. */
+const ANSWER_TEXT =
+  /"type"\s*:\s*"text_delta"|"content"\s*:\s*"[^"]|"type"\s*:\s*"response\.output_text\.delta"|"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*"[^"]|"text"\s*:\s*"(?:[^"\\]|\\.)+"\s*,\s*"type"\s*:\s*"text"/
 
 /** Longer than anything the patterns above match, for one that is split between two chunks. */
 const OVERLAP = 256
@@ -42,8 +44,10 @@ export interface ToolCallWatch {
  * leaves those as they are. Each chunk is read as it passes: nothing is held back.
  *
  * With `abandonAfterMs`, a response that has shown reasoning but no answer text and no tool call when
- * that many milliseconds have passed since its first chunk is cut off. A response in no format this
- * knows is never cut off. The timer does not wait for a chunk, so a silent stream still reaches it.
+ * that many milliseconds have passed since its reasoning was first seen is cut off. An answer or a tool
+ * call before that means no timer. Reasoning that starts late is timed from its own start, so it is
+ * not skipped. A response in no format this knows is never cut off. The timer does not wait for a
+ * chunk, so a silent stream still reaches it.
  *
  * Two such calls at a time in one session cannot be told apart. A tool call in either then counts for
  * both, which costs a second request and never lets a call through. */
@@ -100,8 +104,10 @@ export async function watchToolCalls(ctx: any, sessionID: string, abandonAfterMs
         }
         if (state.called) clear()
         tail = text.slice(-OVERLAP)
-        // The timer starts with the first chunk and runs on its own, so a silent stream reaches it too.
-        if (abandonAfterMs !== undefined && !started && !answer && !state.called) {
+        // The timer starts when reasoning is first seen and runs on its own, so a silent stream reaches
+        // it too. Before reasoning there is nothing to cut, so a timer started by an earlier chunk
+        // would fire too soon and be spent.
+        if (abandonAfterMs !== undefined && reasoning && !started && !answer && !state.called) {
           started = true
           timer = setTimeout(abandon, abandonAfterMs)
         }

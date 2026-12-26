@@ -158,7 +158,7 @@ fn joined_text(list: Option<&Value>) -> Option<String> {
 /// The path and the one run of numbered lines a read result shows, if it is a file read.
 ///
 /// Two result formats are read. OpenCode 2.5.1 writes `Read file P, lines A-B` on the
-/// first line; the path is what lies between `Read file ` and the last `, lines `. An
+/// first line; the path is what lies before its range (see `plain_header`). An
 /// older form carries `<path>`, `<type>file</type>` and `<content>` tags. Ranges come
 /// only from the numbered lines that follow the header, never from the header itself.
 fn parse_read(text: &str) -> Option<(String, (u64, u64))> {
@@ -172,12 +172,44 @@ fn parse_read(text: &str) -> Option<(String, (u64, u64))> {
 /// directory or a range past the end has no numbered lines, so it yields nothing.
 fn parse_plain_read(rest: &str) -> Option<(String, (u64, u64))> {
     let (header, body) = rest.split_once('\n').unwrap_or((rest, ""));
-    let (path, _) = header.rsplit_once(", lines ")?;
-    let path = path.trim();
-    if path.is_empty() {
+    let (path, first, last) = plain_header(header)?;
+    // A log line such as `10:32:01 started` is numbered too, so the run must start at the
+    // header's first line. The run stops at the header's last line.
+    let (start, end) = numbered_run(body)?;
+    (start == first).then(|| (path.to_string(), (first, end.min(last))))
+}
+
+/// The path and range of a 2.5.1 header, `P, lines A-B` with an optional ` (note)`. The
+/// path is what stands before the first `, lines A-B` that ends the header or is followed
+/// by ` (`, so a note that quotes another range does not end the path.
+fn plain_header(header: &str) -> Option<(&str, u64, u64)> {
+    const MARKER: &str = ", lines ";
+    let mut from = 0;
+    while let Some(found) = header[from..].find(MARKER) {
+        let at = from + found;
+        if let Some((first, last, after)) = plain_range(&header[at + MARKER.len()..]) {
+            if after.is_empty() || after.starts_with(" (") {
+                let path = header[..at].trim();
+                return (!path.is_empty()).then_some((path, first, last));
+            }
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// `A-B` at the start of `text`, with the text that follows it.
+fn plain_range(text: &str) -> Option<(u64, u64, &str)> {
+    let first_digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let (first, after_first) = text.split_at(first_digits);
+    let after_dash = after_first.strip_prefix('-')?;
+    let last_digits = after_dash.bytes().take_while(u8::is_ascii_digit).count();
+    if first_digits == 0 || last_digits == 0 {
         return None;
     }
-    numbered_run(body).map(|run| (path.to_string(), run))
+    let first: u64 = first.parse().ok()?;
+    let last: u64 = after_dash[..last_digits].parse().ok()?;
+    Some((first, last, &after_dash[last_digits..]))
 }
 
 /// The older form: `<path>`, then `<type>file</type>`, then `<content>` with its lines.
@@ -427,5 +459,32 @@ mod tests {
     fn file_text_that_looks_like_a_header_does_not_change_the_path_or_the_range() {
         let text = plain_text("src/a.ts, lines 1-2", 1, &["Read file x, lines 1-2", "plain"]);
         assert_eq!(ranges(&from_rows(&[plain_result_row(&text)])), vec![("src/a.ts".to_string(), vec![(1, 2)])]);
+    }
+
+    #[test]
+    fn a_log_body_is_not_a_read_when_its_first_number_is_not_the_header_start() {
+        // `10:32:01 started` starts with digits and a colon. The header says the read starts
+        // at line 1, so the log line is not a numbered line of this read.
+        let text = "Read file /w/app.log, lines 1-3\n10:32:01 started\n10:32:02 done";
+        assert!(from_rows(&[tool_row(text)]).is_empty());
+    }
+
+    #[test]
+    fn a_read_ends_at_the_end_of_the_header_range() {
+        // The header asks for lines 1-2; a third numbered line the body carries is not part of it.
+        let text = plain_text("src/a.ts, lines 1-2", 1, &["a", "b", "c"]);
+        assert_eq!(ranges(&from_rows(&[plain_result_row(&text)])), vec![("src/a.ts".to_string(), vec![(1, 2)])]);
+    }
+
+    #[test]
+    fn a_range_marker_inside_the_note_does_not_end_the_path() {
+        let text = "Read file src/a.md, lines 181-182 (see notes, lines 3-5)\n181: x\n182: y";
+        assert_eq!(ranges(&from_rows(&[tool_row(text)])), vec![("src/a.md".to_string(), vec![(181, 182)])]);
+    }
+
+    #[test]
+    fn a_past_the_end_note_after_the_range_keeps_the_path_and_the_numbered_lines() {
+        let text = "Read file L.md, lines 181-182 (offset 195 is past the end; the file has 182 lines)\n181: x\n182: y";
+        assert_eq!(ranges(&from_rows(&[tool_row(text)])), vec![("L.md".to_string(), vec![(181, 182)])]);
     }
 }

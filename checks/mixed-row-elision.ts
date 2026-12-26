@@ -149,7 +149,7 @@ try {
   const digest1 = String(entry1?.text ?? "")
   check("the oversized tool row is digested", digest1.startsWith("digest — original retained"), digest1.slice(0, 80))
   const cut1 = cutOf(digest1)
-  check("the cut names its exact count and the call", cut1 !== null && cut1.count > 0 && /fold_expand\(\{ handle: "row:\d+" \}\) returns the whole row/.test(cut1.marker), cut1?.marker ?? digest1.slice(0, 200))
+  check("the cut names its exact count and the call", cut1 !== null && cut1.count > 0 && /fold_expand\(\{ handle: "row:\d+" \}\) returns the row; a long row comes in parts/.test(cut1.marker), cut1?.marker ?? digest1.slice(0, 200))
   check(
     "head, count and tail are the whole rendering, exactly",
     cut1 !== null && rendering1.startsWith(cut1.head) && rendering1.endsWith(cut1.tail) && cut1.head.length + cut1.count + cut1.tail.length === rendering1.length,

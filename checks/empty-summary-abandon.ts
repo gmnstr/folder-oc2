@@ -156,6 +156,35 @@ for (const [format, chunks] of Object.entries(FORMATS)) {
   kept.stop()
 }
 
+// An answer sent as a content part counts as answer text, in either key order. A reasoning part and an
+// empty text part do not, so their response is still cut.
+{
+  const REASONING_PART = 'data: {"part":{"type":"reasoning.text","text":"Weighing the rows."}}\n\n'
+  const EMPTY_TEXT_PART = 'data: {"part":{"type":"text","text":""}}\n\n'
+  const TEXT_PART = 'data: {"part":{"type":"text","text":"The summary."}}\n\n'
+  const TEXT_PART_TEXT_FIRST = 'data: {"part":{"text":"The summary.","type":"text"}}\n\n'
+  for (const [name, answerChunk] of [["type first", TEXT_PART], ["text first", TEXT_PART_TEXT_FIRST]] as const) {
+    const source = make([{ atMs: 0, text: FORMATS.chat.reasoning }, { atMs: 150, text: answerChunk }], { closeAtMs: 400 })
+    const { watch, read } = await throughWatch(source, 300)
+    check(`a content-part answer (${name}) after reasoning is not cut`, watch.abandoned === false && read !== TIMEOUT && String(read).includes("The summary."), JSON.stringify({ abandoned: watch.abandoned }))
+    source.stop()
+  }
+  const reasoningOnly = make([{ atMs: 0, text: FORMATS.chat.reasoning }, { atMs: 50, text: REASONING_PART }, { atMs: 100, text: EMPTY_TEXT_PART }], { repeat: { everyMs: 40, text: FORMATS.chat.reasoning } })
+  const { watch: cut } = await throughWatch(reasoningOnly, 300)
+  check("a reasoning part and an empty text part do not count as answer: the response is cut", cut.abandoned === true, JSON.stringify({ abandoned: cut.abandoned }))
+  reasoningOnly.stop()
+}
+// The timer starts when reasoning is first seen, not at the first chunk: reasoning that starts after the
+// threshold has passed from the first chunk is still cut once the threshold has passed from its own start.
+{
+  // Reasoning from 400 ms on, every 40 ms. `repeat` would start it at 40 ms, so the steps are listed instead.
+  const late = Array.from({ length: 25 }, (_, index) => ({ atMs: 400 + index * 40, text: FORMATS.anthropic.reasoning }))
+  const source = make([{ atMs: 0, text: UNKNOWN }, ...late])
+  const { watch, read, elapsed } = await throughWatch(source, 300)
+  check("reasoning that starts after the threshold from the first chunk is cut from its own start", watch.abandoned === true && read !== TIMEOUT && elapsed < 1_500 && source.state.cancelled, JSON.stringify({ abandoned: watch.abandoned, elapsed }))
+  source.stop()
+}
+
 // Summary level: the session route gives up the first attempt and asks again at once.
 function scripted(plans: Array<{ format: string; steps: Array<{ atMs: number; text: string }>; repeat?: { everyMs: number; text: string }; closeAtMs?: number; answer: string }>) {
   const sent: Array<{ at: number; source?: ReturnType<typeof provider> }> = []
