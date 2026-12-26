@@ -4,7 +4,7 @@
 //! trimmed to the window, a range re-read after an edit, the same file opened
 //! twice. Sending those lines again is the largest repeated payload a coding
 //! session produces (51.7% of read tokens in the measured run), and the earlier
-//! copy is still in the conversation — addressable by `fold_expand("row:<seq>")`,
+//! copy is still in the conversation — addressable by `fold_expand({ handle: "row:<seq>" })`,
 //! which reads the immutable history.
 //!
 //! This module decides, for one observed row, how much of it still has to be

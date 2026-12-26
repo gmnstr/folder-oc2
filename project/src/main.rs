@@ -6008,7 +6008,7 @@ impl Session {
             }
         } else {
             // A row handle is `row:<seq>`, `m<seq>`, a bare seq (the digest leaf's
-            // `retrieve: expand(<seq>)`) or the caller's own id for the row. The
+            // `retrieve: fold_expand({ handle: "<seq>" })`) or the caller's own id for the row. The
             // prefix decides the namespace; a form that names neither is answered
             // with the empty page and a reason, never an error.
             //
@@ -7443,7 +7443,7 @@ impl Session {
                 // The third element names the retrieval route for a row the
                 // above-share path is allowed to shorten: only tool output may be
                 // clipped, never a user message or the agent's own words, and the
-                // marker carries `expand(row:<seq>)` so the original is reachable.
+                // marker carries `fold_expand({ handle: "row:<seq>" })` so the original is reachable.
                 let mut pieces: Vec<(String, String, Option<u64>)> = Vec::new();
                 for (index, unit) in units.iter().enumerate() {
                     // A batched fold's sections have to be addressable in the answer,
@@ -8096,7 +8096,7 @@ impl Session {
     /// prompt would carry the row in full, which is the cost the fold exists to
     /// remove, and at the host's 50 KiB truncation one ordinary tool call is enough
     /// to make a conversation irreducible. A digest costs no model call and loses
-    /// nothing: the kernel keeps the row, and `expand(row:<seq>)` still returns it.
+    /// nothing: the kernel keeps the row, and `fold_expand({ handle: "row:<seq>" })` still returns it.
     /// Only a large tool result is digested, oldest first: never a user message,
     /// never an agent's own text, and an assistant row that carries text or
     /// reasoning beside a tool part is not a pure tool result (a whole-row digest
@@ -9847,7 +9847,7 @@ fn parse_raw(raw: &str) -> Option<serde_json::Value> {
 /// A bounded window around the first match, with ellipses where text was cut.
 /// Clips rendered row text to a character budget, keeping the head and the tail so a
 /// summary of an oversized answer still sees both what it opened with and how it
-/// ended. Nothing is lost: the row stays in the history and `expand(row:<seq>)`
+/// ended. Nothing is lost: the row stays in the history and `fold_expand({ handle: "row:<seq>" })`
 /// returns it verbatim — the clip only bounds what the summariser is asked to read.
 fn clip_at_safe_boundary(text: &str, limit: usize) -> String {
     if limit == 0 {
@@ -15393,7 +15393,7 @@ mod incremental_tests {
         assert_eq!(lines.len(), 1, "one block was made, so one stamp: {text}");
         let stamp: serde_json::Value = serde_json::from_str(lines[0]).expect("a JSON line");
         assert_eq!(stamp["commit_rev"], committed["commit_rev"], "{stamp}");
-        assert_eq!(stamp["template_version"], serde_json::Value::from("v4"), "{stamp}");
+        assert_eq!(stamp["template_version"], serde_json::Value::from("v4.1"), "{stamp}");
         assert_eq!(
             stamp["template_digest"],
             serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)),
@@ -15761,7 +15761,7 @@ mod incremental_tests {
         assert_eq!(lines.len(), 1, "one block was made, so one stamp, and it is written once: {text}");
         let stamp: serde_json::Value = serde_json::from_str(lines[0]).expect("a JSON line");
         assert_eq!(stamp["commit_rev"], commit_rev, "{stamp}");
-        assert_eq!(stamp["template_version"], serde_json::Value::from("v4"), "{stamp}");
+        assert_eq!(stamp["template_version"], serde_json::Value::from("v4.1"), "{stamp}");
         assert_eq!(
             stamp["template_digest"],
             serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::Summary)),
@@ -18073,7 +18073,7 @@ mod rollup_identity_tests {
     }
 
     /// `m01023` (1): a rollup retires the blocks it consumes, and the model's own
-    /// history still carries their checkpoint handles. `expand(blk:<leaf>)` must
+    /// history still carries their checkpoint handles. `fold_expand({ handle: "blk:<leaf>" })` must
     /// follow the provenance chain to the block that replaced it — the rows are
     /// still held, so "retired" is a false answer to a question the system itself
     /// put in the model's mouth. G9's `tools-60k` arm found 36 such handles dead in

@@ -119,9 +119,14 @@ const WORKLOAD = ["--workload", "prose", "--turns", "160", "--context", "128000"
  *  not the harness. Batched 9 calls, frozen 12 calls, both unchanged. The v4 text
  *  alone is about 2.1k characters longer per call, but the stub's later prompts also
  *  carry different replaced-history sizes after the first fold, so the net per-run
- *  delta (-2,342 batched, +13,537 frozen) is not a template-length product. */
+ *  delta (-2,342 batched, +13,537 frozen) is not a template-length product.
+ *
+ *  Re-recorded for seed 1 when the fold prompt moved to v4.1 (the tool bans name
+ *  fold_expand and fold_search instead of the retired `compress`). Calls are unchanged
+ *  (batched 9, frozen 12); only the prompt text grew: batched +288 characters,
+ *  frozen +384, the template wording itself. */
 const STUB_BASIS: Record<number, { batched: number; frozen: number }> = {
-  1: { batched: 1046214, frozen: 979671 },
+  1: { batched: 1046502, frozen: 980055 },
 }
 
 let failures = 0
