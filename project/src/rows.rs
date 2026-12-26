@@ -625,18 +625,44 @@ pub fn type_label_text(raw: &str) -> String {
 /// conversation needs it as much as the answers, and a summary prompt has to stand
 /// for it.
 pub fn render(raw: &Value) -> String {
+    join_pieces(&render_pieces(raw))
+}
+
+/// What a piece of a row's rendering is made of.
+///
+/// A digest counts how much of a cut was the row's own words and how much was tool
+/// material, so it has to know which piece is which. Reasoning counts as the row's
+/// own text: the model reads it back, so it is not the material a tool returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Piece {
+    Prose,
+    Tool,
+}
+
+/// Joins pieces the way [`render`] joins a row's parts: with one newline between
+/// them.
+pub fn join_pieces(pieces: &[(Piece, String)]) -> String {
+    pieces.iter().map(|(_, text)| text.as_str()).collect::<Vec<&str>>().join("\n")
+}
+
+/// A row's rendering as its pieces, in order. Joined with [`join_pieces`] these are
+/// exactly [`render`], so the kind of each piece and its text come from one renderer.
+pub fn render_pieces(raw: &Value) -> Vec<(Piece, String)> {
     match label_of(raw) {
         "user" => {
             let mut out = text_or_parts(raw);
             note(&mut out, "files", raw.get("files"));
             note(&mut out, "skills", raw.get("skills"));
-            out
+            vec![(Piece::Prose, out)]
         }
         // Rows whose whole content is one text field, whatever the field is
         // called: a v2 `system`/`synthetic` row writes `text`, and a split
         // exchange's call row is read by `classify` from `content` parts.
-        "system" | "synthetic" | "skill" => text_or_parts(raw),
-        "compaction" => format!("[checkpoint {}] {}", field(raw, "status"), field(raw, "summary")),
+        "system" | "synthetic" | "skill" => vec![(Piece::Prose, text_or_parts(raw))],
+        "compaction" => vec![(
+            Piece::Prose,
+            format!("[checkpoint {}] {}", field(raw, "status"), field(raw, "summary")),
+        )],
         "shell" => {
             let output = raw.get("output");
             let text = output
@@ -644,28 +670,40 @@ pub fn render(raw: &Value) -> String {
                 .and_then(Value::as_str)
                 .map(|text| text.to_string())
                 .unwrap_or_else(|| output.map(|value| value.to_string()).unwrap_or_default());
-            format!("$ {} ({})\n{text}", field(raw, "command"), field(raw, "status"))
+            vec![(Piece::Tool, format!("$ {} ({})\n{text}", field(raw, "command"), field(raw, "status")))]
         }
         // An assistant row and a legacy result row are both content parts: the
         // legacy host wrote the answer to a call as a `tool-result` part under
         // `role: "tool"`, and `classify` admits that row to a fold beside its
         // call, so the rendering must read the same parts.
-        "assistant" | "tool" => parts(raw),
-        _ => String::new(),
+        "assistant" | "tool" => parts_pieces(raw),
+        _ => Vec::new(),
     }
 }
 
 /// The rendering of a row's `content` parts, joined in order.
 fn parts(raw: &Value) -> String {
+    join_pieces(&parts_pieces(raw))
+}
+
+/// The rendering of a row's `content` parts, each with its kind, in order. A part
+/// that renders to nothing is left out, as it always was.
+fn parts_pieces(raw: &Value) -> Vec<(Piece, String)> {
     raw.get("content")
         .and_then(Value::as_array)
         .map(|parts| {
             parts
                 .iter()
-                .filter_map(render_part)
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<String>>()
-                .join("\n")
+                .filter_map(|part| {
+                    // Text and reasoning are the row's own words; a tool call, its
+                    // output and any part this model does not know are material.
+                    let kind = match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" | "reasoning" => Piece::Prose,
+                        _ => Piece::Tool,
+                    };
+                    render_part(part).filter(|text| !text.is_empty()).map(|text| (kind, text))
+                })
+                .collect()
         })
         .unwrap_or_default()
 }

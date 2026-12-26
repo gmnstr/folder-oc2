@@ -7423,7 +7423,7 @@ impl Session {
     /// The material a proposal hands the model.
     ///
     /// Every covered row and every summary section is in it. A row longer than
-    /// `summary_row_chars` is cut to its start and end (`clip_chars`), so one large tool
+    /// `summary_row_chars` is cut to its start and end (`clip_chars_counted`), so one large tool
     /// output does not stop the rest of the history from folding. The stored row keeps its
     /// text, and `expand` returns it.
     fn excerpt(&self, host: &DurableHost, plan: &Plan, units: &[Unit], body_budget: u64) -> Result<(Vec<String>, String), Failure> {
@@ -7523,7 +7523,7 @@ impl Session {
                         let text = if split_whole_group {
                             rendered
                         } else {
-                            clip_chars(&rendered, self.summary_row_chars())
+                            clip_chars_counted(&rendered, self.summary_row_chars() as usize, letter)
                         };
                         let route = if split_whole_group && carries_tool_output(&mine.content) {
                             Some(letter)
@@ -7546,7 +7546,7 @@ impl Session {
                     let text = if split_whole_group {
                         rendered
                     } else {
-                        clip_chars(&rendered, self.summary_row_chars())
+                        clip_chars_counted(&rendered, self.summary_row_chars() as usize, host.history.items()[position].seq.0)
                     };
                     let route = if split_whole_group && carries_tool_output(content) {
                         Some(host.history.items()[position].seq.0)
@@ -9882,27 +9882,12 @@ fn clip_at_safe_boundary(text: &str, limit: usize) -> String {
     out
 }
 
-fn clip_chars(text: &str, limit: u64) -> String {
-    let limit = limit.max(1) as usize;
-    let count = text.chars().count();
-    if count <= limit {
-        return text.to_string();
-    }
-    let head = (limit * 3) / 4;
-    let tail = limit.saturating_sub(head).saturating_sub(1);
-    let mut out: String = text.chars().take(head).collect();
-    out.push('…');
-    if tail > 0 {
-        let skip = count.saturating_sub(tail);
-        out.extend(text.chars().skip(skip));
-    }
-    out
-}
-
 /// Clip a row's text to its room, keeping both its start and its end and stating
-/// exactly how many characters are left out. This is the above-share path for a
-/// whole group too large to fit even at the summariser input share; under the
-/// share a group is never clipped, its prompt cap is lifted instead.
+/// exactly how many characters are left out, and the marker names the row's
+/// `fold_expand` handle so the cut can be recovered. Used for a row over
+/// `summary_row_chars` in a fold prompt, and for a whole group above the share
+/// (where the room is split across its rows). Under the share a group is never
+/// clipped, its prompt cap is lifted instead.
 fn clip_chars_counted(text: &str, limit: usize, seq: u64) -> String {
     let count = text.chars().count();
     if count <= limit {
@@ -14685,6 +14670,47 @@ mod digest_leaf_tests {
             "the one row worth folding fits only when the header is not counted, so no proposal \
              inside the budget exists: {}",
             reply["fold"]
+        );
+    }
+
+    /// A row over `summary_row_chars` that a fold carries is cut to its start and end.
+    /// The prompt then states exactly how many characters it left out and the call that
+    /// returns the whole row, so the cut is never silent (issue 99).
+    #[test]
+    fn a_fold_prompt_states_the_exact_count_it_cut_from_a_long_row() {
+        let long = "Ω".repeat(60_000);
+        let mut rows = vec![Row {
+            id: "msg_000".to_string(),
+            raw: serde_json::json!({"type": "user", "text": long}),
+        }];
+        rows.extend(material(4).into_iter().enumerate().map(|(i, mut row)| {
+            row.id = format!("msg_{:03}", 100 + i);
+            row
+        }));
+        let mut session = plain_session(scratch("long-row-marker"), "ses_long_row_marker", 900);
+        // No structural pass: the turn asks what the proposal would carry.
+        session.move_cap = Some(0);
+        let reply = session.sync(&rows, None, None).expect("sync");
+        let prompt = reply["fold"]["prompt"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a fold is offered over the long row: {reply}"));
+        let at = prompt
+            .find("characters left out; fold_expand({ handle: \"row:")
+            .expect("the cut says what it left out and how to get it");
+        let counted: usize = prompt[..at]
+            .rsplit("…[")
+            .next()
+            .and_then(|count| count.trim().parse().ok())
+            .expect("the cut states a count");
+        let kept = prompt.matches('Ω').count();
+        assert_eq!(
+            kept + counted,
+            long.chars().count(),
+            "the kept characters and the count left out add up to the row: kept {kept}, left out {counted}"
+        );
+        assert!(
+            prompt[at..].contains("\" }) returns the original]…"),
+            "the cut names the call that returns the whole row"
         );
     }
 

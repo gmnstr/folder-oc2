@@ -104,7 +104,9 @@ A move is one of these.
 - `{"kind":"digest","row":…,"seq":…,"chars":…,"accept":…}`: one row longer than `summary_row_chars` was
   replaced by an excerpt of itself, without a model. It is in the projection as a `summary`. The
   last user message, those before it that no answer followed, and other text in the protected tail
-  are never taken.
+  are never taken. Only a row whose content is tool output is digested: an assistant row with its own
+  text beside a tool part is never digested. The digest's cut names the exact number of characters it
+  left out and the `fold_expand` call that returns the whole row.
 - `{"kind":"omit","id":…,"rows":…,"tokens":…}`: that many rows of one tool exchange, from `id` on, are
   withheld from now on. A `marker` stands for them.
 - `{"kind":"decompose","block":…,"parts":…,"accept":…}`: a merged summary over its bound was
