@@ -113,11 +113,17 @@ function daemon() {
 
 /** A host: the hook registry, the session route and the stateless route, both stubbed. */
 function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean; answers?: string[] } = {}) {
-  const hooks = new Map<string, (event: any) => any>()
+  // Every hook a name has, in the order they were registered, as the host keeps them: the turn's own
+  // response hook and a summary's watch both listen to `http.response`.
+  const hooks = new Map<string, Array<(event: any) => any>>()
+  const fire = (name: string, event: any) => {
+    for (const fn of hooks.get(name) ?? []) fn(event)
+  }
   const sessionCalls: Array<{ prompt: string; keys: string[]; after: any[]; maxTokens?: number }> = []
   const statelessCalls: Array<{ prompt: string; model: any }> = []
   const h = {
     hooks,
+    fire,
     sessionCalls,
     statelessCalls,
     statelessPrompts: [] as string[],
@@ -131,7 +137,7 @@ function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean
     ctx: {
       session: {
         hook: async (name: string, fn: (event: any) => any) => {
-          hooks.set(name, fn)
+          hooks.set(name, [...(hooks.get(name) ?? []), fn])
         },
         context: async () => [],
         async generate(input: { sessionID: string; prompt: string }) {
@@ -142,12 +148,12 @@ function host(options: { rejects?: boolean; throws?: boolean; skipHook?: boolean
             tools: [{ name: "stub-tool" }],
             options: {},
           }
-          if (!h.skipHook) hooks.get("generate")?.(event)
+          if (!h.skipHook) fire("generate", event)
           sessionCalls.push({ prompt: input.prompt, keys: Object.keys(input).sort(), after: event.messages, maxTokens: event.options.maxTokens })
           if (h.throws) throw new Error("the session route is gone")
           if (h.rejects) return Promise.reject(new Error("the session route rejected"))
           const text = h.answers.length > 0 ? (h.answers.shift() as string) : SUMMARY
-          await throughResponseHook(hooks.get("http.response"), input.sessionID, text)
+          await throughResponseHook((event: any) => fire("http.response", event), input.sessionID, text)
           return { text, tokens: { cache: { read: 4321, write: 0 } } }
         },
       },
@@ -188,7 +194,7 @@ function world(name: string, options: { handoff: boolean; route: boolean; settin
 
 async function wire(w: any) {
   if (w.options.handoff) await wireHandoff(w.deps, w.stub.ctx)
-  if (w.options.route) await w.stub.hooks.get("http.request")?.({ sessionID: w.sid, kind: "primary" })
+  if (w.options.route) w.stub.fire("http.request", { sessionID: w.sid, kind: "primary" })
 }
 
 /** One foreground turn. Returns the array the host would receive. */
@@ -196,6 +202,8 @@ async function turn(w: any, messages: any[], model = MODEL) {
   w.stub.current = messages
   const event = turnEvent(messages, w.sid, model)
   await handleContext(w.deps, event)
+  // The turn's answer begins once its request has been sent: the background fold may then ask for its summary.
+  await throughResponseHook((response: any) => w.stub.fire("http.response", response), w.sid, "The turn's answer.", { kind: "primary" })
   return event.messages as any[]
 }
 
@@ -242,7 +250,7 @@ async function committedWorld(name: string, extra: Partial<Parameters<typeof hos
 {
   const w = world("hold", { handoff: true, route: true })
   await wire(w)
-  check("with handoff on the http and generate hooks are registered", [...w.stub.hooks.keys()].sort().join(",") === "generate,http.request")
+  check("with handoff on the http, http.response and generate hooks are registered", [...w.stub.hooks.keys()].sort().join(",") === "generate,http.request,http.response")
   const t1 = await turn(w, hostRows())
   await finishFold(w)
   check("the first summary goes over the session route with the host array", w.stub.sessionCalls.length === 1 && w.stub.sessionCalls[0].after.length === 4, ` session calls`)

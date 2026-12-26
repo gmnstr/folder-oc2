@@ -169,6 +169,21 @@ as they were.
 - A turn that needs the fold to fit the window: the plugin asks the daemon for another move. If the request
   still does not fit when no move is left, the turn is refused, with the reason.
 
+### The handoff modes
+
+`handoff` selects one of three modes, read once at setup by `handoffModeOf`. The default, when the option is
+absent, is `"view"`. `"off"` registers nothing new. `"view"` and `"on"` register the http.request, http.response
+and generate hooks. They also make the daemon send `prompt_in_view`.
+
+A background fold that starts in a turn waits for that turn's answer before it asks for its summary. The wait
+is a gate made when the fold starts. It is opened by the turn's http.response (any kind other than `generate`),
+by the session's next context call, by a forced turn that waits for the fold, by `stopDetached` at dispose, or by
+a 30-second timer. Each of these opens every waiter of the session and clears the timer.
+
+`"view"` never begins a hold. A commit switches the conversation on its next request. `"on"` begins the hold as
+before. Both record what each dispatch sent, per session, in `HandoffState.sent`. A summary planned over that record
+carries exactly the rows of that dispatch. A dispatch whose array cannot be stated as rows and entries clears the record.
+
 ## Former names
 
 The project was once named with an `acp` prefix. The current names are the only ones written. The former

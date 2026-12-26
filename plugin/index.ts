@@ -303,9 +303,20 @@ interface Options {
    * builds this context can name it. Absent leaves the request without an
    * `augmentation` key, which the daemon reads as "unchanged". */
   augmentationFile?: string
-  /** Staged handoff for the provider cache (`handoff.ts`). Absent or "off" registers nothing
-   * new and sends what it always has. "on" registers the http and generate hooks. */
-  handoff?: "on" | "off"
+  /** Staged handoff for the provider cache (`handoff.ts`). Absent means "view". "off" registers nothing
+   * new and sends what it always has. "view" registers the http and generate hooks, and the summary
+   * request shows the view the conversation sent, with no hold. "on" does the same and also holds the
+   * old view while a commit's new view is primed. Any other value is refused. */
+  handoff?: "on" | "off" | "view"
+}
+
+/** The handoff's mode: "view" when the option is absent, otherwise the value given. Any other value is
+ * refused before the plugin starts anything, naming the three that are allowed. */
+export type HandoffMode = "on" | "off" | "view"
+export function handoffModeOf(options: Pick<Options, "handoff">): HandoffMode {
+  const mode = options.handoff ?? "view"
+  if (mode === "on" || mode === "off" || mode === "view") return mode
+  throw new Error(`handoff must be "view", "on" or "off", not ${JSON.stringify(mode)}`)
 }
 
 /** The daemon's reply to `sync`, v2. Fields the shim does not read are not
@@ -2286,6 +2297,50 @@ interface DetachedFold {
   readonly timeoutMs: number
   /** Settles when the attempt is over. It never rejects. */
   readonly done: Promise<void>
+  /** Holds the summary request until the turn that started the fold has been sent and has begun its
+   * answer. Present only with the handoff on. */
+  readonly gate?: TurnGate
+}
+
+/** How long a background fold waits for the turn it started before it asks for its summary anyway. */
+const TURN_WAIT_MS = 30_000
+
+/** The wait for the turn a background fold started. It ends on the turn's response, on the next context
+ * call of the session, on a forced turn, on dispose, or on the timer, whichever comes first. Opening it
+ * twice does nothing. */
+interface TurnGate {
+  readonly ready: Promise<void>
+  open(): void
+}
+
+function turnGate(): TurnGate {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let settle: () => void = () => undefined
+  const ready = new Promise<void>((resolve) => {
+    settle = resolve
+  })
+  const gate: TurnGate = {
+    ready,
+    open: () => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = undefined
+      settle()
+    },
+  }
+  timer = setTimeout(gate.open, TURN_WAIT_MS)
+  return gate
+}
+
+/** Ends a session's wait for its turn, when a background fold of that session waits for one. */
+function openTurnGate(deps: ContextDeps, sessionID: string): void {
+  detachedOf(deps).running.get(sessionID)?.gate?.open()
+}
+
+/** Stops new background folds and ends every wait for a turn, so nothing is left waiting on a timer. */
+export function stopDetached(deps: ContextDeps): void {
+  if (deps.detached === undefined) return
+  deps.detached.stopped = true
+  for (const entry of deps.detached.running.values()) entry.gate?.open()
 }
 
 /** The completion notice a detached commit still owes the conversation. An empty
@@ -2382,13 +2437,17 @@ function startDetachedFold(
   const done = new Promise<void>((resolve) => {
     finish = resolve
   })
-  const entry: DetachedFold = { token: fold.token, started: Date.now(), timeoutMs, done }
+  // With the handoff on, the summary is asked only after the turn that started this fold has been sent
+  // and has begun its answer: only then is that turn's view in the provider's cache. The gate is made
+  // here, before the first await, so a response that arrives early is not lost.
+  const gate = handoffOf(deps) !== undefined ? turnGate() : undefined
+  const entry: DetachedFold = { token: fold.token, started: Date.now(), timeoutMs, done, gate }
   // Registered before the first await, so a second offer in the same tick sees it.
   state.running.set(sessionID, entry)
   const attempt = (async (): Promise<void> => {
     // The blocks the conversation already has, read before this commit lists its projection.
     const before = knownBlocks(deps, sessionID)
-    const outcome = await foldOnce(deps, sessionID, fold, model, timeoutMs, notice, rows)
+    const outcome = await foldOnce(deps, sessionID, fold, model, timeoutMs, notice, rows, gate)
     if (outcome.result === "committed") {
       const carried = outcome.projection ?? []
       // The notice owes only what this commit created: the blocks and rows it added, not the
@@ -2427,6 +2486,8 @@ function startDetachedFold(
       return abandonFold(deps, sessionID, fold.token)
     })
     .finally(() => {
+      // Whatever ended the attempt, nothing of it keeps waiting: its timer goes with it.
+      gate?.open()
       if (state.running.get(sessionID) === entry) state.running.delete(sessionID)
       finish()
     })
@@ -2441,6 +2502,8 @@ function runningDetached(deps: ContextDeps, sessionID: string): DetachedFold | u
 /** Wait for a running background fold for the rest of its timeout. A forced turn uses
  * this instead of starting a second model call beside it. */
 async function waitForDetached(entry: DetachedFold): Promise<void> {
+  // The fold is waiting for the turn that is waiting for it: the turn does not wait for its own answer.
+  entry.gate?.open()
   const remaining = Math.max(0, entry.started + entry.timeoutMs - Date.now())
   let timer: ReturnType<typeof setTimeout> | undefined
   const expired = new Promise<void>((resolve) => {
@@ -2482,25 +2545,33 @@ function takeOwedNotice(deps: ContextDeps, sessionID: string, projection: Readon
  * around it. Created by `wireHandoff`, so with the option off none of it exists. */
 export interface HandoffState {
   readonly machine: Handoff
+  /** Whether a commit's new view holds the old one while it is primed ("on"). "view" never holds: the
+   * conversation switches on the next request. */
+  readonly holds: boolean
   /** Sessions whose requests have passed `http.request`: the only route a summary may use. */
   readonly routes: Set<string>
   /** What each session last dispatched: its anchor, the projection entries sent (empty
    * when the host's own array was sent), the host rows it was built over, and the gate
    * the dispatch passed. `entries` becomes the primed projection after a successful prime. */
-  readonly last: Map<
-    string,
-    {
-      anchor: Anchor
-      entries: ProjectionEntry[]
-      messages: ReadonlyArray<Message>
-      fits: (array: ReadonlyArray<Message>) => boolean
-    }
-  >
+  readonly last: Map<string, Dispatch>
+  /** What each session's provider last received, by the exit that sent it. Unlike `last`, it is never a
+   * candidate that was not sent. A session whose last array cannot be stated as rows and entries has no
+   * record here. */
+  readonly sent: Map<string, Dispatch>
   /** A hold in flight: the old projection it keeps sending, and its prime ticket. */
   readonly held: Map<string, { old: ProjectionEntry[]; ticket: Ticket }>
   /** Sessions whose hold ended by a prime and is still in the machine until the next
    * call drops it. A new commit must drop it before it can begin a hold of its own. */
   readonly primedEnded: Set<string>
+}
+
+/** One dispatch: the rows an array was built over, the projection entries it shows, and the gate it passed. */
+export interface Dispatch {
+  readonly anchor: Anchor
+  /** Settled by a prime: the primed projection replaces the one this dispatch shows. */
+  entries: ProjectionEntry[]
+  readonly messages: ReadonlyArray<Message>
+  readonly fits: (array: ReadonlyArray<Message>) => boolean
 }
 
 /** What one session's window has room for, as the last admitted turn measured it. */
@@ -2546,6 +2617,8 @@ interface ArmedSummary {
   readonly target: ReadonlyArray<ProjectionEntry> | undefined
   /** The rows the projection was planned over, as `rowsAnchor` names them. */
   readonly rows: readonly string[]
+  /** True when the plan is over the view last sent: the request carries exactly the rows of that dispatch. */
+  readonly exact: boolean
   /** The prompt the request sends in place of the full one, when the view above shows every covered
    * row. Undefined: the full prompt. */
   readonly inView: string | undefined
@@ -2634,6 +2707,25 @@ function anchorOf(messages: ReadonlyArray<Message>, event: any, key: string): An
     systemDigest: digestOf(event?.system),
     toolsDigest: digestOf(event?.tools),
   }
+}
+
+/** Records what a dispatch sent, or clears the record when the exit built its array in a way no
+ * (rows, entries) pair states. Only the view the conversation holds is recorded. */
+function noteSent(
+  deps: ContextDeps,
+  sessionID: string,
+  view: { entries: ReadonlyArray<ProjectionEntry>; messages: ReadonlyArray<Message> } | undefined,
+  event: any,
+  key: string,
+  fits: (array: ReadonlyArray<Message>) => boolean,
+): void {
+  const state = handoffOf(deps)
+  if (state === undefined) return
+  if (view === undefined) {
+    state.sent.delete(sessionID)
+    return
+  }
+  state.sent.set(sessionID, { anchor: anchorOf(view.messages, event, key), entries: [...view.entries], messages: view.messages, fits })
 }
 
 function handoffOf(deps: ContextDeps): HandoffState | undefined {
@@ -2739,9 +2831,11 @@ function sessionPlan(
   sessionID: string,
   prompt: string,
   view?: SummaryView,
-): { target: ReadonlyArray<ProjectionEntry>; rows: readonly string[]; ticket: Ticket | undefined; inView: string | undefined } | undefined {
+  useSent = false,
+): { target: ReadonlyArray<ProjectionEntry>; rows: readonly string[]; ticket: Ticket | undefined; inView: string | undefined; exact: boolean } | undefined {
   const state = handoffOf(deps)
-  const last = state?.last.get(sessionID)
+  // The candidate of this turn, or with `useSent`, the view the provider last received.
+  const last = useSent ? state?.sent.get(sessionID) : state?.last.get(sessionID)
   if (state === undefined || last === undefined) return undefined
   // A held copy counts only while the machine's latest ticket for the session is its ticket.
   const held = state.held.get(sessionID)
@@ -2762,10 +2856,12 @@ function sessionPlan(
   const shownBy = target.length === 0 ? last.messages.flatMap((message) => (message.id === undefined ? [] : [{ kind: "message", id: message.id } as ProjectionEntry])) : entries
   const inView = view !== undefined && viewShows(shownBy, view.sources) ? withNoTools(view.prompt) : undefined
   const promptRow: Message = { id: "prompt", role: "user", content: [{ type: "text", text: inView ?? withNoTools(prompt) }] }
-  if (!last.fits([...shaped, promptRow])) return cannotCarry()
+  // A candidate that does not fit is replaced by the view last sent, when no hold stands: that view is
+  // what the provider holds, and a request over it is the one that can reuse the cache.
+  if (!last.fits([...shaped, promptRow])) return useSent || current !== undefined ? cannotCarry() : sessionPlan(deps, sessionID, prompt, view, true)
   // A prime starts only when a hold stands and the machine accepts its ticket.
   const ticket = current !== undefined && state.machine.primeStarted(sessionID, current.ticket).ok ? current.ticket : undefined
-  return { target, rows: last.anchor.rowIds, ticket, inView }
+  return { target, rows: last.anchor.rowIds, ticket, inView, exact: useSent }
 }
 
 /** Whether a summary call may be made for this fold now: the turn still waits for it,
@@ -2898,7 +2994,7 @@ export async function summaryWork(
   const onFallback = () => {
     fellBack = true
   }
-  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], inView: plan?.inView, allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
+  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], exact: plan?.exact === true, inView: plan?.inView, allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
   // Only the first attempt is given up on early: the retry gets the rest of the bound.
   let asks = 0
   const bound = Number(deps.settings?.summariser_timeout_ms)
@@ -3010,7 +3106,8 @@ function settlePrime(
  * to hold, or a refusal, nothing is held and the next request switches at once. */
 function beginHandoff(deps: ContextDeps, sessionID: string, carried: ReadonlyArray<ProjectionEntry>): void {
   const state = handoffOf(deps)
-  if (state === undefined || carried.length === 0 || !handoffRoute(deps, sessionID)) return
+  // With "view" no hold begins: the conversation switches on its next request.
+  if (state === undefined || !state.holds || carried.length === 0 || !handoffRoute(deps, sessionID)) return
   const last = state.last.get(sessionID)
   if (last === undefined) return
   const facts = { ...last.anchor, forked: false, oldFits: true }
@@ -3047,7 +3144,9 @@ export function extendProjection(
   if (messages.slice(0, last).some(({ id }) => id !== undefined && id !== "" && !named.has(id))) return undefined
   const appended: ProjectionEntry[] = []
   for (const message of messages.slice(last + 1)) {
-    if (message.id === undefined) return undefined
+    // A row without an id (a tool result of OpenCode 2.5.1) is named by no entry. `applyProjection` places
+    // such rows itself, so it is left out here rather than making the whole projection undefined.
+    if (message.id === undefined) continue
     appended.push({ kind: "message", id: message.id } as ProjectionEntry)
   }
   return [...entries, ...appended]
@@ -3119,10 +3218,11 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const attempt = armed.attempt
       // Cleared at the end: a throw below means this request never left.
       if (attempt !== undefined) attempt.withheld = true
-      const hostRows = messages.slice(0, -1)
+      // A plan over the view last sent carries exactly the rows of that dispatch: rows that arrived since are left out.
+      const hostRows = armed.exact ? messages.slice(0, armed.rows.length) : messages.slice(0, -1)
       // The in-view prompt names the planned rows as shown above it. An empty projection sends the host rows
       // as they are, so a row removed or edited since planning would be in neither the request nor the prompt.
-      if (armed.inView !== undefined && !extendsRows(armed.rows, rowsAnchor(hostRows))) throw new Error("the conversation changed since the summary request was planned")
+      if ((armed.inView !== undefined || armed.exact) && !extendsRows(armed.rows, rowsAnchor(hostRows))) throw new Error("the conversation changed since the summary request was planned")
       const shaped = armed.target === undefined ? [prompt] : [...summaryView(armed.target, armed.rows, hostRows), prompt]
       const limit = outputAllowanceOf(armed.allowance, armed.catalog)
       // The size is judged here, on the messages that are sent and with this answer's own limit. The
@@ -3164,9 +3264,9 @@ function summaryView(target: ReadonlyArray<ProjectionEntry>, planned: readonly s
   return applied as Message[]
 }
 
-/** The handoff's hooks, registered only with `handoff: "on"`. The route is marked by the
- * first `http.request`. `session.generate` reports the cached tokens itself. */
-export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffState> {
+/** The handoff's hooks, registered with `handoff` "view" or "on". The route is marked by the
+ * first `http.request`. `session.generate` reports the cached tokens itself. `holds` is false for "view". */
+export async function wireHandoff(deps: ContextDeps, ctx: any, options: { holds?: boolean } = {}): Promise<HandoffState> {
   // One lifecycle for every per-session copy: the machine's record of a session is the owner.
   // When the machine forgets a session, each copy the plugin keeps for it goes too.
   const state: HandoffState = {
@@ -3174,12 +3274,15 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
       onForget: (session) => {
         state.routes.delete(session)
         state.last.delete(session)
+        state.sent.delete(session)
         state.held.delete(session)
         state.primedEnded.delete(session)
       },
     }),
+    holds: options.holds !== false,
     routes: new Set(),
     last: new Map(),
+    sent: new Map(),
     held: new Map(),
     primedEnded: new Set(),
   }
@@ -3190,6 +3293,12 @@ export async function wireHandoff(deps: ContextDeps, ctx: any): Promise<HandoffS
     if (sessionID === "") return
     state.routes.add(sessionID)
     state.machine.observe(sessionID)
+  })
+  // The turn's own response, not a summary request's: once its answer has begun, its view is in the cache,
+  // and a background fold waiting for that may ask for its summary.
+  await ctx.session.hook("http.response", (event: any) => {
+    if (event?.kind === "generate") return
+    openTurnGate(deps, String(event?.sessionID ?? ""))
   })
   return state
 }
@@ -3209,6 +3318,7 @@ async function foldOnce(
   timeoutMs: number,
   notice: FoldTurn,
   rows: ReadonlyArray<FoldRow>,
+  gate?: TurnGate,
 ): Promise<FoldOutcome> {
   // Before the model is asked anything: when the ledger already holds this span's
   // findings, the replacement is committed from them and no summariser prompt is sent.
@@ -3231,7 +3341,7 @@ async function foldOnce(
   // and reported, never shortened: a summary the daemon accepts must be the summary the model
   // wrote. One `usage` line is written per request, when it ends or when the fold stops waiting
   // for it, so an empty first answer and a failed one before a fallback are both on record.
-  const started = Date.now()
+  let started = Date.now()
   const asked = typeof fold.summary_target_tokens === "number" ? fold.summary_target_tokens : undefined
   const allowed = typeof fold.bound_tokens === "number" ? fold.bound_tokens : undefined
   let text = ""
@@ -3264,6 +3374,12 @@ async function foldOnce(
       await abandonFold(deps, sessionID, fold.token)
       notice.stopped({ reason: "no-answer" })
       return { result: "abandoned", detail: "a summary model call from this session is still running" }
+    }
+    // A background fold asks for its summary once its turn has begun answering. The timeout below counts
+    // from that moment, not from the proposal.
+    if (gate !== undefined) {
+      await gate.ready
+      started = Date.now()
     }
     const generation = beginGeneration(
       deps,
@@ -3756,6 +3872,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
   if (deps.enabled === false) return
   const sessionID = String(event?.sessionID ?? "")
   if (!sessionID) return
+  // The session's next context call ends a background fold's wait for its turn: that turn is over.
+  openTurnGate(deps, sessionID)
   const model = event?.model ?? {}
   const key = modelKey(model)
   const messages = messagesOf(event?.messages)
@@ -4166,6 +4284,13 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
   const serveFresh =
     served !== undefined && served.overhead === overhead.chars && served.idless === carried && served.ids === identity
   if (served !== undefined && !serveFresh) deps.measured?.delete(sessionID)
+  /** Whether a dispatched array fits the window with its answer: the gate a projection passes before it is sent. */
+  const fitsArray = (array: ReadonlyArray<Message>): boolean => {
+    const view = decideSize(budget, count(array), settings.size_gate)
+    if (!view.ok) return false
+    if (!roomFor(view.est + overheadTokens).ok) return false
+    return attribution(hostStructure, validateStructure(array)).origin !== "projection"
+  }
   const lastSent = detachedOf(deps).sent.get(sessionID)
   /** What this request would have held without the fold it reports: the last request's size plus
    * the rows that arrived since. The host's own array is every row ever sent, folded or not, so
@@ -4180,8 +4305,12 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     if (Number.isFinite(est)) rememberSession(deps, map, sessionID, { est, rows: messages.length })
     else map.delete(sessionID)
   }
-  const record = (sent: ReadonlyArray<Message>): void => {
+  /** The host's own rows, as an exit that sends them unchanged dispatches them. */
+  const hostView = { entries: [] as ProjectionEntry[], messages }
+  /** Records one dispatch: its array, and the view the provider now holds when the exit states it. */
+  const record = (sent: ReadonlyArray<Message>, view?: { entries: ReadonlyArray<ProjectionEntry>; messages: ReadonlyArray<Message> }): void => {
     rememberSent(sent)
+    noteSent(deps, sessionID, view, event, key, fitsArray)
     if (deps.measured === undefined) return
     try {
       writeSession(deps.measured, sessionID, { ...measureWithBody(sent, bodyOf(sent), partsOf.get(sent)), overhead: overhead.chars, idless: carried, ids: identity })
@@ -4206,7 +4335,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
       const gate = decideSize(dispatchBudget, measured, settings.size_gate)
       if (!gate.ok || !setOutputLimit(gate.est + overheadTokens).ok) continue
       event.messages = array
-      record(array)
+      record(array, array === messages ? hostView : undefined)
       deps.events?.append("admission", sessionID, {
         tier: gate.tier, est: gate.est, upper: measured.upper, budget: dispatchBudget,
         planning_budget: budget, model: key, messages: array.length,
@@ -4522,7 +4651,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         skipped: true,
       })
       event.messages = array
-      record(array)
+      record(array, array === messages ? hostView : undefined)
       deps.events?.append("admission", sessionID, {
         tier: gate.tier,
         est: gate.est,
@@ -4855,7 +4984,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
             dispatch: "host",
             blocked_ms: blocked.ms,
           })
-          record(messages)
+          record(messages, hostView)
           log(`left the request untouched, unmanaged: fold ${unresolved.fold_token} reconciliation failed (${syncCause}) and the host array fits`)
           return
         }
@@ -4919,7 +5048,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
           cause,
           reason: `the daemon could not be asked (${cause}); the array passed the gate on its own`,
         })
-        record(messages)
+        record(messages, hostView)
         log("left the request untouched, unmanaged: the daemon could not be asked")
         return
       }
@@ -5077,7 +5206,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
           dispatch: "host",
           blocked_ms: blocked.ms,
         })
-        record(messages)
+        record(messages, hostView)
         info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
         return
       }
@@ -5134,7 +5263,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         dispatch: "host",
         blocked_ms: blocked.ms,
       })
-      record(messages)
+      record(messages, hostView)
       info(`dispatching the host's own request: ${verdict.tier} tier, ${verdict.est} tokens`)
       return
     }
@@ -5147,12 +5276,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         final,
         key,
         event,
-        fits: (array) => {
-          const view = decideSize(budget, count(array), settings.size_gate)
-          if (!view.ok) return false
-          if (!roomFor(view.est + overheadTokens).ok) return false
-          return attribution(hostStructure, validateStructure(array)).origin !== "projection"
-        },
+        fits: fitsArray,
       })
     }
     confirmed = final
@@ -5337,7 +5461,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
           }
         }
         event.messages = final
-        record(final)
+        record(final, final === messages ? hostView : handoffOf(deps)?.last.get(sessionID))
         deps.calibration?.set(key, calibration)
         // `dispatch` names the operation that produced the array actually sent. This
         // arm is also reached with no projection applied — no fold, the fold budget
@@ -5867,6 +5991,7 @@ export const FolderOpenCode = Plugin.define({
   tui: true,
   async setup(ctx: any) {
     const options = (ctx.options ?? {}) as Options
+    const handoff = handoffModeOf(options)
     // Split evaluation: the host loads this plugin in the server process, which owns
     // the daemon and the folds, and again in the TUI process, which has the chat
     // surface but no session hook and no daemon binary. The TUI copy returns before
@@ -5944,11 +6069,8 @@ export const FolderOpenCode = Plugin.define({
     log(`events are written to ${events.status().path}`)
     info(`status ${JSON.stringify(statusOf(deps))}`)
 
-    if (options.handoff !== undefined && options.handoff !== "on" && options.handoff !== "off") {
-      throw new Error("handoff must be \"on\" or \"off\"")
-    }
     await wireSummaryRoute(deps, ctx)
-    if (options.handoff === "on") await wireHandoff(deps, ctx)
+    if (handoff !== "off") await wireHandoff(deps, ctx, { holds: handoff === "on" })
     await ctx.session.hook("context", (event: any) => handleContext(deps, event))
 
     // WP8: the two read-only retrieval tools, registered after the hook and
@@ -5983,7 +6105,7 @@ export const FolderOpenCode = Plugin.define({
     return () => {
       // Dispose stops new background folds. A running one may finish; its failures are handled
       // where they occur, so nothing is thrown into the host and the backend queue drains.
-      if (deps.detached !== undefined) deps.detached.stopped = true
+      stopDetached(deps)
       deps.handoffState = undefined
       deps.summaryRoute = undefined
       releaseBackend(backend)

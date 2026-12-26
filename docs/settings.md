@@ -24,7 +24,7 @@ with the value in the table for the profile named.
 | `profile` | The name of a shipped profile, `bili` or `pressure`. Absent means `bili`. An unknown name is refused, and the error lists the known names. |
 | `settingsFile` | The path to a policy file of your own. It is resolved to a real path, and it must be a regular file. |
 | `stateDir` | The state directory. It is resolved once, at setup, to an absolute path. The default is `.folder-oc2` under the project directory. |
-| `handoff` | Experimental. `"on"` or `"off"`. The default is `"off"`. See below. |
+| `handoff` | Experimental. `"view"`, `"on"` or `"off"`. The default is `"view"`. See below. |
 
 `profile` and `settingsFile` cannot be given together. The plugin refuses both with
 `name a settings profile or a settings file, not both`.
@@ -34,7 +34,7 @@ setup and leaves context management off for that session. It does not fall back 
 
 ### Summary requests
 
-A summary request goes through the session. It carries the session's system prompt and tools, then only the fold prompt, which quotes the rows it covers. The prompt forbids tool calls in words. An answer without text is asked for once more, and so is one that came with a tool call: the text beside a call is not the summary. OpenCode returns the text alone, so the plugin looks for the call in the provider's response as it passes, and changes nothing in it. The request states an output limit (`fold_output_floor_tokens`). The summary is written at the session's own variant: `session.generate` takes no model, and the host's model hook does not say which request it is asked about. A session at a high reasoning variant therefore gets slower summaries. `detached_folds: 1` keeps a turn that fits from waiting for them.
+A summary request goes through the session. It carries the session's system prompt and tools, then only the fold prompt, which quotes the rows it covers. With `handoff` set to `"view"` or `"on"`, the request can name those rows in the view above it instead (see [handoff](#handoff)). The prompt forbids tool calls in words. An answer without text is asked for once more, and so is one that came with a tool call: the text beside a call is not the summary. OpenCode returns the text alone, so the plugin looks for the call in the provider's response as it passes, and changes nothing in it. The request states an output limit (`fold_output_floor_tokens`). The summary is written at the session's own variant: `session.generate` takes no model, and the host's model hook does not say which request it is asked about. A session at a high reasoning variant therefore gets slower summaries. `detached_folds: 1` keeps a turn that fits from waiting for them.
 
 The plugin falls back to OpenCode's stateless call when the host has no `session.generate` or no generate hook, when it does not show the plugin the response (a provider it does not call over HTTP; the model's later summaries then use the stateless call at once), when the request fails, or when the window has no room for the prompt and the full answer. That call takes only a prompt and a model: it carries no tools, and it runs under the host's own output limit. When the session runs at the `high` variant and the model has a `low` one, this call is written at `low`.
 
@@ -42,19 +42,23 @@ The `usage` event records each summary request: an answer without text and its s
 
 ### handoff
 
-The handoff is experimental, and off unless you turn it on.
+`handoff` takes three values. The default is `"view"`. Any other value is refused at setup, and the error names the three.
 
-A fold changes the start of the next request, so the provider's prompt cache usually misses once. With `handoff: "on"`, the plugin makes an attempt to reuse the cache. It is not a guarantee.
+- `"view"`: the plugin registers the http and generate hooks. A background fold asks for its summary only after the turn that started it has been sent and has begun its answer, because only then is that turn's view in the provider's cache. The summary request starts with the rows that turn sent. When that view shows every row the fold covers, the prompt names those rows and does not quote them again. A row edited since the view was sent gets the full prompt. A blocking fold whose current turn does not fit plans over the view the conversation last received. The conversation does not hold its old view: it switches to a new projection on its next request.
+- `"on"`: the same hooks and the same timing for the summary. In addition, after a background fold commits, the conversation keeps its old view for now. New messages are added to that view as they arrive. The next fold's summary request then carries the new view in front of its prompt. When that request has finished, the conversation switches to the new view.
+- `"off"`: no handoff hooks are registered, and the requests are what they were before this option existed.
 
-After a background fold commits, the conversation keeps its old view for now. New messages are added to that view as they arrive. The next fold's summary request then carries the new view in front of its prompt. When that request has finished, the conversation switches to the new view.
+A background fold waits for its turn in both `"view"` and `"on"`. The wait ends at the first of these: the turn's answer begins, the session's next context call, a forced turn that needs the fold, dispose of the plugin, or 30 seconds. The fold's `summariser_timeout_ms` counts from the moment the summary is asked for.
 
-Two things are separate here. Delivery is the plugin sending the new view in the summary request. Cache reuse is the provider reading that view from its cache. The plugin counts a summary as primed when its request carried the new view, its answer had text, and no fallback answered. That is delivery, not reuse. The plugin cannot confirm reuse itself. The `handoff` event reports the cached tokens OpenCode reports for the summary request. That number is measured, and it can be 0.
+A fold changes the start of the next request, so the provider's prompt cache usually misses once. The handoff makes an attempt to reuse the cache. It is not a guarantee. The handoff is experimental.
 
-The conversation switches without the warm-up when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails, takes longer than `summariser_timeout_ms`, does not fit the window or falls back to the stateless call, or after 24 requests. The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once.
+With `"on"`, two things are separate. Delivery is the plugin sending the new view in the summary request. Cache reuse is the provider reading that view from its cache. The plugin counts a summary as primed when its request carried the new view, its answer had text, and no fallback answered. That is delivery, not reuse. The plugin cannot confirm reuse itself. The `handoff` event reports the cached tokens OpenCode reports for the summary request. That number is measured, and it can be 0.
 
-While a hold stands, the requests are larger than they would be without the handoff.
+With `"on"`, the conversation switches without the warm-up when the old view no longer fits, when the model, agent, system prompt or tools change, when the session forks, when the summary request fails, takes longer than `summariser_timeout_ms`, does not fit the window or falls back to the stateless call, or after 24 requests. While a hold stands, the requests are larger than they would be without the handoff.
 
-In a paid comparison before v0.1.0, on MiniMax-M3.1-Flash and deepseek-flash, the handoff did not lower the cost. The summary request carried the whole new view uncached, and that cost more than the switch saved. The default is therefore `"off"`.
+The handoff works only for providers that OpenCode calls over HTTP. A session on another route switches at once.
+
+In a paid comparison before v0.1.0, with `"on"` on MiniMax-M3.1-Flash and deepseek-flash, the handoff did not lower the cost. The summary request carried the whole new view uncached, and that cost more than the switch saved. That comparison did not measure `"view"`, so whether `"view"` lowers the cost is not known.
 
 ## Validation
 
