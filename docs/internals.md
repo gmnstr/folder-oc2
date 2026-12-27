@@ -227,7 +227,8 @@ The checks are in `checks/`. Each file opens with a header that says what it che
   request and hope.
 - A row longer than `summary_row_chars` is cut in the summary prompt, so the summariser reads only part
   of it. The stored row is not changed.
-- A summary longer than its `bound_tokens` is refused with `over_bound`. Two refusals in a row for the same
+- A summary longer than its `bound_tokens` is refused with `over_bound`. A merge whose rules and file list
+  the daemon writes is measured whole: its stored text is those two parts and the index. Two refusals in a row for the same
   rows stand those rows down, so they are not offered again while nothing else changes.
 - One writer per state directory. The kernel models the order of fsync and rename, not cross-process
   locking.

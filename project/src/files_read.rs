@@ -12,6 +12,8 @@
 //! tagged form with `<path>` and `<content>`. Parsing is lenient about the notes a
 //! read adds, and never panics.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
 /// The heading the computed list opens with inside a fold prompt.
@@ -90,6 +92,93 @@ pub fn section_block(files: &[FileRead], cap: usize) -> String {
         text.push('\n');
     }
     text
+}
+
+/// The `Files read:` section of a merge, held to `cap` characters.
+///
+/// Files that share everything but the last run of digits in their file name are one entry:
+/// the path is written once with `*` for the digits, and each file gives its digits as written
+/// and its ranges, e.g. `- src/a/adapter-*.ts: 001 1-255, 002 1-243 + 260-270`. A file alone, a
+/// file without digits, and a path that holds `*` keep the form of [`section_block`]. An entry
+/// stands where its last-read file stands. Over the cap the files read longest ago are left out,
+/// one by one, also from inside an entry, and the note counts them. Empty input gives `- none`.
+pub fn merged_block(files: &[FileRead], cap: usize) -> String {
+    if files.is_empty() {
+        return "Files read:\n- none\n".to_string();
+    }
+    // The fewest files left out that make the section fit. With every file left out only the
+    // heading and the note remain, and that is returned even when it is over the cap.
+    let (mut low, mut high) = (0, files.len());
+    while low < high {
+        let middle = (low + high) / 2;
+        if merged_text(files, middle).chars().count() <= cap {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    merged_text(files, low)
+}
+
+/// The section of [`merged_block`] without its `omitted` oldest files.
+fn merged_text(files: &[FileRead], omitted: usize) -> String {
+    let files = &files[omitted..];
+    let keys: Vec<Option<(String, String)>> = files.iter().map(|file| group_key(&file.path)).collect();
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        if let Some((pattern, _)) = key {
+            groups.entry(pattern.as_str()).or_default().push(index);
+        }
+    }
+    let mut text = String::from("Files read:\n");
+    if omitted > 0 {
+        text.push_str(&format!("({omitted} earlier files not listed)\n"));
+    }
+    for (index, file) in files.iter().enumerate() {
+        let group = keys[index].as_ref().map(|(pattern, _)| (pattern, &groups[pattern.as_str()]));
+        match group {
+            Some((pattern, members)) if members.len() > 1 => {
+                if members.last() != Some(&index) {
+                    continue;
+                }
+                let parts: Vec<String> = members
+                    .iter()
+                    .map(|&member| {
+                        let digits = keys[member].as_ref().map_or("", |(_, digits)| digits.as_str());
+                        format!("{digits} {}", ranges_plain(&files[member].ranges))
+                    })
+                    .collect();
+                text.push_str(&format!("- {pattern}: {}\n", parts.join(", ")));
+            }
+            _ => text.push_str(&format!("- {}: {}\n", file.path, ranges_text(&file.ranges))),
+        }
+    }
+    text
+}
+
+/// The pattern a file path groups under, and the digits it holds: the path with the last run of
+/// digits in its file name replaced by `*`. `None` for a path with no digits in its name, or one
+/// that already holds `*`.
+fn group_key(path: &str) -> Option<(String, String)> {
+    if path.contains('*') {
+        return None;
+    }
+    let name_at = path.rfind('/').map_or(0, |slash| slash + 1);
+    let name = &path[name_at..];
+    let last_digit = name.char_indices().rev().find(|(_, c)| c.is_ascii_digit())?.0;
+    let run_end = last_digit + 1;
+    let run_start = name[..run_end].char_indices().rev().take_while(|(_, c)| c.is_ascii_digit()).last()?.0;
+    let pattern = format!("{}*{}", &path[..name_at + run_start], &path[name_at + run_end..]);
+    Some((pattern, name[run_start..run_end].to_string()))
+}
+
+/// The ranges of a file as one line fragment: `1-120 + 200-260`, or `7` for one line.
+fn ranges_plain(ranges: &[(u64, u64)]) -> String {
+    ranges
+        .iter()
+        .map(|&(first, last)| if first == last { first.to_string() } else { format!("{first}-{last}") })
+        .collect::<Vec<_>>()
+        .join(" + ")
 }
 
 /// The line numbers of a range as the list writes them: `1-120`, or `7` for one line.
@@ -486,5 +575,101 @@ mod tests {
     fn a_past_the_end_note_after_the_range_keeps_the_path_and_the_numbered_lines() {
         let text = "Read file L.md, lines 181-182 (offset 195 is past the end; the file has 182 lines)\n181: x\n182: y";
         assert_eq!(ranges(&from_rows(&[tool_row(text)])), vec![("L.md".to_string(), vec![(181, 182)])]);
+    }
+
+    fn file(path: &str, ranges: Vec<(u64, u64)>) -> FileRead {
+        FileRead { path: path.to_string(), ranges }
+    }
+
+    #[test]
+    fn a_merge_lists_files_that_differ_only_in_their_digits_as_one_entry() {
+        let files = vec![
+            file("src/adapters/adapter-001.ts", vec![(1, 255)]),
+            file("README.md", vec![(1, 16)]),
+            file("src/adapters/adapter-002.ts", vec![(1, 243)]),
+            file("src/adapters/adapter-007.ts", vec![(1, 40), (60, 90)]),
+        ];
+        assert_eq!(
+            merged_block(&files, 10_000),
+            "Files read:\n- README.md: lines 1-16\n- src/adapters/adapter-*.ts: 001 1-255, 002 1-243, 007 1-40 + 60-90\n"
+        );
+    }
+
+    #[test]
+    fn a_group_stands_where_its_last_read_file_stands() {
+        let files = vec![file("a/x-1.ts", vec![(1, 2)]), file("b.ts", vec![(3, 3)]), file("a/x-2.ts", vec![(4, 5)])];
+        assert_eq!(merged_block(&files, 10_000), "Files read:\n- b.ts: lines 3\n- a/x-*.ts: 1 1-2, 2 4-5\n");
+    }
+
+    #[test]
+    fn a_single_file_with_digits_keeps_the_plain_form() {
+        let files = vec![file("v2/part-007.ts", vec![(1, 3), (9, 9)])];
+        assert_eq!(merged_block(&files, 10_000), "Files read:\n- v2/part-007.ts: lines 1-3, 9\n");
+    }
+
+    #[test]
+    fn only_the_last_run_of_digits_in_the_file_name_is_the_star() {
+        let files = vec![file("v2/part-007.ts", vec![(1, 3)]), file("v2/part-008.ts", vec![(1, 2)]), file("v3/part-007.ts", vec![(5, 5)])];
+        assert_eq!(
+            merged_block(&files, 10_000),
+            "Files read:\n- v2/part-*.ts: 007 1-3, 008 1-2\n- v3/part-007.ts: lines 5\n"
+        );
+        let two_runs = vec![file("r2/x-1-7.ts", vec![(1, 1)]), file("r2/x-1-8.ts", vec![(2, 2)])];
+        assert_eq!(merged_block(&two_runs, 10_000), "Files read:\n- r2/x-1-*.ts: 7 1, 8 2\n");
+    }
+
+    #[test]
+    fn digits_are_kept_as_written_and_directories_are_not_grouped() {
+        let files = vec![file("d7/a-01.ts", vec![(1, 1)]), file("d7/a-1.ts", vec![(2, 2)])];
+        assert_eq!(merged_block(&files, 10_000), "Files read:\n- d7/a-*.ts: 01 1, 1 2\n");
+        let dirs = vec![file("d1/x.ts", vec![(1, 1)]), file("d2/x.ts", vec![(1, 1)])];
+        assert_eq!(merged_block(&dirs, 10_000), "Files read:\n- d1/x.ts: lines 1\n- d2/x.ts: lines 1\n");
+    }
+
+    #[test]
+    fn a_path_that_holds_a_star_is_never_grouped() {
+        let files = vec![file("w/*-1.ts", vec![(1, 1)]), file("w/*-2.ts", vec![(2, 2)])];
+        assert_eq!(merged_block(&files, 10_000), "Files read:\n- w/*-1.ts: lines 1\n- w/*-2.ts: lines 2\n");
+    }
+
+    #[test]
+    fn a_multi_byte_path_groups_on_characters() {
+        let files = vec![file("é/ß-1.ts", vec![(1, 1)]), file("é/ß-2.ts", vec![(2, 2)])];
+        assert_eq!(merged_block(&files, 10_000), "Files read:\n- é/ß-*.ts: 1 1, 2 2\n");
+    }
+
+    #[test]
+    fn no_file_gives_none() {
+        assert_eq!(merged_block(&[], 10_000), "Files read:\n- none\n");
+    }
+
+    #[test]
+    fn over_the_cap_the_oldest_entries_go_and_the_note_counts_their_files() {
+        let files = vec![
+            file("g/a-1.ts", vec![(1, 2)]),
+            file("g/a-2.ts", vec![(1, 2)]),
+            file("h/keep-one.ts", vec![(1, 2)]),
+            file("h/keep-two.ts", vec![(1, 2)]),
+        ];
+        let block = merged_block(&files, 90);
+        assert!(block.chars().count() <= 90, "{block}");
+        assert_eq!(block, "Files read:\n(3 earlier files not listed)\n- h/keep-two.ts: lines 1-2\n");
+        // One long entry loses its oldest files, not the whole entry.
+        let many: Vec<FileRead> = (1..=300).map(|n| file(&format!("m/part-{n:03}.ts"), vec![(1, 200 + n)])).collect();
+        let cut = merged_block(&many, 1_000);
+        assert!(cut.chars().count() <= 1_000 && cut.chars().count() > 950, "{}", cut.chars().count());
+        let kept = cut.matches(" 1-").count();
+        assert!(cut.starts_with(&format!("Files read:\n({} earlier files not listed)\n- m/part-*.ts: {:03} 1-", 300 - kept, 301 - kept)), "{cut}");
+        assert!(cut.ends_with("300 1-500\n"), "{cut}");
+        // A cap too small for any entry keeps the heading and the note, never a broken entry.
+        let none_fit = merged_block(&files, 5);
+        assert!(none_fit.starts_with("Files read:\n(4 earlier files not listed)\n"), "{none_fit}");
+    }
+
+    #[test]
+    fn odd_paths_do_not_panic() {
+        let files = vec![file("", vec![]), file("9", vec![(1, 1)]), file("/", vec![(2, 2)]), file("x/99/", vec![(3, 3)])];
+        assert!(merged_block(&files, 10_000).starts_with("Files read:\n"));
+        assert!(merged_block(&files, 0).starts_with("Files read:\n"));
     }
 }

@@ -85,6 +85,7 @@ mod files_read;
 mod fold_gate;
 mod fold_prompt;
 mod former;
+mod merge_parts;
 // The projection digest names the materialised projection as one string, so two
 // readers can tell they hold the same entries without comparing the entries.
 mod projection_digest;
@@ -1225,6 +1226,10 @@ struct Pending {
     /// The prompt for a request that shows the covered rows above it (`prompt_in_view`), built with
     /// the proposal so a standing offer can carry it whichever sync asks for it.
     in_view: String,
+    /// The text a merge writes itself in front of the model's index: its union of rules and its
+    /// Files read list, ending in a blank line. `None` for a fold and for a merge that keeps the
+    /// whole-document prompt. The commit stores this text followed by the index.
+    fixed: Option<String>,
 }
 
 /// Why a fold was proposed: the projection reached the pressure band, or the eligible
@@ -4223,7 +4228,7 @@ impl Session {
     /// written, whatever the settings or the binary say by then.
     fn stamp_provenance(&self, kind: fold_prompt::PromptKind, first_block: u64) -> serde_json::Value {
         serde_json::json!({
-            "template_version": fold_prompt::TEMPLATE_VERSION,
+            "template_version": fold_prompt::template_version(kind),
             "template_digest": fold_prompt::template_digest(kind),
             "policy_digest": digest::sha256(self.settings.to_json().to_string().as_bytes()),
             "first_block": first_block,
@@ -6593,6 +6598,30 @@ impl Session {
         summary_target(bound, refused, policy)
     }
 
+    /// The text a merge's daemon writes in front of the model's index: the union of the children's
+    /// rules, and the files the rows the merge covers read. The file list is held to a quarter of
+    /// the bound, which is `bound` characters at four characters a token.
+    ///
+    /// `None` when a child has no Constraints block, or when the two parts are more than half the
+    /// bound: the merge then keeps the whole-document prompt. The file list comes from the stored
+    /// rows, as a unit's reads do, never from the children's text.
+    fn merge_fixed(&self, host: &DurableHost, rollup: &Rollup, bound: u64) -> Option<String> {
+        let mut children = Vec::with_capacity(rollup.children.len());
+        for block in &rollup.children {
+            let summary = host.kernel.state().blocks.get(block).map(|block| block.summary.clone()).unwrap_or_default();
+            children.push(merge_parts::constraints_of(&summary)?);
+        }
+        let reads: Vec<serde_json::Value> = rollup
+            .covered
+            .iter()
+            .filter_map(|id| host.history.position(*id))
+            .filter_map(|position| parse_raw(stored_text(&host.history.items()[position].content)))
+            .collect();
+        let files = files_read::merged_block(&files_read::from_rows(&reads), bound as usize);
+        let fixed = format!("{}\n{files}\n", merge_parts::block_text(&merge_parts::union(&children)));
+        (budget::estimate_tokens(&fixed) <= bound / 2).then_some(fixed)
+    }
+
     /// Plan the checkpoints one leaf fold leaves behind: the selected span cut at
     /// the cut points its own rows carry, each unit bounded as a fold of the rows it
     /// covers, and one ask shared across them.
@@ -6892,7 +6921,7 @@ impl Session {
         // refusals while the projection doubled). The merge's own refusal is kept
         // and reported when the second pass finds nothing: the honest answer is
         // "that merge was too little", not "nothing could be folded".
-        let mut chosen: Option<(Plan, u64, u64, Vec<String>, String, u64, Vec<Unit>)> = None;
+        let mut chosen: Option<(Plan, u64, u64, Vec<String>, String, u64, Vec<Unit>, Option<String>)> = None;
         let mut deferred: Option<&'static str> = None;
         let mut declined: Option<&'static str> = None;
         // Two visits, because a merge and a leaf fold are asked different
@@ -6913,7 +6942,7 @@ impl Session {
                 ..policy
             };
             let mut budget = policy.prompt_chars;
-            let mut attempt: Option<(Plan, u64, u64, Vec<String>, String, u64, Vec<Unit>)> = None;
+            let mut attempt: Option<(Plan, u64, u64, Vec<String>, String, u64, Vec<Unit>, Option<String>)> = None;
             for _ in 0..3 {
                 let narrowed = Policy { prompt_chars: budget, ..reach };
                 // The economic trigger plans its own span or merge; the pressure path
@@ -6950,11 +6979,20 @@ impl Session {
                         units.iter().map(|unit| unit.target).sum(),
                     )
                 };
+                // A merge whose rules and files the daemon writes is asked for its index only, so
+                // the bound and the ask it states are the room the fixed text leaves.
+                let fixed = match &candidate {
+                    Plan::Rollup { rollup } => self.merge_fixed(host, rollup, bound),
+                    Plan::Fold { .. } => None,
+                };
+                let room = merge_room(bound, fixed.as_deref());
+                let target = if fixed.is_some() { self.summary_ask(host, &candidate, room, &policy) } else { target };
+                let kind = if fixed.is_some() { fold_prompt::PromptKind::RollupIndex } else { candidate.kind() };
                 // The room the rows may use is the budget less this pass's header, so
                 // the next pass cuts rows rather than hoping the overflow happens to
                 // cross a boundary: rows are whole and a budget one character smaller
                 // can still select the same ones.
-                let header = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), "")
+                let header = fold_prompt::render(kind, target, room, replaced, units.len(), "")
                     .chars()
                     .count() as u64;
                 // A complete group cannot be split: when its rendered prompt is
@@ -6977,10 +7015,10 @@ impl Session {
                     }
                 }
                 let (shown, body) = self.excerpt(host, &candidate, &units, body_budget, Shown::Full)?;
-                let prompt = fold_prompt::render(candidate.kind(), target, bound, replaced, units.len(), &body);
+                let prompt = fold_prompt::render(kind, target, room, replaced, units.len(), &body);
                 let length = prompt.chars().count() as u64;
                 let fits = length <= allowed;
-                attempt = Some((candidate, replaced, bound, shown, prompt, length, units));
+                attempt = Some((candidate, replaced, bound, shown, prompt, length, units, fixed));
                 if fits {
                     break;
                 }
@@ -7041,7 +7079,7 @@ impl Session {
                 }
             }
         }
-        let Some((plan, replaced, bound, shown, prompt, _length, units)) = chosen else {
+        let Some((plan, replaced, bound, shown, prompt, _length, units, fixed)) = chosen else {
             // No plan in either pass: nothing structurally foldable is left, and
             // the history is as compressible as it can be. A plan that existed and
             // was refused says which floor it missed instead, so a caller learns
@@ -7072,8 +7110,10 @@ impl Session {
         // refused, so the retry after an `over_bound` is a smaller question rather
         // than the same one again. A batched fold's ask is the sum of the shares its
         // units were given, which is the number the prompt states.
+        let room = merge_room(bound, fixed.as_deref());
+        let prompt_kind = if fixed.is_some() { fold_prompt::PromptKind::RollupIndex } else { plan.kind() };
         let target = if units.is_empty() {
-            self.summary_ask(host, &plan, bound, &policy)
+            self.summary_ask(host, &plan, room, &policy)
         } else {
             units.iter().map(|unit| unit.target).sum()
         };
@@ -7144,7 +7184,7 @@ impl Session {
             .as_ref()
             .map(|host| host.kernel.state().next_block)
             .ok_or_else(|| Failure::new("closed", "session is not open"))?;
-        let stamp = self.stamp_provenance(plan.kind(), first_block);
+        let stamp = self.stamp_provenance(prompt_kind, first_block);
         match &plan {
             Plan::Fold { span } => {
                 let bounds: Vec<(MsgId, MsgId)> = units
@@ -7215,7 +7255,7 @@ impl Session {
         // sections, each covered row named by a pointer because the conversation above shows it.
         // The size and digest decisions above keep using `prompt`.
         let (_, in_view_body) = self.excerpt(host, &plan, &units, u64::MAX, Shown::InView)?;
-        let in_view = fold_prompt::render(plan.kind(), target, bound, replaced, units.len(), &in_view_body);
+        let in_view = fold_prompt::render(prompt_kind, target, room, replaced, units.len(), &in_view_body);
         self.fold_state = FoldState::Due;
         let mut fold = serde_json::json!({
             // Protocol v2 names the proposal by its token and by the ids it
@@ -7225,7 +7265,9 @@ impl Session {
             // one-row leaf states the same id twice.
             "sources": shown.clone(),
             "span": proposal_span(&shown),
-            "bound_tokens": bound,
+            // The bound the prompt states: for a merge that writes its own parts, the room its
+            // index has. The commit still checks the whole summary against `Pending::bound`.
+            "bound_tokens": room,
             // The number the prompt actually asked for. `bound_tokens` is the
             // acceptance limit, not a target: a client that sizes its answer to the
             // bound writes the summary that gets refused. Additive on the wire —
@@ -7266,6 +7308,7 @@ impl Session {
             trigger,
             stamp,
             in_view,
+            fixed,
         });
         Ok(Some(fold))
     }
@@ -7724,6 +7767,23 @@ impl Session {
         if proposal != pending.token {
             return Err(Failure::new("stale_fold", "the requested fold is not the pending one"));
         }
+        // A merge that the daemon writes the rules and the files of is answered with its index. The
+        // parts the model wrote anyway are removed, and the stored text is the fixed text followed
+        // by the index. An empty index is an empty summary, whatever the fixed text holds.
+        let composed: String;
+        let text: &str = match &pending.fixed {
+            None => text,
+            Some(fixed) => {
+                let index = merge_parts::strip_fixed(text);
+                let index = index.trim();
+                if index.is_empty() {
+                    self.drop_pending(0, RefusalKind::Empty);
+                    return Err(Failure::new("empty_summary", "a fold needs a non-empty summary"));
+                }
+                composed = format!("{fixed}{index}");
+                &composed
+            }
+        };
         // A summary past the bound the proposal was issued with makes the
         // projection worse than the one it was meant to fix. Refusing here leaves
         // the projection exactly as it was, and the rows it stood for are
@@ -11404,6 +11464,7 @@ mod lease_tests {
             trigger: FoldTrigger::Pressure,
             stamp: serde_json::Value::Null,
             in_view: String::new(),
+            fixed: None,
             bound: u64::MAX,
             target: u64::MAX,
         }
@@ -11795,6 +11856,12 @@ fn summary_target(bound: u64, refused: Option<u64>, policy: &Policy) -> u64 {
         Some(size) if size > 1 => base.saturating_div(2).max(1).min(size.saturating_sub(1).max(1)),
         _ => base,
     }
+}
+
+/// The bound a merge's model is asked for: the bound less the tokens of the text the daemon
+/// writes in front of its index. Without such text it is the bound itself.
+fn merge_room(bound: u64, fixed: Option<&str>) -> u64 {
+    fixed.map_or(bound, |text| bound.saturating_sub(budget::estimate_tokens(text)))
 }
 
 /// One economic fold as a single unit: the span the planner chose, asked for the file's
@@ -16230,6 +16297,7 @@ mod incremental_tests {
             trigger: FoldTrigger::Pressure,
             stamp: serde_json::Value::Null,
             in_view: String::new(),
+            fixed: None,
             bound: u64::MAX,
             target: u64::MAX,
         }
@@ -23818,5 +23886,24 @@ mod in_view_pointer_tests {
         let mut lead = true;
         assert_eq!(in_view_pointer("short row", "above", &mut lead), None);
         assert!(lead, "a quoted row does not use up the sentence");
+    }
+}
+
+#[cfg(test)]
+mod merge_stamp_tests {
+    use super::*;
+
+    /// A merge that writes its own parts is stamped with the index template's version and digest; a
+    /// fold and a whole-document merge keep the leaf stamp.
+    #[test]
+    fn the_stamp_names_the_template_the_prompt_was_written_from() {
+        let session = plain_session(PathBuf::from("unused"), "ses_merge_stamp", 1000);
+        let index = session.stamp_provenance(fold_prompt::PromptKind::RollupIndex, 1);
+        assert_eq!(index["template_version"], serde_json::Value::from("v5.0"), "{index}");
+        assert_eq!(index["template_digest"], serde_json::Value::from(fold_prompt::template_digest(fold_prompt::PromptKind::RollupIndex)), "{index}");
+        for kind in [fold_prompt::PromptKind::Summary, fold_prompt::PromptKind::Rollup] {
+            let stamp = session.stamp_provenance(kind, 1);
+            assert_eq!(stamp["template_version"], serde_json::Value::from("v4.2"), "{stamp}");
+        }
     }
 }

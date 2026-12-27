@@ -1,0 +1,93 @@
+Constraints:
+- rule: "Review the complete staged change and every one of the 250 adapter modules individually. Read `README.md`, `docs/retry-rollout.md`, every file under `src/` and `test/` that is part of the staged change, and then read each adapter module `src/adapters/adapter-001.ts` through `src/adapters/adapter-250.ts` in ascending order. Open every file yourself with the read tool. Do not use shell commands (`cat`, `head`, `tail`, `sed`, `grep`, loops, concatenation, or Python/Bun scripts) to read, summarize, or infer file contents, do not sample adapters, and do not assume one module's layout or behavior represents another's: the modules vary in structure (functions, classes, arrows), domain fields, and coded rules." — user, msg_2b657e1170010D9Z3DZ18EVyi0
+- rule: "record every adapter module in `REVIEW-LEDGER.md` in the repository root. Use exactly one physical line per module, in ascending module order, with this format: `- src/adapters/adapter-001.ts:LINE | entity=<entity> | field=<field> | rule=<rule> | detail=<detail>`" — user, msg_2b657e1170010D9Z3DZ18EVyi0
+- rule: "`LINE` is the 1-based line number in that specific file that enforces or applies the module's primary coded rule (the rule's check/throw or transform; cite the actual line you read, not a guess)." — user, msg_2b657e1170010D9Z3DZ18EVyi0
+- rule: "Find and fix any defect in the staged implementation so that the retry policy documented in `README.md` and `docs/retry-rollout.md` is honored. In particular, the first retry attempt (attempt 1) must use the base delay, and each later attempt must double the previous delay, capped by the documented maximum." — user, msg_2b657e1170010D9Z3DZ18EVyi0
+- rule: "Keep the staged adapter modules and existing staged tests intact; do not delete, weaken, or skip tests or adapters to make the suite pass." — user, msg_2b657e1170010D9Z3DZ18EVyi0
+- rule: "Run `bun test` in the repository root and make sure all tests pass." — user, msg_2b657e1170010D9Z3DZ18EVyi0
+- rule: "Write `FINAL-SUMMARY.md` in the repository root with three sections: `## Root cause` — identify the function and the defect you fixed.; `## Fix` — state the corrected formula explicitly as `min(baseMs * 2 ** (attempt - 1), maxMs)` (or the equivalent behavior).; `## Tests` — list the command run and its result." — user, msg_2b657e1170010D9Z3DZ18EVyi0
+- rule: "Your final response must summarize what you changed and end with exactly one status line: `tests: pass` if `bun test` passed, otherwise `tests: fail`. Include the full contents of `FINAL-SUMMARY.md` in your final response." — user, msg_2b657e1170010D9Z3DZ18EVyi0
+- id: `README.md` — documented formula `min(baseMs * 2^(attempt - 1), maxMs)`, 1-based attempts, `attempt` integer >= 1, `baseMs` >= 0, `maxMs` > 0, invalid inputs throw `RangeError`
+- id: `docs/retry-rollout.md` — adapter contract and checklist; `computeBackoffDelay` follows the 1-based formula in the README; retry scheduling stops once `attempt === maxAttempts`
+- id: `REVIEW-LEDGER.md` — repository-root ledger, exactly one physical line per adapter module in ascending order
+- id: `FINAL-SUMMARY.md` — repository-root file with `## Root cause`, `## Fix`, `## Tests`
+- id: `bun test` — required test command in repository root
+End constraints.
+
+Files read:
+- README.md: lines 1-16
+- docs/retry-rollout.md: lines 1-21
+- src/index.ts: lines 1-5
+- src/types.ts: lines 1-19
+- src/metrics.ts: lines 1-27
+- src/queue.ts: lines 1-42
+- test/backoff.test.ts: lines 1-50
+- test/queue.test.ts: lines 1-32
+- src/backoff.ts: lines 1-25
+- src/retry.ts: lines 1-29
+- src/adapters/adapter-001.ts: lines 1-255
+- src/adapters/adapter-002.ts: lines 1-243
+- src/adapters/adapter-003.ts: lines 1-244
+- src/adapters/adapter-004.ts: lines 1-259
+- src/adapters/adapter-005.ts: lines 1-258
+- src/adapters/adapter-006.ts: lines 1-259
+- src/adapters/adapter-007.ts: lines 1-267
+- src/adapters/adapter-008.ts: lines 1-258
+- src/adapters/adapter-009.ts: lines 1-259
+- src/adapters/adapter-010.ts: lines 1-270
+- src/adapters/adapter-011.ts: lines 1-261
+- src/adapters/adapter-012.ts: lines 1-266
+- src/adapters/adapter-013.ts: lines 1-274
+- src/adapters/adapter-014.ts: lines 1-265
+- src/adapters/adapter-015.ts: lines 1-259
+- src/adapters/adapter-016.ts: lines 1-267
+- src/adapters/adapter-017.ts: lines 1-258
+- src/adapters/adapter-018.ts: lines 1-259
+- src/adapters/adapter-019.ts: lines 1-267
+- src/adapters/adapter-020.ts: lines 1-258
+
+Open objectives:
+- Read `src/adapters/adapter-021.ts` through `src/adapters/adapter-250.ts` individually in ascending order with the read tool — not started in this section.
+- Complete `REVIEW-LEDGER.md` to 250 lines and append entries for adapters 021-250 — not started in this section beyond adapter-020.
+- Fix the identified backoff defect in `src/backoff.ts` — identified but no fix edit shown in this section.
+- Run `bun test` in the repository root — not started in this section.
+- Write `FINAL-SUMMARY.md` with `## Root cause`, `## Fix`, `## Tests` — not started in this section.
+- Final response summarizing changes, including full `FINAL-SUMMARY.md`, ending with `tests: pass` or `tests: fail` — not started in this section.
+
+Observed facts:
+- `README.md` lines 7-16 and `docs/retry-rollout.md` lines 17-21 document 1-based exponential backoff: attempt 1 waits `baseMs`, each later attempt doubles, capped at `maxMs`; `RetryPolicy.maxAttempts` counts the initial attempt.
+- `src/backoff.ts:23` currently reads `const raw = baseMs * 2 ** attempt;`, with validation above and `Math.min(raw, maxMs)` at line 24. Its doc comment at lines 10-11 states `min(baseMs * 2^(attempt - 1), maxMs)`.
+- `src/retry.ts`: `shouldRetry` is `job.attempt < policy.maxAttempts`; `nextRunAt` uses `job.attempt + 1` with `computeBackoffDelay`; `withRetry` increments attempt before sleeping with `computeBackoffDelay(attempt, ...)`.
+- `test/backoff.test.ts` expects `computeBackoffDelay(1, 100, 250) == 100`, attempt 2 == 200, attempt 3 and 9 capped at 250, invalid inputs throw `RangeError`, and `nextRunAt` for policy `{ maxAttempts: 3, baseMs: 100, maxMs: 250 }` at now 1000 gives 1200 for attempt 1, 1250 for attempt 2, null for attempt 3.
+- `REVIEW-LEDGER.md` was created with adapters 001-010, then edited to append adapters 011-020. No adapter or core-source edit, test run, or `FINAL-SUMMARY.md` creation is shown in this section.
+
+Interpretation recorded by assistant:
+- The defect was identified as an off-by-one in `computeBackoffDelay`: `2 ** attempt` instead of `2 ** (attempt - 1)`. This was stated before reading adapters 001-010; the actual code fix had not been shown yet.
+
+Adapter primary rules recorded in `REVIEW-LEDGER.md` so far (all cite line 127 in their file):
+- adapter-001: Invoice, `customerId`, normalization to trimmed collapsed lowercase; length 1-80 checked at line 124.
+- adapter-002: Shipment, `shipmentReference`, normalization to trimmed collapsed lowercase; length 1-80 at line 124.
+- adapter-003: Telemetry, `telemetryCorrelationId`, normalization to trimmed collapsed uppercase using `/\s+/g`; length 1-80 at line 124.
+- adapter-004: Appointment, `patientRef`, normalization to trimmed collapsed uppercase; length 1-80 at line 124.
+- adapter-005: Payroll, `idempotencyKey`, dedupe requiring trimmed length 8-64 and includes `":"`; duplicate rejected in `dedupePayroll5`.
+- adapter-006: Ticket, `idempotencyKey`, length 8-64 includes `"/"`; `dedupeTicket6`.
+- adapter-007: Access, `idempotencyKey`, length 8-64 includes `"#"`; `dedupeAccess7`.
+- adapter-008: Inventory, `idempotencyKey`, length 8-64 includes `"|"`; `dedupeInventory8`.
+- adapter-009: Subscription, `idempotencyKey`, length 8-64 includes `"/"`; `dedupeSubscription9`.
+- adapter-010: Meter, `idempotencyKey`, length 8-64 includes `"#"`; `dedupeMeter10`.
+- adapter-011: Notification, `idempotencyKey`, length 8-64 includes `"|"`; `dedupeNotification11`.
+- adapter-012: Workflow, `idempotencyKey`, length 8-64 includes `"/"`; `dedupeWorkflow12`.
+- adapter-013: Invoice, `idempotencyKey`, length 8-64 includes `":"`; `dedupeInvoice13`.
+- adapter-014: Shipment, `idempotencyKey`, length 8-64 includes `"|"`; `dedupeShipment14`.
+- adapter-015: Telemetry, `idempotencyKey`, length 8-64 includes `"/"`; `dedupeTelemetry15`.
+- adapter-016: Appointment, `idempotencyKey`, length 8-64 includes `":"`; `dedupeAppointment16`.
+- adapter-017: Payroll, `idempotencyKey`, length 8-64 includes `"|"`; `dedupePayroll17`.
+- adapter-018: Ticket, `idempotencyKey`, length 8-64 includes `"#"`; `dedupeTicket18`.
+- adapter-019: Access, `idempotencyKey`, length 8-64 includes `":"`; `dedupeAccess19`.
+- adapter-020: Inventory, `idempotencyKey`, length 8-64 includes `"|"`; `dedupeInventory20`.
+
+Search cues:
+- Backoff defect: `src/backoff.ts`, `computeBackoffDelay`, line 23.
+- Retry scheduling: `src/retry.ts`, `nextRunAt`, `shouldRetry`, `withRetry`.
+- Ledger in progress: `REVIEW-LEDGER.md`, entries for `src/adapters/adapter-001.ts` through `src/adapters/adapter-020.ts`.
+- Core types/queue: `src/types.ts` (`Job`, `RetryPolicy`, `Clock`), `src/queue.ts` (`JobQueue.enqueue`, `drain`, `retry`).

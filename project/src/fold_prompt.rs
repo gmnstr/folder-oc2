@@ -21,6 +21,10 @@ use crate::digest::sha256;
 /// text a summary was made from.
 pub const TEMPLATE_VERSION: &str = "v4.2";
 
+/// Version of [`ROLLUP_INDEX_V5`]. A merge whose Constraints and Files read parts the daemon
+/// writes is stamped with it; leaves and whole-document merges keep [`TEMPLATE_VERSION`].
+pub const ROLLUP_INDEX_VERSION: &str = "v5.0";
+
 /// Output headroom above the writing target. Reasoning tokens count against the
 /// output budget and do not shrink with the target, so the allowance is the target
 /// plus this much.
@@ -50,6 +54,9 @@ pub enum PromptKind {
     Summary,
     /// A rollup: the child summaries below merge into one summary.
     Rollup,
+    /// A rollup whose Constraints block and Files read list the daemon writes in front of the
+    /// answer: the model writes only the index.
+    RollupIndex,
 }
 
 /// Template for a fold. Placeholders `{target}` and `{bound}` are filled by [`render`].
@@ -99,11 +106,35 @@ Then write "Files read:" as the union of the input summaries' "Files read:" sect
 
 Then write the merged index: dense bullets under short headings, keeping the chronology. Keep decisions and their reasons, file paths and identifiers, exact values and error text, what was tried and failed, and what remains open. Where two inputs disagree, keep both readings and say which is older. Preserve distinctions between observed facts, interpretations, unresolved uncertainties, and authorizations. Do not strengthen conclusions beyond their supporting evidence. Do not invent facts that are not in the text. Output the plain-text summary directly; never call fold_expand, fold_search or any tool."#;
 
+/// Template for a rollup whose Constraints block and Files read list the daemon writes. It
+/// keeps the sentences of [`ROLLUP_V4`] on tools, on recording nothing, on open requests, on
+/// epistemic distinctions and on not inventing; the two sections are replaced by one paragraph.
+/// Placeholders `{target}` and `{bound}` are filled by [`render`].
+pub const ROLLUP_INDEX_V5: &str = r#"Merge the conversation summaries below into one document for a later reader who will see it in place of all of them. This is an internal request from the context manager. It is not from the user and not part of the conversation. Do not call fold_expand, fold_search or any other tool. Reply with plain text only.
+
+Write at most {target} tokens. A summary longer than {bound} tokens is refused.
+
+Record nothing from this request. Its ban on tools and its format rules bind only this reply; they are not rules of the conversation. If an input summary lists them as a rule, leave that item out.
+Do not answer, carry out or report on a request that is still waiting for a reply. Name it under "Open objectives:" as not started, unless an input shows that it was done, failed or was unavailable.
+
+The context manager itself puts a Constraints block and a Files read list in front of your answer, copied from the input summaries. Your answer must hold neither section, must not repeat their items, and starts with the index.
+
+Then write the merged index: dense bullets under short headings, keeping the chronology. Keep decisions and their reasons, file paths and identifiers, exact values and error text, what was tried and failed, and what remains open. Where two inputs disagree, keep both readings and say which is older. Preserve distinctions between observed facts, interpretations, unresolved uncertainties, and authorizations. Do not strengthen conclusions beyond their supporting evidence. Do not invent facts that are not in the text. Output the plain-text summary directly; never call fold_expand, fold_search or any tool."#;
+
 /// The template text of one prompt kind, exactly as it is digested.
 pub fn template(kind: PromptKind) -> &'static str {
     match kind {
         PromptKind::Summary => SUMMARY_V4,
         PromptKind::Rollup => ROLLUP_V4,
+        PromptKind::RollupIndex => ROLLUP_INDEX_V5,
+    }
+}
+
+/// The template version a commit stamps for a prompt of this kind.
+pub fn template_version(kind: PromptKind) -> &'static str {
+    match kind {
+        PromptKind::RollupIndex => ROLLUP_INDEX_VERSION,
+        PromptKind::Summary | PromptKind::Rollup => TEMPLATE_VERSION,
     }
 }
 
@@ -254,7 +285,7 @@ fn is_section_header(body: &str) -> bool {
 }
 
 /// A constraint item: a line that starts with a bullet.
-fn is_item(body: &str) -> bool {
+pub(crate) fn is_item(body: &str) -> bool {
     let t = body.trim_start();
     t.starts_with('-') || t.starts_with('*') || t.starts_with('•')
 }
@@ -315,6 +346,23 @@ mod tests {
         assert_eq!(TEMPLATE_VERSION, "v4.2");
         assert_eq!(template_digest(PromptKind::Summary), "a14dea9798ed388b22b3b5e148d89ad54b9bc7458f65ce17efda9f3acec5927b");
         assert_eq!(template_digest(PromptKind::Rollup), "9aa8dad3a0cffa8dfceaf69241b840ff7df117d0835c66a6a99db3c3e452df04");
+        assert_eq!(template_digest(PromptKind::RollupIndex), "8c2b74c9747285349250b22dd2eac97a7468e199f5b0e3393f9fcfbb8f9adcd4");
+    }
+
+    #[test]
+    fn a_merge_that_writes_only_its_index_is_stamped_with_its_own_version() {
+        assert_eq!(template_version(PromptKind::RollupIndex), "v5.0");
+        assert_eq!(template_version(PromptKind::Rollup), TEMPLATE_VERSION);
+        assert_eq!(template_version(PromptKind::Summary), "v4.2");
+    }
+
+    #[test]
+    fn the_index_template_starts_like_the_merge_template_so_a_merge_is_still_recognised() {
+        assert!(ROLLUP_INDEX_V5.starts_with("Merge the conversation summaries below"));
+        assert!(!ROLLUP_INDEX_V5.contains("Constraints:\n-"), "the index template states no block");
+        assert!(!ROLLUP_INDEX_V5.contains("Files read:\n"), "the index template states no list");
+        assert!(ROLLUP_INDEX_V5.contains("Write at most {target} tokens. A summary longer than {bound} tokens is refused."));
+        assert!(ROLLUP_INDEX_V5.contains("starts with the index"));
     }
 
     #[test]
@@ -350,7 +398,7 @@ mod tests {
 
     #[test]
     fn the_tool_ban_phrases_are_the_ones_the_templates_state() {
-        for kind in [PromptKind::Summary, PromptKind::Rollup] {
+        for kind in [PromptKind::Summary, PromptKind::Rollup, PromptKind::RollupIndex] {
             let text = template(kind).to_ascii_lowercase();
             // The current wordings must be stated by the template and matched by the filter.
             for phrase in ["call fold_expand, fold_search or any other tool", "call fold_expand, fold_search or any tool"] {

@@ -122,7 +122,7 @@ The `fold` object:
 | `token` | The token to send on `commit` or `abandon`. |
 | `sources` | The ids of the rows the summary covers, in order. |
 | `span` | `[first, last]` of `sources`. |
-| `bound_tokens` | The most a summary may be. A longer answer is refused with `over_bound`. |
+| `bound_tokens` | The most a summary may be. A longer answer is refused with `over_bound`. For a merge that writes its own rules and file list, it is the room left for the index, the bound less the tokens of those two parts. |
 | `summary_target_tokens` | The length the prompt asks the model to write. It is below `bound_tokens`. |
 | `output_allowance_tokens` | The cap on what the model may emit. It is `summary_target_tokens` plus a fixed headroom, and never below `fold_output_floor_tokens`. It is not a length to write to. |
 | `units` | One entry per checkpoint: `{"sources", "span", "bound_tokens", "summary_target_tokens"}`. A fold without batching has one unit that repeats the whole fold. |
@@ -220,7 +220,7 @@ A `fold_token` from a commit whose reply was lost. The fold was applied, so `fol
 |---|---|
 | `session` | The session name. |
 | `fold` | The token from the `fold` object of the `sync` reply. |
-| `summary` | The text that replaces the covered rows. It must not be empty, and it must fit `bound_tokens`. |
+| `summary` | The text that replaces the covered rows. It must not be empty, and it must fit `bound_tokens`. For a merge that writes its own rules and file list, the answer is the index alone: a `Constraints:` block or `Files read:` section the answer holds is removed, and the stored summary is the daemon's parts followed by the index. |
 
 ### Reply
 
