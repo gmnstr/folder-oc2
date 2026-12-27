@@ -310,6 +310,9 @@ interface Options {
    * request shows the view the conversation sent, with no hold. "on" does the same and also holds the
    * old view while a commit's new view is primed. Any other value is refused. */
   handoff?: "on" | "off" | "view"
+  /** The most a turn waits for a summary before it sends what it can, in milliseconds. Absent means
+   * 8000. 0 turns the limit off: the turn waits as long as the summary takes and asks once. */
+  waitLimitMs?: number
 }
 
 /** The handoff's mode: "view" when the option is absent, otherwise the value given. Any other value is
@@ -319,6 +322,14 @@ export function handoffModeOf(options: Pick<Options, "handoff">): HandoffMode {
   const mode = options.handoff ?? "view"
   if (mode === "on" || mode === "off" || mode === "view") return mode
   throw new Error(`handoff must be "view", "on" or "off", not ${JSON.stringify(mode)}`)
+}
+
+/** The wait limit in milliseconds: 8000 when the option is absent, 0 for no limit, otherwise the whole
+ * number given. Any other value is refused before the plugin starts anything. */
+export function waitLimitOf(options: Pick<Options, "waitLimitMs">): number {
+  const limit = options.waitLimitMs ?? 8000
+  if (Number.isSafeInteger(limit) && limit >= 0) return limit
+  throw new Error(`waitLimitMs must be a whole number of milliseconds, 0 or more, not ${JSON.stringify(limit)}`)
 }
 
 /** The daemon's reply to `sync`, v2. Fields the shim does not read are not
@@ -650,6 +661,10 @@ export async function catalogOutputOf(deps: Pick<ContextDeps, "ctx" | "outputs">
  * It is the number OpenCode itself uses for a model whose limit it does not know. */
 const LOOKED_UP_OUTPUT_MAX = 32_000
 
+/** Once the wait limit has passed, a tool result longer than this may be shortened in the outgoing copy.
+ * Every other cause keeps `summary_row_chars`. */
+const WAIT_LIMIT_ROW_CHARS = 8_000
+
 /** The model a fold's summary is written with when its call is stateless. A call through the
  * session is served at the session's own variant: the host takes no model there.
  *
@@ -723,6 +738,11 @@ export interface ContextDeps {
   requests?: Map<string, { readonly key: string; readonly dispatched: ReadonlyArray<Message> }>
   /** Background folds (`detached_folds`), created on first use by `detachedOf`. */
   detached?: DetachedState
+  /** The most a turn waits for a summary, in ms (`waitLimitOf`). Absent or 0: no limit, and no second
+   * summary call either. */
+  waitLimitMs?: number
+  /** The clock the wait limit and the second summary call are timed by. Absent: `Date.now` and `setTimeout`. */
+  clock?: WaitClock
   /** How summary calls go through the session (`wireSummaryRoute`). Absent on a host without the
    * generate hook: every summary then goes to the stateless call. */
   summaryRoute?: SummaryRoute
@@ -768,6 +788,31 @@ function info(message: string) {
   } catch {
     // stdout may be closed; nothing to do
   }
+}
+
+/** The clock the wait limit and the second summary call are timed by. A check injects its own. `after`
+ * returns a function that cancels the timer. */
+export interface WaitClock {
+  now(): number
+  after(ms: number, run: () => void): () => void
+}
+
+const systemClock: WaitClock = {
+  now: () => Date.now(),
+  after: (ms, run) => {
+    const timer = setTimeout(run, ms)
+    return () => clearTimeout(timer)
+  },
+}
+
+/** An alarm on the deps' clock. `due` settles once `ms` have passed; `cancel` stops it, and a cancelled
+ * alarm never settles. */
+function alarmOf(deps: ContextDeps, ms: number): { due: Promise<void>; cancel(): void } {
+  let stop: () => void = () => undefined
+  const due = new Promise<void>((resolve) => {
+    stop = (deps.clock ?? systemClock).after(ms, resolve)
+  })
+  return { due, cancel: () => stop() }
 }
 
 /** Race against a timer that is always cleared, so a settled promise never keeps
@@ -1960,10 +2005,12 @@ function foldSections(fold: NonNullable<SyncReply["fold"]>): number {
  * completion — an orphan request the shim cannot recall. What it can still
  * guarantee is what an operator can observe, and this map is where that is held:
  *
- * - at most one generation per session is in flight. A second fold proposed while
- *   the first is still running would be a second paid request racing it for the same
- *   journal, so the proposal is abandoned instead (the daemon gets its `abandon`,
- *   and the loop moves on to model-free work);
+ * - at most one fold per session is in flight, and a fold asks at most one summary
+ *   call at a time, plus one duplicate when a call passes the wait limit
+ *   (`askWithDuplicate`). A second fold proposed while the first is still running
+ *   would be a second paid request racing it for the same journal, so the proposal
+ *   is abandoned instead (the daemon gets its `abandon`, and the loop moves on to
+ *   model-free work);
  * - a timeout stops the turn, not the request, and a late answer is landed rather
  *   than thrown away. The slot is released as the turn stops waiting, so one hung
  *   provider call cannot end that session's folding; the daemon keeps the proposal
@@ -2300,8 +2347,9 @@ interface DetachedFold {
   readonly token: string
   readonly started: number
   readonly timeoutMs: number
-  /** Settles when the attempt is over. It never rejects. */
-  readonly done: Promise<void>
+  /** Settles when the attempt is over, with the outcome it reached. It never rejects: an unexpected
+   * throw settles it as abandoned. */
+  readonly done: Promise<FoldOutcome>
   /** Holds the summary request until the turn that started the fold has been sent and has begun its
    * answer. Present only with the handoff on, and absent when the fold was planned over the view already sent. */
   readonly gate?: TurnGate
@@ -2367,6 +2415,9 @@ export interface DetachedState {
   /** Per session: the summary call a fold stopped waiting for, until it settles. The daemon keeps
    * its proposal and offers it again, and no second call is bought for it meanwhile. */
   readonly late: Map<string, Generation>
+  /** Per session: the token whose wait limit has passed (`withinLimit`). The turn does not wait on that
+   * token again, and the fold goes on in the background. */
+  readonly capped: Map<string, string>
   /** Completion notices no request has carried yet, oldest first. A held view can wait through
    * more than one background commit, and each of them owes its own block. */
   readonly owed: Map<string, OwedNotice[]>
@@ -2382,7 +2433,7 @@ export interface DetachedState {
 
 function detachedOf(deps: ContextDeps): DetachedState {
   if (deps.detached === undefined) {
-    deps.detached = { running: new Map(), failed: new Map(), late: new Map(), owed: new Map(), known: new Map(), sent: new Map(), stopped: false }
+    deps.detached = { running: new Map(), failed: new Map(), late: new Map(), capped: new Map(), owed: new Map(), known: new Map(), sent: new Map(), stopped: false }
   }
   return deps.detached
 }
@@ -2416,8 +2467,9 @@ function noteCarried(deps: ContextDeps, sessionID: string, projection: ReadonlyA
 
 /** Start the offered fold in the background, unless one is already running for this
  * session, the token just failed, or the plugin is stopping. A re-offer of the token
- * that is already running starts nothing and is not abandoned. Returns whether a fold
- * started. */
+ * that is already running starts nothing and is not abandoned. Returns the started
+ * fold, or undefined when nothing started. `forced` skips only the "token just failed"
+ * check: a turn that must wait for a fold starts it again rather than go without. */
 function startDetachedFold(
   deps: ContextDeps,
   sessionID: string,
@@ -2425,21 +2477,22 @@ function startDetachedFold(
   model: unknown,
   rows: ReadonlyArray<FoldRow>,
   coverage: ReturnType<typeof foldCoverage>,
-): boolean {
+  forced = false,
+): DetachedFold | undefined {
   const state = detachedOf(deps)
-  if (state.stopped || state.running.has(sessionID)) return false
+  if (state.stopped || state.running.has(sessionID)) return undefined
   // No fold starts while a commit of this session is unresolved: its reconciliation comes first.
-  if (lostCommits(deps).has(sessionID)) return false
-  if (state.failed.get(sessionID) === fold.token) return false
-  if (state.late.get(sessionID)?.fold === fold.token) return false
+  if (lostCommits(deps).has(sessionID)) return undefined
+  if (!forced && state.failed.get(sessionID) === fold.token) return undefined
+  if (state.late.get(sessionID)?.fold === fold.token) return undefined
   const timeoutMs = deps.settings.summariser_timeout_ms
   const notice = new FoldTurn({
     record: (detail) => deps.events?.append("notice", sessionID, detail),
     show: (text) => deps.notify?.show(text, sessionID),
     shown: deps.notify != null,
   })
-  let finish: () => void = () => undefined
-  const done = new Promise<void>((resolve) => {
+  let finish: (outcome: FoldOutcome) => void = () => undefined
+  const done = new Promise<FoldOutcome>((resolve) => {
     finish = resolve
   })
   // With the handoff on, the summary is asked only after the turn that started this fold has been sent
@@ -2451,7 +2504,7 @@ function startDetachedFold(
   const entry: DetachedFold = { token: fold.token, started: Date.now(), timeoutMs, done, gate }
   // Registered before the first await, so a second offer in the same tick sees it.
   state.running.set(sessionID, entry)
-  const attempt = (async (): Promise<void> => {
+  const attempt = (async (): Promise<FoldOutcome> => {
     // The blocks the conversation already has, read before this commit lists its projection.
     const before = knownBlocks(deps, sessionID)
     const outcome = await foldOnce(deps, sessionID, fold, model, timeoutMs, notice, rows, gate, early)
@@ -2474,31 +2527,33 @@ function startDetachedFold(
       beginHandoff(deps, sessionID, enveloped(carried, undefined, deps.settings.shared_guidance === 1))
       notice.done()
       info(`fold ${fold.token}: committed in the background; the next turn that dispatches it writes the notice`)
-      return
+      return outcome
     }
     notice.settle()
     if (outcome.result === "unresolved") {
       // The record is written by `landCommit`; the next sync reconciles the commit before anything else.
       log(`fold ${fold.token}: the commit's outcome is unknown (${outcome.code ?? "no_reply"}); the next sync reconciles it`)
-      return
+      return outcome
     }
     rememberSession(deps, state.failed, sessionID, fold.token)
     info(`fold ${fold.token}: not committed in the background; it is not started again while offered`)
+    return outcome
   })()
   attempt
-    .catch(() => {
+    .catch(async (): Promise<FoldOutcome> => {
       // Logged by code only. The proposal is taken back so the daemon does not hold it.
       log(`fold ${fold.token}: the background attempt failed unexpectedly; abandoning it`)
       rememberSession(deps, state.failed, sessionID, fold.token)
-      return abandonFold(deps, sessionID, fold.token)
+      await abandonFold(deps, sessionID, fold.token)
+      return { result: "abandoned", detail: "the background attempt failed unexpectedly" }
     })
-    .finally(() => {
+    .then((outcome) => {
       // Whatever ended the attempt, nothing of it keeps waiting: its timer goes with it.
       gate?.open()
       if (state.running.get(sessionID) === entry) state.running.delete(sessionID)
-      finish()
+      finish(outcome)
     })
-  return true
+  return entry
 }
 
 /** The running fold for this session, when one is in flight. */
@@ -2599,6 +2654,8 @@ interface SummaryAttempt {
   limit: number | null
   /** The plugin's own hook stopped the request before it left: nothing was asked and nothing is recorded. */
   withheld: boolean
+  /** The one duplicate a fold may ask when a call passes the wait limit (`askWithDuplicate`). */
+  duplicate: boolean
 }
 
 /** What the fold that waits for a summary shares with the work that asks for it. */
@@ -2606,8 +2663,13 @@ interface SummaryCall {
   /** False once the fold has stopped waiting. */
   live: boolean
   readonly fold?: string
-  /** The request in flight. A fold that stops waiting takes it, so its late end is not reported twice. */
-  open?: SummaryAttempt
+  /** The requests in flight. A fold that stops waiting takes them all, so their late ends are not reported twice;
+   * a request that loses a race stays here until it ends, so its real usage is still recorded. */
+  open?: Set<SummaryAttempt>
+  /** Set once the fold has asked its one duplicate (`askWithDuplicate`). No other duplicate is asked. */
+  duplicated?: boolean
+  /** Set when a request's answer with text was used. Nothing more is asked for the fold. */
+  answered?: boolean
   /** Gives back what the running call holds. Called when the fold stops waiting for it. */
   release?: () => void
   /** Told once about every request that ended while the fold waited for it. */
@@ -2639,6 +2701,11 @@ interface ArmedSummary {
   watch: ToolCallWatch | undefined
   /** The fold stopped waiting for this call. */
   released: boolean
+  /** The fold fell back to the stateless call while this request was the one asked. */
+  fellBack: boolean
+  /** The duplicate request of the same fold on this route, when one was asked. It has its own mark and
+   * its own watch; the generate hook finds it by its mark. */
+  second?: ArmedSummary
 }
 
 /** The session route for summary calls. OpenCode's stateless `generate.text` takes a prompt and a
@@ -2928,25 +2995,31 @@ function earlyPlanOf(deps: ContextDeps, sessionID: string, fold: NonNullable<Syn
 }
 
 /** Whether a summary call may be made for this fold now: the turn still waits for it,
- * the plugin is not stopping, and no other fold has taken the session's generation slot.
+ * the plugin is not stopping, no answer of this fold has been used yet, and no other fold has taken
+ * the session's generation slot.
  *
  * Checked immediately before every call that follows a wait, on both routes: the first one, the
  * no-text retry and the fallback to the stateless route. A call made after the turn stopped
  * waiting, or beside a newer fold's call, is a paid request nobody is owed. A fold that has not
- * registered a generation yet owns nothing, so only the first two conditions apply to it. */
+ * registered a generation yet owns nothing, so only the other conditions apply to it. */
 function mayAskSummary(deps: ContextDeps, sessionID: string, wanted: SummaryCall): boolean {
-  if (!wanted.live || deps.detached?.stopped === true) return false
+  if (!wanted.live || wanted.answered === true || deps.detached?.stopped === true) return false
   const owner = generations.get(sessionID)
   return owner === undefined || owner.fold === wanted.fold
 }
 
 /** Make one request and report how it ended, unless the fold stopped waiting for it first. */
-async function attemptSummary(wanted: SummaryCall, model: unknown, send: (attempt: SummaryAttempt) => unknown): Promise<unknown> {
-  const attempt: SummaryAttempt = { started: Date.now(), model, limit: null, withheld: false }
-  wanted.open = attempt
+async function attemptSummary(
+  wanted: SummaryCall,
+  model: unknown,
+  send: (attempt: SummaryAttempt) => unknown,
+  duplicate = false,
+): Promise<unknown> {
+  const attempt: SummaryAttempt = { started: Date.now(), model, limit: null, withheld: false, duplicate }
+  wanted.open ??= new Set()
+  wanted.open.add(attempt)
   const report = (result: { answer: unknown } | { error: unknown }) => {
-    if (wanted.open !== attempt) return
-    wanted.open = undefined
+    if (wanted.open?.delete(attempt) !== true) return
     if (!attempt.withheld) wanted.settled?.(attempt, result)
   }
   let answer: unknown
@@ -2978,6 +3051,7 @@ async function askSession(
   onFallback: () => void,
   wanted: SummaryCall,
   abandonAfterMs?: number,
+  duplicate = false,
 ): Promise<unknown> {
   try {
     // The session serves its own model at its own variant. The host's model hook could change that,
@@ -3003,7 +3077,7 @@ async function askSession(
       } finally {
         await watch.stop()
       }
-    })
+    }, duplicate)
     if (armed.watch?.seen !== true) {
       if (armed.released !== true) route.unwatched.add(modelKey(sessionModel))
       throw new Error("the host did not show the response, so a tool call in it would go unseen")
@@ -3012,10 +3086,94 @@ async function askSession(
   } catch (error) {
     armed.mark = undefined
     if (!mayAskSummary(deps, sessionID, wanted)) throw error
+    // Another request of this fold is still in flight and may answer: this one does not start the stateless route.
+    if ((wanted.open?.size ?? 0) > 0) throw error
     onFallback()
     log("the session route failed; the summary call goes to the stateless route")
-    return await attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel))
+    return await attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, text, summaryModel), duplicate)
   }
+}
+
+/** The second request's own entry on the session route: the plan of `armed`, with nothing of its request yet. */
+function twinOf(armed: ArmedSummary): ArmedSummary {
+  return {
+    mark: undefined,
+    target: armed.target,
+    rows: armed.rows,
+    exact: armed.exact,
+    inView: armed.inView,
+    allowance: armed.allowance,
+    catalog: armed.catalog,
+    attempt: undefined,
+    shaped: false,
+    watch: undefined,
+    released: false,
+    fellBack: false,
+  }
+}
+
+/** One ask of a summary call, with at most one duplicate per fold. The first request is made at once.
+ * When it has not settled by the wait limit, and the fold still waits, a second request is made beside it.
+ * The first answer with text wins, and `won` is told which request it was. An answer without text, or an
+ * error, waits for the other request. When neither answers with text, the first answer is returned, else
+ * the second's, else the first's error. With the limit off, or after the fold's duplicate, only the first. */
+async function askWithDuplicate(
+  deps: ContextDeps,
+  sessionID: string,
+  wanted: SummaryCall,
+  first: () => Promise<unknown>,
+  second: () => Promise<unknown>,
+  won: (duplicate: boolean) => void,
+): Promise<unknown> {
+  const limitMs = deps.waitLimitMs ?? 0
+  const win = (answer: unknown, duplicate: boolean): unknown => {
+    wanted.answered = true
+    won(duplicate)
+    return answer
+  }
+  if (limitMs <= 0 || wanted.duplicated === true) {
+    const answer = await first()
+    return answerTextOf(answer).length > 0 ? win(answer, false) : answer
+  }
+  type Ended = { ok: true; answer: unknown } | { ok: false; error: unknown }
+  const settle = (work: Promise<unknown>): Promise<Ended> =>
+    work.then(
+      (answer): Ended => ({ ok: true, answer }),
+      (error): Ended => ({ ok: false, error }),
+    )
+  const firstEnded = settle(first())
+  const alarm = alarmOf(deps, limitMs)
+  // `undefined` means the limit passed before the first request settled.
+  const early = await Promise.race([firstEnded, alarm.due.then(() => undefined)])
+  if (early !== undefined) {
+    alarm.cancel()
+    if (!early.ok) throw early.error
+    return answerTextOf(early.answer).length > 0 ? win(early.answer, false) : early.answer
+  }
+  if (!mayAskSummary(deps, sessionID, wanted)) {
+    const late = await firstEnded
+    if (!late.ok) throw late.error
+    return answerTextOf(late.answer).length > 0 ? win(late.answer, false) : late.answer
+  }
+  wanted.duplicated = true
+  deps.events?.append("summary_duplicate", sessionID, { fold: wanted.fold ?? null, after_ms: limitMs })
+  const secondEnded = settle(second())
+  const ended: Array<{ outcome: Ended; duplicate: boolean }> = []
+  await new Promise<void>((resolve) => {
+    const note = (outcome: Ended, duplicate: boolean) => {
+      ended.push({ outcome, duplicate })
+      if ((outcome.ok && answerTextOf(outcome.answer).length > 0) || ended.length === 2) resolve()
+    }
+    void firstEnded.then((outcome) => note(outcome, false))
+    void secondEnded.then((outcome) => note(outcome, true))
+  })
+  const withText = ended.find((item) => item.outcome.ok && answerTextOf(item.outcome.answer).length > 0)
+  if (withText !== undefined && withText.outcome.ok) return win(withText.outcome.answer, withText.duplicate)
+  // Neither answered with text, so both have settled.
+  const [firstResult, secondResult] = [await firstEnded, await secondEnded]
+  if (firstResult.ok) return firstResult.answer
+  if (secondResult.ok) return secondResult.answer
+  throw firstResult.error
 }
 
 /** The summary work for one fold: the first attempt, and at most one retry when the answer had no
@@ -3046,7 +3204,15 @@ export async function summaryWork(
   // The session route serves the session's own model. A summary model that is another one is a choice
   // that route would replace silently, so its call stays on the stateless one.
   if (route === undefined || !own) {
-    const ask = (text: string) => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, withNoTools(text), summaryModel))
+    const ask = (text: string) =>
+      askWithDuplicate(
+        deps,
+        sessionID,
+        wanted,
+        () => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, withNoTools(text), summaryModel)),
+        () => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, withNoTools(text), summaryModel), true),
+        () => undefined,
+      )
     let answer = await ask(prompt)
     if (answerTextOf(answer).length === 0 && mayAskSummary(deps, sessionID, wanted)) {
       answer = await ask(prompt + NO_TOOLS_LINE)
@@ -3055,28 +3221,60 @@ export async function summaryWork(
   }
   // A plan made when the fold started is used as made: the view sent since then may be the new turn's.
   const plan = planned ?? (handoffRoute(deps, sessionID) ? sessionPlan(deps, sessionID, prompt, view) : undefined)
-  let fellBack = false
-  const onFallback = () => {
-    fellBack = true
+  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], exact: plan?.exact === true, inView: plan?.inView, allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false, fellBack: false, second: undefined }
+  // The request whose answer is used: the one that answered, or the first one when none did.
+  let winner: ArmedSummary = armed
+  const won = (duplicate: boolean) => {
+    winner = duplicate && armed.second !== undefined ? armed.second : armed
+    // The other request is released at once: its call is not wanted, and it must leave no hook behind.
+    const loser = winner === armed ? armed.second : armed
+    if (loser !== undefined) releaseEntry(loser)
   }
-  const armed: ArmedSummary = { mark: undefined, target: plan?.target, rows: plan?.rows ?? [], exact: plan?.exact === true, inView: plan?.inView, allowance, catalog, attempt: undefined, shaped: false, watch: undefined, released: false }
+  const releaseEntry = (entry: ArmedSummary) => {
+    entry.released = true
+    entry.mark = undefined
+    void entry.watch?.stop().catch(() => undefined)
+  }
   // Only the first attempt is given up on early: the retry gets the rest of the bound.
   let asks = 0
   const bound = Number(deps.settings?.summariser_timeout_ms)
   const ask = (text: string) => {
     const abandonAfterMs = asks++ === 0 && Number.isFinite(bound) && bound > 0 ? Math.floor(bound / SILENT_REASONING_DIVISOR) : undefined
-    if (!route.unwatched.has(modelKey(sessionModel))) return askSession(deps, route, sessionID, withNoTools(text), summaryModel, sessionModel, armed, onFallback, wanted, abandonAfterMs)
+    const cleaned = withNoTools(text)
+    if (!route.unwatched.has(modelKey(sessionModel))) {
+      return askWithDuplicate(
+        deps,
+        sessionID,
+        wanted,
+        () => askSession(deps, route, sessionID, cleaned, summaryModel, sessionModel, armed, () => { armed.fellBack = true }, wanted, abandonAfterMs),
+        () => {
+          const twin = twinOf(armed)
+          armed.second = twin
+          return askSession(deps, route, sessionID, cleaned, summaryModel, sessionModel, twin, () => { twin.fellBack = true }, wanted, undefined, true)
+        },
+        won,
+      )
+    }
     // The first attempt found that out: another session request would be paid for and not used.
-    onFallback()
-    return attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, withNoTools(text), summaryModel))
+    return askWithDuplicate(
+      deps,
+      sessionID,
+      wanted,
+      () => {
+        armed.fellBack = true
+        return attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, cleaned, summaryModel))
+      },
+      () => attemptSummary(wanted, summaryModel, () => generateText(deps.ctx, cleaned, summaryModel), true),
+      won,
+    )
   }
   route.armed.set(sessionID, armed)
   wanted.release = () => {
     // A call that never ends would hold its prompt and projection for the life of the process, and
     // keep a hold waiting for a prime that nobody counts on any more.
     if (route.armed.get(sessionID) === armed) route.armed.delete(sessionID)
-    armed.released = true
-    void armed.watch?.stop().catch(() => undefined)
+    releaseEntry(armed)
+    if (armed.second !== undefined) releaseEntry(armed.second)
     if (plan?.ticket !== undefined) settlePrime(deps, sessionID, plan.ticket, false)
   }
   try {
@@ -3086,7 +3284,7 @@ export async function summaryWork(
       answer = await ask(prompt + NO_TOOLS_LINE)
     }
     if (plan?.ticket !== undefined) {
-      const sentPrimed = armed.shaped && !fellBack
+      const sentPrimed = winner.shaped && !winner.fellBack
       const ok = answerTextOf(answer).length > 0 && sentPrimed
       settlePrime(deps, sessionID, plan.ticket, ok, cachedTokensOf(answer), primeTokensOf(answer, plan.ticket, sentPrimed))
     }
@@ -3275,9 +3473,13 @@ export async function wireSummaryRoute(deps: ContextDeps, ctx: any): Promise<voi
       const messages = event.messages as Message[]
       const found = unmarked(messages[messages.length - 1])
       if (found === undefined) return
-      const armed = route.armed.get(sessionID)
+      // The session's own request, or its duplicate on the same route, whichever carries this mark.
+      const session = route.armed.get(sessionID)
+      const armed = session !== undefined && session.mark === found.mark
+        ? session
+        : session?.second !== undefined && session.second.mark === found.mark ? session.second : undefined
       // Sent as it is, the request would carry the whole conversation.
-      if (armed === undefined || armed.mark !== found.mark) throw new Error("the fold stopped waiting for this summary before it was sent")
+      if (armed === undefined) throw new Error("the fold stopped waiting for this summary before it was sent")
       // When the view above shows the covered rows, the request names them there and does not quote them again.
       const prompt = armed.inView === undefined ? found.prompt : ({ ...found.prompt, content: [{ type: "text", text: armed.inView }] } as unknown as Message)
       const attempt = armed.attempt
@@ -3471,7 +3673,7 @@ async function foldOnce(
       // While the daemon may still offer the proposal, this record is what keeps a second call from
       // being bought for it, so no other session's record takes its place before then.
       generation.offeredUntil = Date.now() + FOLD_LEASE_MS
-      if (wanted.open !== undefined) {
+      if ((wanted.open?.size ?? 0) > 0) {
         const { late } = detachedOf(deps)
         writeSession(late, sessionID, generation, (id) => (late.get(id)?.offeredUntil ?? 0) > Date.now())
       }
@@ -3515,16 +3717,16 @@ async function foldOnce(
     const timedOut = error instanceof Error && error.message === `the model did not answer within ${timeoutMs}ms`
     // The request the fold stopped waiting for. None is open when the host's catalogue is what did
     // not answer: then nothing was asked, no answer can arrive late, and the proposal goes back.
-    const open = timedOut ? wanted.open : undefined
+    const open = timedOut ? [...(wanted.open ?? [])] : []
     wanted.open = undefined
-    if (open !== undefined) record(open, "timeout", null)
+    for (const attempt of open) record(attempt, "timeout", null)
     log(
       `the summary model failed (${failure.class}${failure.provider_overflow ? ", context overflow" : ""}); ` +
-        (open !== undefined
+        (open.length > 0
           ? `fold ${fold.token} stays open for the rest of its lease and the turn stops waiting`
           : `abandoning fold ${fold.token}`),
     )
-    if (open === undefined) await abandonFold(deps, sessionID, fold.token)
+    if (open.length === 0) await abandonFold(deps, sessionID, fold.token)
     notice.stopped(timedOut ? { reason: "no-answer" } : { reason: "failed", failure: failure.class })
     return { result: "abandoned", detail: failure.detail, failure }
   }
@@ -3756,6 +3958,8 @@ function recordSummaryCall(
     // The output limit the request carried, when the session route wrote one; null on the stateless route.
     output_limit: call.attempt.limit,
     ms: Date.now() - call.attempt.started,
+    // True for the one duplicate a fold may ask when a call passes the wait limit.
+    duplicate: call.attempt.duplicate,
     outcome: call.outcome,
     failure: call.failure,
     usage: usageOf(call.answer),
@@ -4423,7 +4627,8 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     // D2 changes only the payload in the outgoing copy. A row is eligible
     // only if the daemon returns its original text under an explicit handle.
     if (!deps.events) return false
-    const until = Date.now() + Math.min(settings.turn_work_budget_ms, settings.daemon_request_timeout_ms)
+    // A wait-limit cut is needed within the limit, so its lookups are bounded by it too.
+    const until = Date.now() + Math.min(settings.turn_work_budget_ms, settings.daemon_request_timeout_ms, cause === "wait_limit" ? deps.waitLimitMs ?? Infinity : Infinity)
     const resolveRow = async (id: string, original: string): Promise<number | null> => {
       const index = messages.findIndex((m) => m.content?.some((part) => part.type === "tool-result" && part.id === id))
       const names = [id]
@@ -4447,10 +4652,12 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
       }
       return null
     }
+    // Only a wait-limit cut uses the smaller row size and the newest-first order; every other cause is unchanged.
+    const waitCut = cause === "wait_limit"
     const cut = await shortenToolResults(confirmed, resolveRow, (candidate) => {
       const gate = decideSize(dispatchBudget, count(candidate), settings.size_gate)
       return gate.ok && roomFor(gate.est + overheadTokens).ok
-    }, (text) => estimateChars(text.length, calibration.ratio), settings)
+    }, (text) => estimateChars(text.length, calibration.ratio), waitCut ? { ...settings, summary_row_chars: WAIT_LIMIT_ROW_CHARS } : settings, { seenNewestFirst: waitCut })
     if (!cut.uses.length || !validateStructure(cut.messages).ok) return false
     const measured = count(cut.messages)
     const gate = decideSize(dispatchBudget, measured, settings.size_gate)
@@ -4597,6 +4804,9 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
   /** Folds whose commit the daemon acknowledged in this attempt, reconciliation
    * included. C5: this is what a `not_converged` refusal reports as progress. */
   let commits = 0
+  /** Commits of this attempt that a background fold made and this turn waited for. Their rows are the owed
+   * notice's, so the notice does not count them a second time. */
+  let backgroundCommits = 0
   /** Handles of the summaries this attempt's commits wrote, in commit order. The
    * turn's notice names them; a turn that folded nothing leaves this empty and
    * emits nothing. */
@@ -4673,6 +4883,31 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
       deadline += waited
       blocked.ms += waited
     }
+  }
+  /** Set at the turn's first wait for a summary: the wait limit counts from there, for every wait of the turn together. */
+  let waitUntil: number | undefined
+  /** Waits for `work` up to the wait limit. `undefined` means the limit passed first, and the work goes on in the
+   * background. A token that has already passed the limit is not waited for again. With the limit off, the wait is
+   * as it was. */
+  const withinLimit = async <T>(token: string, work: Promise<T>): Promise<{ value: T } | undefined> => {
+    const limitMs = deps.waitLimitMs ?? 0
+    if (limitMs <= 0) return { value: await awaitWorker(work) }
+    if (detachedOf(deps).capped.get(sessionID) === token) return undefined
+    const clock = deps.clock ?? systemClock
+    waitUntil ??= clock.now() + limitMs
+    const alarm = alarmOf(deps, Math.max(0, waitUntil - clock.now()))
+    const reached = await awaitWorker(Promise.race([work.then((value) => ({ value })), alarm.due.then(() => undefined)]))
+    alarm.cancel()
+    if (reached !== undefined) return reached
+    rememberSession(deps, detachedOf(deps).capped, sessionID, token)
+    return undefined
+  }
+  /** The limit passed before the turn was sent: send what can be sent, as the wait limit's own dispatch. True when a
+   * request was sent. */
+  const sendAtLimit = async (token: string): Promise<boolean> => {
+    const sent = await dispatchAfterRecovery("wait_limit")
+    deps.events?.append("wait_limit", sessionID, { fold: token, sent, limit_ms: deps.waitLimitMs ?? 0, blocked_ms: blocked.ms })
+    return sent
   }
   /** The closest wire deficit seen so far, and how many commits have been observed here.
    * A reply that moves closer to the window, commits work, or leaves model-free work
@@ -4769,7 +5004,13 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     // for the running fold and syncs again, which is where that fold's commit shows.
     const running = runningDetached(deps, sessionID)
     if (running !== undefined) {
-      await awaitWorker(waitForDetached(running))
+      running.gate?.open()
+      const waited = await withinLimit(running.token, waitForDetached(running))
+      if (waited === undefined) {
+        // The fold stays in the background; a request that can be sent goes now, and nothing is refused for it.
+        if (await sendAtLimit(running.token)) return true
+        await awaitWorker(waitForDetached(running))
+      }
       return
     }
     // A commit may have lost its reply since the sync that offered this fold was answered. No
@@ -4782,7 +5023,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     const earlier = late.get(sessionID)
     if (earlier?.fold === fold.token) {
       info(`fold ${fold.token}: its summary was already asked for; the turn waits for that answer`)
-      const landed = await awaitWorker(withTimeout(earlier.ended.then(() => true), settings.summariser_timeout_ms, "the earlier answer did not come").catch(() => false))
+      const work = withTimeout(earlier.ended.then(() => true), settings.summariser_timeout_ms, "the earlier answer did not come").catch(() => false)
+      const waited = await withinLimit(fold.token, work)
+      if (waited === undefined && await sendAtLimit(fold.token)) return true
+      const landed = waited !== undefined ? waited.value : await awaitWorker(work)
       if (landed) return
       if (await abandonFold(deps, sessionID, fold.token)) {
         earlier.dropped = true
@@ -4810,15 +5054,30 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     // abandoned arm below is what re-files it as the failure the fallback is owed to.
     const sections = foldSections(fold)
     tried.set(coverage.key, { sections, failed: false, retries: prior?.retries ?? 0, attempts: (prior?.attempts ?? 0) + 1 })
-    const outcome = await awaitWorker(foldOnce(
-      deps,
-      sessionID,
-      fold,
-      event?.model,
-      settings.summariser_timeout_ms,
-      notice,
-      rowsOf(messages),
-    ))
+    let outcome: FoldOutcome
+    const entry = (deps.waitLimitMs ?? 0) > 0 ? startDetachedFold(deps, sessionID, fold, event?.model, rowsOf(messages), coverage, true) : undefined
+    if (entry !== undefined) {
+      // The fold runs in the background and this turn waits for it up to the wait limit.
+      entry.gate?.open()
+      const waited = await withinLimit(entry.token, entry.done)
+      if (waited === undefined) {
+        if (await sendAtLimit(entry.token)) return true
+        outcome = await awaitWorker(entry.done)
+      } else {
+        outcome = waited.value
+      }
+      if (outcome.result === "committed") backgroundCommits++
+    } else {
+      outcome = await awaitWorker(foldOnce(
+        deps,
+        sessionID,
+        fold,
+        event?.model,
+        settings.summariser_timeout_ms,
+        notice,
+        rowsOf(messages),
+      ))
+    }
     if (outcome.result === "unresolved") {
       if (await dispatchAfterRecovery("commit_unresolved")) return true
       // C5 (c): `landCommit` wrote the record that makes the next attempt safe; the refusal follows it.
@@ -5410,16 +5669,32 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
             tried.set(spanKey, { sections, failed: false })
             // The blocks the conversation already has, read before this commit lists its projection.
             const knownBefore = knownBlocks(deps, sessionID)
-            const outcome = await awaitWorker(foldOnce(
-              deps,
-              sessionID,
-              reply.fold,
-              event?.model,
-              settings.summariser_timeout_ms,
-              notice,
-              rowsOf(messages),
-            ))
-            if (outcome.result === "unresolved") {
+            // With the wait limit on, the fold runs in the background and this turn waits for it up to the limit.
+            // Past the limit the turn dispatches the request it already has, and the commit lands later.
+            let outcome: FoldOutcome | undefined
+            const entry = (deps.waitLimitMs ?? 0) > 0 ? startDetachedFold(deps, sessionID, reply.fold, event?.model, rowsOf(messages), coverage, true) : undefined
+            if (entry !== undefined) {
+              entry.gate?.open()
+              const waited = await withinLimit(entry.token, entry.done)
+              if (waited === undefined) {
+                deps.events?.append("wait_limit", sessionID, { fold: entry.token, sent: true, limit_ms: deps.waitLimitMs ?? 0, blocked_ms: blocked.ms })
+              } else {
+                if (waited.value.result === "committed") backgroundCommits++
+                // The commit's projection is not used here: the turn re-syncs against the history the commit wrote.
+                outcome = { ...waited.value, projection: undefined }
+              }
+            } else {
+              outcome = await awaitWorker(foldOnce(
+                deps,
+                sessionID,
+                reply.fold,
+                event?.model,
+                settings.summariser_timeout_ms,
+                notice,
+                rowsOf(messages),
+              ))
+            }
+            if (outcome?.result === "unresolved") {
               // Path 4 (D1): an unresolved commit does not refuse a host array that
               // fits the message budget and leaves the answer its floor. The token
               // stays recorded above; the fitting host array is dispatched unchanged.
@@ -5455,7 +5730,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
                 })
               }
             }
-            if (outcome.result === "committed") {
+            if (outcome?.result === "committed") {
               commits++
               // The sync reply's projection was prepared before the commit, so it
               // describes a history step the daemon has already moved past. The
@@ -5519,7 +5794,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
               finalCount = settledCount
               accepted = settledOk
             }
-            if (outcome.result === "abandoned") {
+            if (outcome?.result === "abandoned") {
               // A failed attempt, re-filed so the daemon's single-summary fallback is
               // the one repeat `mayTake` still admits over this key.
               tried.set(spanKey, { sections, failed: true })
@@ -5566,7 +5841,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
           // A background commit that the turn never waited for is named here, once, with the
           // commits this turn made. Its own rows and blocks are the owed ones. While a handoff
           // holds the old view, the request does not carry the block yet and nothing is owed.
-          const rows = (foldedRows > 0 ? foldedRows : commits > 0 ? messages.length - final.length : 0) + (owed?.rows ?? 0) || messages.length - final.length
+          const rows = (foldedRows > 0 ? foldedRows : commits > backgroundCommits ? messages.length - final.length : 0) + (owed?.rows ?? 0) || messages.length - final.length
           const handles = [...new Set([...(owed?.handles ?? []), ...committedBlocks])]
           const before = sizeBefore()
           const text = foldNoticeText({
@@ -6068,6 +6343,7 @@ export const FolderOpenCode = Plugin.define({
   async setup(ctx: any) {
     const options = (ctx.options ?? {}) as Options
     const handoff = handoffModeOf(options)
+    const waitLimitMs = waitLimitOf(options)
     // Split evaluation: the host loads this plugin in the server process, which owns
     // the daemon and the folds, and again in the TUI process, which has the chat
     // surface but no session hook and no daemon binary. The TUI copy returns before
@@ -6136,6 +6412,7 @@ export const FolderOpenCode = Plugin.define({
       variants: new Map(),
       outputs: new Map(),
       enabled: true,
+      waitLimitMs,
       events,
       // A chat surface exists only in an evaluation the host gives one to; the server
       // context has none, and a null here is recorded as `shown: false` rather than

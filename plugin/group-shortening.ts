@@ -66,19 +66,39 @@ function bodyOf(part: Record<string, unknown>): Body | null {
   return null
 }
 
+// Message indexes to try, in order. With `seenNewestFirst` only the messages
+// before the last assistant message are candidates (the model has seen them),
+// newest first. Without it every message is tried oldest first.
+function messageOrder(messages: readonly Message[], seenNewestFirst: boolean): number[] {
+  if (!seenNewestFirst) return messages.map((_, index) => index)
+  let lastAssistant = -1
+  for (let index = messages.length - 1; index >= 0; index--) {
+    if (messages[index]?.role === "assistant") { lastAssistant = index; break }
+  }
+  const order: number[] = []
+  for (let index = lastAssistant - 1; index >= 0; index--) order.push(index)
+  return order
+}
+
 export async function shortenToolResults(
   messages: readonly Message[],
   resolveRow: (id: string, original: string) => Promise<number | null>,
   shouldStop: (candidate: Message[]) => boolean,
   estimate: (text: string) => number,
   settings: Pick<Settings, "summary_row_chars" | "digest_tool_head_chars" | "digest_tool_tail_chars">,
+  options: { seenNewestFirst?: boolean } = {},
 ): Promise<{ messages: Message[]; uses: GroupShorteningUse[] }> {
   let candidate = messages.slice()
   const uses: GroupShorteningUse[] = []
-  for (let mi = 0; mi < candidate.length && !shouldStop(candidate); mi++) {
+  const newestFirst = options.seenNewestFirst === true
+  for (const mi of messageOrder(messages, newestFirst)) {
+    if (shouldStop(candidate)) break
     const message = candidate[mi]
     if (message?.role !== "tool" || !Array.isArray(message.content)) continue
-    for (let pi = 0; pi < message.content.length && !shouldStop(candidate); pi++) {
+    const partCount = message.content.length
+    for (let step = 0; step < partCount; step++) {
+      if (shouldStop(candidate)) break
+      const pi = newestFirst ? partCount - 1 - step : step
       const part = message.content[pi]
       if (!part || part.type !== "tool-result" || typeof part.id !== "string" || !part.id) continue
       const body = bodyOf(part)
