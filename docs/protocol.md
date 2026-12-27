@@ -220,7 +220,7 @@ A `fold_token` from a commit whose reply was lost. The fold was applied, so `fol
 |---|---|
 | `session` | The session name. |
 | `fold` | The token from the `fold` object of the `sync` reply. |
-| `summary` | The text that replaces the covered rows. It must not be empty, and it must fit `bound_tokens`. For a merge that writes its own rules and file list, the answer is the index alone: a `Constraints:` block or `Files read:` section the answer holds is removed, and the stored summary is the daemon's parts followed by the index. |
+| `summary` | The text that replaces the covered rows. It must not be empty, and it must fit `bound_tokens`. The answer holds a `Constraints:` block with the rules its messages add, change or withdraw, then the index. The daemon writes the `Files read:` section itself: a section the answer holds is removed, and the computed one is stored after the block. In a fold of several `units` the model writes both parts itself, and the sections are stored as written. For a merge, the answer is the index alone: a `Constraints:` block or `Files read:` section it holds is removed, and the stored summary is the daemon's rules and file list followed by the index. |
 
 ### Reply
 

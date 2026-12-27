@@ -6,6 +6,7 @@
 //! `topicFallback`, with one difference: titles may run to 80 characters.
 
 use crate::fold_prompt::{closes_constraints, opens_constraints, plain};
+use crate::merge_parts::NONE_NEW;
 
 /// Longest title body kept before the ellipsis. Matches bili's constraints
 /// limit; bili's plain-summary fallback used 30, and this port uses 80 for both.
@@ -117,7 +118,7 @@ fn clean_constraint_line(line: &str) -> String {
 }
 
 /// Whether a trimmed raw line is a constraint item, a `- none` marker, the
-/// closing marker, or a bare heading. These lines never title a block.
+/// [`NONE_NEW`] line, the closing marker, or a bare heading. These lines never title a block.
 fn is_constraint_or_marker(line: &str) -> bool {
     if opens_constraints(line) || is_end_marker(line) || is_bare_heading(line) {
         return true;
@@ -125,7 +126,9 @@ fn is_constraint_or_marker(line: &str) -> bool {
     match strip_bullet(line) {
         Some(rest) => {
             let rest = plain(rest);
-            rest.eq_ignore_ascii_case("none") || is_constraint_keyword(&rest)
+            rest.eq_ignore_ascii_case("none")
+                || rest.eq_ignore_ascii_case(NONE_NEW.trim_start_matches("- "))
+                || is_constraint_keyword(&rest)
         }
         None => false,
     }
@@ -385,6 +388,16 @@ mod tests {
         assert_eq!(block_title("Fix\tthe\u{7} parser\r\nmore"), "Fix the parser");
         let out = block_title("Constraints:\nGoal: a\u{0}b\nc");
         assert!(!out.chars().any(|c| c.is_control()));
+    }
+
+    #[test]
+    fn the_none_new_line_never_titles_a_block() {
+        let alone = "Constraints:\n- none new here; rules in earlier summaries still apply\nEnd constraints.";
+        assert_eq!(block_title(alone), "(no title)");
+        let with_goal = "Constraints:\n- none new here; rules in earlier summaries still apply\nGoal: port block titles\nEnd constraints.";
+        assert_eq!(block_title(with_goal), "port block titles");
+        let emphasis = "Constraints:\n- *NONE NEW HERE; rules in earlier summaries still apply*\nRefactor the reader\n";
+        assert_eq!(block_title(emphasis), "Refactor the reader");
     }
 
     #[test]

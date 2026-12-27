@@ -187,6 +187,19 @@ carries exactly the rows of that dispatch, or, when they leave no room for the p
 covered ones. In `"view"` every summary request is cut to the rows of its dispatch, so the answer the turn is still
 writing stays out of it. A dispatch whose array cannot be stated as rows and entries clears the record.
 
+### The Constraints block and the Files read list
+
+A stored summary holds a Constraints block, then the Files read section, then the index. The daemon writes
+the first two. For a leaf summary, the block keeps the items its messages add, change or withdraw. An item
+equal to one an earlier visible summary shows is dropped, unless something was said after it that the answer
+does not say again. When nothing is left, the block holds `- none new here; rules in earlier summaries still
+apply`. A merge stores the union of its children's items, each once, in the order of their last statement.
+
+The Files read list comes from the rows the fold covers, and the file ranges come from the line numbers the
+reads show. The model's own list is replaced. A merge stores the union of its children's lists, with the line
+ranges merged. An answer with no Constraints block is stored as written, behind the list. A fold cut into
+several units is outside this: there the model writes the whole of each section.
+
 ## Former names
 
 The project was once named with an `acp` prefix. The current names are the only ones written. The former

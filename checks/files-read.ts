@@ -1,5 +1,6 @@
-// The `Files read:` index (item 6): a fold's prompt lists the files its rows read and
-// the line ranges the reads showed, and the template asks the summary to carry them.
+// The `Files read:` index (item 6): the daemon computes the files its rows read and the line
+// ranges the reads showed, and writes them into the stored summary under `Files read:`. The fold
+// prompt does not list them; it says the context manager adds the list.
 //
 //   bun checks/files-read.ts     (needs project/target/debug/folder-oc2d)
 //
@@ -13,8 +14,8 @@
 //   - src/b.ts: lines 1-10, 20-30    (a gap stays a gap)
 //   - src/c.ts: lines 1-5            (the reminder is not a line)
 //
-// in order of last read. The summary then carries that list, and a rollup over the two
-// summaries asks for the union of their lists.
+// in order of last read. The stored summary carries that list in front of its index, and a
+// rollup over the two summaries stores the union of their lists.
 //
 // The fixture uses a purpose-built policy whose gates are one token, so a fold is offered
 // at once; the shipped policy holds a fold back for growth (see expand-merged-handle.ts).
@@ -222,13 +223,28 @@ function listedLines(prompt: string): string[] {
 }
 
 const EXPECTED_FIRST = ["- src/a.ts: lines 1-80", "- src/b.ts: lines 1-10, 20-30", "- src/c.ts: lines 1-5"]
-const templateAsks = (prompt: string) =>
-  prompt.includes('Then write "Files read:" with one line per file') && prompt.includes("This section does not count toward the target.")
+const EXPECTED_SECOND = ["- src/d.ts: lines 1-3", "- src/e.ts: lines 7-9"]
+const EXPECTED_ROLLUP = [...EXPECTED_FIRST, ...EXPECTED_SECOND]
+// The prompt of a fold or a rollup that the daemon writes the list for: it says so, and holds no list.
+const daemonWritesList = (prompt: string) => prompt.includes("The context manager itself adds the list of files that were read")
+const ROLLUP_ASK = "The context manager itself puts a Constraints block and a Files read list in front of your answer"
+
+// A merge's file list is held to a share of what its summaries hold, so each index here is as long as a
+// small real one; with two short lines the merge would leave files out.
+const INDEX_PAD = `Index: ${"the review keeps each module in order and records its line. ".repeat(10)}`.trimEnd()
 
 async function commit(fold: any, summary: string): Promise<any> {
   await call({ verb: "commit", fold: fold.token, summary })
   const after = await call({ verb: "sync", target_tokens: LIMIT, deficit: 0, rows })
   return Array.isArray(after?.projection) ? after.projection : []
+}
+
+/** The stored summary that holds `marker`, from the projection the daemon shows after a commit. */
+async function storedWith(marker: string): Promise<string> {
+  const synced: any = await call({ verb: "sync", target_tokens: LIMIT, deficit: 0, rows })
+  const projection: any[] = Array.isArray(synced?.projection) ? synced.projection : []
+  const found = projection.find((entry: any) => entry.kind === "summary" && typeof entry.text === "string" && entry.text.includes(marker))
+  return typeof found?.text === "string" ? found.text : ""
 }
 
 try {
@@ -241,24 +257,17 @@ try {
   if (first === null) throw new Error(`the daemon offered no fold over the read rows: ${JSON.stringify(lastSync).slice(0, 600)}`)
   const firstPrompt = String(first.prompt ?? "")
   check("a fold is offered over the read rows", !firstPrompt.startsWith("Merge"), `prompt=${firstPrompt.length} chars`)
-  check("the fold prompt lists exactly the files and ranges the reads showed", JSON.stringify(listedLines(firstPrompt)) === JSON.stringify(EXPECTED_FIRST), JSON.stringify(listedLines(firstPrompt)))
-  check("the fold template asks for the Files read section", templateAsks(firstPrompt))
+  check("the fold prompt leaves the Files read list to the daemon, and holds no list", daemonWritesList(firstPrompt) && listedLines(firstPrompt).length === 0 && !firstPrompt.includes("Files read in this section"), JSON.stringify(listedLines(firstPrompt)))
 
-  // 2. A summary that carries the list is committed and shows in the projection.
-  const SUMMARY_1 = [
-    "Constraints:",
-    "- none",
-    "Files read:",
-    ...EXPECTED_FIRST,
-    "Goal: index the files that were read",
-    "Open objectives: none",
-  ].join("\n")
-  const projection1 = await commit(first, SUMMARY_1)
-  const shown1 = projection1.find((entry: any) => entry.kind === "summary")
+  // 2. The model writes no list. The stored summary holds the computed list in front of its index.
+  const SUMMARY_1 = ["Constraints:", "- none", "End constraints.", "", "Goal: index the files that were read", INDEX_PAD].join("\n")
+  await commit(first, SUMMARY_1)
+  const stored1 = await storedWith("Goal: index the files that were read")
   check(
-    "the committed summary keeps its Files read section in the projection",
-    typeof shown1?.text === "string" && shown1.text.includes("- src/b.ts: lines 1-10, 20-30"),
-    `summaries=${projection1.filter((entry: any) => entry.kind === "summary").length}`,
+    "the stored summary holds the exact computed list of files and ranges, after its Constraints block",
+    stored1 ===
+      ["Constraints:", "- none", "End constraints.", "", "Files read:", ...EXPECTED_FIRST, "", "Goal: index the files that were read", INDEX_PAD].join("\n"),
+    JSON.stringify(stored1).slice(0, 300),
   )
 
   // 3. Second batch of reads, a second summary.
@@ -278,15 +287,17 @@ try {
   }
   if (second === null) throw new Error("the daemon offered no second fold")
   const secondPrompt = String(second.prompt ?? "")
-  check(
-    "the second fold lists only its own rows' files",
-    JSON.stringify(listedLines(secondPrompt)) === JSON.stringify(["- src/d.ts: lines 1-3", "- src/e.ts: lines 7-9"]),
-    JSON.stringify(listedLines(secondPrompt)),
-  )
-  const SUMMARY_2 = ["Constraints:", "- none", "Files read:", "- src/d.ts: lines 1-3", "- src/e.ts: lines 7-9", "Goal: the next two files", "Open objectives: none"].join("\n")
+  check("the second fold's prompt leaves the Files read list to the daemon", daemonWritesList(secondPrompt) && listedLines(secondPrompt).length === 0)
+  const SUMMARY_2 = ["Constraints:", "- none", "End constraints.", "", "Goal: the next two files", INDEX_PAD].join("\n")
   await commit(second, SUMMARY_2)
+  const stored2 = await storedWith("Goal: the next two files")
+  check(
+    "the second stored summary holds exactly the list of its own rows' files",
+    stored2 === ["Constraints:", "- none", "End constraints.", "", "Files read:", ...EXPECTED_SECOND, "", "Goal: the next two files", INDEX_PAD].join("\n"),
+    JSON.stringify(stored2).slice(0, 300),
+  )
 
-  // 4. Two summaries stand, so a rollup is offered. Its prompt holds both lists and asks for the union.
+  // 4. Two summaries stand, so a rollup is offered. Its prompt holds both summaries and asks for an index only.
   let rollup: any = null
   for (let attempt = 0; attempt < 6 && rollup === null; attempt += 1) {
     const offered = await proposal()
@@ -295,13 +306,13 @@ try {
   }
   if (rollup === null) throw new Error("the daemon offered no rollup over the two summaries")
   const rollupPrompt = String(rollup.prompt ?? "")
+  check("the rollup prompt says the daemon writes the Constraints block and the Files read list", rollupPrompt.includes(ROLLUP_ASK) && !rollupPrompt.includes("Files read in this section"))
+  await commit(rollup, "Goal: the two summaries\nOpen objectives: none")
+  const storedRollup = await storedWith("Goal: the two summaries")
   check(
-    "the rollup prompt holds both children's lists",
-    rollupPrompt.includes("- src/a.ts: lines 1-80") && rollupPrompt.includes("- src/c.ts: lines 1-5") && rollupPrompt.includes("- src/d.ts: lines 1-3") && rollupPrompt.includes("- src/e.ts: lines 7-9"),
-  )
-  check(
-    "the rollup template asks for the union of the Files read sections",
-    rollupPrompt.includes("union of the input summaries' \"Files read:\" sections") && rollupPrompt.includes("with the line ranges merged"),
+    "the rollup stores the union of its two summaries' lists, every file and range",
+    storedRollup === ["Constraints:", "- none", "End constraints.", "", "Files read:", ...EXPECTED_ROLLUP, "", "Goal: the two summaries", "Open objectives: none"].join("\n"),
+    JSON.stringify(storedRollup).slice(0, 400),
   )
 } catch (error) {
   failures += 1

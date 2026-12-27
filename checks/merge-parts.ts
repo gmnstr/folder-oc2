@@ -9,8 +9,10 @@
 //
 //   round 1: two leaves with rules and reads. The merge prompt asks for the index alone and
 //            states the room left for it. An empty index is refused; the retry takes an index
-//            alone, which is stored with both parts in front. A repeated commit is a repeat.
-//            The prompt shown above the conversation is the same template.
+//            alone, which is stored with both parts in front. The rules are joined once each, in
+//            the order of their last statement: a rule the second leaf repeats comes after the
+//            permission the first leaf stated, which the second leaf does not repeat. A repeated
+//            commit is a repeat. The prompt shown above the conversation is the same template.
 //   round 2: two more leaves. An answer that is over the room is refused with over_bound; the
 //            retry writes the sections anyway, and they are stored once, without doubles.
 //   round 3: a leaf with no Constraints block. The merge over it keeps the whole-document prompt
@@ -216,7 +218,7 @@ try {
   const merge1Prompt = String(merge1.prompt)
   check("the merge asks for its index only, and does not ask for the union of the rules", merge1Prompt.includes(INDEX_ASK) && !merge1Prompt.includes(WHOLE_ASK), `prompt=${merge1Prompt.length} chars`)
   check("the merge prompt states the room left for the index", merge1Prompt.includes(`longer than ${merge1.bound_tokens} tokens is refused`), `bound_tokens=${merge1.bound_tokens}`)
-  check("the merge prompt still shows each leaf's list of files", merge1Prompt.includes("- src/adapters/adapter-001.ts: lines 1-5") && merge1Prompt.includes("- src/a.ts: lines 1-3"))
+  check("the merge prompt still shows each leaf's list of files, in the merged form", merge1Prompt.includes("- src/adapters/adapter-*.ts: 001 1-5, 002 1-5") && merge1Prompt.includes("- src/a.ts: lines 1-3"))
 
   const inView: any = await call({ verb: "sync", target_tokens: LIMIT, deficit: 0, rows, prompt_in_view: true })
   const inViewPrompt = String(inView?.fold?.prompt_in_view ?? "")
@@ -233,8 +235,8 @@ try {
   check("the stored merge holds the union of the rules, then the list of files, then the index", stored1.startsWith(
     [
       "Constraints:",
-      "- rule: keep the tests green (user, m1)",
       "- allowed: run bun test in the repository root (user, m1)",
+      "- rule: keep the tests green (user, m1)",
       "- lifted: run bun test in the repository root was withdrawn (user, m4)",
       "End constraints.",
       "",

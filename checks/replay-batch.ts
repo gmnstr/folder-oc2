@@ -141,7 +141,9 @@ const WORKLOAD = ["--workload", "prose", "--turns", "160", "--context", "128000"
 const STUB_BASIS: Record<number, { batched: number; frozen: number }> = {
   // Re-recorded after the no-tools line went on the first summary attempt: each summary prompt grows by
   // its 55 characters, 9 of them on batched and 12 on frozen (495 and 660 characters).
-  1: { batched: 1050453, frozen: 975921 },
+  // Frozen re-recorded when a one-unit fold moved to the v5.1 template, 77 characters longer than v4.2: its
+  // 8 folds grow by 616 characters. Batched folds and merges keep their prompts.
+  1: { batched: 1050453, frozen: 976537 },
 }
 
 let failures = 0
