@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url"
 import { equal, ok, deepEqual, notEqual } from "node:assert/strict"
 import { buildSchedule, checkInterleaving, parseRepeats, rotatedArms } from "../src/schedule"
 import { loadManifest, loadScoringForTask, loadFactsForTask, loadProbesForTask } from "../src/manifest"
-import { buildCleanEnv } from "../src/config"
+import { Database } from "bun:sqlite"
+import { buildCleanEnv, resolveProviderCredential } from "../src/config"
 import { computeRequestCost, sha256Hex } from "../src/util"
 import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts, hashFolderPackage, verifyPinnedDaemonProvenance, verifyPinnedPackageProvenance, verifyPinnedArmConfiguration, resolveDefaults } from "../src/runner"
 import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } from "../src/grading"
@@ -2107,6 +2108,14 @@ async function main(): Promise<void> {
     const plan = planFor({ OPENCODE_API_KEY: "zen-key-not-for-go", OPENCODE_GO_API_KEY: "go-dummy" })
     deepEqual(plan.secretEnv, { OPENCODE_GO_API_KEY: "go-dummy" })
     equal(planFor({ OPENCODE_API_KEY: "zen-key-not-for-go" }).credential.used, false, "the other service's key is not taken for Go")
+    const dbPath = join(workRoot, "store.db")
+    const store = new Database(dbPath)
+    store.query("create table credential (integration_id text, value text, active integer)").all()
+    store.query("insert into credential values ('opencode-go', ?, 1)").all(JSON.stringify({ type: "key", key: "stored-dummy" }))
+    store.close()
+    const fromStore = resolveProviderCredential({ source: "db", provider: "opencode-go", dbPath, parentEnv: { OPENCODE_GO_API_KEY: "old-env-dummy" } })
+    deepEqual(fromStore.env, { OPENCODE_GO_API_KEY: "stored-dummy" }, "the stored key wins over one in the environment")
+    equal(resolveProviderCredential({ source: "db", provider: "opencode-go", dbPath: join(workRoot, "none.db"), parentEnv: { OPENCODE_GO_API_KEY: "old-env-dummy" } }).used, false, "no stored key: refused, not taken from the environment")
     const cfg = plan.config as Record<string, any>
     const entry = cfg.provider["opencode-go"]
     equal(entry.npm, "@ai-sdk/openai")

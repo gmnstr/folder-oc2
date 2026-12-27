@@ -157,7 +157,9 @@ export function resolveProviderCredential(options: CredentialOptions): { env: Re
       note: `${spec.envName} absent, ${dbResult.note}, and no ${spec.authKey} key in auth.json; provider ${spec.provider} credential unavailable`,
     }
   }
-  if (fromEnv) {
+  // OpenCode signs in to Go with its stored key, and the environment may hold an old one, so "db" means the
+  // store alone here. An old key in the environment would fail the run at its first request.
+  if (fromEnv && spec.provider !== "opencode-go") {
     return { env: { [spec.envName]: fromEnv }, source: "env", used: true, note: "injected from parent environment; DB not read" }
   }
   const dbResult = readDbCredential(options.dbPath, spec.integrationId)
