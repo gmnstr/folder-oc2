@@ -21,7 +21,7 @@ Formerly `acp-oc2`, the first client of folder (formerly `acp-rust`).
 - The original rows stay in the store. `fold_expand` reads them back, and `fold_search` finds where earlier material was condensed.
 - If the daemon cannot be reached, the plugin leaves the request as OpenCode built it, unless that request is over budget. Then it is refused, not sent.
 
-Summaries are written in the background ("detached") in the `bili` profile: a turn that fits is not held up; a turn that does not fit waits. Search has a scope behind summaries, and expand accepts a row range.
+Summaries are written in the background ("detached") in the `bili` profile: a turn that fits is not held up; a turn that does not fit waits up to `waitLimitMs` and then goes out, with long tool results shortened when it needs the room. Search has a scope behind summaries, and expand accepts a row range.
 
 The wire protocol is in [docs/protocol.md](docs/protocol.md).
 
@@ -73,6 +73,8 @@ The plugin's `id` is `folder-oc2`.
 | `backend` | `folder-oc2d` | the daemon binary |
 | `stateDir` | `.folder-oc2` under the project directory | journals, locks and lineage files |
 | `contextLimit` | read from the model list | the model's window, when it cannot be read |
+| `waitLimitMs` | `8000` | the most milliseconds a turn waits for a summary. `0` turns the wait limit and the second summary call off. See [docs/settings.md](docs/settings.md#the-wait-limit) |
+| `waitLimitAnswerTokens` | `4096` | the answer room a request sent at the wait limit aims for; `0` aims for the floor only. A change needs an OpenCode restart, not a rebuild. See [docs/settings.md](docs/settings.md#the-wait-limit) |
 | `nativeCompaction` | not set | must be `"off"`. The plugin declines to manage a session while OpenCode's own compaction is on |
 | `profile` | `bili` | the policy profile, `bili` or `pressure` |
 | `settingsFile` | the shipped policy | a policy file of your own, in place of the profile |

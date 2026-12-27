@@ -200,6 +200,17 @@ reads show. The model's own list is replaced. A merge stores the union of its ch
 ranges merged. An answer with no Constraints block is stored as written, behind the list. A fold cut into
 several units is outside this: there the model writes the whole of each section.
 
+## The wait limit
+
+The limit is the plugin option `waitLimitMs` (see [settings.md](settings.md#the-wait-limit)). `ContextDeps` holds it, and it is set at setup. With the limit on, a fold a turn needs is started through `startDetachedFold(..., forced = true)`. It takes the same background path as a detached fold, so the turn can wait on it with a bound. `forced` skips only the failed-state check.
+
+- `withinLimit(token, work)` waits for the fold's promise until the turn's deadline. The deadline is set at the turn's first wait, so all waits of the turn share it. The alarm comes from an injected `WaitClock`, so the checks can advance time. When the alarm wins, the token is written to `DetachedState.capped` for the session. Later waits for that token return at once. The wait runs inside `awaitWorker`, so `blocked_ms` counts it.
+- `sendAtLimit(token)` calls `dispatchAfterRecovery("wait_limit")`. That cause uses `shortenToolResults` with 8,000-character rows and `seenNewestFirst`. Every other cause keeps the 40,000-character rule, oldest first. The option `waitLimitAnswerTokens` is the room it aims for, and the event's `answer_tokens` is the room sent. When nothing can be sent, the turn waits on the same promise through `awaitWorker`.
+- `askWithDuplicate` wraps every ask in `summaryWork`: the first attempt and the no-text retry, on the session route and on the stateless route. At the limit it starts the second call, if `mayAskSummary` allows it. `wanted.duplicated` allows one per fold. The first answer with text sets `wanted.answered`, and then nothing more is asked. The other call is released at once.
+- Two marks exist for one session. The session route keeps one `ArmedSummary` per session, and the duplicate sits in `armed.second` with its own mark. The generate hook takes the entry whose mark it found. A released entry has its mark cleared and its watch stopped, so a call that never ends leaves no hook behind.
+- A tool call seen in either answer counts for both. `watchToolCalls` cannot tell two calls in one session apart. A call in either answer marks both, so the cost is a second request, and no call gets through.
+- `wanted.open` is the set of attempts still running. A timeout records every attempt in the set as `timeout`. A call that ends after that is still recorded with its own usage.
+
 ## Former names
 
 The project was once named with an `acp` prefix. The current names are the only ones written. The former

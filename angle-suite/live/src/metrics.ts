@@ -15,6 +15,7 @@ import { ANGLE_IDS } from "./types"
 import { buildExtension5, rawRunTokenTotals } from "./extension"
 import { gradeNeedleFacts, gradeProbes, gradeQuality, gradeRemember, needleCounts } from "./scoring"
 import { extractShorteningEvidence, summarizeShorteningForReport } from "./shortening"
+import { extractWaitingEvidence } from "./waiting"
 import {
   PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
   asNumber,
@@ -792,6 +793,9 @@ export function computeRunMetrics(raw: RawLiveRun, ctx: MetricsContext, rawDir: 
       finalOutput: raw.finalOutput,
       toolCalls: Array.isArray(raw.toolCalls) ? raw.toolCalls : [],
     })
+  const waiting = raw.waiting && raw.waiting.schema_version === "angle-suite.live.waiting.v1"
+    ? raw.waiting
+    : extractWaitingEvidence({ arm: raw.arm, managerEvents: Array.isArray(raw.managerEvents) ? raw.managerEvents : [] })
   return {
     schema_version: "angle-suite.live.metrics.v1",
     run_id: raw.run_id,
@@ -822,6 +826,7 @@ export function computeRunMetrics(raw: RawLiveRun, ctx: MetricsContext, rawDir: 
       : null,
     extension5: raw.extension5,
     shortening,
+    waiting,
     details: {
       model: raw.model,
       fixture: raw.fixture,

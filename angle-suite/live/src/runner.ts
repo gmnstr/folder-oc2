@@ -9,6 +9,7 @@ import { materializeFixture } from "./fixture"
 import { runFakeAdapter } from "./fake"
 import { runLiveAdapter } from "./live"
 import { extractShorteningEvidence } from "./shortening"
+import { extractWaitingEvidence } from "./waiting"
 import { loadFactsForTask, loadManifest, loadProbesForTask, loadScoringForTask } from "./manifest"
 import { computeRunMetrics } from "./metrics"
 import { buildSchedule, checkInterleaving, parseRepeats } from "./schedule"
@@ -832,6 +833,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
         status_final: "blocked",
         extension5: {} as RawLiveRun["extension5"],
         shortening: extractShorteningEvidence({ arm: entry.arm, reason: `fixture materialization failed: ${fixture.errors.join("; ") || "commit verification failed"}` }),
+        waiting: extractWaitingEvidence({ arm: entry.arm }),
         seed,
       }
       writeJsonSync(join(runDir, "raw.json"), raw)
@@ -1156,6 +1158,7 @@ function blockedRaw(input: {
     status_final: "blocked",
     extension5: {} as RawLiveRun["extension5"],
     shortening: extractShorteningEvidence({ arm: input.entry.arm, reason: input.reason }),
+    waiting: extractWaitingEvidence({ arm: input.entry.arm }),
     seed: input.seed,
   }
 }
@@ -1317,6 +1320,15 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
     lines.push(`| ${g.task} | ${g.arm} | ${g.measuredRuns}/${g.runs} | ${g.measuredRuns > 0 ? g.countSum : "unavailable"} | ${g.exactCharUses}/${g.unknownCharUses} | ${g.exactTokenUses}/${g.unknownTokenUses} | ${g.tokenStates.length > 0 ? g.tokenStates.join(",") : "unavailable"} |`)
   }
   lines.push("")
+  lines.push("## Waiting, shortening and duplicate calls per run", "")
+  lines.push("Waits come from the folder plugin's admission events. `unavailable` means the run did not measure it, never zero; `n/a` means the arm has no folder admission. Seconds to one decimal. Duplicate cost is the sum of known summary costs.", "")
+  lines.push("| run | task | arm | state | turns | turns that waited | waited s | longest wait s | waits over 8 s | limit reached | limit reached but nothing could be sent | lowest answer room at the limit | shortened turns (at the limit) | shortened results | summary calls | duplicate calls | duplicates that answered | duplicate cost USD |")
+  lines.push("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+  for (const m of metrics) {
+    const cells = waitingCells(m.waiting)
+    lines.push(`| ${m.run_id} | ${m.task} | ${m.arm} | ${cells.join(" | ")} |`)
+  }
+  lines.push("")
   lines.push("## Arm-level angle medians (measured runs only)")
   lines.push("")
   const agg = aggregateAngles(metrics) as Record<string, { task: string; arm: string; runs: number; angles: Record<string, { median: number | null; mean: number | null; n_measured: number; n_runs: number }> }>
@@ -1369,6 +1381,33 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
   lines.push("")
   lines.push("Secrets: never logged; generated clean env configs and logs are redacted; credential values excluded from evidence.")
   writeTextSync(join(outDir, "report.md"), lines.join("\n") + "\n")
+}
+
+/** The 15 data cells of the waiting row: state first, then the counts. */
+function waitingCells(w: RunMetrics["waiting"]): string[] {
+  const cells = 15
+  if (!w.applicable) return Array.from({ length: cells }, () => "n/a")
+  if (w.state !== "measured") return Array.from({ length: cells }, () => "unavailable")
+  const num = (v: number | null): string => (v === null ? "unavailable" : String(v))
+  const sec = (ms: number | null): string => (ms === null ? "unavailable" : (ms / 1000).toFixed(1))
+  return [
+    "measured",
+    num(w.turns),
+    num(w.waitedTurns),
+    sec(w.waitedMs),
+    sec(w.longestWaitMs),
+    num(w.over8sTurns),
+    num(w.limitReached),
+    num(w.limitNotSent),
+    // `?? null`: a record written before the field has no value here, and reads as unavailable.
+    num(w.lowestAnswerTokens ?? null),
+    `${num(w.shortenedTurns)} (${num(w.shortenedTurnsAtLimit)} at limit)`,
+    num(w.shortenedResults),
+    num(w.summaryCalls),
+    num(w.duplicateCalls),
+    num(w.duplicateAnswered),
+    w.duplicateCostUsd === null ? "unavailable" : w.duplicateCostUsd.toFixed(6),
+  ]
 }
 
 function fmt(v: number | null | undefined): string {

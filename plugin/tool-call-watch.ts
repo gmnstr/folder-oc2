@@ -49,8 +49,9 @@ export interface ToolCallWatch {
  * not skipped. A response in no format this knows is never cut off. The timer does not wait for a
  * chunk, so a silent stream still reaches it.
  *
- * Two such calls at a time in one session cannot be told apart. A tool call in either then counts for
- * both, which costs a second request and never lets a call through. */
+ * A fold has at most one summary call in flight plus one duplicate (`askWithDuplicate`), so two such calls
+ * can be in flight in one session. Two calls at a time cannot be told apart: a tool call in either then
+ * counts for both, which costs a second request and never lets a call through. */
 export async function watchToolCalls(ctx: any, sessionID: string, abandonAfterMs?: number): Promise<ToolCallWatch> {
   const state = { seen: false, called: false, abandoned: false, stopped: false }
   let resolveAbandoned: () => void = () => {}

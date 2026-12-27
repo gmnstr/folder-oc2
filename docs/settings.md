@@ -25,6 +25,8 @@ with the value in the table for the profile named.
 | `settingsFile` | The path to a policy file of your own. It is resolved to a real path, and it must be a regular file. |
 | `stateDir` | The state directory. It is resolved once, at setup, to an absolute path. The default is `.folder-oc2` under the project directory. |
 | `handoff` | Experimental. `"view"`, `"on"` or `"off"`. The default is `"view"`. See below. |
+| `waitLimitMs` | The most whole milliseconds a turn waits for a summary. Absent means `8000`. `0` turns the wait limit and the second summary call off. Any other value that is not a whole number of zero or more is refused at setup. See [The wait limit](#the-wait-limit). |
+| `waitLimitAnswerTokens` | The answer room, in whole tokens, that a request sent at the wait limit aims for. Absent means `4096`. `0` aims for the `output_floor_tokens` floor only. Any other value that is not a whole number of zero or more is refused at setup. A change takes effect when OpenCode is restarted; no rebuild is needed. See [The wait limit](#the-wait-limit). |
 
 `profile` and `settingsFile` cannot be given together. The plugin refuses both with
 `name a settings profile or a settings file, not both`.
@@ -36,9 +38,33 @@ setup and leaves context management off for that session. It does not fall back 
 
 A summary request goes through the session. It carries the session's system prompt and tools, then only the fold prompt, which quotes the rows it covers. With `handoff` set to `"view"` or `"on"`, the request can name those rows in the view above it instead (see [handoff](#handoff)). The prompt forbids tool calls in words. An answer without text is asked for once more, and so is one that came with a tool call: the text beside a call is not the summary. OpenCode returns the text alone, so the plugin looks for the call in the provider's response as it passes, and changes nothing in it. The request states an output limit (`fold_output_floor_tokens`). The summary is written at the session's own variant: `session.generate` takes no model, and the host's model hook does not say which request it is asked about. A session at a high reasoning variant therefore gets slower summaries. `detached_folds: 1` keeps a turn that fits from waiting for them.
 
-The plugin falls back to OpenCode's stateless call when the host has no `session.generate` or no generate hook, when it does not show the plugin the response (a provider it does not call over HTTP; the model's later summaries then use the stateless call at once), when the request fails, or when the window has no room for the prompt and the full answer. That call takes only a prompt and a model: it carries no tools, and it runs under the host's own output limit. When the session runs at the `high` variant and the model has a `low` one, this call is written at `low`.
+The plugin falls back to OpenCode's stateless call when the host has no `session.generate` or no generate hook, when it does not show the plugin the response (a provider it does not call over HTTP; the model's later summaries then use the stateless call at once), when the request fails, or when the window has no room for the prompt and the full answer. A failed request does not fall back while another request of the same fold is still running. That call takes only a prompt and a model: it carries no tools, and it runs under the host's own output limit. When the session runs at the `high` variant and the model has a `low` one, this call is written at `low`.
 
-The `usage` event records each summary request: an answer without text and its second request, or a failed request and its fallback, are two events. A request the fold stopped waiting for is recorded as `timeout`, without the tokens it may still use. `variant` is the variant the request was served at. `output_limit` is the limit the request carried, `usage` and `costUsd` are what OpenCode reported. These last three are null for the stateless call. OpenCode adds the cost of summaries that go through the session to the session's total.
+The `usage` event records each summary request: an answer without text and its second request, or a failed request and its fallback, are two events. A request the fold stopped waiting for is recorded as `timeout`, without the tokens it may still use. A duplicate that loses the race is recorded with its own usage when it ends. `duplicate` is true for the second request a fold makes at the wait limit. `variant` is the variant the request was served at. `output_limit` is the limit the request carried, `usage` and `costUsd` are what OpenCode reported. These last three are null for the stateless call. OpenCode adds the cost of summaries that go through the session to the session's total.
+
+### The wait limit
+
+A turn waits for a summary for at most `waitLimitMs` in all, as long as it has a request it can send. The limit covers every wait of one turn together. The first wait of a turn starts the clock, and later waits in that turn use what is left. A later turn does not wait again for a fold whose limit has passed.
+
+When the limit passes, the plugin sends what it can send. It aims for the answer room `waitLimitAnswerTokens` (4,096 by default), capped at the most the model can answer, and never less than `output_floor_tokens`:
+
+- First, the whole request, if it leaves that room.
+- Otherwise, a copy with each tool result over 8,000 characters shortened. The newest results the model has already seen are shortened first, until the room is reached. Only results that `fold_expand` can return are shortened. The stored rows do not change.
+- If shortening cannot reach the room, the request goes out whole when the floor is met, and otherwise shortened just enough to meet the floor.
+
+With `waitLimitAnswerTokens` at `0`, the plugin aims for the floor only. The shortening at 40,000 characters, oldest first, is the last resort. It is unchanged for every other request.
+
+A turn whose request cannot be made to fit waits on, because that request cannot be sent. A running summary is no reason to refuse the turn.
+
+When the summary call is still running at the limit, the plugin starts one duplicate summary call for that fold. A fold gets at most one duplicate. The duplicate is one more paid summary request, and it is counted in `usage` with `duplicate` set. The first answer with text wins. An answer with no text does not win, so the plugin waits for the other call. The losing call is released at once. If it ends later, its usage is still recorded.
+
+With `waitLimitMs` at `0`, the turn waits for the fold as long as the fold takes, and no duplicate call is made.
+
+The limit adds these events:
+
+- `wait_limit` `{fold, sent, limit_ms, blocked_ms, answer_tokens}`: the fold's token, whether the turn was sent, the limit, the time the turn was blocked, and the answer room the request was sent with (`answer_tokens`, a number, or null when nothing was sent).
+- `summary_duplicate` `{fold, after_ms}`: the fold, and the time before the duplicate call started.
+- `duplicate` on `usage`: true for the duplicate summary request.
 
 ### handoff
 
@@ -48,7 +74,7 @@ The `usage` event records each summary request: an answer without text and its s
 - `"on"`: the same hooks and the same timing for the summary. In addition, after a background fold commits, the conversation keeps its old view for now. New messages are added to that view as they arrive. The next fold's summary request then carries the new view in front of its prompt. When that request has finished, the conversation switches to the new view.
 - `"off"`: no handoff hooks are registered, and the requests are what they were before this option existed.
 
-A background fold waits for its turn in `"on"`, and in `"view"` unless its covered rows are in the view last sent. The wait ends at the first of these: the turn's answer begins, the session's next context call, a forced turn that needs the fold, dispose of the plugin, or 30 seconds. The fold's `summariser_timeout_ms` counts from the moment the summary is asked for.
+A background fold waits for its turn in `"on"`, and in `"view"` unless its covered rows are in the view last sent. The wait ends at the first of these: the turn's answer begins, the session's next context call, a forced turn that needs the fold, dispose of the plugin, or 30 seconds. The fold's `summariser_timeout_ms` counts from the moment the summary is asked for. A wait for a fold also ends at the wait limit, which is shorter in most turns (see [The wait limit](#the-wait-limit)).
 
 A fold changes the start of the next request, so the provider's prompt cache usually misses once. The handoff makes an attempt to reuse the cache. It is not a guarantee. The handoff is experimental.
 
