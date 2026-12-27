@@ -16,8 +16,10 @@ import type {
   TaskDef,
   ToolCallRec,
   UsageRec,
+  WaitingEvidenceRec,
 } from "./types"
 import { extractShorteningEvidence } from "./shortening"
+import { extractWaitingEvidence } from "./waiting"
 import {
   PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON,
   asNumber,
@@ -1285,6 +1287,13 @@ export function classifyProviderQuotaRefusal(status: RunStatus, reason: string |
   return isProviderQuotaRefusalText([reason ?? "", ...errors].join("\n"))
 }
 
+/** The blocked time a run reports. Folder uses the waits its own admissions measured;
+ * other arms keep the caller's value. */
+export function foldBlockedFor(input: { arm: LiveRunOptions["arm"]; waiting: WaitingEvidenceRec; fallback: number }): number {
+  if (input.arm === "folder" && input.waiting.state === "measured") return input.waiting.waitedMs ?? 0
+  return input.fallback
+}
+
 function buildRaw(input: {
   options: LiveRunOptions
   requests: RequestRec[]
@@ -1307,7 +1316,9 @@ function buildRaw(input: {
   const { options } = input
   const wallMs = Date.now() - input.t0
   const providerMs = Math.min(input.providerMs, wallMs)
-  const localMs = Math.max(0, wallMs - providerMs - input.foldBlockedMs)
+  const waiting = extractWaitingEvidence({ arm: options.arm, managerEvents: input.managerEvents })
+  const foldBlockedMs = foldBlockedFor({ arm: options.arm, waiting, fallback: input.foldBlockedMs })
+  const localMs = Math.max(0, wallMs - providerMs - foldBlockedMs)
   const { rawRunTokenTotals, buildExtension5 } = require_ext()
   const base: RawLiveRun = {
     schema_version: "angle-suite.live.raw.v1",
@@ -1325,8 +1336,8 @@ function buildRaw(input: {
     wallMs,
     providerMs,
     localMs,
-    foldBlockedMs: input.foldBlockedMs,
-    foldBlockedBuckets: input.foldBlockedMs > 0 ? { manager: input.foldBlockedMs } : {},
+    foldBlockedMs,
+    foldBlockedBuckets: foldBlockedMs > 0 ? { manager: foldBlockedMs } : {},
     requests: input.requests,
     folds: input.folds,
     toolCalls: input.toolCalls,
@@ -1355,6 +1366,7 @@ function buildRaw(input: {
       toolCalls: input.toolCalls,
       toolResultTexts: input.toolResultTexts,
     }),
+    waiting,
     seed: options.seed,
   }
   base.extension5 = buildExtension5(base)

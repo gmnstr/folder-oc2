@@ -12,10 +12,11 @@ import { buildCleanEnv } from "../src/config"
 import { computeRequestCost, sha256Hex } from "../src/util"
 import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts, hashFolderPackage, verifyPinnedDaemonProvenance, verifyPinnedPackageProvenance, verifyPinnedArmConfiguration, resolveDefaults } from "../src/runner"
 import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } from "../src/grading"
+import { extractWaitingEvidence } from "../src/waiting"
 import { ANGLE_IDS, ARMS, type Arm, type ManagerEventRec, type RawLiveRun, type RequestRec, type ResolvedCaps } from "../src/types"
 import { loadBaselineConstants } from "../src/config"
 import { Budget } from "../src/budget"
-import { categorizeTool, classifySessionTerminalEvent, fetchSessionMessages, foldCommitEvents, foldsFromManager, parseMessages, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
+import { categorizeTool, classifySessionTerminalEvent, fetchSessionMessages, foldBlockedFor, foldCommitEvents, foldsFromManager, parseMessages, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
 import { computeAngles, computeRunMetrics, type MetricsContext } from "../src/metrics"
 import { extractShorteningEvidence, parseShorteningMarker, summarizeShorteningForReport } from "../src/shortening"
 import { PREFLIGHT_FOLD_USAGE_UNAVAILABLE_REASON } from "../src/util"
@@ -399,6 +400,11 @@ async function main(): Promise<void> {
     for (const id of ANGLE_IDS) ok(report.includes(id), `report missing angle ${id}`)
     ok(report.includes("measured") && report.includes("unavailable"))
     ok(report.includes("## Shortening uses (daemon shortening / D2)"), "report must include shortening-use table")
+    const waitingHeading = "## Waiting, shortening and duplicate calls per run"
+    ok(report.includes(waitingHeading), "report must include the per-run waiting table")
+    const waitingSection = report.slice(report.indexOf(waitingHeading)).split("\n## ")[0]!
+    const waitingRows = waitingSection.split("\n").filter((line) => line.startsWith("| ") && !line.startsWith("| run |"))
+    equal(waitingRows.length, res.stopReport.completed, "one waiting row per run")
     ok(!report.includes("bili proxy port(s) still listening"), "fake run must not emit bili proxy port cleanup warning")
     const schedule = JSON.parse(readFileSync(join(out, "schedule.json"), "utf8")) as { order: Array<{ arm: string }> }
     ok(checkInterleaving(schedule as never).ok)
@@ -2388,6 +2394,68 @@ async function main(): Promise<void> {
       equal(folds.filter((f) => f.beforeContext !== null).length, 2, "one fold per notice carries the turn's sizes")
     }
     equal(foldCommitEvents("bili", "fold aa-1: committed in 5 ms").length, 0)
+  })
+
+  await check("waiting evidence: measured counts cover every field from a hand-made event list", () => {
+    const ev = (seq: number, kind: string, detail: Record<string, unknown>): ManagerEventRec => ({ seq, tMs: seq, kind, arm: "folder", tokens: null, raw: null, detail })
+    const use = { kind: "marker", route: "r", row: 1, seq: 1, charsRemoved: 10, markerPresent: true, retrievalPresent: true }
+    const events = [
+      ev(1, "admission", { blocked_ms: 0 }),
+      ev(2, "admission", { blocked_ms: 9000, reason: "wait_limit", sent: true, shorteningUses: [use, use] }),
+      ev(3, "admission", { blocked_ms: 4000, shorteningUses: [] }),
+      ev(4, "admission", { blocked_ms: 1000, reason: "wait_limit", shorteningUses: [use] }),
+      ev(5, "wait_limit", { sent: true }),
+      ev(6, "wait_limit", { sent: false }),
+      ev(7, "refusal", { blocked_ms: 5000 }),
+      ev(8, "summary_duplicate", {}),
+      ev(9, "usage", { call: "summary", outcome: "answered", duplicate: false, costUsd: 0.002 }),
+      ev(10, "usage", { call: "summary", outcome: "answered", duplicate: true, costUsd: 0.003 }),
+      ev(11, "usage", { call: "summary", outcome: "empty", duplicate: true, costUsd: null }),
+      ev(12, "usage", { call: "summary", outcome: "failed", duplicate: false, costUsd: null }),
+      ev(13, "usage", { call: "grade", costUsd: 1 }),
+    ]
+    deepEqual(extractWaitingEvidence({ arm: "folder", managerEvents: events }), {
+      schema_version: "angle-suite.live.waiting.v1", applicable: true, state: "measured", reason: null,
+      turns: 4, waitedTurns: 4, waitedMs: 19000, longestWaitMs: 9000, over8sTurns: 1,
+      limitReached: 2, limitNotSent: 1, shortenedTurns: 2, shortenedResults: 3, shortenedTurnsAtLimit: 2,
+      summaryCalls: 4, duplicateCalls: 1, duplicateAnswered: 1, duplicateCostUsd: 0.003,
+    })
+  })
+
+  await check("waiting evidence: no admission waits gives unavailable with null numbers, never zero", () => {
+    const usage: ManagerEventRec = { seq: 1, tMs: 1, kind: "usage", arm: "folder", tokens: null, raw: null, detail: { call: "summary", outcome: "answered", duplicate: false, costUsd: 0.001 } }
+    const noWait: ManagerEventRec = { ...usage, kind: "admission", detail: { reason: "x" } }
+    for (const managerEvents of [undefined, [usage], [noWait]]) {
+      const w = extractWaitingEvidence({ arm: "folder", managerEvents })
+      equal(w.applicable, true)
+      equal(w.state, "unavailable")
+      ok(w.reason !== null, "unavailable names its reason")
+      for (const [key, value] of Object.entries(w)) {
+        if (["schema_version", "applicable", "state", "reason"].includes(key)) continue
+        equal(value, null, `${key} is null when unavailable`)
+      }
+    }
+  })
+
+  await check("waiting evidence: control, bili and folder-frozen arms are not applicable", () => {
+    const admission: ManagerEventRec = { seq: 1, tMs: 1, kind: "admission", arm: "folder", tokens: null, raw: null, detail: { blocked_ms: 9000 } }
+    for (const arm of ["control", "bili", "folder-frozen"] as const) {
+      const w = extractWaitingEvidence({ arm, managerEvents: [admission] })
+      equal(w.applicable, false, `${arm} applicable`)
+      equal(w.state, "unavailable", `${arm} state`)
+      equal(w.turns, null, `${arm} turns`)
+      equal(w.duplicateCostUsd, null, `${arm} duplicate cost`)
+    }
+  })
+
+  await check("folder foldBlockedMs follows measured waitedMs; other arms and unmeasured folder keep the caller value", () => {
+    const admission = (blocked: number): ManagerEventRec => ({ seq: 1, tMs: 1, kind: "admission", arm: "folder", tokens: null, raw: null, detail: { blocked_ms: blocked } })
+    const folder = extractWaitingEvidence({ arm: "folder", managerEvents: [admission(9000), admission(4000)] })
+    equal(foldBlockedFor({ arm: "folder", waiting: folder, fallback: 0 }), 13000)
+    const unmeasured = extractWaitingEvidence({ arm: "folder" })
+    equal(foldBlockedFor({ arm: "folder", waiting: unmeasured, fallback: 0 }), 0)
+    const bili = extractWaitingEvidence({ arm: "bili", managerEvents: [admission(9000)] })
+    equal(foldBlockedFor({ arm: "bili", waiting: bili, fallback: 500 }), 500)
   })
 
   console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)

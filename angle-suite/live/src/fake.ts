@@ -21,6 +21,7 @@ import { buildExtension5, defaultConfigSummary } from "./extension"
 import { Budget } from "./budget"
 import { computeRequestCost, sha256Hex } from "./util"
 import { extractShorteningEvidence } from "./shortening"
+import { extractWaitingEvidence } from "./waiting"
 
 export interface FakeAdapterInput {
   entry: ScheduleEntry
@@ -454,6 +455,7 @@ export function runFakeAdapter(input: FakeAdapterInput): { raw: RawLiveRun; even
     status_final: status,
     extension5: {} as RawLiveRun["extension5"],
     shortening,
+    waiting: extractWaitingEvidence({ arm: entry.arm, managerEvents }),
     seed: input.seed,
   }
   raw.extension5 = buildExtension5(raw)

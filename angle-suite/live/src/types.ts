@@ -346,6 +346,31 @@ export interface ShorteningEvidenceRec {
   note: string | null
 }
 
+/** Waiting evidence per run, from the folder plugin's own events. Counts are null when
+ * `state` is "unavailable" (never zero). `turns` counts admission events, one per request
+ * the turn sent. `limitReached` counts wait_limit events; `limitNotSent` those with sent false.
+ * The waiting totals include the waits of refused turns, whose refusal events carry blocked_ms too. */
+export interface WaitingEvidenceRec {
+  schema_version: "angle-suite.live.waiting.v1"
+  applicable: boolean
+  state: "measured" | "unavailable"
+  reason: string | null
+  turns: number | null
+  waitedTurns: number | null
+  waitedMs: number | null
+  longestWaitMs: number | null
+  over8sTurns: number | null
+  limitReached: number | null
+  limitNotSent: number | null
+  shortenedTurns: number | null
+  shortenedResults: number | null
+  shortenedTurnsAtLimit: number | null
+  summaryCalls: number | null
+  duplicateCalls: number | null
+  duplicateAnswered: number | null
+  duplicateCostUsd: number | null
+}
+
 export interface RawLiveRun {
   schema_version: "angle-suite.live.raw.v1"
   run_id: string
@@ -380,6 +405,7 @@ export interface RawLiveRun {
   status_final: RunStatus
   extension5: Extension5Rec
   shortening: ShorteningEvidenceRec
+  waiting: WaitingEvidenceRec
   seed: string
 }
 
@@ -437,6 +463,7 @@ export interface RunMetrics {
   needle: { facts: NeedleFactResult[]; probes: NeedleProbeResult[]; counts: { exact: number; partial: number; wrong: number; absent: number }; false_recall_count: number } | null
   extension5: Extension5Rec
   shortening: ShorteningEvidenceRec
+  waiting: WaitingEvidenceRec
   details: Record<string, unknown>
 }
 
