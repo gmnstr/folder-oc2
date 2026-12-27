@@ -2087,6 +2087,34 @@ async function main(): Promise<void> {
     equal(prices.per_million.output, 0.35)
   })
 
+  await check("opencode-go route: responses package, base URL, medium effort, own key variable and price sheet", () => {
+    const task = manifest.tasks.find((t) => t.id === "long-coding")!
+    const prices = JSON.parse(readFileSync(join(liveDir, "pricing-opencode-go.json"), "utf8")) as Record<string, any>
+    const route = "opencode-go/muse-ember-1.1"
+    equal(prices.route, route)
+    equal(prices.provider, "opencode-go")
+    const workRoot = join(root, "opencode-go-route")
+    mkdirSync(workRoot, { recursive: true })
+    const stubs = makeStubArtifacts("opencode-go-route-stubs")
+    const planFor = (parentEnv: Record<string, string>) => buildCleanEnv({
+      arm: "folder", task,
+      manifest: { ...manifest, model: { ...manifest.model, route, provider: "opencode-go", id: "muse-ember-1.1", canonical_route: "muse-ember-1.1" } },
+      runId: "route-go", workRoot, modelRoute: route,
+      credential: { source: "env", dbPath: "", parentEnv },
+      opencodeBin: stubs.opencodeBin, folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon,
+      contextLimit: task.window_tokens, serverPassword: "route-test-password",
+    } as any)
+    const plan = planFor({ OPENCODE_API_KEY: "zen-key-not-for-go", OPENCODE_GO_API_KEY: "go-dummy" })
+    deepEqual(plan.secretEnv, { OPENCODE_GO_API_KEY: "go-dummy" })
+    equal(planFor({ OPENCODE_API_KEY: "zen-key-not-for-go" }).credential.used, false, "the other service's key is not taken for Go")
+    const cfg = plan.config as Record<string, any>
+    const entry = cfg.provider["opencode-go"]
+    equal(entry.npm, "@ai-sdk/openai")
+    deepEqual(entry.options, { baseURL: "https://opencode.ai/inference/go/openai/v1", apiKey: "{env:OPENCODE_GO_API_KEY}" })
+    equal(entry.models["muse-ember-1.1"].variants.medium.reasoningEffort, "medium")
+    for (const agent of ["build", "general", "summary", "title", "compaction"]) deepEqual(cfg.agent[agent], { model: route, variant: "medium" })
+  })
+
   await check("issue105: missing commandcode credential refuses fail-closed before any run starts", async () => {
     const stubs = makeStubArtifacts("issue105-missing-cred")
     const out = join(root, "issue105-missing-cred-run")

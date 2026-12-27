@@ -63,6 +63,8 @@ export interface CredentialOptions {
 
 const PROVIDER_CREDENTIALS: Record<string, { provider: string; envName: string; integrationId: string; authKey: string }> = {
   commandcode: { provider: "commandcode", envName: "CMD_API_KEY", integrationId: "commandcode", authKey: "commandcode" },
+  // Its own variable name: OPENCODE_API_KEY may hold the key of OpenCode's other service, Zen.
+  "opencode-go": { provider: "opencode-go", envName: "OPENCODE_GO_API_KEY", integrationId: "opencode-go", authKey: "opencode-go" },
   minimax: { provider: "minimax", envName: "MINIMAX_API_KEY", integrationId: "minimax", authKey: "minimax" },
 }
 
@@ -247,6 +249,17 @@ export function providerConfig(route: string, prices: PriceSheet, contextLimit: 
       apiKey: "{env:CMD_API_KEY}",
     }
   }
+  if (providerId === "opencode-go") {
+    // OpenCode Go serves muse-ember-1.1 over the OpenAI Responses format. The base URL and the variant
+    // settings are the ones OpenCode's own catalogue lists for it.
+    const efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    modelEntry.variants = Object.fromEntries(efforts.map((effort) => [effort, { reasoningEffort: effort, reasoningSummary: "auto", include: ["reasoning.encrypted_content"] }]))
+    providerEntry.npm = "@ai-sdk/openai"
+    providerEntry.options = {
+      baseURL: "https://opencode.ai/inference/go/openai/v1",
+      apiKey: "{env:OPENCODE_GO_API_KEY}",
+    }
+  }
   return {
     providerId,
     modelId,
@@ -378,7 +391,7 @@ export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
     provider: provider.provider,
     plugins,
   }
-  if (provider.providerId === "commandcode") {
+  if (provider.providerId === "commandcode" || provider.providerId === "opencode-go") {
     // Explicit, identical medium effort for foreground agents and summariser/compaction agents.
     config.agent = {
       build: { model: options.modelRoute, variant: "medium" },
