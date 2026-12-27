@@ -313,6 +313,10 @@ interface Options {
   /** The most a turn waits for a summary before it sends what it can, in milliseconds. Absent means
    * 8000. 0 turns the limit off: the turn waits as long as the summary takes and asks once. */
   waitLimitMs?: number
+  /** The answer tokens a request sent at the wait limit should leave room for. Absent means 4096. Tool
+   * results are shortened to reach it; when that is not enough, `output_floor_tokens` applies. 0: only the
+   * floor applies. */
+  waitLimitAnswerTokens?: number
 }
 
 /** The handoff's mode: "view" when the option is absent, otherwise the value given. Any other value is
@@ -330,6 +334,15 @@ export function waitLimitOf(options: Pick<Options, "waitLimitMs">): number {
   const limit = options.waitLimitMs ?? 8000
   if (Number.isSafeInteger(limit) && limit >= 0) return limit
   throw new Error(`waitLimitMs must be a whole number of milliseconds, 0 or more, not ${JSON.stringify(limit)}`)
+}
+
+/** The answer room a request sent at the wait limit aims for, in tokens: 4096 when the option is absent,
+ * 0 for the output floor alone, otherwise the whole number given. Any other value is refused before the
+ * plugin starts anything. */
+export function waitLimitAnswerTokensOf(options: Pick<Options, "waitLimitAnswerTokens">): number {
+  const tokens = options.waitLimitAnswerTokens ?? 4096
+  if (Number.isSafeInteger(tokens) && tokens >= 0) return tokens
+  throw new Error(`waitLimitAnswerTokens must be a whole number of tokens, 0 or more, not ${JSON.stringify(tokens)}`)
 }
 
 /** The daemon's reply to `sync`, v2. Fields the shim does not read are not
@@ -741,6 +754,9 @@ export interface ContextDeps {
   /** The most a turn waits for a summary, in ms (`waitLimitOf`). Absent or 0: no limit, and no second
    * summary call either. */
   waitLimitMs?: number
+  /** The answer room a request sent at the limit aims for (`waitLimitAnswerTokensOf`). Absent or 0: only
+   * the output floor applies. */
+  waitLimitAnswerTokens?: number
   /** The clock the wait limit and the second summary call are timed by. Absent: `Date.now` and `setTimeout`. */
   clock?: WaitClock
   /** How summary calls go through the session (`wireSummaryRoute`). Absent on a host without the
@@ -4427,10 +4443,13 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     }
     return { ok: true, maxTokens: room.maxTokens }
   }
+  /** The answer room of the last request `setOutputLimit` accepted. */
+  let answerRoom: number | null = null
   /** The one step that writes the answer's limit to this request. */
   const setOutputLimit = (admittedInput: number): { ok: true } | { ok: false; need: number; ceiling: number; room: number } => {
     const room = roomFor(admittedInput)
     if (!room.ok) return room
+    answerRoom = room.maxTokens
     // No F11 guard on this arm. The old one compared `room.room` — a field the
     // accepted arm does not carry — so it read `undefined` and never fired, and the
     // only repair that keeps its stated intent (`maxTokens < reserve`) refuses every
@@ -4609,11 +4628,26 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
   // Only a validated array from the current sync may use the remaining
   // answer reserve. Never relax the size policy, margin or output floor.
   let confirmed = messages
-  const dispatchAfterRecovery = async (cause: string): Promise<boolean> => {
+  // `want` is the answer room to aim for, above the floor every request keeps. A dispatch that cannot
+  // reach it runs again with none, so aiming high never holds back a request the floor would let go.
+  // `lookups` carries the time bound and the rows already confirmed into that second pass.
+  const dispatchAfterRecovery = async (
+    cause: string,
+    want = 0,
+    lookups: { until?: number; readonly rows: Map<string, number | null> } = { rows: new Map() },
+  ): Promise<boolean> => {
+    // A model whose whole answer is smaller than `want` can only be asked for that much.
+    const most = want > 0 ? roomFor(0) : undefined
+    const least = most?.ok ? Math.min(want, most.maxTokens) : 0
+    const roomy = (admittedInput: number): boolean => {
+      const room = roomFor(admittedInput)
+      return room.ok && room.maxTokens >= least
+    }
+    const settle = (): Promise<boolean> | false => want > 0 ? dispatchAfterRecovery(cause, 0, lookups) : false
     for (const array of confirmed === messages ? [messages] : [confirmed, messages]) {
       const measured = count(array)
       const gate = decideSize(dispatchBudget, measured, settings.size_gate)
-      if (!gate.ok || !setOutputLimit(gate.est + overheadTokens).ok) continue
+      if (!gate.ok || !roomy(gate.est + overheadTokens) || !setOutputLimit(gate.est + overheadTokens).ok) continue
       event.messages = array
       record(array, array === messages ? hostView : undefined)
       deps.events?.append("admission", sessionID, {
@@ -4626,10 +4660,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     }
     // D2 changes only the payload in the outgoing copy. A row is eligible
     // only if the daemon returns its original text under an explicit handle.
-    if (!deps.events) return false
+    if (!deps.events) return settle()
     // A wait-limit cut is needed within the limit, so its lookups are bounded by it too.
-    const until = Date.now() + Math.min(settings.turn_work_budget_ms, settings.daemon_request_timeout_ms, cause === "wait_limit" ? deps.waitLimitMs ?? Infinity : Infinity)
-    const resolveRow = async (id: string, original: string): Promise<number | null> => {
+    const until = lookups.until ??= Date.now() + Math.min(settings.turn_work_budget_ms, settings.daemon_request_timeout_ms, cause === "wait_limit" ? deps.waitLimitMs ?? Infinity : Infinity)
+    const lookUp = async (id: string, original: string): Promise<number | null> => {
       const index = messages.findIndex((m) => m.content?.some((part) => part.type === "tool-result" && part.id === id))
       const names = [id]
       if (index >= 0) {
@@ -4652,16 +4686,25 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
       }
       return null
     }
+    const resolveRow = async (id: string, original: string): Promise<number | null> => {
+      // Parts of one message share its id, so the text is part of the key.
+      const at = `${id}\n${original}`
+      const known = lookups.rows.get(at)
+      if (known !== undefined) return known
+      const row = await lookUp(id, original)
+      lookups.rows.set(at, row)
+      return row
+    }
     // Only a wait-limit cut uses the smaller row size and the newest-first order; every other cause is unchanged.
     const waitCut = cause === "wait_limit"
     const cut = await shortenToolResults(confirmed, resolveRow, (candidate) => {
       const gate = decideSize(dispatchBudget, count(candidate), settings.size_gate)
-      return gate.ok && roomFor(gate.est + overheadTokens).ok
+      return gate.ok && roomy(gate.est + overheadTokens)
     }, (text) => estimateChars(text.length, calibration.ratio), waitCut ? { ...settings, summary_row_chars: WAIT_LIMIT_ROW_CHARS } : settings, { seenNewestFirst: waitCut })
-    if (!cut.uses.length || !validateStructure(cut.messages).ok) return false
+    if (!cut.uses.length || !validateStructure(cut.messages).ok) return settle()
     const measured = count(cut.messages)
     const gate = decideSize(dispatchBudget, measured, settings.size_gate)
-    if (!gate.ok || !setOutputLimit(gate.est + overheadTokens).ok) return false
+    if (!gate.ok || !roomy(gate.est + overheadTokens) || !setOutputLimit(gate.est + overheadTokens).ok) return settle()
     event.messages = cut.messages
     record(cut.messages)
     deps.events.append("admission", sessionID, {
@@ -4905,8 +4948,11 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
   /** The limit passed before the turn was sent: send what can be sent, as the wait limit's own dispatch. True when a
    * request was sent. */
   const sendAtLimit = async (token: string): Promise<boolean> => {
-    const sent = await dispatchAfterRecovery("wait_limit")
-    deps.events?.append("wait_limit", sessionID, { fold: token, sent, limit_ms: deps.waitLimitMs ?? 0, blocked_ms: blocked.ms })
+    const sent = await dispatchAfterRecovery("wait_limit", deps.waitLimitAnswerTokens ?? 0)
+    deps.events?.append("wait_limit", sessionID, {
+      fold: token, sent, limit_ms: deps.waitLimitMs ?? 0, blocked_ms: blocked.ms,
+      answer_tokens: sent ? answerRoom : null,
+    })
     return sent
   }
   /** The closest wire deficit seen so far, and how many commits have been observed here.
@@ -5677,7 +5723,7 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
               entry.gate?.open()
               const waited = await withinLimit(entry.token, entry.done)
               if (waited === undefined) {
-                deps.events?.append("wait_limit", sessionID, { fold: entry.token, sent: true, limit_ms: deps.waitLimitMs ?? 0, blocked_ms: blocked.ms })
+                deps.events?.append("wait_limit", sessionID, { fold: entry.token, sent: true, limit_ms: deps.waitLimitMs ?? 0, blocked_ms: blocked.ms, answer_tokens: answerRoom })
               } else {
                 if (waited.value.result === "committed") backgroundCommits++
                 // The commit's projection is not used here: the turn re-syncs against the history the commit wrote.
@@ -6344,6 +6390,7 @@ export const FolderOpenCode = Plugin.define({
     const options = (ctx.options ?? {}) as Options
     const handoff = handoffModeOf(options)
     const waitLimitMs = waitLimitOf(options)
+    const waitLimitAnswerTokens = waitLimitAnswerTokensOf(options)
     // Split evaluation: the host loads this plugin in the server process, which owns
     // the daemon and the folds, and again in the TUI process, which has the chat
     // surface but no session hook and no daemon binary. The TUI copy returns before
@@ -6413,6 +6460,7 @@ export const FolderOpenCode = Plugin.define({
       outputs: new Map(),
       enabled: true,
       waitLimitMs,
+      waitLimitAnswerTokens,
       events,
       // A chat surface exists only in an evaluation the host gives one to; the server
       // context has none, and a null here is recorded as `shown: false` rather than

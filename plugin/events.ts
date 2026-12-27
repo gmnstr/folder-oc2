@@ -47,7 +47,7 @@ export type EventKind =
    * from the ledger commits exactly the text the resolver produced either way. */
   | "auto_fold"
   /** One line when a turn reached its wait limit: the fold, whether a request could be sent then, the
-   * limit, and the time the turn was blocked. */
+   * limit, the time the turn was blocked, and the answer tokens the request had room for. */
   | "wait_limit"
   /** One line when a summary call passed the wait limit and its one duplicate was started: the fold, and
    * how long the first call had run. */

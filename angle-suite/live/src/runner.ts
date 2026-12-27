@@ -1322,8 +1322,8 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
   lines.push("")
   lines.push("## Waiting, shortening and duplicate calls per run", "")
   lines.push("Waits come from the folder plugin's admission events. `unavailable` means the run did not measure it, never zero; `n/a` means the arm has no folder admission. Seconds to one decimal. Duplicate cost is the sum of known summary costs.", "")
-  lines.push("| run | task | arm | state | turns | turns that waited | waited s | longest wait s | waits over 8 s | limit reached | limit reached but nothing could be sent | shortened turns (at the limit) | shortened results | summary calls | duplicate calls | duplicates that answered | duplicate cost USD |")
-  lines.push("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+  lines.push("| run | task | arm | state | turns | turns that waited | waited s | longest wait s | waits over 8 s | limit reached | limit reached but nothing could be sent | lowest answer room at the limit | shortened turns (at the limit) | shortened results | summary calls | duplicate calls | duplicates that answered | duplicate cost USD |")
+  lines.push("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
   for (const m of metrics) {
     const cells = waitingCells(m.waiting)
     lines.push(`| ${m.run_id} | ${m.task} | ${m.arm} | ${cells.join(" | ")} |`)
@@ -1383,9 +1383,9 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
   writeTextSync(join(outDir, "report.md"), lines.join("\n") + "\n")
 }
 
-/** The 14 data cells of the waiting row: state first, then the counts. */
+/** The 15 data cells of the waiting row: state first, then the counts. */
 function waitingCells(w: RunMetrics["waiting"]): string[] {
-  const cells = 14
+  const cells = 15
   if (!w.applicable) return Array.from({ length: cells }, () => "n/a")
   if (w.state !== "measured") return Array.from({ length: cells }, () => "unavailable")
   const num = (v: number | null): string => (v === null ? "unavailable" : String(v))
@@ -1399,6 +1399,8 @@ function waitingCells(w: RunMetrics["waiting"]): string[] {
     num(w.over8sTurns),
     num(w.limitReached),
     num(w.limitNotSent),
+    // `?? null`: a record written before the field has no value here, and reads as unavailable.
+    num(w.lowestAnswerTokens ?? null),
     `${num(w.shortenedTurns)} (${num(w.shortenedTurnsAtLimit)} at limit)`,
     num(w.shortenedResults),
     num(w.summaryCalls),

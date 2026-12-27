@@ -26,6 +26,7 @@ with the value in the table for the profile named.
 | `stateDir` | The state directory. It is resolved once, at setup, to an absolute path. The default is `.folder-oc2` under the project directory. |
 | `handoff` | Experimental. `"view"`, `"on"` or `"off"`. The default is `"view"`. See below. |
 | `waitLimitMs` | The most whole milliseconds a turn waits for a summary. Absent means `8000`. `0` turns the wait limit and the second summary call off. Any other value that is not a whole number of zero or more is refused at setup. See [The wait limit](#the-wait-limit). |
+| `waitLimitAnswerTokens` | The answer room, in whole tokens, that a request sent at the wait limit aims for. Absent means `4096`. `0` aims for the `output_floor_tokens` floor only. Any other value that is not a whole number of zero or more is refused at setup. A change takes effect when OpenCode is restarted; no rebuild is needed. See [The wait limit](#the-wait-limit). |
 
 `profile` and `settingsFile` cannot be given together. The plugin refuses both with
 `name a settings profile or a settings file, not both`.
@@ -45,12 +46,13 @@ The `usage` event records each summary request: an answer without text and its s
 
 A turn waits for a summary for at most `waitLimitMs` in all, as long as it has a request it can send. The limit covers every wait of one turn together. The first wait of a turn starts the clock, and later waits in that turn use what is left. A later turn does not wait again for a fold whose limit has passed.
 
-When the limit passes, the plugin sends what it can send:
+When the limit passes, the plugin sends what it can send. It aims for the answer room `waitLimitAnswerTokens` (4,096 by default), capped at the most the model can answer, and never less than `output_floor_tokens`:
 
-- First, the whole request, if it fits when the answer reserve is used. The answer then has less room, and never less than `output_floor_tokens`.
-- Otherwise, a copy with each tool result over 8,000 characters shortened. The newest results the model has already seen are shortened first. Only results that `fold_expand` can return are shortened. The stored rows do not change.
+- First, the whole request, if it leaves that room.
+- Otherwise, a copy with each tool result over 8,000 characters shortened. The newest results the model has already seen are shortened first, until the room is reached. Only results that `fold_expand` can return are shortened. The stored rows do not change.
+- If shortening cannot reach the room, the request goes out whole when the floor is met, and otherwise shortened just enough to meet the floor.
 
-The shortening at 40,000 characters, oldest first, is the last resort. It is unchanged for every other request.
+With `waitLimitAnswerTokens` at `0`, the plugin aims for the floor only. The shortening at 40,000 characters, oldest first, is the last resort. It is unchanged for every other request.
 
 A turn whose request cannot be made to fit waits on, because that request cannot be sent. A running summary is no reason to refuse the turn.
 
@@ -60,7 +62,7 @@ With `waitLimitMs` at `0`, the turn waits for the fold as long as the fold takes
 
 The limit adds these events:
 
-- `wait_limit` `{fold, sent, limit_ms, blocked_ms}`: the fold's token, whether the turn was sent, the limit, and the time the turn was blocked.
+- `wait_limit` `{fold, sent, limit_ms, blocked_ms, answer_tokens}`: the fold's token, whether the turn was sent, the limit, the time the turn was blocked, and the answer room the request was sent with (`answer_tokens`, a number, or null when nothing was sent).
 - `summary_duplicate` `{fold, after_ms}`: the fold, and the time before the duplicate call started.
 - `duplicate` on `usage`: true for the duplicate summary request.
 

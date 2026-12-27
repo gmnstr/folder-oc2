@@ -405,6 +405,11 @@ async function main(): Promise<void> {
     const waitingSection = report.slice(report.indexOf(waitingHeading)).split("\n## ")[0]!
     const waitingRows = waitingSection.split("\n").filter((line) => line.startsWith("| ") && !line.startsWith("| run |"))
     equal(waitingRows.length, res.stopReport.completed, "one waiting row per run")
+    // Every waiting row has one cell per header column, the lowest answer room column included.
+    const waitingHeader = waitingSection.split("\n").find((line) => line.startsWith("| run |"))!
+    const cellsOf = (line: string) => line.split("|").length - 2
+    ok(waitingHeader.includes("lowest answer room at the limit"), "waiting table names the lowest answer room column")
+    for (const row of waitingRows) equal(cellsOf(row), cellsOf(waitingHeader), "waiting row has one cell per header column")
     ok(!report.includes("bili proxy port(s) still listening"), "fake run must not emit bili proxy port cleanup warning")
     const schedule = JSON.parse(readFileSync(join(out, "schedule.json"), "utf8")) as { order: Array<{ arm: string }> }
     ok(checkInterleaving(schedule as never).ok)
@@ -2404,8 +2409,8 @@ async function main(): Promise<void> {
       ev(2, "admission", { blocked_ms: 9000, reason: "wait_limit", sent: true, shorteningUses: [use, use] }),
       ev(3, "admission", { blocked_ms: 4000, shorteningUses: [] }),
       ev(4, "admission", { blocked_ms: 1000, reason: "wait_limit", shorteningUses: [use] }),
-      ev(5, "wait_limit", { sent: true }),
-      ev(6, "wait_limit", { sent: false }),
+      ev(5, "wait_limit", { sent: true, answer_tokens: 2048 }),
+      ev(6, "wait_limit", { sent: false, answer_tokens: null }),
       ev(7, "refusal", { blocked_ms: 5000 }),
       ev(8, "summary_duplicate", {}),
       ev(9, "usage", { call: "summary", outcome: "answered", duplicate: false, costUsd: 0.002 }),
@@ -2417,9 +2422,13 @@ async function main(): Promise<void> {
     deepEqual(extractWaitingEvidence({ arm: "folder", managerEvents: events }), {
       schema_version: "angle-suite.live.waiting.v1", applicable: true, state: "measured", reason: null,
       turns: 4, waitedTurns: 4, waitedMs: 19000, longestWaitMs: 9000, over8sTurns: 1,
-      limitReached: 2, limitNotSent: 1, shortenedTurns: 2, shortenedResults: 3, shortenedTurnsAtLimit: 2,
+      limitReached: 2, limitNotSent: 1, lowestAnswerTokens: 2048, shortenedTurns: 2, shortenedResults: 3, shortenedTurnsAtLimit: 2,
       summaryCalls: 4, duplicateCalls: 1, duplicateAnswered: 1, duplicateCostUsd: 0.003,
     })
+    // A wait_limit record written before answer_tokens existed reads null, and does not fail.
+    const older = extractWaitingEvidence({ arm: "folder", managerEvents: [ev(1, "admission", { blocked_ms: 0 }), ev(2, "wait_limit", { sent: true })] })
+    equal(older.lowestAnswerTokens, null, "a wait_limit record without answer_tokens gives a null lowest answer room")
+    equal(older.state, "measured")
   })
 
   await check("waiting evidence: no admission waits gives unavailable with null numbers, never zero", () => {

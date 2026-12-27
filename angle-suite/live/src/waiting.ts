@@ -16,6 +16,7 @@ function nullFields(): Omit<WaitingEvidenceRec, "schema_version" | "applicable" 
     over8sTurns: null,
     limitReached: null,
     limitNotSent: null,
+    lowestAnswerTokens: null,
     shortenedTurns: null,
     shortenedResults: null,
     shortenedTurnsAtLimit: null,
@@ -55,6 +56,8 @@ export function extractWaitingEvidence(input: { arm: Arm; managerEvents?: Manage
     return typeof v === "number" ? v : 0
   }
   const waitLimits = events.filter((ev) => ev.kind === "wait_limit")
+  // The answer room each wait_limit event reports; a record without a numeric one is left out.
+  const answerRooms = waitLimits.map((ev) => asRecord(ev.detail).answer_tokens).filter((v): v is number => typeof v === "number")
   const shortenedOf = (ev: ManagerEventRec): unknown[] => {
     const uses = asRecord(ev.detail).shorteningUses
     return Array.isArray(uses) ? uses : []
@@ -81,6 +84,7 @@ export function extractWaitingEvidence(input: { arm: Arm; managerEvents?: Manage
     over8sTurns: turns.filter((ev) => waitedMsOf(ev) > LONG_WAIT_MS).length,
     limitReached: waitLimits.length,
     limitNotSent: waitLimits.filter((ev) => asRecord(ev.detail).sent === false).length,
+    lowestAnswerTokens: answerRooms.length > 0 ? Math.min(...answerRooms) : null,
     shortenedTurns: shortened.length,
     shortenedResults: shortened.reduce((sum, ev) => sum + shortenedOf(ev).length, 0),
     shortenedTurnsAtLimit: shortened.filter((ev) => asRecord(ev.detail).reason === "wait_limit").length,

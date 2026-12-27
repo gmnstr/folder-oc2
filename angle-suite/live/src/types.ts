@@ -349,6 +349,8 @@ export interface ShorteningEvidenceRec {
 /** Waiting evidence per run, from the folder plugin's own events. Counts are null when
  * `state` is "unavailable" (never zero). `turns` counts admission events, one per request
  * the turn sent. `limitReached` counts wait_limit events; `limitNotSent` those with sent false.
+ * `lowestAnswerTokens` is the smallest numeric `answer_tokens` of the wait_limit events (the answer room of
+ * a request sent at the limit); null when none carries one, including records written before the field.
  * The waiting totals include the waits of refused turns, whose refusal events carry blocked_ms too. */
 export interface WaitingEvidenceRec {
   schema_version: "angle-suite.live.waiting.v1"
@@ -362,6 +364,7 @@ export interface WaitingEvidenceRec {
   over8sTurns: number | null
   limitReached: number | null
   limitNotSent: number | null
+  lowestAnswerTokens: number | null
   shortenedTurns: number | null
   shortenedResults: number | null
   shortenedTurnsAtLimit: number | null
