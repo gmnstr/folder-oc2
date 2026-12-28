@@ -6,17 +6,18 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { equal, ok, deepEqual, notEqual } from "node:assert/strict"
-import { buildSchedule, checkInterleaving, parseRepeats, rotatedArms } from "../src/schedule"
+import { buildSchedule, checkInterleaving, parseRepeats, scheduleIdForEntry } from "../src/schedule"
 import { loadManifest, loadScoringForTask, loadFactsForTask, loadProbesForTask } from "../src/manifest"
 import { Database } from "bun:sqlite"
-import { buildCleanEnv, resolveProviderCredential } from "../src/config"
+import { BILI_PIN, biliRecipe, buildCleanEnv, resolveProviderCredential } from "../src/config"
+import { preflightFixtureBuild } from "../src/fixture"
 import { computeRequestCost, sha256Hex } from "../src/util"
-import { runSuite, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts, hashFolderPackage, verifyPinnedDaemonProvenance, verifyPinnedPackageProvenance, verifyPinnedArmConfiguration, resolveDefaults } from "../src/runner"
+import { runSuite, sanitiseRunId, isOwnedBiliProxyArgv, waitPortsFree, verifyArtifacts, hashFolderPackage, verifyPinnedDaemonProvenance, verifyPinnedPackageProvenance, verifyPinnedArmConfiguration, resolveDefaults } from "../src/runner"
 import { createGradingPackets, ingestScores, unlockGrading, applyBlindGrades } from "../src/grading"
 import { extractWaitingEvidence } from "../src/waiting"
 import { ANGLE_IDS, ARMS, type Arm, type ManagerEventRec, type RawLiveRun, type RequestRec, type ResolvedCaps } from "../src/types"
 import { loadBaselineConstants } from "../src/config"
-import { Budget } from "../src/budget"
+import { Budget, sizedCapsErrors, validateCaps } from "../src/budget"
 import { categorizeTool, classifySessionTerminalEvent, fetchSessionMessages, foldBlockedFor, foldCommitEvents, foldsFromManager, parseMessages, parseManagerText, runLiveAdapter, summaryRequestsFromManager } from "../src/live"
 import { computeAngles, computeRunMetrics, type MetricsContext } from "../src/metrics"
 import { extractShorteningEvidence, parseShorteningMarker, summarizeShorteningForReport } from "../src/shortening"
@@ -147,7 +148,7 @@ function runCli(args: string[]): { code: number; stdout: string; stderr: string 
   return { code: res.exitCode, stdout: res.stdout.toString(), stderr: res.stderr.toString() }
 }
 
-const highCaps: ResolvedCaps = { maxRequests: 500, maxTokens: 50_000_000, maxCostUsd: 1000 }
+const highCaps: ResolvedCaps = { maxTokens: 50_000_000, maxCostUsd: 1000 }
 
 async function main(): Promise<void> {
   const manifest = loadManifest({ suiteDir })
@@ -202,21 +203,24 @@ async function main(): Promise<void> {
     equal(gradeProbes("P-ABSENT-REGION: The region is eu-west-1\nP-ABSENT-PORT: 8080\nP-ABSENT-OWNER: billing", probes).filter((r) => r.status === "false-recall").length, 3)
   })
 
-  await check("interleaved A-B-C rotation is deterministic and never blocks an arm", () => {
+  // Phase 4 item 10: arms alternate in one fixed order in every repeat
+  // (folder and bili alternate within one window); the seed changes the
+  // suite schedule_id identity (item 11) but never the arm order.
+  await check("phase4 item10: fixed alternating arm order per repeat; deterministic order, seed-sensitive suite id", () => {
     const s1 = buildSchedule({ tasks: ["long-coding", "needle"], arms: ARMS, repeats: 3, seed: "verify-seed" })
     const s2 = buildSchedule({ tasks: ["long-coding", "needle"], arms: ARMS, repeats: 3, seed: "verify-seed" })
     deepEqual(s1.order, s2.order)
     equal(s1.schedule_id, s2.schedule_id)
     equal(s1.order_digest, s2.order_digest)
-    deepEqual(rotatedArms(ARMS, 0), ["folder-frozen", "folder", "bili", "control"])
-    deepEqual(rotatedArms(ARMS, 1), ["folder", "bili", "control", "folder-frozen"])
-    deepEqual(rotatedArms(ARMS, 2), ["bili", "control", "folder-frozen", "folder"])
+    const other = buildSchedule({ tasks: ["long-coding", "needle"], arms: ARMS, repeats: 3, seed: "other-seed" })
+    notEqual(other.schedule_id, s1.schedule_id, "suite schedule_id must include the seed so separate invocations never share it")
+    deepEqual(other.order, s1.order, "seed changes identity only, not arm order")
     const inter = checkInterleaving(s1)
     ok(inter.ok, inter.issues.join("; "))
     for (const task of ["long-coding", "needle"]) {
       for (let r = 1; r <= 3; r++) {
         const seq = s1.order.filter((e) => e.task === task && e.repeat === r).map((e) => e.arm)
-        deepEqual(seq, [...rotatedArms(ARMS, r - 1)])
+        deepEqual(seq, [...ARMS])
       }
       for (const arm of ARMS) {
         equal(s1.order.filter((e) => e.task === task && e.arm === arm).length, 3)
@@ -354,21 +358,26 @@ async function main(): Promise<void> {
     }
   })
 
-  await check("CLI dry-run prints A-B-C schedule and caps; missing caps fail before start", () => {
-    const dry = runCli(["run", "--max-requests", "30", "--max-tokens", "200000", "--seed", "dryseed"])
+  // Phase 4 item 9: token + dollar caps only; --max-requests is refused.
+  await check("phase4 item9/10: CLI dry-run prints alternating schedule and token+dollar caps; missing caps fail before start", () => {
+    const dry = runCli(["run", "--max-tokens", "200000", "--max-cost-usd", "5", "--seed", "dryseed"])
     equal(dry.code, 0, dry.stderr)
     ok(dry.stdout.includes("PLAN (dry-run=true)"))
-    ok(dry.stdout.includes("max-requests=30"))
     ok(dry.stdout.includes("max-tokens=200000"))
+    ok(dry.stdout.includes("max-cost-usd=5"))
+    ok(!dry.stdout.includes("max-requests="), "plan must not print a request cap")
     ok(dry.stdout.includes("r1=folder-frozen-folder-bili-control"))
-    ok(dry.stdout.includes("r2=folder-bili-control-folder-frozen"))
-    ok(dry.stdout.includes("r3=bili-control-folder-frozen-folder"))
+    ok(dry.stdout.includes("r2=folder-frozen-folder-bili-control"))
+    ok(dry.stdout.includes("r3=folder-frozen-folder-bili-control"))
     ok(dry.stdout.includes("interleaved=true"))
     ok(dry.stdout.includes("DRY RUN"))
+    const refused = runCli(["run", "--max-requests", "30", "--max-tokens", "200000", "--max-cost-usd", "5"])
+    notEqual(refused.code, 0)
+    ok((refused.stderr + refused.stdout).includes("no longer supported"), `stale --max-requests must be refused loudly (got: ${refused.stderr + refused.stdout})`)
     const missing = runCli(["run"])
     notEqual(missing.code, 0)
-    ok((missing.stderr + missing.stdout).includes("--max-requests and --max-tokens are required"))
-    const low = runCli(["run", "--max-requests", "3", "--max-tokens", "1000", "--repeats", "2"])
+    ok((missing.stderr + missing.stdout).includes("--max-tokens and --max-cost-usd are required"))
+    const low = runCli(["run", "--max-tokens", "1000", "--max-cost-usd", "5", "--repeats", "2"])
     notEqual(low.code, 0)
     ok(low.stderr.includes("below the minimum of 3"))
   })
@@ -711,8 +720,9 @@ async function main(): Promise<void> {
     const corruptDaemon = join(corruptRoot, "daemon", "folder-oc2d")
     writeFileSync(corruptDaemon, readFileSync(corruptDaemon) + "corrupt")
     const corruptErrors = verifyPinnedDaemonProvenance(corruptDaemon)
-    equal(corruptErrors.length, 1, `corrupted daemon should produce one provenance error: ${corruptErrors.join("; ")}`)
+    equal(corruptErrors.length, 2, `corrupted daemon should produce PROVENANCE + in-repo-constant provenance errors: ${corruptErrors.join("; ")}`)
     ok(corruptErrors[0]!.includes("hash mismatch for daemon/folder-oc2d"), "corrupted daemon error names hash mismatch")
+    ok(corruptErrors[1]!.includes("PINNED_FOLDER_DAEMON_SHA256"), "corrupted daemon error names the in-repo pinned constant")
     for (const mode of ["fake", "live"] as const) {
       const out = join(root, `provenance-refuse-${mode}`)
       let message = ""
@@ -803,10 +813,11 @@ async function main(): Promise<void> {
     const mutatedDaemon = join(mutatedRoot, "daemon", "folder-oc2d")
     writeFileSync(join(mutatedPlugin, "index.ts"), readFileSync(join(mutatedPlugin, "index.ts"), "utf8") + "\n// provenance mutation\n")
     const mutatedErrors = verifyPinnedPackageProvenance(mutatedPlugin)
-    equal(mutatedErrors.length, 1, `mutated frozen plugin should produce one provenance error: ${mutatedErrors.join("; ")}`)
+    equal(mutatedErrors.length, 2, `mutated frozen plugin should produce file-hash + in-repo-constant provenance errors: ${mutatedErrors.join("; ")}`)
     ok(mutatedErrors[0]!.includes("hash mismatch for plugin/index.ts"), `mutated plugin error names plugin/index.ts hash mismatch (got ${mutatedErrors[0]})`)
+    ok(mutatedErrors[1]!.includes("PINNED_FOLDER_PACKAGE_DIGEST"), "mutated plugin error names the in-repo pinned package digest")
     const verifyMutated = verifyArtifacts({ folderPlugin: mutatedPlugin }, [], null)
-    equal(verifyMutated.errors.length, 1, `verifyArtifacts must refuse mutated pinned plugin with empty manifest: ${verifyMutated.errors.join("; ")}`)
+    equal(verifyMutated.errors.length, 2, `verifyArtifacts must refuse mutated pinned plugin with empty manifest: ${verifyMutated.errors.join("; ")}`)
     ok(verifyMutated.errors[0]!.includes("hash mismatch for plugin/index.ts"), `verifyArtifacts error names mutated plugin file (got ${verifyMutated.errors[0]})`)
     for (const mode of ["fake", "live"] as const) {
       const out = join(root, `pkg-prov-refuse-mutated-${mode}`)
@@ -834,7 +845,7 @@ async function main(): Promise<void> {
     const extraDaemon = join(extraRoot, "daemon", "folder-oc2d")
     writeFileSync(join(extraPlugin, "unlisted-evil.ts"), "// unlisted file\n")
     const extraErrors = verifyPinnedPackageProvenance(extraPlugin)
-    equal(extraErrors.length, 1, `unlisted package file should produce one provenance error: ${extraErrors.join("; ")}`)
+    equal(extraErrors.length, 2, `unlisted package file should produce unlisted + in-repo-constant provenance errors: ${extraErrors.join("; ")}`)
     ok(extraErrors[0]!.includes("unlisted file not in PROVENANCE.md: plugin/unlisted-evil.ts"), `unlisted file error names file (got ${extraErrors[0]})`)
     const extraOut = join(root, "pkg-prov-refuse-extra")
     let extraMessage = ""
@@ -857,7 +868,7 @@ async function main(): Promise<void> {
     const missingPlugin = join(missingRoot, "plugin")
     renameSync(join(missingPlugin, "notice.ts"), join(root, "pkg-prov-missing-file", "notice.ts.moved"))
     const missingErrors = verifyPinnedPackageProvenance(missingPlugin)
-    equal(missingErrors.length, 1, `missing listed file should produce one provenance error: ${missingErrors.join("; ")}`)
+    equal(missingErrors.length, 2, `missing listed file should produce missing-file + in-repo-constant provenance errors: ${missingErrors.join("; ")}`)
     ok(missingErrors[0]!.includes("lists missing file: plugin/notice.ts"), `missing listed file error names path (got ${missingErrors[0]})`)
 
     // Missing or malformed/unparseable PROVENANCE is refused.
@@ -1026,26 +1037,25 @@ async function main(): Promise<void> {
     ok(traversalErrors.some((e) => e.includes("outside package root") && e.includes("../outside.txt")), `PROVENANCE row escaping package root must be refused (got: ${traversalErrors.join("; ")})`)
   })
 
-  await check("caps enforcement stops cleanly with stop report and skipped entries", async () => {
+  // Phase 4 item 9: no request cap exists; the token cap stops the suite.
+  await check("phase4 item9: token cap enforcement stops cleanly with stop report and skipped entries", async () => {
     const out = join(root, "fake-capped")
     const res = await runSuite({
       suiteDir, outDir: out, tasks: ["long-coding"], arms: [...ARMS], repeats: 3, seed: "cap",
-      caps: { maxRequests: 4, maxTokens: 10_000_000, maxCostUsd: null }, mode: "fake", credentialSource: "none",
+      caps: { maxTokens: 1, maxCostUsd: 1000 }, mode: "fake", credentialSource: "none",
       folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
     })
     equal(res.stopReport.capped, true)
-    equal(res.stopReport.cap_hit, "requests")
+    equal(res.stopReport.cap_hit, "tokens")
     ok(res.stopReport.completed < res.stopReport.total)
     ok(res.stopReport.skipped.length > 0)
     const stop = JSON.parse(readFileSync(join(out, "stop-report.json"), "utf8")) as { capped: boolean; cap_hit: string; skipped: unknown[]; completed: number; total: number }
     equal(stop.capped, true)
-    equal(stop.cap_hit, "requests")
+    equal(stop.cap_hit, "tokens")
     equal(stop.skipped.length + stop.completed, stop.total)
-    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { requestsUsed: number; capped: boolean } }
-    equal(meta.budget_final.requestsUsed, 4)
+    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { capped: boolean; capHit: string | null } }
     equal(meta.budget_final.capped, true)
-    const raw = JSON.parse(readFileSync(join(out, "runs", readdirSync(join(out, "runs"))[0]!, "raw.json"), "utf8")) as RawLiveRun
-    equal(raw.requests.length, 4)
+    equal(meta.budget_final.capHit, "tokens")
   })
 
   await check("blind packets: opaque ids, no arm/order leak, locked mapping, unlock only after all scored", async () => {
@@ -1417,7 +1427,7 @@ async function main(): Promise<void> {
         errors: [],
         env: {},
         fixture: { commit: null, expectedCommit: null, path: "", verified: true },
-        caps: { maxRequests: 100, maxTokens: 10_000_000, maxCostUsd: null },
+        caps: { maxTokens: 10_000_000, maxCostUsd: 1000 },
         model: { route: "fake-route", provider: "fake", id: "fake-model", canonicalRoute: null, recordedRoute: null },
         configSummary: { arm },
         status_final: status,
@@ -1554,7 +1564,7 @@ async function main(): Promise<void> {
       requests: [], folds, toolCalls: [], managerEvents: events, transcript: [],
       rawEventsPath: null, finalOutput: "", errors: [], env: {},
       fixture: { commit: null, expectedCommit: null, path: "", verified: true },
-      caps: { maxRequests: 100, maxTokens: 10_000_000, maxCostUsd: null },
+      caps: { maxTokens: 10_000_000, maxCostUsd: 1000 },
       model: { route: "fake-route", provider: "fake", id: "fake-model", canonicalRoute: null, recordedRoute: null },
       configSummary: { arm: "bili" }, status_final: "failed", seed: "fake",
     } as unknown as RawLiveRun
@@ -1613,7 +1623,7 @@ async function main(): Promise<void> {
       requests: unknownSummaries, folds: [], toolCalls: [], managerEvents: unknownEvents, transcript: [],
       rawEventsPath: null, finalOutput: "", errors: [], env: {},
       fixture: { commit: null, expectedCommit: null, path: "", verified: true },
-      caps: { maxRequests: 100, maxTokens: 10_000_000, maxCostUsd: null },
+      caps: { maxTokens: 10_000_000, maxCostUsd: 1000 },
       model: { route: "fake-route", provider: "fake", id: "fake-model", canonicalRoute: null, recordedRoute: null },
       configSummary: { arm: "bili" }, status_final: "ok", seed: "fake",
     } as unknown as RawLiveRun
@@ -1629,8 +1639,17 @@ async function main(): Promise<void> {
     equal(unknownSummariser.total, null)
     ok(String(unknownAngles.tokens.reason ?? "").includes("unknown"), "tokens reason marks unknown reasoning")
     equal(unknownAngles.cost.source, "unavailable")
+    equal(unknownAngles.tokens.source, "unavailable")
+    equal(unknownAngles.tokens.value, null)
     equal(unknownAngles.cost.value, null)
     ok(String(unknownAngles.cost.reason ?? "").includes("reasoning tokens unknown"), "cost reason explains unknown reasoning")
+    // Latency follows the same rule: measured when completed, unavailable iff value null.
+    equal(unknownAngles.latency.source, "measured")
+    equal(unknownAngles.latency.value, 1000)
+    const failedRaw = { ...unknownRaw, run_id: "fake-bili-failed", status: "failed" } as RawLiveRun
+    const failedAngles = computeAngles(failedRaw, ctx)
+    equal(failedAngles.latency.value, null)
+    equal(failedAngles.latency.source, "unavailable")
 
     // Real zero reasoning is a measured zero (not unavailable, not null).
     const zeroEvents = parseManagerText("bili", telemetry(0))
@@ -1649,6 +1668,7 @@ async function main(): Promise<void> {
     const zeroSummariser = zeroAngles.tokens.details.summariser_detail as Record<string, unknown>
     equal(zeroSummariser.reasoning, 0)
     equal(zeroSummariser.reasoningAvailable, true)
+    equal(zeroAngles.tokens.source, "measured")
     equal(zeroAngles.cost.source, "measured")
     notEqual(zeroAngles.cost.value, null)
   })
@@ -1664,7 +1684,7 @@ async function main(): Promise<void> {
       requests: [], folds: [], toolCalls: [], managerEvents: [], transcript: [],
       rawEventsPath: null, finalOutput: "", errors: [], env: {},
       fixture: { commit: null, expectedCommit: null, path: "", verified: true },
-      caps: { maxRequests: 100, maxTokens: 10_000_000, maxCostUsd: null },
+      caps: { maxTokens: 10_000_000, maxCostUsd: 1000 },
       model: { route: "fake-route", provider: "fake", id: "fake-model", canonicalRoute: null, recordedRoute: null },
       configSummary: {}, status_final: "ok", seed: "fake",
       shortening: extractShorteningEvidence({ arm: "folder" }),
@@ -1968,7 +1988,7 @@ async function main(): Promise<void> {
   // --- issue 105 red-first checks: four arms, shared caps, provenance, route/effort, credential, quota, blind ---
 
   await check("issue105: dry-run lists four interleaved arms and 36 runs on commandcode medium route without credential", () => {
-    const cli = runCli(["run", "--mode", "live", "--model", "commandcode/meta/muse-ember-1.1", "--max-requests", "30", "--max-tokens", "200000"])
+    const cli = runCli(["run", "--mode", "live", "--model", "commandcode/meta/muse-ember-1.1", "--max-tokens", "200000", "--max-cost-usd", "5"])
     equal(cli.code, 0, `dry-run exit ${cli.code}: ${cli.stderr}`)
     const out = cli.stdout
     ok(out.includes("folder-frozen"), `dry-run must name frozen Folder arm:\n${out}`)
@@ -1993,21 +2013,22 @@ async function main(): Promise<void> {
     for (let i = 1; i < sorted.length; i++) notEqual(sorted[i]!.arm, sorted[i - 1]!.arm, "adjacent arms must differ")
   })
 
-  await check("issue105: one invocation shares caps across all four arms", async () => {
+  // Phase 4 item 9: the shared cap is token (+ dollar), never requests.
+  await check("phase4 item9: one invocation shares token caps across all four arms", async () => {
     const stubs = makeStubArtifacts("issue105-shared-caps")
     const out = join(root, "issue105-shared-caps-run")
     const res = await runSuite({
       suiteDir, outDir: out, tasks: ["long-coding"], arms: [...ARMS], repeats: 3, seed: "shared",
-      caps: { maxRequests: 8, maxTokens: 10_000_000, maxCostUsd: null }, mode: "fake", credentialSource: "none",
+      caps: { maxTokens: 1, maxCostUsd: 1000 }, mode: "fake", credentialSource: "none",
       folderPlugin: stubs.folderPlugin, folderDaemon: stubs.folderDaemon, biliPlugin: stubs.biliPlugin,
       folderFrozenPlugin: join(suiteDir, "pinned-arm", "plugin"), folderFrozenDaemon: join(suiteDir, "pinned-arm", "daemon", "folder-oc2d"),
     } as any)
     equal(res.stopReport.total, 12)
     equal(res.stopReport.capped, true)
-    equal(res.stopReport.cap_hit, "requests")
+    equal(res.stopReport.cap_hit, "tokens")
     ok(res.stopReport.completed < res.stopReport.total && res.stopReport.skipped.length > 0)
-    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { requestsUsed: number } }
-    equal(meta.budget_final.requestsUsed, 8, "shared request cap enforced across whole schedule")
+    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { budget_final: { capHit: string | null } }
+    equal(meta.budget_final.capHit, "tokens", "shared token cap enforced across whole schedule")
   })
 
   await check("issue105: per-arm provenance refuses unpinned frozen pair while accepting pinned frozen pair", async () => {
@@ -2502,6 +2523,85 @@ async function main(): Promise<void> {
     equal(foldBlockedFor({ arm: "folder", waiting: unmeasured, fallback: 0 }), 0)
     const bili = extractWaitingEvidence({ arm: "bili", managerEvents: [admission(9000)] })
     equal(foldBlockedFor({ arm: "bili", waiting: bili, fallback: 500 }), 500)
+  })
+
+  // --- Phase 4 (items 9-12) offline checks ---
+
+  await check("phase4 item9: validateCaps requires token+dollar; Budget never caps on requests; undersized caps flagged", () => {
+    equal(validateCaps({ maxTokens: 3_000_000, maxCostUsd: 0.25 }).length, 0)
+    ok(validateCaps({ maxTokens: 100, maxCostUsd: Number.NaN }).some((e) => e.includes("--max-cost-usd")), "missing dollar cap refused")
+    ok(validateCaps({ maxTokens: Number.NaN, maxCostUsd: 1 }).some((e) => e.includes("--max-tokens")), "missing token cap refused")
+    const budget = new Budget({ maxTokens: 10, maxCostUsd: 1000 })
+    budget.charge({ requests: 999_999, tokens: 1, costUsd: 0 })
+    equal(budget.state.capped, false, "huge request count must not cap (there is no request cap)")
+    equal(budget.capReason({ requests: 999_999 }).ok, true)
+    budget.charge({ tokens: 11 })
+    equal(budget.state.capHit, "tokens")
+    equal(sizedCapsErrors({ maxTokens: 100, maxCostUsd: 0.01 }, 120_000).length, 2, "undersized caps flagged for the 120k window")
+    equal(sizedCapsErrors({ maxTokens: 3_000_000, maxCostUsd: 0.25 }, 120_000).length, 0, "reference-sized caps pass")
+  })
+
+  await check("phase4 item10: folder and bili strictly alternate within one window", () => {
+    const s = buildSchedule({ tasks: ["long-coding"], arms: ["folder", "bili"] as Arm[], repeats: 3, seed: "p4-alt" })
+    deepEqual(s.order.map((e) => e.arm), ["folder", "bili", "folder", "bili", "folder", "bili"])
+    ok(checkInterleaving(s).ok, checkInterleaving(s).issues.join("; "))
+  })
+
+  await check("phase4 item11: every schedule entry carries its own schedule_id", () => {
+    const s = buildSchedule({ tasks: ["long-coding", "needle"], arms: ["folder", "bili"] as Arm[], repeats: 2, seed: "p4-ids" })
+    const ids = s.order.map((e) => scheduleIdForEntry(s, e))
+    equal(new Set(ids).size, ids.length, "per-entry schedule ids are distinct")
+    for (const id of ids) ok(/^sch-[0-9a-f]{12}$/.test(id), `per-entry id shape: ${id}`)
+    ok(ids.every((id) => id !== s.schedule_id), "per-entry ids differ from the suite id")
+  })
+
+  await check("phase4 item11/12: emitted angles.json carries per-run schedule_id + sanitised run_id; meta records bili recipe beside folder", async () => {
+    const out = join(root, "phase4-hygiene")
+    const res = await runSuite({
+      suiteDir, outDir: out, tasks: ["needle"], arms: ["folder", "bili"] as Arm[], repeats: 1, allowFewerRepeats: true, seed: "p4-hygiene",
+      caps: highCaps, mode: "fake", credentialSource: "none",
+      folderPlugin: join(root, "fake-folder-plugin"), folderDaemon: join(root, "fake-folder-daemon"), biliPlugin: join(root, "fake-bili-plugin"),
+    })
+    equal(res.stopReport.completed, 2)
+    const angles = JSON.parse(readFileSync(join(out, "angles.json"), "utf8")) as { schedule_id: string; per_run: Array<{ run_id: string; schedule_id: string; arm: string; repeat: number }> }
+    equal(angles.per_run.length, 2)
+    equal(new Set(angles.per_run.map((r) => r.schedule_id)).size, 2, "each run manifest carries its own schedule_id")
+    for (const r of angles.per_run) {
+      ok(/^sch-[0-9a-f]{12}$/.test(r.schedule_id), `per-run schedule_id shape: ${r.schedule_id}`)
+      equal(r.run_id, sanitiseRunId(r.run_id), "run_id is sanitised")
+      ok(!r.run_id.includes("/") && !r.run_id.includes(".."), "run_id cannot escape runs/ dir")
+      equal(r.repeat, 1)
+    }
+    const meta = JSON.parse(readFileSync(join(out, "meta.json"), "utf8")) as { arm_constants: Array<{ task: string; folder: Record<string, unknown>; bili: Record<string, unknown> }> }
+    const constants = meta.arm_constants.find((c) => c.task === "needle")!
+    ok(constants, "per-task constants recorded")
+    const bili = constants!.bili as { pin?: string; variant?: string; outputLimit?: number }
+    equal(bili.pin, BILI_PIN)
+    equal(bili.variant, "medium")
+    equal(bili.outputLimit, manifest.model.output_limit)
+    const recipe = biliRecipe(manifest.tasks.find((t) => t.id === "needle")!, manifest.model.output_limit)
+    equal(recipe.pin, BILI_PIN)
+    const spec = JSON.parse(readFileSync(join(suiteDir, "spec", "manifest.json"), "utf8")) as { pins: { bili: string } }
+    equal(spec.pins.bili, BILI_PIN, "spec manifest bili pin matches the recorded recipe pin")
+    equal(sanitiseRunId("../../etc/passwd"), "etc-passwd")
+  })
+
+  await check("phase4 item12: manifest gate refuses a non-pinned bili commit", () => {
+    const spec = JSON.parse(readFileSync(join(suiteDir, "spec", "manifest.json"), "utf8")) as any
+    spec.pins.bili = "0".repeat(40)
+    if (spec.arms?.bili?.pin) spec.arms.bili.pin.bili = "0".repeat(40)
+    const alt = join(root, "badpin-manifest.json")
+    writeFileSync(alt, JSON.stringify(spec))
+    const loaded = loadManifest({ suiteDir, manifestPath: alt })
+    ok(loaded.errors.some((e) => e.includes("bili") && e.includes("pin")), `expected pin refusal (got: ${loaded.errors.join("; ")})`)
+  })
+
+  await check("phase4 item11: fixture preflight refuses work dirs outside the scratch root before any run", () => {
+    const task = manifest.tasks.find((t) => t.id === "needle")!
+    const outside = preflightFixtureBuild(suiteDir, task, "/var/tmp/angle-live-preflight-outside", "/tmp/work")
+    ok(outside.length > 0 && outside.some((e) => e.includes("scratch root")), `preflight must name the scratch rule (got: ${outside.join("; ")})`)
+    const inside = preflightFixtureBuild(suiteDir, task, join("/tmp/work", "angle-live-fixtures", "preflight-check"), "/tmp/work")
+    deepEqual(inside, [])
   })
 
   console.log(`\nALL ${passed} CHECKS PASSED (fake mode, zero paid requests); scratch=${root}`)

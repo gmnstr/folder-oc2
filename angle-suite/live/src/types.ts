@@ -176,6 +176,7 @@ export interface RequestRec {
   calibration: { input: number; chars: number; ratio: number[] } | null
   costRecordedUsd: number | null
   costFormulaUsd: number | null
+  costLowerBoundUsd?: number | null
   costUsd: number | null
   costComplete: boolean
   modelRoute: string | null
@@ -412,17 +413,18 @@ export interface RawLiveRun {
   seed: string
 }
 
+// Phase 4 item 9: token + dollar caps only. There is deliberately no
+// request cap; requestsUsed stays in BudgetState as recorded evidence.
 export interface ResolvedCaps {
-  maxRequests: number
   maxTokens: number
-  maxCostUsd: number | null
+  maxCostUsd: number
 }
 
 export interface BudgetState {
   requestsUsed: number
   tokensUsed: number
   costUsedUsd: number
-  capHit: "requests" | "tokens" | "cost" | null
+  capHit: "tokens" | "cost" | null
   capped: boolean
 }
 
@@ -486,7 +488,7 @@ export interface ScheduleDoc {
   tasks: string[]
   arms: Arm[]
   repeats: number
-  rotation: "latin-square"
+  rotation: string
   rule: string
   order: ScheduleEntry[]
   order_digest: string

@@ -23,9 +23,8 @@ import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs"
 import { readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { SHIPPED_SETTINGS } from "./daemon-args.ts"
+import { DAEMON, daemonArgv } from "./daemon-args.ts"
 
-const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const SRC = `${import.meta.dir}/../project/src`
 
 let failures = 0
@@ -44,13 +43,13 @@ function check(name: string, ok: boolean, detail = "") {
 // below would be about a binary nobody ships — the way a stale daemon once faked ten
 // reds in checks/accounting.ts.
 function freshness(): { ok: boolean; detail: string } {
-  if (!existsSync(BIN)) return { ok: false, detail: `${BIN} does not exist` }
+  if (!existsSync(DAEMON)) return { ok: false, detail: `${DAEMON} does not exist` }
   const newest = readdirSync(SRC)
     .filter(file => file.endsWith(".rs"))
     .map(file => ({ file, mtime: statSync(join(SRC, file)).mtimeMs }))
     .sort((a, b) => b.mtime - a.mtime)[0]
   if (newest === undefined) return { ok: true, detail: "no sources to compare" }
-  const binary = statSync(BIN)
+  const binary = statSync(DAEMON)
   const detail =
     `binary: mtime=${new Date(binary.mtimeMs).toISOString()} bytes=${binary.size} ` +
     `newest-source=${newest.file}@${new Date(newest.mtime).toISOString()}`
@@ -93,7 +92,7 @@ type Waiter = {
 
 function daemon(dir: string): Daemon {
   const generation = ++generations
-  const child = spawn(BIN, [dir, "--settings", SHIPPED_SETTINGS], { stdio: ["pipe", "pipe", "inherit"] })
+  const child = spawn(...daemonArgv(dir), { stdio: ["pipe", "pipe", "inherit"] })
   let waiters: Waiter[] = []
   let buffer = ""
   const failOutstanding = (why: string) => {
@@ -439,8 +438,14 @@ try {
   one.stop()
 }
 
+// A PEND is owed work, not a pass: the file exits non-zero whenever anything
+// pended, so a sweep can never read unmeasured criteria as a green leg.
 const tail =
-  failures === 0 ? (pends === 0 ? "PASS" : `PASS (${pends} pend)`) : `FAIL (${failures}${pends > 0 ? `, ${pends} pend` : ""})`
+  failures > 0
+    ? `FAIL (${failures}${pends > 0 ? `, ${pends} pend` : ""})`
+    : pends > 0
+      ? `PEND (${pends})`
+      : "PASS"
 console.log(tail)
 if (pends > 0) console.log("a PEND is owed work: the acceptance criterion is not yet measurable, not met")
-process.exit(failures === 0 ? 0 : 1)
+process.exit(failures === 0 && pends === 0 ? 0 : 1)

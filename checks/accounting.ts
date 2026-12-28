@@ -20,8 +20,8 @@ const path = await import("node:path")
 
 const ROOT = path.resolve(import.meta.dir, "..")
 const { readSettings } = await import("../plugin/settings.ts")
+const { DAEMON, daemonArgv } = await import("./daemon-args.ts")
 const settings = await readSettings(`${import.meta.dir}/../project/settings-v3.json`)
-const BIN = `${ROOT}/project/target/debug/folder-oc2d`
 const LIMIT = 20
 
 let failures = 0
@@ -212,10 +212,10 @@ async function newestUnder(root: string): Promise<{ file: string; mtimeMs: numbe
 // existed, which reads exactly like a protocol regression — that is how ten of the
 // sixteen reds this block once carried were manufactured.
 async function freshness(): Promise<{ ok: boolean; detail: string }> {
-  const binary = await fs.stat(BIN).catch(() => null)
-  if (!binary) return { ok: false, detail: `no daemon binary at ${BIN}; build it with cargo build --offline` }
+  const binary = await fs.stat(DAEMON).catch(() => null)
+  if (!binary) return { ok: false, detail: `no daemon binary at ${DAEMON}; build it with cargo build --offline` }
   const newest = await newestUnder(path.join(ROOT, "project/src"))
-  const hash = createHash("sha256").update(await fs.readFile(BIN)).digest("hex")
+  const hash = createHash("sha256").update(await fs.readFile(DAEMON)).digest("hex")
   const ok = binary.mtimeMs >= newest.mtimeMs
   return {
     ok,
@@ -237,7 +237,7 @@ if (!fresh.ok) console.log("skip  block (1): the daemon binary is older than pro
  * divergence is exercised by pointing `--settings` at a different file, never by
  * leaving the flag out. */
 function openDaemon(dir: string, settingsPath: string) {
-  const argv = [BIN, "--settings", settingsPath, dir]
+  const argv = daemonArgv(dir, [], settingsPath)
   const child = Bun.spawn(argv, { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   const reader = (child.stdout as ReadableStream<Uint8Array>).getReader()
   const decoder = new TextDecoder()

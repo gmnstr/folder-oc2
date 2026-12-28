@@ -28,10 +28,10 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parseSettings, readSettings } from "../plugin/settings"
+import { DAEMON, gateDaemonBinary } from "./daemon-args.ts"
 
 const { Backend, handleContext, resolveSettingsFile } = await import("../plugin/index.ts")
 
-const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const dir = mkdtempSync(join(tmpdir(), "acp-settings-"))
 
@@ -58,7 +58,9 @@ function pending(name: string, why: string) {
 
 /** The daemon's verdict on an argv it should refuse: exit code and stderr. */
 async function refusal(argv: string[]): Promise<{ code: number; stderr: string }> {
-  const proc = Bun.spawn([BIN, ...argv], { stdin: "ignore", stdout: "ignore", stderr: "pipe" })
+  // The argv is the thing under test (deliberately malformed), so it cannot
+  // come from `daemonArgv`; the binary still comes through the gate.
+  const proc = Bun.spawn([gateDaemonBinary().path, ...argv], { stdin: "ignore", stdout: "ignore", stderr: "pipe" })
   const stderr = await new Response(proc.stderr as ReadableStream<Uint8Array>).text()
   const code = await Promise.race([proc.exited, Bun.sleep(5_000).then(() => -1)])
   if (code === -1) proc.kill()
@@ -67,7 +69,7 @@ async function refusal(argv: string[]): Promise<{ code: number; stderr: string }
 
 /** Start the daemon and report whether it stopped on its own within two seconds. */
 async function probe(argv: string[]): Promise<number | null> {
-  const proc = Bun.spawn([BIN, ...argv], { stdin: "pipe", stdout: "ignore", stderr: "ignore" })
+  const proc = Bun.spawn([gateDaemonBinary().path, ...argv], { stdin: "pipe", stdout: "ignore", stderr: "ignore" })
   const code = await Promise.race([proc.exited, Bun.sleep(2_000).then(() => null)])
   if (code === null) proc.kill()
   return code
@@ -75,7 +77,7 @@ async function probe(argv: string[]): Promise<number | null> {
 
 /** Run the daemon's diagnostic print and read the policy it answers with. */
 async function printPolicy(path: string): Promise<{ code: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn([BIN, "--settings", path, "--print-settings"], {
+  const proc = Bun.spawn([gateDaemonBinary().path, "--settings", path, "--print-settings"], {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -205,7 +207,7 @@ function expectedPolicy(file: any) {
 // A binary older than the sources it was built from is not evidence about the
 // sources. The daemon assertions below are named as pending instead of passing
 // vacuously against a build that predates the settings work.
-const daemonBuiltAt = existsSync(BIN) ? statSync(BIN).mtimeMs : 0
+const daemonBuiltAt = existsSync(DAEMON) ? statSync(DAEMON).mtimeMs : 0
 const daemonSourceAt = ["main.rs", "config.rs", "rows.rs"]
   .map((name) => `${import.meta.dir}/../project/src/${name}`)
   .filter((path) => existsSync(path))

@@ -12,9 +12,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SHIPPED_SETTINGS } from "./daemon-args.ts";
-
-const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`;
+import { daemonArgv } from "./daemon-args.ts";
 const BOUND_MS = 10_000;
 
 let failures = 0;
@@ -27,7 +25,7 @@ type Reply = Record<string, any>;
 type Daemon = { proc: ReturnType<typeof spawn>; next: () => Promise<Reply>; exited: Promise<{ code: number | null; stderr: string; stdout: string }> };
 
 function start(dir: string, extra: string[] = []): Daemon {
-  const proc = spawn(BIN, [dir, "--settings", SHIPPED_SETTINGS, ...extra], { stdio: ["pipe", "pipe", "pipe"] });
+  const proc = spawn(...daemonArgv(dir, extra), { stdio: ["pipe", "pipe", "pipe"] });
   let buffer = "";
   let stderr = "";
   let stdout = "";

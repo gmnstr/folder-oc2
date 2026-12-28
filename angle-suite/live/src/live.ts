@@ -192,7 +192,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
   let foldBlockedMs = 0
   let interrupted = false
   let stopReason: string | null = null
-  let forcedCap: "requests" | "tokens" | "cost" | null = null
+  let forcedCap: "tokens" | "cost" | null = null
   let sessionId: string | null = null
   let finalOutput = ""
   let rawEventsPath: string | null = null
@@ -328,6 +328,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
               calibration: null,
               costRecordedUsd: recordedCost,
               costFormulaUsd: cost.formulaUsd,
+              costLowerBoundUsd: cost.lowerBoundUsd,
               costUsd: cost.usd,
               costComplete: cost.complete,
               modelRoute: options.model.route,
@@ -338,7 +339,10 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
             const existingIdx = requests.findIndex((r) => r.responseId === msgId)
             if (existingIdx >= 0) requests[existingIdx] = req
             else requests.push(req)
-            budget.charge({ requests: 1, tokens: usageTotal(usage), costUsd: cost.usd ?? 0 })
+            // --max-cost-usd binds the formula cost when recording was $0/absent
+            // (`computeRequestCost` already folds recorded-0 to formula); an
+            // incomplete cost still charges its formula figure, never a free $0.
+            budget.charge({ requests: 1, tokens: usageTotal(usage), costUsd: cost.usd ?? cost.formulaUsd ?? cost.lowerBoundUsd ?? 0 })
             if (budget.state.capped && !interrupted) {
               forcedCap = budget.state.capHit
               interrupted = true
@@ -496,7 +500,7 @@ export async function runLiveAdapter(options: LiveRunOptions): Promise<{ raw: Ra
   )
   requests.push(...summaryRequests)
   for (const req of summaryRequests) {
-    budget.charge({ requests: 1, tokens: usageTotal(req.usage), costUsd: req.costUsd ?? 0 })
+    budget.charge({ requests: 1, tokens: usageTotal(req.usage), costUsd: req.costUsd ?? req.costFormulaUsd ?? req.costLowerBoundUsd ?? 0 })
   }
 
   const raw = buildRaw({
@@ -882,6 +886,7 @@ function summaryRequestFromTelemetry(detail: Record<string, unknown>, prices: Pr
     calibration: null,
     costRecordedUsd: recorded,
     costFormulaUsd: cost.formulaUsd,
+    costLowerBoundUsd: cost.lowerBoundUsd,
     costUsd: cost.usd,
     costComplete: cost.complete,
     modelRoute,
@@ -937,6 +942,7 @@ export function summaryRequestsFromManager(
         calibration: null,
         costRecordedUsd: recorded,
         costFormulaUsd: cost.formulaUsd,
+        costLowerBoundUsd: cost.lowerBoundUsd,
         costUsd: cost.usd,
         costComplete: cost.complete,
         modelRoute,

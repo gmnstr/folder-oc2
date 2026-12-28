@@ -1,9 +1,19 @@
 // Kernel pin check for `folder-oc2`.
 //
-// Run: bun checks/pin.ts
+// Run: bun checks/pin.ts            (check-only; never writes)
+//      bun checks/pin.ts --link     (also (re)creates project/.kernel)
 //
-// `project/Cargo.toml` resolves the kernel by `path = "../../folder"`, so a
-// `cargo build` compiles whatever checkout happens to sit beside this repository.
+// Cargo reads `project/.kernel/Cargo.toml` before `project/build.rs` can run,
+// so a fresh tree in a non-Vault layout (classic sibling, nested, or an
+// explicit FOLDER_OC2_KERNEL_DIR) must run `--link` once before its first
+// cargo build: it resolves the folder.rev-pinned checkout exactly as the
+// plain check does and points `project/.kernel` at it with a relative
+// symlink. The plain mode remains check-only.
+//
+// `project/Cargo.toml` resolves the kernel through `project/.kernel`, a symlink
+// `project/build.rs` (re)points at the verified checkout, so a `cargo build`
+// compiles the checkout the pin verified — never whatever happens to sit beside
+// this repository under a familiar name.
 // The suites below only mean what they say at one kernel revision, so the revision
 // that was verified is recorded in `project/folder.rev` and compared with the
 // sibling checkout here.
@@ -14,13 +24,53 @@
 // unmodified; the check fails on the same four conditions so a green suite cannot
 // describe a kernel the build never looked at. `FOLDER_OC2_ALLOW_DIRTY=1` downgrades
 // the dirty-tree condition alone, exactly as it does in the build.
+//
+// The kernel checkout is resolved in this one place, identically in the build:
+// `FOLDER_OC2_KERNEL_DIR` (legacy `ACP_OC2_KERNEL_DIR` honoured) first, then the
+// layouts at every checkout depth — `../../folder-angle` / `../../folder` (this
+// repository in a Vault worktree: the kernel sits two levels above the worktree
+// root), `../folder-angle` / `../folder` (classic sibling), `folder/` (kernel
+// nested in this repository). A layout that exists but is not at the pinned
+// revision is skipped, never accepted: first-existing would verify (and
+// describe) whatever other checkout happens to share the name.
 
-import { readFileSync, statSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, lstatSync, readFileSync, statSync, symlinkSync, unlinkSync } from "node:fs"
+import { join, relative } from "node:path"
 
 const root = join(import.meta.dir, "..")
-const kernel = join(root, "..", "folder")
 const allowDirty = (process.env.FOLDER_OC2_ALLOW_DIRTY ?? process.env.ACP_OC2_ALLOW_DIRTY) === "1"
+const linkMode = process.argv.includes("--link")
+
+const envOverride = process.env.FOLDER_OC2_KERNEL_DIR ?? process.env.ACP_OC2_KERNEL_DIR
+const candidates = [
+  join(root, "..", "..", "folder-angle"),
+  join(root, "..", "..", "folder"),
+  join(root, "..", "folder-angle"),
+  join(root, "..", "folder"),
+  join(root, "folder"),
+]
+
+/** HEAD of a candidate checkout, or null when it cannot be read as one. */
+function headOf(dir: string): string | null {
+  const proc = Bun.spawnSync(["git", "-C", dir, "rev-parse", "HEAD"], { stdout: "pipe", stderr: "pipe" })
+  return proc.exitCode === 0 ? proc.stdout.toString().trim() : null
+}
+
+function resolveKernel(): { kernel: string; source: string } | null {
+  if (envOverride) return { kernel: envOverride, source: "FOLDER_OC2_KERNEL_DIR" }
+  // `expected` is read from folder.rev below, before this is called. A layout
+  // that exists at the wrong revision is skipped: worktree depths put a
+  // different `folder` checkout two levels up, and accepting the first
+  // existing directory would pin-check the wrong kernel.
+  for (const candidate of candidates) {
+    if (!existsSync(candidate) || !statSync(candidate).isDirectory()) continue
+    if (headOf(candidate) === expected) return { kernel: candidate, source: "layout" }
+  }
+  return null
+}
+
+let kernel = ""
+let kernelSource = ""
 
 function fail(reason: string): never {
   console.log(`pin: FAIL ${reason}`)
@@ -47,11 +97,12 @@ if (!expected) fail("project/folder.rev is empty")
 
 // 2. The sibling checkout exists at all: without it the path dependency resolves
 // to nothing and the suite has no kernel to describe.
-let isDir = false
-try {
-  isDir = statSync(kernel).isDirectory()
-} catch {}
-if (!isDir) fail(`no folder checkout at ${kernel}`)
+const resolved = resolveKernel()
+if (!resolved) {
+  fail(`no folder checkout at any layout (tried: ${candidates.join(", ")}; or set FOLDER_OC2_KERNEL_DIR)`)
+}
+kernel = resolved.kernel
+kernelSource = resolved.source
 
 // 3. It is a git checkout that can be read.
 const head = git(["rev-parse", "HEAD"])
@@ -59,6 +110,26 @@ if (head.code !== 0) fail(`${kernel} is not a git checkout that can be read: ${h
 
 // 4. HEAD is exactly the pinned commit.
 if (head.out !== expected) fail(`expected=${expected} actual=${head.out}`)
+
+// 4b. --link only: (re)create project/.kernel as a relative symlink to the
+// verified checkout, so Cargo can resolve the path dependency before any
+// build script runs. A non-symlink directory there is refused outright.
+if (linkMode) {
+  const projectDir = join(root, "project")
+  const linkPath = join(projectDir, ".kernel")
+  const target = relative(projectDir, kernel)
+  try {
+    const existing = lstatSync(linkPath, { throwIfNoEntry: false })
+    if (existing) {
+      if (existing.isDirectory() && !existing.isSymbolicLink()) fail(`--link: ${linkPath} is a directory, not a symlink; remove it by hand and rerun`)
+      unlinkSync(linkPath)
+    }
+    symlinkSync(target, linkPath, "dir")
+  } catch (error) {
+    fail(`--link: cannot create ${linkPath} -> ${target}: ${(error as Error).message}`)
+  }
+  console.log(`pin: link ${linkPath} -> ${target} (kernel=${kernel})`)
+}
 
 // 5. Tracked modifications mean the kernel that builds is not the kernel the
 // pinned commit names. Untracked files cannot change what compiles, so they are
@@ -73,4 +144,4 @@ if (status.out) {
   console.log(`pin: dirty ${paths.length} tracked path(s) allowed by FOLDER_OC2_ALLOW_DIRTY=1`)
 }
 
-console.log(`pin: PASS ${head.out}`)
+console.log(`pin: PASS ${head.out} kernel=${kernel} (${kernelSource})`)

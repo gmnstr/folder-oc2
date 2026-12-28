@@ -12,6 +12,7 @@ import { tmpdir } from "node:os"
 const { Backend, handleContext, rowsOf } = await import("../plugin/index.ts")
 const { readSettings } = await import("../plugin/settings.ts")
 import { policyFile } from "./policy.ts"
+import { gateDaemonBinary } from "./daemon-args.ts"
 // O1/N5: one file, both sides. The numbers below are written to a policy file and
 // read back, so the shim's settings object and the daemon's `--settings` argv name
 // the same bytes and cannot drift apart again.
@@ -45,7 +46,7 @@ const watchdog = setTimeout(() => {
 watchdog.unref?.()
 
 const dir = mkdtempSync(join(tmpdir(), "acp-abandoned-"))
-const backend = new Backend(`${import.meta.dir}/../project/target/debug/folder-oc2d`, dir, settingsPath)
+const backend = new Backend(gateDaemonBinary().path, dir, settingsPath)
 const rows = Array.from({ length: 12 }, (_, i) => ({
   id: `msg_${i}`, type: "user", text: `turn ${i}: ${"context ".repeat(120)}`,
 }))

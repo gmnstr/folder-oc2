@@ -18,7 +18,7 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { DAEMON, daemonArgv, SHIPPED_SETTINGS } from "./daemon-args.ts"
+import { daemonArgv, gateDaemonBinary, SHIPPED_SETTINGS } from "./daemon-args.ts"
 import { policyFile } from "./policy.ts"
 
 Bun.plugin({
@@ -134,7 +134,7 @@ function project(tag: string): string {
 }
 
 /** Set the shim up in `directory` with the real daemon, as a host does, and end it. */
-async function setup(directory: string, options: Record<string, unknown> = {}, backend = DAEMON) {
+async function setup(directory: string, options: Record<string, unknown> = {}, backend = gateDaemonBinary().path) {
   const added: any[] = []
   const teardown = await FolderOpenCode.setup({
     options: { settingsFile: SHIPPED_SETTINGS, backend, ...options },
@@ -172,7 +172,7 @@ try {
   //    answers exactly what the former daemon answered.
   {
     const dir = project("default")
-    const daemon = start([DAEMON, "--settings", policyFile()], { cwd: dir })
+    const daemon = start([gateDaemonBinary().path, "--settings", policyFile()], { cwd: dir })
     const now = await answers(daemon)
     check("the rows held are the same rows", JSON.stringify(now.held) === JSON.stringify(expected.held), JSON.stringify(now.held))
     check("the projection is the same, fold included", JSON.stringify(now.projection) === JSON.stringify(expected.projection), JSON.stringify(now.projection).slice(0, 400))
@@ -186,7 +186,7 @@ try {
     check("the held log now carries the current name", header(join(dir, CURRENT), "held") === '{"format":"folder-oc2-held","version":3}', header(join(dir, CURRENT), "held").slice(0, 80))
     check("the lineage now carries the current name", header(join(dir, CURRENT), "lineage") === '{"format":"folder-oc2-lineage","version":2}', header(join(dir, CURRENT), "lineage").slice(0, 80))
 
-    const again = start([DAEMON, "--settings", policyFile()], { cwd: dir })
+    const again = start([gateDaemonBinary().path, "--settings", policyFile()], { cwd: dir })
     const reply = await again.call({ verb: "sync", limit: 1_000_000, rows: rows(17) })
     check(
       "the converted store opens again with its fold and every row",

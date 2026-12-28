@@ -256,6 +256,21 @@ function unlockMappingEntries(mappingPath: string): MappingEntry[] {
   return JSON.parse(new TextDecoder().decode(plain)) as MappingEntry[]
 }
 
+/**
+ * Re-validate every score at every `scores.json` read, not only at ingest:
+ * a hand-edited or stale scores file must not flow into unlock/apply/metrics
+ * unchecked. Range and finiteness, same rule as ingest.
+ */
+function validateScores(scores: unknown, where: string): GradingScore[] {
+  if (!Array.isArray(scores)) throw new Error(`invalid scores in ${where}: not an array`)
+  for (const s of scores as GradingScore[]) {
+    if (typeof s?.score !== "number" || !Number.isFinite(s.score) || s.score < 0 || s.score > 1) {
+      throw new Error(`invalid score in ${where} for ${String(s?.packet_id)}: ${String(s?.score)} (must be finite 0..1)`)
+    }
+  }
+  return scores as GradingScore[]
+}
+
 export function ingestScores(input: { outDir: string; scores: GradingScore[]; grader: Partial<GraderAccounting>; requireAll?: boolean }): { accepted: number; missing: string[]; allScored: boolean; scoresPath: string } {
   const gradingDir = join(resolve(input.outDir), "grading")
   const manifestPath = join(gradingDir, "manifest.json")
@@ -266,12 +281,12 @@ export function ingestScores(input: { outDir: string; scores: GradingScore[]; gr
   let existing: GradingScore[] = []
   if (existsSync(existingPath)) {
     const parsed = JSON.parse(readFileSync(existingPath, "utf8")) as { scores?: GradingScore[] }
-    existing = parsed.scores ?? []
+    existing = validateScores(parsed.scores ?? [], existingPath)
   }
   const byId = new Map(existing.map((s) => [s.packet_id, s]))
+  validateScores(input.scores, "ingested scores")
   for (const s of input.scores) {
     if (!validIds.has(s.packet_id)) throw new Error(`unknown packet_id in scores: ${s.packet_id}`)
-    if (typeof s.score !== "number" || !Number.isFinite(s.score) || s.score < 0 || s.score > 1) throw new Error(`invalid score for ${s.packet_id}: ${String(s.score)} (must be 0..1)`)
     byId.set(s.packet_id, s)
   }
   const merged = [...byId.values()]
@@ -299,6 +314,7 @@ export function unlockGrading(input: { outDir: string }): { unlocked: boolean; m
   if (!existsSync(manifestPath) || !existsSync(scoresPath)) throw new Error("grading manifest/scores missing; score all packets before unlocking")
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { packet_ids_in_presentation_order: string[] }
   const scoresDoc = JSON.parse(readFileSync(scoresPath, "utf8")) as { scores: GradingScore[] }
+  validateScores(scoresDoc.scores, scoresPath)
   const scoredIds = new Set(scoresDoc.scores.map((s) => s.packet_id))
   const missing = manifest.packet_ids_in_presentation_order.filter((id) => !scoredIds.has(id))
   if (missing.length > 0) throw new Error(`cannot unlock mapping: ${missing.length} packet(s) unscored: ${missing.join(",")}`)
@@ -320,6 +336,7 @@ export function applyBlindGrades(input: { outDir: string; suiteDir: string }): {
   if (!existsSync(unlockedPath) || !existsSync(scoresPath)) throw new Error("unlocked mapping and scores required before applying blind grades")
   const mappingDoc = JSON.parse(readFileSync(unlockedPath, "utf8")) as { mapping: MappingEntry[] }
   const scoresDoc = JSON.parse(readFileSync(scoresPath, "utf8")) as { scores: GradingScore[]; grader_accounting: GraderAccounting }
+  validateScores(scoresDoc.scores, scoresPath)
   const scoreById = new Map(scoresDoc.scores.map((s) => [s.packet_id, s]))
   const overrides = new Map<string, BlindQualityOverride>()
   for (const m of mappingDoc.mapping) {

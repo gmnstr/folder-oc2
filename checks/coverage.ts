@@ -101,9 +101,9 @@ const fresh = freshness()
 if (!fresh.ok) {
   for (const leg of LEGS) pend(leg.name, leg.reason ?? fresh.detail)
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
-  console.log(`coverage: PASS (${pends} pend, 0 failed)`)
-  console.log("a PEND is owed work: the acceptance criterion is not yet measurable, not met")
-  process.exit(0)
+  console.log(`coverage: PEND (${pends} pend, 0 failed)`)
+  console.log("a PEND is owed work: the acceptance criterion is not yet measurable, not met — the exit code is non-zero")
+  process.exit(1)
 }
 
 const proc = Bun.spawn(daemonArgv(dir), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
@@ -256,6 +256,6 @@ try {
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
 }
 
-console.log(`coverage: ${failures === 0 ? "PASS" : "FAIL"} (${pends} pend, ${failures} failed)`)
-if (pends > 0) console.log("a PEND is owed work: the acceptance criterion is not yet measurable, not met")
-process.exit(failures === 0 ? 0 : 1)
+console.log(`coverage: ${failures === 0 && pends === 0 ? "PASS" : "FAIL"} (${pends} pend, ${failures} failed)`)
+if (pends > 0) console.log("a PEND is owed work: the acceptance criterion is not yet measurable, not met — the exit code is non-zero until every leg is implemented")
+process.exit(failures === 0 && pends === 0 ? 0 : 1)

@@ -22,7 +22,11 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { DAEMON, SHIPPED_SETTINGS } from "./daemon-args.ts"
+import { gateDaemonBinary, SHIPPED_SETTINGS } from "./daemon-args.ts"
+
+// The binary every spawn below names comes through the gate (freshness + the
+// sha-256 binding printed once), never a bare path constant.
+const DAEMON_BIN = gateDaemonBinary().path
 
 Bun.plugin({
   name: "stub-opencode-plugin",
@@ -74,7 +78,7 @@ const sync = (session: string, tag: string) => ({
  * count is observable without touching the binary. */
 function wrapperAt(stateDir: string, counter: string): string {
   const path = join(stateDir, "daemon-wrapper.sh")
-  writeFileSync(path, `#!/bin/sh\necho "$@" >> '${counter}'\nexec '${DAEMON}' "$@"\n`)
+  writeFileSync(path, `#!/bin/sh\necho "$@" >> '${counter}'\nexec '${DAEMON_BIN}' "$@"\n`)
   chmodSync(path, 0o755)
   return path
 }
@@ -89,25 +93,25 @@ try {
   const registryDir = join(dir, "registry-state")
   mkdirSync(registryDir, { recursive: true })
 
-  const first = acquireBackend(DAEMON, registryDir, SHIPPED_SETTINGS)
-  const second = acquireBackend(DAEMON, registryDir, SHIPPED_SETTINGS)
+  const first = acquireBackend(DAEMON_BIN, registryDir, SHIPPED_SETTINGS)
+  const second = acquireBackend(DAEMON_BIN, registryDir, SHIPPED_SETTINGS)
   check("two sessions that resolve one state directory get one backend", first === second)
 
   // A different settings file is a different daemon: it must not be shared, because
   // the daemon reads policy once, at spawn.
   const divergent = join(dir, "settings-divergent.json")
   writeFileSync(divergent, readFileSync(SHIPPED_SETTINGS))
-  const other = acquireBackend(DAEMON, registryDir, divergent)
+  const other = acquireBackend(DAEMON_BIN, registryDir, divergent)
   check("a different settings file is a different backend", other !== first)
   releaseBackend(other)
 
   releaseBackend(first)
-  const stillThere = acquireBackend(DAEMON, registryDir, SHIPPED_SETTINGS)
+  const stillThere = acquireBackend(DAEMON_BIN, registryDir, SHIPPED_SETTINGS)
   check("one session letting go does not retire the daemon the other is using", stillThere === second)
 
   releaseBackend(second)
   releaseBackend(stillThere)
-  const afterLast = acquireBackend(DAEMON, registryDir, SHIPPED_SETTINGS)
+  const afterLast = acquireBackend(DAEMON_BIN, registryDir, SHIPPED_SETTINGS)
   check("the last session to let go retires the daemon", afterLast !== first)
   releaseBackend(afterLast)
 
@@ -188,7 +192,7 @@ try {
   const staleDir = join(dir, "stale-state")
   mkdirSync(staleDir, { recursive: true })
   writeFileSync(join(staleDir, ".lock"), "pid 999999 started 1\n")
-  const stale = acquireBackend(DAEMON, staleDir, SHIPPED_SETTINGS)
+  const stale = acquireBackend(DAEMON_BIN, staleDir, SHIPPED_SETTINGS)
   const afterStale = (await stale.call(sync("ses_share_stale", "stale"), CALL_TIMEOUT_MS)) as any
   check("a lock file left by a dead daemon does not stop a live one", afterStale.ok === true,
     JSON.stringify({ ok: afterStale.ok, error: afterStale.error ?? null }))
@@ -211,8 +215,8 @@ try {
   const crossDir = join(dir, "cross-eval-state")
   mkdirSync(crossDir, { recursive: true })
   check("the test really evaluated the plugin twice", firstModule !== secondModule)
-  const acrossFirst = firstModule.acquireBackend(DAEMON, crossDir, SHIPPED_SETTINGS)
-  const acrossSecond = secondModule.acquireBackend(DAEMON, crossDir, SHIPPED_SETTINGS)
+  const acrossFirst = firstModule.acquireBackend(DAEMON_BIN, crossDir, SHIPPED_SETTINGS)
+  const acrossSecond = secondModule.acquireBackend(DAEMON_BIN, crossDir, SHIPPED_SETTINGS)
   check("two independent evaluations share one backend", acrossFirst === acrossSecond)
   firstModule.releaseBackend(acrossFirst)
   secondModule.releaseBackend(acrossSecond)

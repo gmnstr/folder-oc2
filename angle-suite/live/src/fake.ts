@@ -10,6 +10,7 @@ import type {
   PriceSheet,
   RawLiveRun,
   RequestRec,
+  ResolvedCaps,
   RunStatus,
   ScheduleEntry,
   ScoringSheet,
@@ -33,7 +34,7 @@ export interface FakeAdapterInput {
   seed: string
   runId: string
   scheduleId: string
-  caps: { maxRequests: number; maxTokens: number; maxCostUsd: number | null }
+  caps: ResolvedCaps
   budget: Budget
   envPlan: CleanEnvPlanLike
   startedAt: string

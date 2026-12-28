@@ -117,6 +117,14 @@ separately in the table above).
 
 Expected pinned package digest (folderPackageTree): `452255757f29956e1c2a816ee5a5e4e0a8f061382c3e65b52e2ea066b28aa52d`
 
+Reconciled 2026-12-28: the 2026-12-28 live run recorded `folderPackageTree`
+`12dfaffd3a00132ab1a5a65d518f3a0d9f75b620352840586773fb7b0ea9d0e4` — that was the
+then-worktree plugin, not this frozen tree; the digest above still matches this
+tree byte for byte. The runner now also anchors both digests against in-repo
+constants (`PINNED_FOLDER_PACKAGE_DIGEST`, `PINNED_FOLDER_DAEMON_SHA256` in
+`angle-suite/live/src/runner.ts`; daemon `8d307e52c332218d743286750b395d8d015f22db5d3cbc57059d1ecae866c3c5`),
+so this file no longer attests itself.
+
 ## Clean-location proof (no worktree present)
 
 - Proof root: `/tmp/work/frozen-package-proof-20261225T224013Z/`

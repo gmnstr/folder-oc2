@@ -57,6 +57,24 @@ export interface UsageWatchOptions {
   readonly log: (message: string) => void
   /** The clock the notes are timed by. Defaults to `Date.now`. */
   readonly now?: () => number
+  /** Seeds the calibration for a key no turn has seeded yet, so its first provider
+   * count still teaches the ratio instead of being dropped. Without it, a count
+   * whose key has no entry is reported once and dropped. */
+  readonly seed?: (key: string) => Calibration | undefined
+}
+
+/** A step timestamp as the pairing clock reads it: a number, a numeric string, or
+ * a date string. `NaN` when the host stated none of those — an unparsable stamp
+ * must not pair a note with a step it did not answer. */
+function atOf(value: unknown): number {
+  if (typeof value === "number") return Number.isFinite(value) ? value : NaN
+  if (typeof value === "string" && value.trim() !== "") {
+    const numeric = Number(value)
+    if (Number.isFinite(numeric)) return numeric
+    const parsed = Date.parse(value)
+    return Number.isNaN(parsed) ? NaN : parsed
+  }
+  return NaN
 }
 
 interface Note extends DispatchNote {
@@ -124,7 +142,7 @@ export function startUsageWatch(ctx: any, options: UsageWatchOptions): UsageWatc
     if (id === "") return
     if (event.type === "session.step.started") {
       const list = notes.get(sessionID)
-      const began = Number(data.started ?? event.created)
+      const began = atOf(data.started ?? event.created)
       if (list === undefined || !Number.isFinite(began)) return
       for (let at = list.length - 1; at >= 0; at--) {
         if (list[at].at <= began) {
@@ -145,8 +163,18 @@ export function startUsageWatch(ctx: any, options: UsageWatchOptions): UsageWatc
         cache_read: countOf(tokens?.cache?.read),
         cache_write: countOf(tokens?.cache?.write),
       }
-      const current = options.calibrations.get(entry.note.key)
-      if (current === undefined) return
+      let current = options.calibrations.get(entry.note.key)
+      if (current === undefined) {
+        // No turn seeded this key (the dispatch was noted by a path that never
+        // reads the calibration). Seed it here: dropping the provider's own
+        // count would leave the ratio at the prior for this model forever.
+        current = options.seed?.(entry.note.key)
+        if (current !== undefined) options.calibrations.set(entry.note.key, current)
+      }
+      if (current === undefined) {
+        report(`a provider count for ${entry.note.key} was dropped: no calibration stands for it and none could be seeded`)
+        return
+      }
       options.calibrations.set(
         entry.note.key,
         observeUsage(current, { bytes: entry.note.bytes, media: entry.note.media }, usage),

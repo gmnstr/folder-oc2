@@ -1817,6 +1817,13 @@ struct Session {
     held_digest: RefCell<proto::PrefixDigest>,
     /// Perf prototype: what the held-row file states, trusted only under its stamp.
     held_mirror: RefCell<Option<proto::HeldMirror>>,
+    /// The keep `fit_keep` actually used on the last planner pass (`None` = the
+    /// planner has never run). `Some(0)` is a real effective keep — `fit_keep`
+    /// returns 0 for a window of two rows or fewer — so absence, not zero, marks
+    /// "never ran". The irreducibility certificate must state the tail the
+    /// planner protected, not the configured `keep_recent` the planner may
+    /// have shrunk.
+    planner_keep: Option<usize>,
     /// Perf prototype: `raw_json` of the rows the last reconcile saw.
     raw_cache: RefCell<proto::RawCache>,
     /// Perf prototype: journal size right after the last checkpoint.
@@ -2451,6 +2458,7 @@ impl Session {
             lineage: RefCell::new(None),
             held_digest: RefCell::new(proto::PrefixDigest::default()),
             held_mirror: RefCell::new(None),
+            planner_keep: None,
             raw_cache: RefCell::new(proto::RawCache::default()),
             sections: HashMap::new(),
             last_compacted: None,
@@ -3296,13 +3304,23 @@ impl Session {
     /// on purpose.
     fn irreducibility(&self) -> serde_json::Value {
         let policy = self.policy();
-        let keep = policy.keep_recent;
+        // The straddle boundary is the tail the planner actually protected: the
+        // effective keep after `fit_keep`, which may have shrunk below the
+        // configured value. `keep_recent` below still reports the configured
+        // value (consumers pin that field as the policy answer); the effective
+        // keep rides beside it. `planner_keep` is `None` only before the first
+        // pass; an effective keep of 0 (a window `fit_keep` could protect
+        // nothing in) is honoured as 0.
+        let keep = self.planner_keep.unwrap_or(policy.keep_recent);
         let mut rows = 0usize;
         let mut open = 0usize;
         let mut opaque = 0usize;
         let mut unsettled = 0usize;
         let mut withheld = 0usize;
         let mut blocks = 0usize;
+        let mut open_rows: Vec<Option<GroupId>> = Vec::new();
+        let mut straddled_groups = 0usize;
+        let mut straddle_only = false;
         if let Some(host) = &self.host {
             let covered: HashSet<MsgId> = host
                 .kernel
@@ -3319,6 +3337,7 @@ impl Session {
                     continue;
                 }
                 open += 1;
+                open_rows.push(message.group);
                 if held.contains(&message.id) {
                     withheld += 1;
                 }
@@ -3334,14 +3353,40 @@ impl Session {
             }
             let state = host.kernel.state();
             blocks = state.blocks.values().filter(|block| block.epoch == state.epoch).count();
+            // A group straddles the protected tail when some of its open rows
+            // stand in the tail and the rest stand before it: the planner may
+            // neither split the group nor take the tail's rows.
+            let tail_start = open.saturating_sub(keep);
+            let mut by_group: HashMap<GroupId, Vec<usize>> = HashMap::new();
+            for (pos, group) in open_rows.iter().enumerate() {
+                if let Some(g) = group {
+                    by_group.entry(*g).or_default().push(pos);
+                }
+            }
+            let straddling: HashSet<GroupId> = by_group
+                .iter()
+                .filter(|(_, positions)| {
+                    positions.iter().any(|p| *p >= tail_start)
+                        && positions.iter().any(|p| *p < tail_start)
+                })
+                .map(|(g, _)| *g)
+                .collect();
+            straddled_groups = straddling.len();
+            straddle_only = straddled_groups > 0
+                && open_rows.iter().enumerate().all(|(pos, group)| {
+                    pos >= tail_start
+                        || group.is_some_and(|g| straddling.contains(&g))
+                });
         }
-        let protected = open.min(keep);
+        let protected = open.min(policy.keep_recent);
         let reason = if unsettled > 0 {
             "an unsettled tool row blocks every span it touches"
         } else if open > 0 && opaque >= open {
             "every row still open is opaque to the row model"
-        } else if open > 0 && open <= keep {
+        } else if open > 0 && open <= policy.keep_recent {
             "the rows still open are the protected recent tail"
+        } else if straddle_only {
+            "the only rows left outside the protected tail belong to a group the tail boundary cuts, and a group cannot be split"
         } else if withheld > 0 {
             "the rows still open are withheld from the request"
         } else if open == 0 {
@@ -3357,7 +3402,9 @@ impl Session {
             "unsettled": unsettled,
             "withheld": withheld,
             "blocks": blocks,
-            "keep_recent": keep,
+            "keep_recent": policy.keep_recent,
+            "keep_recent_effective": keep,
+            "straddled_groups": straddled_groups,
             "reason": reason,
         })
     }
@@ -3600,6 +3647,9 @@ impl Session {
             self.stamps_path(),
             self.applied_path(),
             self.proposal_path(),
+            // The held-row log describes the store being retired: leaving it
+            // would let the next store replay the previous store's held rows.
+            self.held_path(),
         ] {
             match fs::remove_file(&side) {
                 Ok(()) => {}
@@ -3612,6 +3662,10 @@ impl Session {
                 }
             }
         }
+        // The mirror described the log just dropped; a stale mirror would state
+        // held rows the next store never recorded. The next held record re-reads
+        // the (now absent) log from disk.
+        *self.held_mirror.borrow_mut() = None;
         Ok(aside)
     }
 
@@ -4827,7 +4881,11 @@ impl Session {
                 ));
             }
         };
-        if let Err(error) = file.write_all(body.as_bytes()) {
+        // `sync_all` before the mirror below states the file holds these rows:
+        // a write the OS still holds in its page cache is lost on a crash, and
+        // the mirror would then claim rows the log does not have (the other
+        // append path at `held_write` already syncs the same way).
+        if let Err(error) = file.write_all(body.as_bytes()).and_then(|()| file.sync_all()) {
             *slot = None;
             return Err(Failure::new(
                 "held_record",
@@ -6928,6 +6986,7 @@ impl Session {
         // small window the tail is itself the reason the projection cannot come
         // back under budget.
         let keep = fit_keep(&view, limit, policy.keep_recent, policy.shared);
+        self.planner_keep = Some(keep);
         let withheld = self.obligations.rows(&host.history);
         // One release floor, shared by the search and the gate.
         //
@@ -7026,7 +7085,7 @@ impl Session {
                     ),
                     None => plan_for(
                         host, &view, limit, keep, &self.suppressed, &self.leaf_refusals, &self.ids, &withheld,
-                        &narrowed, merging, floor,
+                        &narrowed, merging, floor, tokens > limit,
                     ),
                 };
                 let Some(candidate) = candidate else {
@@ -8921,6 +8980,27 @@ struct Span {
     covered: Vec<MsgId>,
 }
 
+/// Whether a candidate is exactly one whole group and nothing else: every row
+/// belongs to the same group and every member of that group is present. This is
+/// the only shape allowed to cross `release_cap` under relief (see `fit_span`).
+fn atomic_group_candidate(history: &History, candidate: &[MsgId]) -> bool {
+    let mut group = None;
+    for id in candidate {
+        let Some(g) = history.get(*id).and_then(|message| message.group) else {
+            return false;
+        };
+        match group {
+            None => group = Some(g),
+            Some(existing) if existing != g => return false,
+            _ => {}
+        }
+    }
+    let Some(group) = group else { return false };
+    let members = history.members(group);
+    members.len() == candidate.len()
+        && members.iter().all(|member| candidate.contains(&member.id))
+}
+
 /// The prefix of `covered` whose rendered rows fit inside the summariser prompt.
 ///
 /// A span is bounded by what the model is asked to read, not by the window. The
@@ -8935,6 +9015,7 @@ fn fit_span(
     min_covered: usize,
     row_chars: u64,
     release_cap: u64,
+    cap_relief: bool,
 ) -> Option<Vec<MsgId>> {
     let original = covered.clone();
     let mut used = 0u64;
@@ -8989,6 +9070,26 @@ fn fit_span(
         let Some(message) = host.history.get(original[end - 1]) else { break };
         released = released.saturating_add(budget::estimate_tokens(stored_text(&message.content)));
         if released > release_cap {
+            if cap_relief {
+                // Atomic relief: the projection is over target and no smaller
+                // foldable span exists, so the scan may cross the cap — but
+                // only to land exactly on one whole group, which cannot be
+                // split and therefore cannot be offered any smaller. Larger
+                // prefixes only release more, so the scan stops at the first
+                // complete-group candidate that is not that atomic group.
+                if end >= min_covered {
+                    let candidate = &original[..end];
+                    if atomic_group_candidate(&host.history, candidate)
+                        && span_foldable_rows(host, candidate)
+                    {
+                        return Some(candidate.to_vec());
+                    }
+                    if whole_groups(&host.history, candidate) {
+                        break;
+                    }
+                }
+                continue;
+            }
             break;
         }
         if end < min_covered {
@@ -9068,6 +9169,7 @@ fn next_span(
     row_chars: u64,
     release_cap: u64,
     shared: bool,
+    over_target: bool,
 ) -> Option<Span> {
     // The run below the floor is kept, not forgotten: if no run clears it, the
     // caller has to say *why* this turn made no fold. "No span" would name a
@@ -9107,7 +9209,7 @@ fn next_span(
                 // The policy's own minimum is two rows; a settings file may ask for
                 // more, and a span below the floor is left for a later turn rather
                 // than summarised for nothing.
-                if let Some(covered) = fit_span(host, candidate.covered.clone(), prompt_chars, min_covered, row_chars, release_cap) {
+                if let Some(covered) = fit_span(host, candidate.covered.clone(), prompt_chars, min_covered, row_chars, release_cap, false) {
                     if span_release(view, &covered, shared) >= floor {
                         return Some(Span { covered });
                     }
@@ -9132,7 +9234,7 @@ fn next_span(
     // accumulate as bounded leaves instead of every fold swallowing the one
     // before it. Merging them is the rollup's job, and it costs one summary of
     // summaries rather than a second read of the rows.
-    run_span(host, view, keep, names, withheld, min_covered, prompt_chars, floor, row_chars, release_cap, shared).or(under)
+    run_span(host, view, keep, names, withheld, min_covered, prompt_chars, floor, row_chars, release_cap, shared, over_target, under.is_some()).or(under)
 }
 
 /// What a span would release if it were folded: the gross projection tokens its
@@ -9423,6 +9525,8 @@ fn run_span(
     row_chars: u64,
     release_cap: u64,
     shared: bool,
+    over_target: bool,
+    earlier_foldable: bool,
 ) -> Option<Span> {
     let end_index = view.slots.len().checked_sub(keep)?;
     let history_index: HashMap<MsgId, usize> = host
@@ -9501,13 +9605,27 @@ fn run_span(
             index += 1;
         }
         let run = &view.slots[start..index];
-        let take = whole_run(&host.history, run);
+        let mut take = whole_run(&host.history, run);
+        if take < min_covered && !earlier_foldable && under.is_none() && index >= end_index {
+            // The run reached the protected tail's edge inside a group, so the
+            // trim drops the whole group and the run falls under the floor:
+            // the tail boundary, not the history, is what makes this run
+            // unfoldable. When no earlier run was foldable, extend across the
+            // group's remaining contiguous unfolded members instead of leaving
+            // the history with no move. The tail keeps its rows; only the
+            // straddling group is taken whole.
+            if let Some(extended) = straddle_extension(
+                host, view, start, index, end_index, names, withheld, &active_extents, &history_index,
+            ) {
+                take = extended;
+            }
+        }
         if take < min_covered {
             continue;
         }
         let mut covered = Vec::with_capacity(take);
         let mut end = None;
-        for slot in &run[..take] {
+        for slot in &view.slots[start..start + take] {
             let RenderSlot::Message { msg } = slot else { break };
             covered.push(msg.id);
             end = Some(msg.clone());
@@ -9524,7 +9642,11 @@ fn run_span(
         // fold that cannot be handed over is not a fold, and a shorter one still
         // releases the head of the conversation.
         let original = covered;
-        if let Some(covered) = fit_span(host, original.clone(), prompt_chars, min_covered, row_chars, release_cap) {
+        // Atomic relief only when the projection is over target and this is
+        // the first foldable run: letting an atomic group cross `release_cap`
+        // is a last resort, not a general licence to release the tail.
+        let cap_relief = over_target && !earlier_foldable && under.is_none();
+        if let Some(covered) = fit_span(host, original.clone(), prompt_chars, min_covered, row_chars, release_cap, cap_relief) {
             let release = span_release(view, &covered, shared);
             if release >= floor {
                 return Some(Span { covered });
@@ -9543,6 +9665,90 @@ fn run_span(
         }
     }
     under
+}
+
+/// Rows past `index` that complete the group the run ends inside, when the run
+/// stopped at `end_index` (the protected tail's edge) with that group still
+/// unfinished. Returns the run's new take (rows from `start`, group included
+/// whole), or `None` when the group does not straddle the boundary, its
+/// remaining members are not the contiguous unfolded rows immediately after
+/// the run, or any of them is a wall. Only the straddling group's own members
+/// are taken; the tail's other rows stay protected.
+fn straddle_extension(
+    host: &DurableHost,
+    view: &RenderView,
+    start: usize,
+    index: usize,
+    end_index: usize,
+    names: &[String],
+    withheld: &BTreeSet<MsgId>,
+    active_extents: &[(u64, u64)],
+    history_index: &HashMap<MsgId, usize>,
+) -> Option<usize> {
+    if index <= start {
+        return None;
+    }
+    let RenderSlot::Message { msg: last } = &view.slots[index - 1] else {
+        return None;
+    };
+    let group = host.history.get(last.id).and_then(|message| message.group)?;
+    let inside: HashSet<MsgId> = view.slots[start..index]
+        .iter()
+        .filter_map(|slot| match slot {
+            RenderSlot::Message { msg } => Some(msg.id),
+            RenderSlot::Summary { .. } => None,
+        })
+        .collect();
+    let missing: Vec<MsgId> = host
+        .history
+        .members(group)
+        .iter()
+        .map(|member| member.id)
+        .filter(|id| !inside.contains(id))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let mut cursor = index;
+    let mut prev_seq = Some(last.seq.0);
+    let mut prev_pos = history_index.get(&last.id).copied();
+    for id in &missing {
+        if cursor < end_index || cursor >= view.slots.len() {
+            return None;
+        }
+        let RenderSlot::Message { msg } = &view.slots[cursor] else {
+            return None;
+        };
+        if msg.id != *id {
+            return None;
+        }
+        let Some(&cur_pos) = history_index.get(id) else {
+            return None;
+        };
+        if let Some(prev) = prev_pos {
+            if cur_pos != prev + 1 {
+                return None;
+            }
+        }
+        if let Some(prev) = prev_seq {
+            if msg.seq.0 != prev + 1 {
+                return None;
+            }
+        }
+        if withheld.contains(id)
+            || row_wall(host, *id)
+            || !msg_unfolded(host, *id, msg.seq, active_extents)
+        {
+            return None;
+        }
+        if !named(names, host, *id) && !paired(&host.history, view, start, cursor, names, *id) {
+            return None;
+        }
+        prev_pos = Some(cur_pos);
+        prev_seq = Some(msg.seq.0);
+        cursor += 1;
+    }
+    Some(cursor - start)
 }
 
 /// How much of a run can be folded without cutting a group.
@@ -10308,17 +10514,33 @@ fn clip_chars_counted(text: &str, limit: usize, seq: u64) -> String {
 
 fn excerpt(text: &str, needle: &str) -> String {
     const AROUND: usize = 60;
-    let lower = text.to_lowercase();
-    let Some(byte) = lower.find(needle) else {
+    // Lowercasing can change a character's length (U+0130 "İ" lowercases to two
+    // chars), so a byte offset in the lowered text is not an index into the
+    // original chars — counting lowered chars up to the match overstates the
+    // position and the slice below panics. Map every lowered char back to the
+    // original char it came from, exactly as `behind_search::excerpt` does, and
+    // take the window from the original text so the excerpt keeps its own case.
+    let chars: Vec<char> = text.chars().collect();
+    let mut lowered = String::new();
+    let mut origin: Vec<usize> = Vec::new();
+    for (index, c) in chars.iter().enumerate() {
+        for lower in c.to_lowercase() {
+            lowered.push(lower);
+            origin.push(index);
+        }
+    }
+    let Some(byte) = lowered.find(needle) else {
         return text.chars().take(AROUND * 2).collect();
     };
-    // The match offset is in lowercased bytes, which can differ from the original
-    // for non-ASCII text; the excerpt is for a human, so a char walk over the same
-    // prefix is enough.
-    let chars: Vec<char> = text.chars().collect();
-    let at = lower[..byte].chars().count();
+    let first = lowered[..byte].chars().count();
+    let last = (first + needle.chars().count()).saturating_sub(1);
+    let at = origin.get(first).copied().unwrap_or(chars.len());
+    let end_at = origin.get(last).copied().unwrap_or(at);
     let start = at.saturating_sub(AROUND);
-    let end = (at + needle.chars().count() + AROUND).min(chars.len());
+    let end = (end_at + 1 + AROUND).min(chars.len());
+    // `start <= end` by construction, but clamp anyway: the slice must never be
+    // able to panic on a human-facing excerpt.
+    let start = start.min(end);
     let mut out = String::new();
     if start > 0 {
         out.push('…');
@@ -11611,6 +11833,31 @@ mod lease_tests {
     }
 
     #[test]
+    fn excerpt_survives_a_lowercase_expansion_before_the_match() {
+        // U+0130 ("İ") lowercases to two chars, so the match's offset in the
+        // lowered text (200) is past the original text's char count (101):
+        // counting lowered chars and slicing the original panicked here.
+        let text = format!("{}x", "İ".repeat(100));
+        let out = excerpt(&text, "x");
+        assert!(out.contains('x'), "excerpt lost the match: {out}");
+        assert!(out.chars().count() <= 121, "excerpt is not windowed: {} chars", out.chars().count());
+    }
+
+    #[test]
+    fn excerpt_keeps_the_original_case_around_the_match() {
+        let text = format!("{}Needle{}", "a".repeat(100), "b".repeat(100));
+        let out = excerpt(&text, "needle");
+        assert!(out.contains("Needle"), "excerpt lowered the original text: {out}");
+    }
+
+    #[test]
+    fn excerpt_handles_no_match_and_empty_inputs() {
+        assert_eq!(excerpt("", "x"), "");
+        assert_eq!(excerpt("short", "absent"), "short");
+        assert!(excerpt("short", "").contains("short"));
+    }
+
+    #[test]
     fn expired_proposal_releases_capacity_without_touching_live_proposals() {
         let mut daemon = Daemon::new(PathBuf::from("unused"), plain_policy());
         for i in 0..SESSION_CAP {
@@ -12122,7 +12369,7 @@ fn economic_leaf(
         };
         // The run is cut to the prompt budget the pressure path uses. A prefix of the
         // oldest run keeps its start, so the span is still the one the planner chose.
-        let fitted = fit_span(host, run.clone(), policy.prompt_chars, policy.min_covered, policy.row_chars, u64::MAX);
+        let fitted = fit_span(host, run.clone(), policy.prompt_chars, policy.min_covered, policy.row_chars, u64::MAX, false);
         if let Some(covered) = fitted {
             let set: BTreeSet<MsgId> = covered.iter().copied().collect();
             let plan = Plan::Fold { span: Span { covered } };
@@ -12233,9 +12480,10 @@ fn plan_for(
     policy: &Policy,
     merging: bool,
     floor: u64,
+    over_target: bool,
 ) -> Option<Plan> {
     summariser_plan(
-        host, view, limit, keep, suppressed, refused, names, withheld, policy, merging, floor,
+        host, view, limit, keep, suppressed, refused, names, withheld, policy, merging, floor, over_target,
     )
 }
 
@@ -12264,6 +12512,7 @@ fn summariser_plan(
     policy: &Policy,
     merging: bool,
     floor: u64,
+    over_target: bool,
 ) -> Option<Plan> {
     // A full record offers no merge at all. The alternative — offering one whose
     // refusal could not be remembered — would repeat forever, and evicting an
@@ -12330,7 +12579,7 @@ fn summariser_plan(
         }
     }
     if let Some(span) =
-        next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars, floor, policy.row_chars, policy.release_cap, policy.shared)
+        next_span(host, view, keep, names, withheld, policy.min_covered, policy.prompt_chars, floor, policy.row_chars, policy.release_cap, policy.shared, over_target)
     {
         // A leaf fold is offered again after one over-bound refusal — what that
         // refusal rejects is the summary the caller wrote, not the rows the
@@ -19335,6 +19584,7 @@ mod auto_compression_tests {
                 &reach,
                 merging,
                 floor,
+                false,
             );
             let summariser = summariser_plan(
                 host,
@@ -19348,6 +19598,7 @@ mod auto_compression_tests {
                 &reach,
                 merging,
                 floor,
+                false,
             );
             assert_eq!(
                 shape(&seam),
@@ -23808,6 +24059,7 @@ mod cache_zone_and_rollup_tests {
                 &policy,
                 true,
                 0,
+                false,
             );
             assert!(
                 !matches!(plan, Some(Plan::Rollup { .. })),
@@ -23831,6 +24083,7 @@ mod cache_zone_and_rollup_tests {
             &policy,
             true,
             0,
+            false,
         );
         match plan {
             Some(Plan::Rollup { rollup }) => {

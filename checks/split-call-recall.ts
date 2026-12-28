@@ -19,9 +19,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { SHIPPED_SETTINGS } from "./daemon-args.ts";
-
-const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`;
+import { daemonArgv } from "./daemon-args.ts";
 const dir = mkdtempSync(join(tmpdir(), "acp-split-call-"));
 
 let failures = 0;
@@ -40,7 +38,8 @@ class Daemon {
   private pending: Array<(line: string) => void> = [];
 
   constructor(path: string) {
-    this.child = spawn(BIN, [path, "--settings", SHIPPED_SETTINGS], { stdio: ["pipe", "pipe", "pipe"] });
+    const argv = daemonArgv(path);
+    this.child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
     this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => {
       this.buffer += chunk;

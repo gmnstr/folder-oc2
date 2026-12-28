@@ -1379,7 +1379,7 @@ function bindToBinary(): boolean {
   let digest = fileDigest(BIN);
   console.log(`# daemon ${BIN} sha256=${digest} bytes=${info.size} mtime=${new Date(info.mtimeMs).toISOString()}`);
   if (process.env.CM_BIN) {
-    console.log(`# CM_BIN override: the stale-binary guard is off; this binary is not the one project/src builds`);
+    console.log(`# CM_BIN override: the stale-binary rebuild is off, but the sha256 printed above hash-gates this run to ${BIN}; this binary is not asserted to be the one project/src builds`);
     return true;
   }
   const newest = newestFile(`${ROOT}/project/src`);
@@ -1443,8 +1443,9 @@ function releaseBinaryCheck(): void {
 async function main(): Promise<void> {
   const startedAt = Date.now();
   if (!existsSync(BIN)) {
-    console.log(`SKIP every scenario (no daemon at ${BIN}; build it with \`cargo build --bin folder-oc2d\` in project/)`);
-    process.exit(0);
+    console.log(`FAIL every scenario (no daemon at ${BIN}; build it with \`cargo build --bin folder-oc2d\` in project/)`);
+    console.log("a SKIP is owed work, not a pass: the exit code is non-zero until the daemon exists");
+    process.exit(1);
   }
   if (!bindToBinary()) {
     console.log(`${failures} FAILED (the scenarios were not run: the binary does not match its sources)`);
@@ -1460,11 +1461,11 @@ async function main(): Promise<void> {
   await scenario("C7", C7);
   console.log("");
   console.log(`# elapsed ${((Date.now() - startedAt) / 1000).toFixed(1)} s`);
-  if (failures === 0) {
-    console.log(`PASS${skips > 0 ? ` (${skips} SKIP)` : ""}`);
+  if (failures === 0 && skips === 0) {
+    console.log(`PASS`);
     process.exit(0);
   }
-  console.log(`${failures} FAILED${skips > 0 ? ` (${skips} SKIP)` : ""}`);
+  console.log(`${failures} FAILED${skips > 0 ? ` (${skips} SKIP)` : ""}${skips > 0 ? " — a SKIP is owed work, not a pass" : ""}`);
   process.exit(1);
 }
 

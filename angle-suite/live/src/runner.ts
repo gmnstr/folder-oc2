@@ -3,23 +3,36 @@
 
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
-import { Budget, validateCaps } from "./budget"
-import { assertLivePreconditions, buildCleanEnv, effectiveBiliCompress, loadBaselineConstants, resolveProviderCredential, type CleanEnvPlan } from "./config"
-import { materializeFixture } from "./fixture"
+import { Budget, sizedCapsErrors, validateCaps } from "./budget"
+import { assertLivePreconditions, biliRecipe, buildCleanEnv, effectiveBiliCompress, loadBaselineConstants, resolveProviderCredential, type CleanEnvPlan } from "./config"
+import { materializeFixture, preflightFixtureBuild } from "./fixture"
+import { DEFAULT_SCRATCH_ROOT, validateScratchRoot } from "../../src/scratch"
 import { runFakeAdapter } from "./fake"
 import { runLiveAdapter } from "./live"
 import { extractShorteningEvidence } from "./shortening"
 import { extractWaitingEvidence } from "./waiting"
 import { loadFactsForTask, loadManifest, loadProbesForTask, loadScoringForTask } from "./manifest"
 import { computeRunMetrics } from "./metrics"
-import { buildSchedule, checkInterleaving, parseRepeats } from "./schedule"
+import { buildSchedule, checkInterleaving, parseRepeats, scheduleIdForEntry } from "./schedule"
 import type { Arm, ManifestDoc, MetaDoc, RawLiveRun, ResolvedCaps, RunMetrics, ScheduleDoc } from "./types"
 import { ANGLE_IDS, ARMS } from "./types"
 import { ensureDir, nowIso, sha256Hex, shortId, writeJsonSync, writeTextSync } from "./util"
 
+// Phase 4 item 11: run ids become path components under runs/ and work/;
+// task/arm strings come from the manifest, so strip anything that could
+// escape those directories or collide across filesystems.
+export function sanitiseRunId(value: string): string {
+  const cleaned = value
+    .replace(/\.{2,}/g, ".")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "")
+  return cleaned.length > 0 ? cleaned : "run"
+}
+
 export interface RunnerOptions {
   suiteDir: string
   outDir: string
+  scratchRoot?: string
   manifestPath?: string | null
   pricesPath?: string | null
   model?: string | null
@@ -391,6 +404,18 @@ export function verifyFrozenArmConfiguration(folderFrozenPlugin: string | null, 
 }
 
 /**
+ * In-repo anchors for the frozen arm, independent of the pinned tree's own
+ * PROVENANCE.md (a tree must not attest itself). Reconciled 2026-12-28: the
+ * 2026-12-28 live run's `folderPackageTree` digest `12dfaffd...` was the
+ * then-worktree plugin, not this frozen tree; `45225575...aa52d` below is the
+ * frozen pinned-arm package (still matching PROVENANCE.md's expected digest),
+ * and `8d307e52...866c3c5` is the genuine frozen daemon binary. The Dec-28
+ * mismatch was the plugin side plus a daemon loaded from outside pinned-arm.
+ */
+export const PINNED_FOLDER_PACKAGE_DIGEST = "452255757f29956e1c2a816ee5a5e4e0a8f061382c3e65b52e2ea066b28aa52d"
+export const PINNED_FOLDER_DAEMON_SHA256 = "8d307e52c332218d743286750b395d8d015f22db5d3cbc57059d1ecae866c3c5"
+
+/**
  * Fail-closed per-file provenance gate for a pinned-arm folder package: when the
  * configured folder plugin path lies inside a `pinned-arm` directory, every file
  * listed in that tree's PROVENANCE.md must exist, be contained in the package
@@ -470,6 +495,18 @@ export function verifyPinnedPackageProvenance(folderPlugin: string | null): stri
       errors.push(`pinned arm package contains unlisted file not in PROVENANCE.md: ${rel} at ${actualEntries.get(rel)!}`)
     }
   }
+  // Anchor against the in-repo constant, not only the tree's own PROVENANCE.md:
+  // a self-attesting tree passes its own rows even after its digest definition
+  // or include set drifts.
+  let packageDigest: string | null = null
+  try {
+    packageDigest = hashFolderPackage(abs)
+  } catch (error) {
+    errors.push(`pinned arm package digest unreadable at ${abs}: ${errorText(error)}`)
+  }
+  if (packageDigest !== PINNED_FOLDER_PACKAGE_DIGEST) {
+    errors.push(`pinned arm package digest mismatch: expected ${PINNED_FOLDER_PACKAGE_DIGEST} (in-repo constant PINNED_FOLDER_PACKAGE_DIGEST), got ${packageDigest ?? "(none)"} at ${abs}`)
+  }
   return errors
 }
 
@@ -520,6 +557,9 @@ export function verifyPinnedDaemonProvenance(folderDaemon: string | null): strin
   const actual = sha256Hex(readFileSync(abs))
   if (actual !== expected) {
     errors.push(`pinned daemon hash mismatch for ${rel} at ${abs}: expected ${expected}, got ${actual}`)
+  }
+  if (actual !== PINNED_FOLDER_DAEMON_SHA256) {
+    errors.push(`pinned daemon hash mismatch vs in-repo constant for ${rel} at ${abs}: expected ${PINNED_FOLDER_DAEMON_SHA256} (PINNED_FOLDER_DAEMON_SHA256), got ${actual}`)
   }
   return errors
 }
@@ -693,6 +733,24 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
   const repeatsInfo = parseRepeats(repeatsInput, options.allowFewerRepeats === true)
   if (repeatsInfo.warning) warnings.push(repeatsInfo.warning)
 
+  // Phase 4 item 11 (live tier gets the offline tier's scratch-root
+  // enforcement): validate the scratch root, preflight every selected
+  // fixture build against the builder's beneath-scratch --out rule, and —
+  // for paid runs — size-check the caps (item 9) BEFORE any run starts.
+  // The Dec-28 suites lost 12 runs to discovering the fixture rule mid-loop.
+  const scratchRoot = validateScratchRoot(options.scratchRoot ?? DEFAULT_SCRATCH_ROOT)
+  const fixtureSuiteToken = shortId(8)
+  const fixturePreflightErrors: string[] = []
+  for (const task of tasks) {
+    fixturePreflightErrors.push(...preflightFixtureBuild(suiteDir, task, join(scratchRoot, "angle-live-fixtures", fixtureSuiteToken, `preflight-${task.id}`), scratchRoot))
+  }
+  if (fixturePreflightErrors.length > 0) throw new Error(`fixture preflight failed before any run: ${fixturePreflightErrors.join("; ")}`)
+  if (options.mode === "live") {
+    const maxWindow = Math.max(...tasks.map((t) => t.window_tokens))
+    const sizingErrors = sizedCapsErrors(options.caps, maxWindow)
+    if (sizingErrors.length > 0) throw new Error(`caps too small for a paid run to complete at least one arm: ${sizingErrors.join("; ")}`)
+  }
+
   const seed = options.seed ?? shortId(12)
   const schedule = buildSchedule({ tasks: tasks.map((t) => t.id), arms, repeats: repeatsInfo.repeats, seed })
   const interleave = checkInterleaving(schedule)
@@ -760,6 +818,25 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
 
   const artifacts = { opencode: opencodeBin, folderPlugin, folderDaemon, biliPlugin, biliDist }
   if (options.mode === "live") {
+    // Gated by default, not recorded after the fact: a live run must bind its
+    // daemon and folder package to runtime-manifest hashes before any paid
+    // session starts. `FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED=1` is the
+    // explicit, logged opt-out for a manifest-less local probe.
+    if (process.env.FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED !== "1") {
+      const daemonManifested = folderDaemon ? runtime.artifacts.some((a) => resolve(a.destination) === resolve(folderDaemon)) : false
+      const packageManifested = folderPlugin ? runtime.artifacts.some((a) => resolve(a.destination) === resolve(folderPlugin)) : false
+      const missing: string[] = []
+      if (!daemonManifested) missing.push(`folderDaemon (${folderDaemon ?? "(unset)"})`)
+      if (!packageManifested) missing.push("folderPackageTree")
+      if (missing.length > 0) {
+        throw new Error(
+          `live artifact check failed: runtime manifest does not bind ${missing.join(", ")} (manifest: ${runtimeManifestPath ?? "(none)"}); ` +
+            `supply a runtime manifest with folderDaemon + folderPackageTree hashes, or set FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED=1 to run unmanifested`,
+        )
+      }
+    } else {
+      evidenceNotes.push("live run UNMANIFESTED by FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED=1: daemon/package hashes recorded, not gated")
+    }
     const verify = verifyArtifacts(artifacts, runtime.artifacts, runtimeManifestPath)
     if (verify.errors.length > 0) throw new Error(`live artifact check failed: ${verify.errors.join("; ")}`)
     evidenceNotes.push(...verify.notes)
@@ -786,7 +863,9 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       skipped.push({ order_index: entry.order_index, task: entry.task, arm: entry.arm })
       continue
     }
-    const runId = `${String(entry.order_index).padStart(3, "0")}-${entry.task}-r${entry.repeat}-${entry.arm}`
+    const runId = sanitiseRunId(`${String(entry.order_index).padStart(3, "0")}-${entry.task}-r${entry.repeat}-${entry.arm}`)
+    // Phase 4 item 11: every repeat manifest carries its own schedule id.
+    const entryScheduleId = scheduleIdForEntry(schedule, entry)
     runIds.push(runId)
     const runDir = join(outDir, "runs", runId)
     const workDir = join(outDir, "work", runId)
@@ -796,13 +875,16 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
     const promptText = task.prompt_text ?? ""
     if (!promptText) throw new Error(`task ${task.id} has no prompt text`)
 
-    // Materialize fixture into fresh scratch repo.
-    const fixture = materializeFixture(suiteDir, manifest, task, workDir)
+    // Materialize fixture into a fresh repo under the validated scratch
+    // root (the builder refuses --out beneath anything else), regardless of
+    // where the evidence --out lives.
+    const fixtureWorkDir = join(scratchRoot, "angle-live-fixtures", fixtureSuiteToken, runId)
+    const fixture = materializeFixture(suiteDir, manifest, task, fixtureWorkDir, scratchRoot)
     if (fixture.errors.length > 0 || !fixture.verified) {
       const raw: RawLiveRun = {
         schema_version: "angle-suite.live.raw.v1",
         run_id: runId,
-        schedule_id: scheduleId,
+        schedule_id: entryScheduleId,
         arm: entry.arm,
         task: entry.task,
         repeat: entry.repeat,
@@ -874,7 +956,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       plan = buildPlan()
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
-      raw = blockedRaw({ runId, scheduleId, entry, mode, modelRoute, manifest, options, fixture, startedAt, seed, reason: msg, fixtureVerified: fixture })
+      raw = blockedRaw({ runId, scheduleId: entryScheduleId, entry, mode, modelRoute, manifest, options, fixture, startedAt, seed, reason: msg, fixtureVerified: fixture })
       writeJsonSync(join(runDir, "raw.json"), raw)
       const sheet = loadScoringForTask(task, suiteDir)
       const m = computeRunMetrics(raw, { sheet: sheet.sheet, facts: loadFactsForTask(task, manifest), probes: task.id === "needle" ? loadProbesForTask(task, manifest) : [], windowTokens: task.window_tokens }, runDir)
@@ -897,7 +979,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
           modelRoute,
           seed,
           runId,
-          scheduleId,
+          scheduleId: entryScheduleId,
           caps: options.caps,
           budget,
           envPlan: plan,
@@ -928,7 +1010,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
         }
         const out = await runLiveAdapter({
           runId,
-          scheduleId,
+          scheduleId: entryScheduleId,
           arm: entry.arm,
           task,
           repeat: entry.repeat,
@@ -966,12 +1048,12 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
-      raw = blockedRaw({ runId, scheduleId, entry, mode, modelRoute, manifest, options, fixture, startedAt, seed, reason: msg, fixtureVerified: fixture, plan })
+      raw = blockedRaw({ runId, scheduleId: entryScheduleId, entry, mode, modelRoute, manifest, options, fixture, startedAt, seed, reason: msg, fixtureVerified: fixture, plan })
       events = []
     }
 
     raw.startedAt = raw.startedAt || startedAt
-    raw.schedule_id = scheduleId
+    raw.schedule_id = entryScheduleId
     raw.order_index = entry.order_index
     raw.repeat = entry.repeat
     raw.mode = mode
@@ -1074,7 +1156,9 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       window_tokens: task.window_tokens,
       folder: { ...loadBaselineConstants().folder.expected },
       "folder-frozen": { ...loadBaselineConstants().folder_frozen.expected },
-      bili: { ...effectiveBiliCompress(task) },
+      // Phase 4 item 12: bili recipe (pin, variant, output cap, per-task
+      // compress/prompt constants) recorded beside the folder recipe.
+      bili: biliRecipe(task, manifest.model.output_limit),
       control: {},
     })),
     schedule,
@@ -1183,7 +1267,9 @@ function writeAnglesRecord(outDir: string, metrics: RunMetrics[], schedule: Sche
         details: v.details,
       }
     }
-    return { run_id: m.run_id, task: m.task, arm: m.arm, repeat: m.repeat, order_index: m.order_index, status: m.status, angles }
+    // Phase 4 item 11: per-run schedule_id (own id per repeat run), so an
+    // emitted angles.json alone proves which invocation each run belongs to.
+    return { run_id: m.run_id, schedule_id: m.schedule_id, task: m.task, arm: m.arm, repeat: m.repeat, order_index: m.order_index, status: m.status, angles }
   })
   const angleNamesCovered = new Set<string>()
   for (const r of perRun) for (const k of Object.keys(r.angles)) angleNamesCovered.add(k)
@@ -1239,7 +1325,7 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
   lines.push(`- Mode: **${meta.mode}**`)
   lines.push(`- Schedule: \`${meta.schedule_id}\` (order digest \`${meta.schedule.order_digest}\`)`)
   lines.push(`- Model route: \`${meta.model.route}\` (canonical \`${meta.model.canonical_route ?? "n/a"}\`)`)
-  lines.push(`- Caps: max requests ${meta.caps.maxRequests}, max tokens ${meta.caps.maxTokens}, max cost USD ${meta.caps.maxCostUsd ?? "unset"}`)
+  lines.push(`- Caps: max tokens ${meta.caps.maxTokens}, max cost USD ${meta.caps.maxCostUsd} (token + dollar caps only; no request cap)`)
   lines.push(`- Budget final: requests ${meta.budget_final.requestsUsed}, tokens ${meta.budget_final.tokensUsed}, cost USD ${meta.budget_final.costUsedUsd.toFixed(6)}${meta.budget_final.capHit ? `, cap hit \`${meta.budget_final.capHit}\`` : ""}`)
   lines.push(`- Runs completed: ${meta.stop_report.completed}/${meta.stop_report.total}${meta.stop_report.capped ? ` (stopped at cap; skipped ${meta.stop_report.skipped.length})` : ""}`)
   lines.push("")

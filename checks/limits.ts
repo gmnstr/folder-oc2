@@ -25,7 +25,6 @@ const over = (reply: any): boolean => reply?.state === "over"
 const irreducible = (reply: any): boolean => reply?.terminal?.kind === "irreducible"
 const ceilingOf = (reply: any): number => Math.floor((Number(reply?.target_tokens ?? 0) * 3) / 4)
 const standsFor = (fold: any): number => Number(/stands for (\d+) tokens/.exec(String(fold?.prompt ?? ""))?.[1] ?? 0)
-const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const dir = mkdtempSync(join(tmpdir(), "acp-limits-"))
 const LIMIT = 1000
 
@@ -591,7 +590,7 @@ const shownIds = (reply: any) =>
   const settingsFile = join(dir, "digest-off.json")
   await Bun.write(settingsFile, JSON.stringify(settings, null, 2))
   const stateDir = join(dir, "state-digest-off")
-  const other = Bun.spawn([BIN, stateDir, "--settings", settingsFile], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
+  const other = Bun.spawn(daemonArgv(stateDir, [], settingsFile), { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   // The digest-off control drives a second daemon, and it used to read that
   // daemon's answer with a bare `for (;;) await readerOff.read()` loop: no
   // deadline, no exit handling. A child killed mid-answer left the read pending

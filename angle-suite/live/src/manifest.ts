@@ -3,6 +3,7 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve } from "node:path"
+import { BILI_PIN } from "./config"
 import type { Arm, FactDef, ManifestDoc, PriceSheet, ProbeDef, QualityItem, ScoringSheet, TaskDef } from "./types"
 import { ARMS } from "./types"
 import { asNumber, asRecord, asString, asStringArray, sha256Hex } from "./util"
@@ -270,6 +271,17 @@ export function loadManifest(options: ManifestOptions): ManifestDoc {
       settings_path: asString(rawArm.settings_path ?? rawArm.settings ?? rawArm.config_path),
       commit,
     }
+  }
+
+  // Phase 4 item 12: the comparison is pinned to one bili build. A manifest
+  // that names a different bili commit is a different comparison — refuse
+  // it here instead of discovering the drift after paid runs.
+  if (source === "manifest" && arms.bili.commit !== BILI_PIN) {
+    errors.push(`manifest arms.bili.commit ${arms.bili.commit ?? "(missing)"} != pinned bili ${BILI_PIN}; run the pinned build or change the pin decision in the comparison manifest first`)
+  }
+  const rawPinsBili = asRecord(raw.pins).bili
+  if (source === "manifest" && typeof rawPinsBili === "string" && rawPinsBili !== BILI_PIN) {
+    errors.push(`manifest pins.bili ${rawPinsBili} != pinned bili ${BILI_PIN}; run the pinned build or change the pin decision in the comparison manifest first`)
   }
 
   const rawModel = asRecord(raw.model)

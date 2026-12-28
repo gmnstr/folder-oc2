@@ -18,7 +18,7 @@ import { readFileSync } from "node:fs"
 import { isAbsolute } from "node:path"
 import { DEFAULT_PROFILE, PROFILES, profileFile, readSettings } from "../plugin/settings"
 
-const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
+import { DAEMON, gateDaemonBinary } from "./daemon-args.ts"
 
 let failures = 0
 function check(name: string, ok: boolean, detail = "") {
@@ -41,7 +41,8 @@ function rational(value: number): { numerator: number; denominator: number } {
  * reported as a refusal with its reason, not as a crash of this check. */
 async function printPolicy(path: string): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
-    const proc = Bun.spawn([BIN, "--settings", path, "--print-settings"], {
+    gateDaemonBinary()
+    const proc = Bun.spawn([DAEMON, "--settings", path, "--print-settings"], {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",

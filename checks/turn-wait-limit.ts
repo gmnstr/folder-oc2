@@ -24,6 +24,15 @@
 //  11. A request that fits, with a fold offered and `detached_folds` 0: the turn waits at most the limit.
 //
 // Stub provider only: the summariser and the daemon are stubs. Limits are 200 ms, not 8 s.
+//
+// Phase 4 item 13 residual (t-vkpxpkvb), recorded 2026-12-28: pin 3 proves a single silent
+// call (and a silent duplicate) returns at the test limit against a stub daemon; pin 10
+// proves an absent limit defaults to 8000 ms. NOT proven: the real 8 s limit under load
+// (stub checks run at 200 ms), and the cannot-fit path (pin 7, wait_limit sent false by
+// design) combined with a silent call can still block a turn until summariser_timeout_ms
+// (120 s). Gate condition: no paid angle-suite run starts until this residual is accepted
+// by the operator or fixed in the plugin. No plugin code is changed here (outside the
+// claimed scope of this item).
 
 import { join } from "node:path"
 

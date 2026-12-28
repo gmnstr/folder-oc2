@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { daemonArgv } from "./daemon-args.ts"
+import { daemonArgv, gateDaemonBinary } from "./daemon-args.ts"
 
 Bun.plugin({
   name: "stub-opencode-plugin",
@@ -24,7 +24,6 @@ Bun.plugin({
 
 const { FolderOpenCode } = (await import("../plugin/index.ts")) as typeof import("../plugin/index.ts")
 
-const BIN = `${import.meta.dir}/../project/target/debug/folder-oc2d`
 const SHIPPED = `${import.meta.dir}/../project/settings-v3.json`
 const BOUND_MS = 60_000
 const WATCHDOG_MS = 600_000
@@ -106,7 +105,7 @@ function start(dir: string, extra: string[] = []) {
 
 /** One daemon process that is expected to answer nothing and leave. */
 async function runOnce(args: string[]) {
-  const proc = Bun.spawn([BIN, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  const proc = Bun.spawn([gateDaemonBinary().path, ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
   try {
     proc.stdin.end()
   } catch {}
@@ -149,7 +148,7 @@ async function setUpPlugin(value: unknown, tag: string) {
   const hooks: string[] = []
   const notes: string[] = []
   const ctx = {
-    options: { backend: BIN, stateDir, settingsFile: SHIPPED },
+    options: { backend: gateDaemonBinary().path, stateDir, settingsFile: SHIPPED },
     config: { get: async () => value },
     model: { list: async () => [] },
     session: { hook: async (name: string) => void hooks.push(name), context: async () => [] },

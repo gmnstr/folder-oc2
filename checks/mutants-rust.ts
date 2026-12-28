@@ -442,8 +442,8 @@ if (SELF_TEST) {
 if (noCargo !== null) {
   for (const mutant of MUTANTS) console.log(`skip ${mutant.id} (${noCargo}; the daemon half builds only inside <test-host>)`)
   console.log(`mutants-rust: 0/0 killed, ${MUTANTS.length} skipped, 0 errors, 0 survivors`)
-  console.log("scope: nothing was measured — a skip is owed work, not a pass")
-  process.exit(0)
+  console.log("scope: nothing was measured — a skip is owed work, not a pass, so the exit code is non-zero")
+  process.exit(1)
 }
 
 const started = Date.now()

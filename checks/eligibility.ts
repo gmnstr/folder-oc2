@@ -86,11 +86,11 @@ const settings = policyFile(
   "eligibility",
 )
 
-// `--capture` builds the fixture from a daemon named in the environment, which is how
-// the baseline was recorded: a build of the base commit, not of the tree under test.
+// `--capture` re-records the fixture from the same daemonArgv()-gated daemon the
+// check legs run against. The legacy FOLDER_OC2_DAEMON/ACP_OC2_DAEMON override,
+// which replaced argv[0] after gating, is removed (round-3 HIGH): provenance
+// for a capture is FOLDER_OC2_BASE_COMMIT naming, not an ungated binary.
 const argv = daemonArgv(dir, [], settings)
-const namedDaemon = process.env.FOLDER_OC2_DAEMON ?? process.env.ACP_OC2_DAEMON
-if (namedDaemon) argv[0] = namedDaemon
 const proc = Bun.spawn(argv, { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
 
 let buffer = ""
@@ -182,7 +182,7 @@ const fixtureDisposition = ((): Fixture | null => {
   try {
     return JSON.parse(readFileSync(FIXTURE, "utf8")) as Fixture
   } catch {
-    console.log(`FAIL checks/fixtures/eligibility/baseline.json is missing or unreadable; run \`FOLDER_OC2_DAEMON=<base build>/project/target/debug/folder-oc2d FOLDER_OC2_BASE_COMMIT=${EXPECTED_BASE} bun checks/eligibility.ts --capture\``)
+    console.log(`FAIL checks/fixtures/eligibility/baseline.json is missing or unreadable; run \`FOLDER_OC2_BASE_COMMIT=${EXPECTED_BASE} bun checks/eligibility.ts --capture\``)
     failures++
     return null
   }

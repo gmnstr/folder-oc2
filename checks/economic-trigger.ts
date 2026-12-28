@@ -17,9 +17,9 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 const { Backend } = await import("../plugin/index.ts")
 const { readSettings } = await import("../plugin/settings.ts")
+import { gateDaemonBinary } from "./daemon-args.ts"
 
 const ROOT = join(import.meta.dir, "..")
-const BIN = join(ROOT, "project", "target", "debug", "folder-oc2d")
 const BILI = JSON.parse(readFileSync(join(ROOT, "project", "profiles", "bili.json"), "utf8"))
 const SHIPPED = JSON.parse(readFileSync(join(ROOT, "project", "settings-v3.json"), "utf8"))
 
@@ -78,7 +78,7 @@ async function scenario(tag: string, overrides: Record<string, unknown>, body: (
   const settingsPath = economicFile(tag, overrides)
   const settings = await readSettings(settingsPath)
   const dir = mkdtempSync(join(tmpdir(), `acp-economic-state-${tag}-`))
-  const backend = new Backend(BIN, dir, settingsPath)
+  const backend = new Backend(gateDaemonBinary().path, dir, settingsPath)
   try {
     await body(backend, settings)
   } finally {
@@ -222,7 +222,7 @@ try {
   // The shipped settings: none of this happens.
   const shippedPath = join(ROOT, "project", "settings-v3.json")
   const shippedDir = mkdtempSync(join(tmpdir(), "acp-economic-shipped-"))
-  const shippedBackend = new Backend(BIN, shippedDir, shippedPath)
+  const shippedBackend = new Backend(gateDaemonBinary().path, shippedDir, shippedPath)
   try {
     const reply = await sync(shippedBackend, "ses_shipped", rows(150))
     check("with project/settings-v3.json, nothing is offered under the band", !reply.fold && (SHIPPED.fold_range_tokens ?? 0) === 0, `tokens=${reply.tokens}`)

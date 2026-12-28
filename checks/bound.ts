@@ -265,7 +265,7 @@ async function withSettings(tag: string, shape: (file: any) => void) {
   const path = join(dir, `bound-${tag}.json`)
   await Bun.write(path, JSON.stringify(policy, null, 2))
   const scratch = join(dir, `state-${tag}`)
-  const child = Bun.spawn([BIN, scratch, "--settings", path], { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  const child = Bun.spawn(daemonArgv(scratch, [], path), { stdin: "pipe", stdout: "pipe", stderr: "pipe" })
   const lane = transport(child, ++generations)
   const ask = (request: unknown, boundMs = BOUND_MS) => lane.call({ version: 2, ...(request as object) }, boundMs)
   return { ask, stop: () => { lane.failOutstanding("the daemon was stopped"); child.kill() } }

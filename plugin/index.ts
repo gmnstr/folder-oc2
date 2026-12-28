@@ -678,6 +678,10 @@ const LOOKED_UP_OUTPUT_MAX = 32_000
  * Every other cause keeps `summary_row_chars`. */
 const WAIT_LIMIT_ROW_CHARS = 8_000
 
+/** The largest augmentation file read into a sync request. The augmentation rides the head of
+ * the request as one entry; a file beyond this is skipped whole rather than truncated mid-text. */
+const AUGMENTATION_MAX_BYTES = 64_000
+
 /** The model a fold's summary is written with when its call is stateless. A call through the
  * session is served at the session's own variant: the host takes no model there.
  *
@@ -731,6 +735,11 @@ export interface ContextDeps {
     model?: { list(args?: unknown): unknown }
   }
   options: Options
+  /** The project directory the host reported for this plugin (`hostDirectory`):
+   * where the ledger store and checkpoints live. The process working directory
+   * is the host's, not the project's, so store reads must not default to it.
+   * Absent in a check that does not drive the host's project. */
+  projectDir?: string
   windows: Map<string, number>
   settings: Settings
   /** The variant ids each (provider, model) offers, as the host listed them, with
@@ -2307,7 +2316,7 @@ async function autoFold(
   }
   let records
   try {
-    records = readStore(process.cwd()).records
+    records = readStore(deps.projectDir ?? process.cwd()).records
   } catch (error) {
     return fallback(
       "store",
@@ -2734,6 +2743,29 @@ export interface SummaryRoute {
   /** Models whose responses the host does not show, by `modelKey`. Whether one of their answers came
    * with a tool call cannot be known, so their summaries go to the stateless call, which has no tools. */
   readonly unwatched: Set<string>
+  /** When each unwatched model may be tried on the session route again, by `modelKey`. One missed
+   * response is evidence about that moment, not a permanent verdict on the model: without an
+   * expiry a single dropped `http.response` would route the model stateless for the life of the
+   * process. Lazily created; an entry with no expiry here (a caller that added to `unwatched`
+   * directly) never expires, as before. */
+  unwatchedExpiry?: Map<string, number>
+}
+
+/** How long one unwatched response keeps its model on the stateless route before the session
+ * route is tried again — long enough not to flap inside one failure storm, short enough that a
+ * single miss does not decide the process lifetime. */
+const UNWATCHED_TTL_MS = 10 * 60_000
+
+/** Whether `key` is unwatched right now, expiring entries whose time has come. */
+function unwatchedNow(route: SummaryRoute | undefined, key: string): boolean {
+  if (route?.unwatched.has(key) !== true) return false
+  const until = route.unwatchedExpiry?.get(key)
+  if (until !== undefined && Date.now() >= until) {
+    route.unwatched.delete(key)
+    route.unwatchedExpiry?.delete(key)
+    return false
+  }
+  return true
 }
 
 /** Sessions the summary route remembers a window for. */
@@ -3095,7 +3127,11 @@ async function askSession(
       }
     }, duplicate)
     if (armed.watch?.seen !== true) {
-      if (armed.released !== true) route.unwatched.add(modelKey(sessionModel))
+      if (armed.released !== true) {
+        const key = modelKey(sessionModel)
+        route.unwatched.add(key)
+        ;(route.unwatchedExpiry ??= new Map()).set(key, Date.now() + UNWATCHED_TTL_MS)
+      }
       throw new Error("the host did not show the response, so a tool call in it would go unseen")
     }
     return answer
@@ -3213,7 +3249,7 @@ export async function summaryWork(
   // Every wait comes before the plan and the first call, on both routes: a plan can reserve a prime,
   // and a call started after the fold stopped waiting is a paid request nobody is owed.
   const summaryModel = typeof summary === "function" ? await summary() : summary
-  const own = sessionRoute(deps) && modelKey(summaryModel) === modelKey(sessionModel) && deps.summaryRoute?.unwatched.has(modelKey(sessionModel)) !== true
+  const own = sessionRoute(deps) && modelKey(summaryModel) === modelKey(sessionModel) && !unwatchedNow(deps.summaryRoute, modelKey(sessionModel))
   const catalog = own ? await catalogOutputOf(deps, sessionModel) : 0
   if (!mayAskSummary(deps, sessionID, wanted)) throw new Error("the fold stopped waiting before its summary was asked for")
   const route = deps.summaryRoute
@@ -3257,7 +3293,7 @@ export async function summaryWork(
   const ask = (text: string) => {
     const abandonAfterMs = asks++ === 0 && Number.isFinite(bound) && bound > 0 ? Math.floor(bound / SILENT_REASONING_DIVISOR) : undefined
     const cleaned = withNoTools(text)
-    if (!route.unwatched.has(modelKey(sessionModel))) {
+    if (!unwatchedNow(route, modelKey(sessionModel))) {
       return askWithDuplicate(
         deps,
         sessionID,
@@ -4660,7 +4696,10 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     }
     // D2 changes only the payload in the outgoing copy. A row is eligible
     // only if the daemon returns its original text under an explicit handle.
-    if (!deps.events) return settle()
+    // The event log is not a precondition: without one the shortening still
+    // rescues the request, its uses simply have nowhere to be persisted. With
+    // one, the admission below must reach it before the shortened copy is
+    // dispatched (the persist-before-dispatch contract of group-shortening.ts).
     // A wait-limit cut is needed within the limit, so its lookups are bounded by it too.
     const until = lookups.until ??= Date.now() + Math.min(settings.turn_work_budget_ms, settings.daemon_request_timeout_ms, cause === "wait_limit" ? deps.waitLimitMs ?? Infinity : Infinity)
     const lookUp = async (id: string, original: string): Promise<number | null> => {
@@ -4680,8 +4719,13 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         }
         const item = reply.items?.[0]
         const match = /^row:(\d+)$/.exec(item?.handle ?? "")
+        // The row a `row:` handle names is the row its answer must carry: a
+        // reply naming another row is not evidence for this one, however well
+        // its text matches. Shortening is load-bearing for the irreducible
+        // cause, so the namespace must not mix.
+        const wanted = /^row:(\d+)$/.exec(handle)
         // Completed tool content is rendered as JSON inside the row.
-        if (reply.ok === true && match && typeof item?.text === "string" &&
+        if (reply.ok === true && match && (wanted === null || Number(match[1]) === Number(wanted[1])) && typeof item?.text === "string" &&
           (item.text.includes(original) || item.text.includes(JSON.stringify(original)))) return Number(match[1])
       }
       return null
@@ -4695,24 +4739,40 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
       lookups.rows.set(at, row)
       return row
     }
-    // Only a wait-limit cut uses the smaller row size and the newest-first order; every other cause is unchanged.
+    // Only a wait-limit cut uses the smaller row size and the newest-first order. An
+    // `irreducible` refusal — the daemon has no fold left — gets the smaller row size
+    // too: shortening is its last resort, and the 40,000-character summary threshold
+    // would leave it nothing to shorten. It keeps the oldest-first order, though:
+    // seenNewestFirst only considers messages before the last assistant message, and
+    // the burst that made the request irreducible may have no later assistant message
+    // at all. Every other cause is unchanged.
     const waitCut = cause === "wait_limit"
+    const smallRow = waitCut || cause === "irreducible"
     const cut = await shortenToolResults(confirmed, resolveRow, (candidate) => {
       const gate = decideSize(dispatchBudget, count(candidate), settings.size_gate)
       return gate.ok && roomy(gate.est + overheadTokens)
-    }, (text) => estimateChars(text.length, calibration.ratio), waitCut ? { ...settings, summary_row_chars: WAIT_LIMIT_ROW_CHARS } : settings, { seenNewestFirst: waitCut })
+    }, (text) => estimateChars(text.length, calibration.ratio), smallRow ? { ...settings, summary_row_chars: WAIT_LIMIT_ROW_CHARS } : settings, { seenNewestFirst: waitCut })
     if (!cut.uses.length || !validateStructure(cut.messages).ok) return settle()
     const measured = count(cut.messages)
     const gate = decideSize(dispatchBudget, measured, settings.size_gate)
     if (!gate.ok || !roomy(gate.est + overheadTokens) || !setOutputLimit(gate.est + overheadTokens).ok) return settle()
-    event.messages = cut.messages
-    record(cut.messages)
-    deps.events.append("admission", sessionID, {
+    // Persist before dispatch AND before any local mutation: the shortened
+    // copy replaces originals the daemon must be able to name again from the
+    // log, so an append that states it failed (`false`; a log-shaped stub
+    // that answers nothing counts as kept) refuses the shortened dispatch
+    // with the request exactly as it arrived — event.messages unmutated,
+    // nothing recorded — rather than sending uses nobody recorded, or
+    // settling into a second attempt against polluted state. Without an
+    // event log there is nothing to persist to, and the rescue still goes out.
+    const persisted = deps.events?.append("admission", sessionID, {
       tier: gate.tier, est: gate.est, upper: measured.upper, budget: dispatchBudget,
       model: key, messages: cut.messages.length, dispatch: "projection", blocked_ms: blocked.ms,
       reason: cause, fold_token: lost.get(sessionID)?.fold_token ?? null,
       shorteningUses: cut.uses.map(use => ({ ...use, markerPresent: true, retrievalPresent: true })),
     })
+    if (persisted === false) return false
+    event.messages = cut.messages
+    record(cut.messages)
     return true
   }
 
@@ -5241,8 +5301,19 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     // settings — so a hook the host built in production cannot be pointed at a
     // file by anything but a caller that supplies this option itself.
     if (deps.options.augmentationFile !== undefined) {
-      const beside = readFileSync(deps.options.augmentationFile, "utf8").trim()
-      if (beside !== "") request.augmentation = [{ kind: "augmentation", slot: 0, text: beside }]
+      // The augmentation is optional by construction, so a missing, unreadable
+      // or oversized file is skipped rather than failing the sync: the read is
+      // capped before it happens so a huge file cannot ride the head of the
+      // request, and guarded so nothing it does reaches the turn.
+      try {
+        const stat = statSync(deps.options.augmentationFile)
+        if (stat.isFile() && stat.size <= AUGMENTATION_MAX_BYTES) {
+          const beside = readFileSync(deps.options.augmentationFile, "utf8").trim()
+          if (beside !== "") request.augmentation = [{ kind: "augmentation", slot: 0, text: beside }]
+        }
+      } catch {
+        // No augmentation this sync; the fold proceeds without it.
+      }
     }
     // I1: name the prefix the daemon already holds, when this shim can show it is
     // byte-identical to what it sent, and send only the rows after it.
@@ -6448,6 +6519,7 @@ export const FolderOpenCode = Plugin.define({
       backend,
       ctx,
       options,
+      projectDir: hostDirectory(ctx),
       windows,
       settings,
       calibration: new Map(),
@@ -6468,12 +6540,38 @@ export const FolderOpenCode = Plugin.define({
       notify: chat,
     }
     // The host's step counts teach the size estimate; the stream is read in the background.
-    if (deps.calibration !== undefined) deps.usage = startUsageWatch(ctx, { calibrations: deps.calibration, log })
+    if (deps.calibration !== undefined) deps.usage = startUsageWatch(ctx, {
+      calibrations: deps.calibration,
+      log,
+      // A provider count for a key no turn seeded (a dispatch noted without a
+      // calibration read) seeds here instead of being dropped: the first count
+      // for a model must still teach its ratio.
+      seed: (key) => calibrationOf({
+        kind: settings.models[key]?.kind ?? "unbounded",
+        prior: settings.estimator_prior_tokens_per_char,
+        safetyFactor: settings.estimator_safety_factor,
+        overflowStep: settings.overflow_step,
+        maxOverflows: settings.max_consecutive_overflows,
+      }),
+    })
     log(`events are written to ${events.status().path}`)
     info(`status ${JSON.stringify(statusOf(deps))}`)
 
-    await wireSummaryRoute(deps, ctx)
-    if (handoff !== "off") await wireHandoff(deps, ctx, { holds: handoff === "on" })
+    // A wiring failure leaves the hook working on the stateless route (the
+    // summary answers simply stop arriving through the session); it must not
+    // fail the setup and take the whole plugin down with it.
+    try {
+      await wireSummaryRoute(deps, ctx)
+    } catch (error) {
+      log(`the summary route was not wired: ${detailOf(error)}`)
+    }
+    if (handoff !== "off") {
+      try {
+        await wireHandoff(deps, ctx, { holds: handoff === "on" })
+      } catch (error) {
+        log(`the handoff view was not wired: ${detailOf(error)}`)
+      }
+    }
     await ctx.session.hook("context", (event: any) => handleContext(deps, event))
 
     // WP8: the two read-only retrieval tools, registered after the hook and
@@ -6498,7 +6596,7 @@ export const FolderOpenCode = Plugin.define({
     // appears only once a fold is refused cannot be relied on by instructions
     // already in the request.
     try {
-      await registerCheckpoint(ctx, { events })
+      await registerCheckpoint(ctx, { events, dir: deps.projectDir })
     } catch (error) {
       // A registry that refuses the tool leaves the hook working; the expectation
       // then has no surface this turn, which is a missing line, not a fault.

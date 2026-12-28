@@ -103,6 +103,12 @@ export interface CostResult {
   complete: boolean
   reason: string | null
   formulaUsd: number | null
+  // Price-sheet floor for the dollar cap: the formula total even when the
+  // cost is incomplete (unknown reasoning tokens price as 0 in the floor,
+  // so the floor understates rather than invents). Metrics keep using
+  // formulaUsd (null when incomplete); the cap charges this floor instead
+  // of a free $0.
+  lowerBoundUsd: number
 }
 
 export function computeRequestCost(
@@ -131,11 +137,18 @@ export function computeRequestCost(
     usage.cacheReadTokens * cachedPrice +
     (usage.cacheWriteTokens * (cacheWritePrice ?? 0)) +
     (usage.outputTokens + reasoningTokens) * (summariser ? outputPrice : reasoningPrice)
-  const usd = recordedUsd !== null ? recordedUsd : formula
+  // A recorded $0 is not a measurement when the price sheet still prices the
+  // tokens: providers that omit cost report 0, and a measured $0 would sail
+  // under --max-cost-usd. Use the formula cost whenever the recorded cost is
+  // null, non-finite, or zero against a non-zero formula; cost is then the
+  // formula cost or null (incomplete, below) — never a measured $0. A genuinely
+  // free run prices to formula 0 as well, so nothing is invented.
+  const recordedUsable = recordedUsd !== null && Number.isFinite(recordedUsd) && recordedUsd >= 0 && !(recordedUsd === 0 && formula > 0)
+  const usd = recordedUsable ? recordedUsd : formula
   if (!complete) {
-    return { usd: null, complete: false, reason: reasons.join("; "), formulaUsd: usage.reasoningTokens === null ? null : formula }
+    return { usd: null, complete: false, reason: reasons.join("; "), formulaUsd: usage.reasoningTokens === null ? null : formula, lowerBoundUsd: formula }
   }
-  return { usd, complete: true, reason: null, formulaUsd: formula }
+  return { usd, complete: true, reason: null, formulaUsd: formula, lowerBoundUsd: formula }
 }
 
 const SECRET_KEY_RE = /(api[_-]?key|secret|password|passwd|token|authorization|cookie|credential|bearer)/i

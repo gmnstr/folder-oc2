@@ -2,7 +2,7 @@
 
 Permanent paid/milestone harness for the 12-angle Folder Angle Suite. It runs the
 pinned **folder**, **bili**, and **control** arms against the frozen suite manifest,
-interleaves them per task, enforces hard request/token/cost caps, captures raw
+interleaves them per task, enforces hard token/dollar caps (no request cap), captures raw
 evidence, emits all 12 angles, and supports blind grading.
 
 The CLI is **dry-run by default**. No provider call or paid request happens without
@@ -15,9 +15,10 @@ deterministic local adapter and makes **no network calls**.
   dry-run default; live calls only with `--apply --mode live`.
 - `src/manifest.ts` — loads `../spec/manifest.json` (or `--manifest`), frozen prompts,
   scoring sheets, SHA-256 checks, task fixtures/commits, model route and limits.
-- `src/schedule.ts` — deterministic Latin-square A-B-C rotation per task
-  (`r1=folder-bili-control`, `r2=bili-control-folder`, `r3=control-folder-bili`),
-  minimum/default 3 repeats per task per arm, interleaving validation.
+- `src/schedule.ts` — deterministic round-robin arm alternation within one
+  window (folder, bili, control, folder, …; arms pairwise alternate and no arm
+  repeats adjacently), minimum/default 3 repeats per task per arm,
+  interleaving validation.
 - `src/config.ts` — clean per-run HOME/XDG tree, arm-only OpenCode config, permission
   rules, credential injection (never persisted), Phase 1 baseline assertions.
 - `src/fixture.ts` — materializes the task fixture repository at the manifest commit.
@@ -40,13 +41,13 @@ deterministic local adapter and makes **no network calls**.
 ## Quick start
 
 ```bash
-# 1. Dry run (default): prints planned A-B-C schedule and caps; writes nothing.
+# 1. Dry run (default): prints planned interleaved schedule and caps; writes nothing.
 bun angle-suite/live/bin/angle-live.ts run \
-  --max-requests 600 --max-tokens 8000000
+  --max-tokens 8000000 --max-cost-usd 5
 
 # 2. Fake run: full orchestration, zero network/paid calls.
 bun angle-suite/live/bin/angle-live.ts run --apply --out /tmp/work/angle-live/fake-run \
-  --mode fake --max-requests 600 --max-tokens 8000000 --seed demo
+  --mode fake --max-tokens 8000000 --max-cost-usd 5 --seed demo
 
 # 3. Scoped typecheck + fake verifier.
 cd angle-suite/live
@@ -54,7 +55,8 @@ bun x tsc --noEmit -p tsconfig.json
 bun test/verify.ts
 ```
 
-Missing `--max-requests` or `--max-tokens` fails before any run. `--repeats` below 3
+Missing `--max-tokens` or `--max-cost-usd` fails before any run; `--max-requests` is
+refused outright (Phase 4 caps are token + dollar only). `--repeats` below 3
 is refused unless `--allow-fewer-repeats` is explicitly passed (warning is printed).
 
 ## `run` options
@@ -71,9 +73,9 @@ is refused unless `--allow-fewer-repeats` is explicitly passed (warning is print
 | `--tasks a,b,c` | Default all manifest tasks (`long-coding,long-synthesis,needle`). |
 | `--repeats N` | Default 3; minimum 3 unless `--allow-fewer-repeats`. |
 | `--seed S` | Deterministic schedule/order and grading packet seed. |
-| `--max-requests N` | **Required** hard cap across the whole invocation. |
-| `--max-tokens N` | **Required** hard cap (total prompt+completion tokens, incl. summariser). |
-| `--max-cost-usd X` | Optional hard cost cap. |
+| `--max-requests N` | **Refused**: there is no request cap (Phase 4); token + dollar caps bound spend. |
+| `--max-tokens N` | **Required** hard cap (total prompt+completion tokens, incl. summariser), sized to the task window. |
+| `--max-cost-usd X` | **Required** hard cost cap, charged at recorded-or-formula cost. |
 | `--opencode PATH` | OpenCode 2.5.1 binary (default `/app/dist/opencode-linux-x64/bin/opencode` if present). |
 | `--folder-plugin PATH` | Folder plugin directory (default workspace `plugin/`). |
 | `--folder-daemon PATH` | `folder-oc2d` binary (default `/tmp/work/angle-runtime/bin/folder-oc2d`). |
@@ -81,7 +83,7 @@ is refused unless `--allow-fewer-repeats` is explicitly passed (warning is print
 | `--bili-plugin PATH` | Bili plugin directory (default `/tmp/work/angle-runtime/bin/bili-plugin`). |
 | `--bili-dist PATH` | Bili native plugin file (alternative to wrapper dir). |
 | `--bili-settings PATH` | Override bili compress settings (baseline assertion then fails unless it matches pinned baseline). |
-| `--runtime-manifest FILE` | JSON listing runtime artifacts `{role, destination, sha256}` expected check (default `/tmp/work/angle-runtime/local-manifest.json` if present). Live mode fails closed if a listed artifact is missing/hash-mismatched. Matching is by resolved destination; an optional entry with `role: "folderPluginTree"` at the folder-plugin directory compares the full-tree digest (`folderPluginTree`) without changing `folderPlugin` (index-file) matching. Absence of a `folderPluginTree` entry is record-only, not failure. |
+| `--runtime-manifest FILE` | JSON listing runtime artifacts `{role, destination, sha256}` expected check (default `/tmp/work/angle-runtime/local-manifest.json` if present). Live mode fails closed if a listed artifact is missing/hash-mismatched. Matching is by resolved destination. Live mode fails closed unless some manifest entry resolves to the folder-plugin directory (the `folderPackageTree` binding): a `folderPluginTree`/`folderPackageTree` entry there is compared against the full-tree digest, and its absence fails the gate unless `FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED=1` is set deliberately. |
 | `--credential-source db\|env\|none` | Default `db` reads the local `opencode.db` minimax credential into child env only; `env` uses `MINIMAX_API_KEY`; `none` disables. Never written to artifacts. |
 | `--task-timeout-ms N` / `--startup-timeout-ms N` | Per-task / server startup timeouts. |
 | `--grader-max-requests N` / `--grader-max-tokens N` | Separate caps for `grade judge`. |
@@ -96,7 +98,7 @@ cd /mnt/vault/workspaces/folder-oc2-angle
 bun angle-suite/live/bin/angle-live.ts run \
   --apply --out /tmp/work/angle-live/phase1-baseline \
   --mode live --repeats 3 --seed phase1 \
-  --max-requests 600 --max-tokens 8000000 \
+  --max-tokens 8000000 --max-cost-usd 5 \
   --opencode /app/dist/opencode-linux-x64/bin/opencode \
   --folder-daemon /tmp/work/angle-runtime/bin/folder-oc2d \
   --bili-plugin /tmp/work/angle-runtime/bin/bili-plugin \
@@ -153,7 +155,9 @@ full folder-plugin-directory digest: SHA-256 over sorted UTF-8 lines
 `<relative-posix-path>:<per-file-sha256>\n` for every file under the directory
 (`null` when the path is not a non-empty directory). A runtime-manifest entry with
 `role: "folderPluginTree"` and resolved `destination` equal to the folder-plugin
-directory is compared when present; absence is record-only, not failure.
+directory is compared when present; in live mode the package-manifested gate
+additionally requires some entry resolving to that directory — absence fails
+closed unless `FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED=1` is set deliberately.
 
 Bili runs a detached proxy on port `18787` (or `18431`/`18432` fallback) that
 self-stops shortly after its parent OpenCode process exits. After each live bili

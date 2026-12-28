@@ -510,6 +510,27 @@ export function effectiveBiliCompress(task: Pick<TaskDef, "id" | "window_tokens"
   return { ...entry.compress }
 }
 
+// Phase 4 item 12 (f28-p4-config): the bili comparison is pinned. The recipe
+// recorded beside the folder recipe in meta `arm_constants.bili` and in the
+// comparison manifest is this pin + the model variant used for every agent +
+// the per-task compress entry (incl. promptPack). Two different caps ride
+// along and must not be conflated: `outputLimit` is the OpenCode foreground
+// model's output cap (8000), while the bili summariser cap is
+// `foldSummaryTokens` — null here, meaning the bili code default (2000)
+// applies; this layer sets no bili summary cap of its own.
+export const BILI_PIN = "4b3648318ac5dfed8cb99a7b4f92fbcac88bffb3"
+export const BILI_VARIANT = "medium"
+
+export function biliRecipe(task: Pick<TaskDef, "id" | "window_tokens">, outputLimit: number): Record<string, unknown> {
+  return {
+    ...effectiveBiliCompress(task),
+    pin: BILI_PIN,
+    variant: BILI_VARIANT,
+    foldSummaryTokens: null,
+    outputLimit,
+  }
+}
+
 function assertRouteConfig(plan: CleanEnvPlan, options: BuildEnvOptions): string[] {
   const errors: string[] = []
   const cfg = asRecord(plan.config)

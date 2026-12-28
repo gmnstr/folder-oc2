@@ -55,18 +55,22 @@ function listArg(v: string | null): string[] | null {
   return items.length > 0 ? items : null
 }
 
+// Phase 4 item 9: token + dollar caps only. There is no request cap;
+// --max-requests is refused if passed so stale operator scripts fail loudly
+// instead of silently believing a cap that no longer exists.
 function capsFromArgs(args: Args): ResolvedCaps {
-  const maxRequests = getNum(args, "max-requests")
+  if (args.flags["max-requests"] !== undefined) {
+    throw new Error("--max-requests is no longer supported (Phase 4 item 9: token + dollar caps only, no request cap); drop it and keep --max-tokens and --max-cost-usd")
+  }
   const maxTokens = getNum(args, "max-tokens")
   const maxCostUsd = getNum(args, "max-cost-usd")
   const caps: ResolvedCaps = {
-    maxRequests: maxRequests ?? Number.NaN,
     maxTokens: maxTokens ?? Number.NaN,
-    maxCostUsd: maxCostUsd ?? null,
+    maxCostUsd: maxCostUsd ?? Number.NaN,
   }
   const errors = validateCaps(caps)
   if (errors.length > 0) {
-    throw new Error(`${errors.join("; ")}. --max-requests and --max-tokens are required before any run.`)
+    throw new Error(`${errors.join("; ")}. --max-tokens and --max-cost-usd are required before any run.`)
   }
   return caps
 }
@@ -82,8 +86,8 @@ function printUsage(): void {
   console.log(`angle-suite live tier CLI
 
 Usage:
-  bun angle-suite/live/bin/angle-live.ts run --max-requests N --max-tokens N [options]          # DRY RUN (default)
-  bun angle-suite/live/bin/angle-live.ts run --apply --out DIR --mode live|fake --max-requests N --max-tokens N [options]
+  bun angle-suite/live/bin/angle-live.ts run --max-tokens N --max-cost-usd X [options]          # DRY RUN (default)
+  bun angle-suite/live/bin/angle-live.ts run --apply --out DIR --mode live|fake --max-tokens N --max-cost-usd X [options]
   bun angle-suite/live/bin/angle-live.ts grade prepare --out DIR
   bun angle-suite/live/bin/angle-live.ts grade ingest --out DIR --scores FILE.json [initials.json ...] [--grader-model M --grader-route R --grader-requests N --grader-tokens N --grader-cost-usd X]
   bun angle-suite/live/bin/angle-live.ts grade judge --out DIR --cmd PROGRAM --arg ... (repeatable or --command "program args") --grader-model M [--grader-max-requests N --grader-max-tokens N]
@@ -99,9 +103,9 @@ run options:
   --tasks a,b,c              default all manifest tasks
   --repeats N                default 3; values <3 refused unless --allow-fewer-repeats
   --seed S                   deterministic schedule/packet seed
-  --max-requests N           required cap
-  --max-tokens N             required cap
-  --max-cost-usd X           optional cap
+  --max-tokens N             required cap (token cap; no request cap exists)
+  --max-cost-usd X           required cap (dollar cap, formula-cost backed)
+  --scratch-root DIR         fixture scratch root, validated like the offline tier (default /tmp/work)
   --opencode PATH            opencode binary (default: /app/dist/opencode-linux-x64/bin/opencode if present)
   --folder-plugin PATH       fixed Folder worktree plugin dir (default: <workspace>/plugin)
   --folder-daemon PATH       fixed folder-oc2d binary (default: /tmp/work/angle-runtime/bin/folder-oc2d)
@@ -151,7 +155,7 @@ async function cmdRun(args: Args): Promise<number> {
   console.log(`  model route: ${manifest.model.route} (canonical ${manifest.model.canonical_route ?? "n/a"})`)
   console.log(`  mode: ${mode}; repeats per task per arm: ${repeatsInfo.repeats}; seed: ${seed}`)
   if (repeatsInfo.warning) console.log(`  WARNING: ${repeatsInfo.warning}`)
-  console.log(`  caps: max-requests=${caps.maxRequests} max-tokens=${caps.maxTokens} max-cost-usd=${caps.maxCostUsd ?? "unset"}`)
+  console.log(`  caps: max-tokens=${caps.maxTokens} max-cost-usd=${caps.maxCostUsd} (no request cap)`)
   console.log(`  schedule_id: ${schedule.schedule_id}; order_digest: ${schedule.order_digest}; interleaved=${interleave.ok}`)
   for (const t of manifest.tasks) {
     const entries = schedule.order.filter((e) => e.task === t.id).map((e) => `${e.repeat}:${e.arm}`).join(" ")
@@ -178,6 +182,7 @@ async function cmdRun(args: Args): Promise<number> {
   const options: RunnerOptions = {
     suiteDir,
     outDir,
+    scratchRoot: getStr(args, "scratch-root") ?? undefined,
     manifestPath: getStr(args, "manifest"),
     pricesPath: getStr(args, "prices"),
     model: getStr(args, "model"),

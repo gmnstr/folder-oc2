@@ -296,10 +296,13 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
   const turnP50 = percentile(durations, 0.5)
   const turnP95 = percentile(durations, 0.95)
 
+  const latencyValue = completed ? raw.wallMs : null
   const latency: MetricValue = {
-    value: completed ? raw.wallMs : null,
+    value: latencyValue,
     unit: "ms",
-    source: "measured",
+    // `measured` only when a value was actually measured: a null value (run
+    // not completed) is `unavailable`, whatever the token totals say.
+    source: latencyValue === null ? "unavailable" : "measured",
     applicable: true,
     reason: completed ? null : `run not completed (status=${raw.status}${raw.reason ? `: ${raw.reason}` : ""})`,
     details: {
@@ -327,11 +330,15 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
       preflightFoldUsageReason: preflight.reason,
     })
     : {
-      value: totals.total,
+      // Measured only when complete — like cost, an incomplete total is null,
+      // never a known-components-only sum presented as the total.
+      value: totals.totalComplete ? totals.total : null,
       unit: "tokens",
-      source: "measured",
+      // An incomplete total is null and therefore `unavailable`, never
+      // `measured`: the known-components sum rides in details, not the value.
+      source: totals.totalComplete ? "measured" : "unavailable",
       applicable: true,
-      reason: totals.totalComplete ? null : `reasoning tokens unknown for ${totals.unknownReasoningRequests} request(s); total includes known components only`,
+      reason: totals.totalComplete ? null : `reasoning tokens unknown for ${totals.unknownReasoningRequests} request(s); total is null (known-components sum ${totals.total} recorded in details, not reported as the total)`,
       details: {
         total: totals.total,
         totalComplete: totals.totalComplete,
@@ -572,7 +579,8 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
   const factResults = facts.length > 0 ? gradeNeedleFacts(raw.finalOutput, facts) : []
   const probeResults = ctx.probes.length > 0 ? gradeProbes(raw.finalOutput, ctx.probes) : []
   const blind = ctx.blindGrades?.get(raw.run_id) ?? null
-  const qualityAngle: MetricValue = blind
+  const blindValid = blind !== null && typeof blind.score === "number" && Number.isFinite(blind.score) && blind.score >= 0 && blind.score <= 1
+  const qualityAngle: MetricValue = blind && blindValid
     ? {
       value: blind.score,
       unit: "ratio",
@@ -591,9 +599,11 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
       unit: "ratio",
       source: "unavailable",
       applicable: true,
-      reason: ctx.blindGradesApplied
-        ? "no blind grade for this run (no final-output packet was generated)"
-        : "blind grading pending (run `grade` after packets are scored)",
+      reason: blind
+        ? `blind grade invalid (score ${String(blind.score)}: must be finite 0..1); refusing to report it as measured`
+        : ctx.blindGradesApplied
+          ? "no blind grade for this run (no final-output packet was generated)"
+          : "blind grading pending (run `grade` after packets are scored)",
       details: {
         blind: false,
         deterministicQuality: { score: quality.score, passed_weight: quality.passed_weight, total_weight: quality.total_weight, items: quality.items },

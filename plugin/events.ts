@@ -264,8 +264,11 @@ export class EventLog {
     return new EventLog(path, recoverSeq(readCompleteTail(path)))
   }
 
-  /** Appends one event. Never throws and never changes the caller's decision. */
-  append(kind: EventKind, session: string, detail: Record<string, unknown>): void {
+  /** Appends one event. Never throws. Returns whether the line reached the log:
+   * the counter and the one-time notice say the log is failing, and this return
+   * lets a caller that must persist before it acts (the shortening admission)
+   * refuse instead of dispatching on a record nobody holds. */
+  append(kind: EventKind, session: string, detail: Record<string, unknown>): boolean {
     const seq = this.seq + 1
     const line = JSON.stringify({
       seq,
@@ -277,9 +280,11 @@ export class EventLog {
     try {
       appendFileSync(this.path, `${line}\n`, { encoding: "utf8" })
       this.seq = seq
+      return true
     } catch (error) {
-      // Best effort: the counter is the visible signal, stderr is the one-time
-      // notice. Neither reaches the admission decision.
+      // The counter is the visible signal and stderr the one-time notice. For
+      // most records that is enough; a caller that must persist first reads the
+      // `false` this returns and acts on it itself.
       this.failed += 1
       if (!this.warned) {
         this.warned = true
@@ -290,6 +295,7 @@ export class EventLog {
           // stderr may be closed
         }
       }
+      return false
     }
   }
 

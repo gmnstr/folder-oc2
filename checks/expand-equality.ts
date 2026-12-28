@@ -17,8 +17,8 @@
 // specifies both; `plugin/retrieval.ts` speaks them, and the shim-side envelopes
 // are pinned in checks/retrieval-shim.ts). Until the verbs exist this file PENDs:
 // a line that prints PEND is owed work, and a green line would claim a comparison
-// that never ran. A PEND is not a failure, so the exit code stays 0 — the counts
-// in the summary are what a reader should trust.
+// that never ran — so a PEND exits non-zero like a failure. Owed work stays visible
+// in the counts and in the exit code both.
 //
 // Run it against a freshly built daemon: `checks/rows.ts` and this file both read
 // the binary that sits in project/target, and the checked-in one predates the v2
@@ -91,9 +91,9 @@ const JOURNAL = join(dir, `${SESSION}.journal`)
   if (!state.ok) {
     // Not a failure of the daemon: the check cannot be comparable here. A PEND with
     // the reason printed is owed work; a green line would claim a comparison that
-    // never ran against the tree under test.
+    // never ran against the tree under test — so the exit code is non-zero.
     console.log(`PEND the check is comparable (${state.detail}; no cargo here to rebuild it — run tools/ct.sh --oc2)`)
-    process.exit(0)
+    process.exit(1)
   }
 }
 
@@ -421,5 +421,5 @@ try {
 }
 
 console.log(`expand-equality: ${passed} ok, ${pends} pend, ${failures} failed`)
-if (pends > 0) console.log("a PEND is owed work: the acceptance criterion is not yet measurable, not met")
-process.exit(failures === 0 ? 0 : 1)
+if (pends > 0) console.log("a PEND is owed work: the acceptance criterion is not yet measurable, not met — the exit code is non-zero until every leg runs")
+process.exit(failures === 0 && pends === 0 ? 0 : 1)

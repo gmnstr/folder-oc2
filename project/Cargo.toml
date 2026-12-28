@@ -19,9 +19,20 @@ path = "src/main.rs"
 one-unit = []
 
 [dependencies]
-# The kernel crate at the repository root. This adapter consumes it as a path
-# dependency and never modifies it.
-folder-core = { path = "../../folder" }
+# The kernel crate. This adapter consumes it as a path dependency and never
+# modifies it. Cargo resolves `path` relative to this manifest through
+# `project/.kernel`, a relative symlink at the checkout verified against
+# `folder.rev` — so the compiled crate is the pinned one at every checkout
+# depth. Bootstrap: Cargo reads the dependency manifest through the link
+# before any build script runs, so a fresh tree in a non-Vault layout
+# (classic sibling, nested, or explicit FOLDER_OC2_KERNEL_DIR) runs
+# `bun checks/pin.ts --link` once before its first cargo build; it resolves
+# the pinned checkout (env override, then sibling/depth candidates with a
+# folder.rev pin-check) and (re)creates the link. Plain `bun checks/pin.ts`
+# stays check-only. `project/build.rs` (`ensure_kernel_link`) repoints the
+# link at the verified checkout on every build thereafter. The link in a
+# dirty tree is created-but-uncommitted unless everything commits together.
+folder-core = { path = ".kernel" }
 # `arbitrary_precision` keeps a number's literal text, so the settings loader can
 # read `0.45` as the exact fraction 9/20 instead of a binary float, and can refuse a
 # literal like `1e999` by the field that states it rather than failing the document.

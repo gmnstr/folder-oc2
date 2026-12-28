@@ -15,6 +15,7 @@
     "test": "cargo test --manifest-path project/Cargo.toml",
     "typecheck": "bun checks/typecheck.ts",
     "check:plugin": "bun checks/plugin.ts",
-    "check:pin": "bun checks/pin.ts"
+    "check:pin": "bun checks/pin.ts",
+    "check:full": "bun tools/full-gate.ts"
   }
 }
