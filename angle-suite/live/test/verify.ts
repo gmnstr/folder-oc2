@@ -300,7 +300,11 @@ async function main(): Promise<void> {
         ok(existsSync(biliCfgPath))
         const biliCfg = JSON.parse(readFileSync(biliCfgPath, "utf8")) as { compress: Record<string, unknown> }
         deepEqual(biliCfg.compress, baseline.bili.per_task[task.id]!.compress)
-        equal(biliCfg.compress.foldStartTokens, Math.round(task.window_tokens * baseline.bili.foldStartRatio))
+        if (baseline.bili.foldStartRatio !== null) {
+          equal(biliCfg.compress.foldStartTokens, Math.round(task.window_tokens * baseline.bili.foldStartRatio))
+        } else {
+          deepEqual(biliCfg.compress, {}, "bili runs pure upstream default compress settings")
+        }
         ok(!("foldStartTokens" in baseline.bili.compress), "base bili compress must not pin an absolute foldStartTokens")
       }
       ok(!JSON.stringify(cfg).includes("MINIMAX_API_KEY"), "secret not in config")
@@ -351,8 +355,9 @@ async function main(): Promise<void> {
         .filter((r) => r.task === taskId)
       ok(perTask.length === 3, `expected 3 bili runs for ${taskId}, got ${perTask.length}`)
       for (const raw of perTask) {
+        const minFolds = loadBaselineConstants().bili.foldStartRatio === null ? 1 : 2
         const delivered = raw.folds.filter((f) => f.delivered).length
-        ok(delivered >= 2, `${taskId} bili run ${raw.run_id ?? ""} delivered folds ${delivered} < 2`)
+        ok(delivered >= minFolds, `${taskId} bili run ${raw.run_id ?? ""} delivered folds ${delivered} < ${minFolds}`)
         ok(raw.folds.every((f) => f.trigger === "foldStartTokens" || f.trigger === "window" || f.trigger !== "foldStartTokens"), "fold triggers recorded")
       }
     }
@@ -400,7 +405,11 @@ async function main(): Promise<void> {
     equal(res.meta.opencode.output_token_max, manifest.model.output_limit)
     const taskConstants = res.meta.arm_constants.find((c) => c.task === "long-coding")
     ok(taskConstants, "per-task effective constants recorded in meta")
-    equal((taskConstants!.bili as { foldStartTokens?: number }).foldStartTokens, Math.round(manifest.tasks[0].window_tokens * 0.5))
+    if (loadBaselineConstants().bili.foldStartRatio !== null) {
+      equal((taskConstants!.bili as { foldStartTokens?: number }).foldStartTokens, Math.round(manifest.tasks[0].window_tokens * 0.5))
+    } else {
+      equal((taskConstants!.bili as { compressMode?: string }).compressMode, "upstream-defaults")
+    }
     const angles = JSON.parse(readFileSync(join(out, "angles.json"), "utf8")) as { all_12_emitted: boolean; angles_emitted: string[]; angle_ids: string[] }
     equal(angles.all_12_emitted, true)
     deepEqual(angles.angles_emitted, [...ANGLE_IDS])

@@ -449,7 +449,7 @@ export interface BaselineConstants {
   folder: { profile: string; settingsFile: null; expected: Record<string, unknown> }
   folder_frozen: { profile: string; settingsFile: null; expected: Record<string, unknown> }
   bili: {
-    foldStartRatio: number
+    foldStartRatio: number | null
     compress: Record<string, unknown>
     per_task: Record<string, { window_tokens: number; compress: Record<string, unknown> }>
   }
@@ -502,10 +502,12 @@ export function effectiveBiliCompress(task: Pick<TaskDef, "id" | "window_tokens"
   if (entry.window_tokens !== task.window_tokens) {
     throw new Error(`baseline assertion failed: task ${task.id} window_tokens ${task.window_tokens} differs from baseline entry ${entry.window_tokens}`)
   }
-  const expectedStart = Math.round(task.window_tokens * baseline.bili.foldStartRatio)
-  const actualStart = entry.compress.foldStartTokens
-  if (actualStart !== expectedStart) {
-    throw new Error(`baseline assertion failed: bili foldStartTokens ${String(actualStart)} for ${task.id} differs from window-proportional ${expectedStart}`)
+  if (baseline.bili.foldStartRatio !== null) {
+    const expectedStart = Math.round(task.window_tokens * baseline.bili.foldStartRatio)
+    const actualStart = entry.compress.foldStartTokens
+    if (actualStart !== expectedStart) {
+      throw new Error(`baseline assertion failed: bili foldStartTokens ${String(actualStart)} for ${task.id} differs from window-proportional ${expectedStart}`)
+    }
   }
   return { ...entry.compress }
 }
@@ -518,13 +520,17 @@ export function effectiveBiliCompress(task: Pick<TaskDef, "id" | "window_tokens"
 // model's output cap (8000), while the bili summariser cap is
 // `foldSummaryTokens` — null here, meaning the bili code default (2000)
 // applies; this layer sets no bili summary cap of its own.
-export const BILI_PIN = "4b3648318ac5dfed8cb99a7b4f92fbcac88bffb3"
+export const BILI_PIN = "9c4e7d4b4e6df7272387fee4f18ad6fac55d2c8b"
+export const BILI_VERSION = "0.1.219"
 export const BILI_VARIANT = "medium"
 
 export function biliRecipe(task: Pick<TaskDef, "id" | "window_tokens">, outputLimit: number): Record<string, unknown> {
+  const compress = effectiveBiliCompress(task)
   return {
-    ...effectiveBiliCompress(task),
+    ...compress,
     pin: BILI_PIN,
+    version: BILI_VERSION,
+    compressMode: Object.keys(compress).length === 0 ? "upstream-defaults" : "custom",
     variant: BILI_VARIANT,
     foldSummaryTokens: null,
     outputLimit,
