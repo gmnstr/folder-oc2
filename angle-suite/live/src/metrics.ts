@@ -426,6 +426,15 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
       formulaUsd: r.costFormulaUsd === null ? null : round(r.costFormulaUsd, 8),
       deltaUsd: r.costRecordedUsd === null || r.costFormulaUsd === null ? null : round(r.costRecordedUsd - r.costFormulaUsd, 8),
     }))
+  const formulaUsedRows = raw.requests.filter((r) =>
+    r.costUsd !== null && r.costFormulaUsd !== null && (r.costRecordedUsd === null || r.costRecordedUsd === 0) && Math.abs(r.costUsd - r.costFormulaUsd) <= 1e-9
+  ).length
+  const costSource: MetricValue["source"] = formulaUsedRows > 0 ? "formula" : "measured"
+  const costReason = formulaUsedRows > 0
+    ? `formula cost used on ${formulaUsedRows} row(s) (recorded cost missing or zero; ${costMismatches.length} mismatch(es))`
+    : costMismatches.length > 0
+      ? `recorded cost used (${costMismatches.length} mismatch(es) vs formula)`
+      : null
   const incompleteReasons = raw.requests.filter((r) => !r.costComplete || r.costUsd === null).map((r) => {
     const reasons: string[] = []
     if (r.usage.reasoningTokens === null) reasons.push("reasoning tokens unknown; cost cannot treat unknown reasoning as zero")
@@ -441,9 +450,9 @@ export function computeAngles(raw: RawLiveRun, ctx: MetricsContext): AngleMetric
       ? {
         value: round(costSum, 8),
         unit: "usd",
-        source: "measured",
+        source: costSource,
         applicable: true,
-        reason: null,
+        reason: costReason,
         details: {
           costUsd: round(costSum, 8),
           complete: true,

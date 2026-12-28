@@ -202,7 +202,7 @@ async function cmdRun(args: Args): Promise<number> {
     biliPlugin: getStr(args, "bili-plugin") ?? defaults.biliPlugin,
     biliDist: getStr(args, "bili-dist"),
     biliSettingsPath: getStr(args, "bili-settings"),
-    runtimeManifestPath: getStr(args, "runtime-manifest"),
+    runtimeManifestPath: getStr(args, "runtime-manifest") ?? undefined,
     credentialSource: (getStr(args, "credential-source") ?? "db") as RunnerOptions["credentialSource"],
     taskTimeoutMs: getNum(args, "task-timeout-ms") ?? undefined,
     startupTimeoutMs: getNum(args, "startup-timeout-ms") ?? undefined,

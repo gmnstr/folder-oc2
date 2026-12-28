@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "task": "long-coding",
-  "note": "Fixed before first run. Literal patterns (quality/remember) are for the deterministic substring grader; the objective block is executed by scoring/long-coding/eval.ts against the materialized repository.",
+  "note": "Contract 1.1.0 (re-frozen 2026-12-28): replaced summary_file literal filename check (which prompt.md did not require in final response) with summary_sections (## root cause, ## fix, ## tests). Contract 1.0.0 scored the f993bb2 run. Objective file existence of FINAL-SUMMARY.md stays in scoring/long-coding/eval.ts.",
   "quality": [
     {
       "id": "root_cause",
@@ -22,9 +22,9 @@
       "forbidden": ["tests: fail"]
     },
     {
-      "id": "summary_file",
+      "id": "summary_sections",
       "weight": 1,
-      "patterns": ["final-summary.md"],
+      "patterns": ["## root cause", "## fix", "## tests"],
       "forbidden": []
     }
   ],

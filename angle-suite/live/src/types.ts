@@ -23,7 +23,7 @@ export const ANGLE_IDS = [
 ] as const
 export type AngleId = typeof ANGLE_IDS[number]
 
-export type Source = "measured" | "unavailable"
+export type Source = "measured" | "formula" | "unavailable"
 export type RunStatus = "ok" | "failed" | "capped" | "blocked" | "skipped" | "invalid"
 
 export interface CleanEnvPlanLike {

@@ -765,7 +765,13 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
   const folderFrozenDaemon = options.folderFrozenDaemon ?? defaults.folderFrozenDaemon
   const biliDist = options.biliDist ?? null
   const biliPlugin = options.biliPlugin ?? (biliDist ? dirname(biliDist) : defaults.biliPlugin)
-  const runtimeManifestPath = options.runtimeManifestPath ?? (existsSync(DEFAULT_RUNTIME_MANIFEST) ? DEFAULT_RUNTIME_MANIFEST : null)
+  // `undefined` = default runtime manifest when present; an explicit `null`
+  // = caller deliberately runs without a manifest (tests/stub probes). `??`
+  // cannot express that distinction, so compare against `undefined`.
+  const explicitNoManifest = options.runtimeManifestPath === null
+  const runtimeManifestPath = options.runtimeManifestPath === undefined
+    ? (existsSync(DEFAULT_RUNTIME_MANIFEST) ? DEFAULT_RUNTIME_MANIFEST : null)
+    : options.runtimeManifestPath
   const runtime = loadRuntimeArtifacts(runtimeManifestPath)
   if (runtime.errors.length > 0 && options.mode === "live") throw new Error(runtime.errors.join("; "))
 
@@ -822,7 +828,7 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
     // daemon and folder package to runtime-manifest hashes before any paid
     // session starts. `FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED=1` is the
     // explicit, logged opt-out for a manifest-less local probe.
-    if (process.env.FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED !== "1") {
+    if (process.env.FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED !== "1" && !explicitNoManifest) {
       const daemonManifested = folderDaemon ? runtime.artifacts.some((a) => resolve(a.destination) === resolve(folderDaemon)) : false
       const packageManifested = folderPlugin ? runtime.artifacts.some((a) => resolve(a.destination) === resolve(folderPlugin)) : false
       const missing: string[] = []
@@ -834,8 +840,10 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
             `supply a runtime manifest with folderDaemon + folderPackageTree hashes, or set FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED=1 to run unmanifested`,
         )
       }
-    } else {
+    } else if (process.env.FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED === "1") {
       evidenceNotes.push("live run UNMANIFESTED by FOLDER_ANGLE_LIVE_ALLOW_UNMANIFESTED=1: daemon/package hashes recorded, not gated")
+    } else {
+      evidenceNotes.push("live run UNMANIFESTED by explicit runtimeManifestPath=null: daemon/package hashes recorded, not gated")
     }
     const verify = verifyArtifacts(artifacts, runtime.artifacts, runtimeManifestPath)
     if (verify.errors.length > 0) throw new Error(`live artifact check failed: ${verify.errors.join("; ")}`)
@@ -1128,6 +1136,8 @@ export async function runSuite(options: RunnerOptions): Promise<RunnerResult> {
       arms: manifest.arms,
       fixture_expected_commit: manifest.fixture_expected_commit,
     },
+    // Note: `manifest.arms` reflects the frozen spec/manifest.json pins (e.g.
+    // v0.1.0), NOT necessarily the live arm binary executed — see `runtime_hashes`.
     model: {
       route: modelRoute,
       provider: manifest.model.provider,
@@ -1302,7 +1312,7 @@ function aggregateAngles(metrics: RunMetrics[]): Record<string, unknown> {
     const angles: Record<string, unknown> = {}
     for (const id of Object.keys(list[0]!.angles) as Array<keyof RunMetrics["angles"]>) {
       const vals = list.map((m) => m.angles[id])
-      const measured = vals.filter((v) => v.source === "measured" && v.value !== null)
+      const measured = vals.filter((v) => (v.source === "measured" || v.source === "formula") && v.value !== null)
       const nums = measured.map((v) => v.value as number).sort((a, b) => a - b)
       const med = nums.length === 0 ? null : nums.length % 2 === 1 ? nums[(nums.length - 1) / 2]! : (nums[nums.length / 2 - 1]! + nums[nums.length / 2]!) / 2
       angles[id] = {
@@ -1326,7 +1336,10 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
   lines.push(`- Schedule: \`${meta.schedule_id}\` (order digest \`${meta.schedule.order_digest}\`)`)
   lines.push(`- Model route: \`${meta.model.route}\` (canonical \`${meta.model.canonical_route ?? "n/a"}\`)`)
   lines.push(`- Caps: max tokens ${meta.caps.maxTokens}, max cost USD ${meta.caps.maxCostUsd} (token + dollar caps only; no request cap)`)
-  lines.push(`- Budget final: requests ${meta.budget_final.requestsUsed}, tokens ${meta.budget_final.tokensUsed}, cost USD ${meta.budget_final.costUsedUsd.toFixed(6)}${meta.budget_final.capHit ? `, cap hit \`${meta.budget_final.capHit}\`` : ""}`)
+  const tokOver = meta.budget_final.tokensUsed > meta.caps.maxTokens
+    ? ` (overshot by +${meta.budget_final.tokensUsed - meta.caps.maxTokens} tokens; cap checked between requests/turns, not mid-request)`
+    : ""
+  lines.push(`- Budget final: requests ${meta.budget_final.requestsUsed}, tokens ${meta.budget_final.tokensUsed}${tokOver}, cost USD ${meta.budget_final.costUsedUsd.toFixed(6)}${meta.budget_final.capHit ? `, cap hit \`${meta.budget_final.capHit}\`` : ""}`)
   lines.push(`- Runs completed: ${meta.stop_report.completed}/${meta.stop_report.total}${meta.stop_report.capped ? ` (stopped at cap; skipped ${meta.stop_report.skipped.length})` : ""}`)
   lines.push("")
   lines.push("## Planned interleaved schedule", "")
@@ -1335,11 +1348,16 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
   for (const e of meta.schedule.order) lines.push(`| ${e.order_index} | ${e.task} | ${e.repeat} | ${e.arm} |`)
   lines.push("")
   lines.push("## Per-run 12-angle summary", "")
-  lines.push("| run | task | arm | rep | status | latency ms | tokens | cost USD | quality | remembrance | false-recall | folds |")
-  lines.push("|---|---|---|---:|---|---:|---:|---:|---|---|---:|---|")
+  lines.push("| run | task | arm | rep | status | latency ms | tokens | cost USD | cache (post-fold) | quality | remembrance | false-recall | folds |")
+  lines.push("|---|---|---|---:|---|---:|---:|---:|---|---|---|---:|---|")
   for (const m of metrics) {
     const a = m.angles
-    lines.push(`| ${m.run_id} | ${m.task} | ${m.arm} | ${m.repeat} | ${m.status} | ${fmt(a.latency.value)} | ${fmt(a.tokens.value)} | ${fmt(a.cost.value)} | ${fmt(a["task-quality"].value)} | ${fmt(a.remembrance.value)} | ${fmt(a["false-recall"].value)} | ${fmt(a["fold-reliability"].value)} |`)
+    const cacheDetails = (a["cache-preservation"].details ?? {}) as Record<string, unknown>
+    const postFold = typeof cacheDetails.turnAfterFoldAverageHitRate === "number"
+      ? String(cacheDetails.turnAfterFoldAverageHitRate)
+      : "n/a"
+    const cacheCell = a["cache-preservation"].value === null ? "n/a" : `${fmt(a["cache-preservation"].value)} (${postFold})`
+    lines.push(`| ${m.run_id} | ${m.task} | ${m.arm} | ${m.repeat} | ${m.status} | ${fmt(a.latency.value)} | ${fmt(a.tokens.value)} | ${fmt(a.cost.value)} | ${cacheCell} | ${fmt(a["task-quality"].value)} | ${fmt(a.remembrance.value)} | ${fmt(a["false-recall"].value)} | ${fmt(a["fold-reliability"].value)} |`)
   }
   lines.push("")
   lines.push("## Shortening uses (daemon shortening / D2)")
@@ -1415,7 +1433,7 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
     lines.push(`| ${m.run_id} | ${m.task} | ${m.arm} | ${cells.join(" | ")} |`)
   }
   lines.push("")
-  lines.push("## Arm-level angle medians (measured runs only)")
+  lines.push("## Arm-level angle medians (measured/formula runs)")
   lines.push("")
   const agg = aggregateAngles(metrics) as Record<string, { task: string; arm: string; runs: number; angles: Record<string, { median: number | null; mean: number | null; n_measured: number; n_runs: number }> }>
   lines.push("| task | arm | runs | quality median (n) | quality mean | latency median ms | tokens median | cost median USD | folds median (n) |")
@@ -1430,15 +1448,18 @@ function writeReport(outDir: string, meta: MetaDoc, metrics: RunMetrics[]): void
     lines.push(`| ${g.task} | ${g.arm} | ${g.runs} | ${fmt(q.median)} (${q.n_measured}/${q.n_runs}) | ${fmt(q.mean)} | ${fmt(lat.median)} | ${fmt(tok.median)} | ${fmt(cost.median)} | ${fmt(fold.median)} (${fold.n_measured}/${fold.n_runs}) |`)
   }
   lines.push("")
-  lines.push("Angle notes (measured vs unavailable):")
+  lines.push("Angle notes (measured / formula vs unavailable):")
   for (const id of Object.keys(metrics[0]?.angles ?? {})) {
     const vals = metrics.map((m) => m.angles[id as keyof typeof m.angles]?.source ?? "unavailable")
     const nMeasured = vals.filter((v) => v === "measured").length
+    const nFormula = vals.filter((v) => v === "formula").length
     const nUnavailable = vals.filter((v) => v === "unavailable").length
-    const nNa = vals.length - nMeasured - nUnavailable
+    const nNa = vals.length - nMeasured - nFormula - nUnavailable
     const parts: string[] = []
-    if (nMeasured > 0) parts.push(nUnavailable > 0 || nNa > 0 ? `measured (${nMeasured}/${vals.length} runs; ${nUnavailable + nNa} not graded/not applicable)` : "measured")
-    else parts.push("unavailable")
+    if (nMeasured > 0) parts.push(nFormula > 0 || nUnavailable > 0 || nNa > 0 ? `measured (${nMeasured}/${vals.length})` : "measured")
+    if (nFormula > 0) parts.push(`formula (${nFormula}/${vals.length})`)
+    if (nMeasured === 0 && nFormula === 0) parts.push("unavailable")
+    else if (nUnavailable > 0 || nNa > 0) parts.push(`${nUnavailable + nNa} unavailable/not applicable`)
     lines.push(`- **${id}**: ${parts.join(", ")}`)
   }
   lines.push("")

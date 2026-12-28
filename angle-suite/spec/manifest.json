@@ -1,7 +1,8 @@
 {
   "schemaVersion": 1,
   "suite": "folder-angle-suite",
-  "contractVersion": "1.0.0",
+  "contractVersion": "1.1.0",
+  "reFrozenAt": "2026-12-28",
   "frozenAt": "2026-12-25",
   "note": "Permanent fixed contract for the 12-angle Folder Angle Suite. All paths are relative to the angle-suite root. Prompts, scoring sheets, and scoring evaluators are frozen before the first run; fixtures are deterministic disk files materialized by fixtures/build.ts without nested .git directories.",
   "model": {
@@ -102,7 +103,7 @@
     "tasks/long-coding/prompt.md": "137231cc5c1e950b29f9a492685c54889783ed1e90b3c39b1940eeb3576f9f69",
     "tasks/long-synthesis/prompt.md": "0a8469fe1132cd557058650139f9d3bb667220df2d02a55acec1a1f70fae6d79",
     "tasks/needle/prompt.md": "89c1800bfa7fa2ac874a5dbcc93e79fb6c923cf406280c5049116b6ed60ede4a",
-    "scoring/long-coding.json": "f454d57496f26591571569034e74e91a113df1f74e4d4f6737f6731d9fe11a38",
+    "scoring/long-coding.json": "f6ea084162e3ebfbcbc850386ac2fc37f82969457f4d5ffc0688b58e51dd3aa9",
     "scoring/long-coding/eval.ts": "549f41faf4eeab3e6cd2454bf927ca55ddbfaed02e1c51a95bfafb7494848736",
     "scoring/long-coding-modules.json": "bbb97d91f76edd961420205b836147c12924016f71d4945776f28038f35ab27d",
     "scoring/long-synthesis.json": "f28a2184ca6803ff9d10410e11cbfe198471cf638df47610618ad986bf3dbd9d",
@@ -118,7 +119,7 @@
       "prompt": "tasks/long-coding/prompt.md",
       "prompt_sha256": "137231cc5c1e950b29f9a492685c54889783ed1e90b3c39b1940eeb3576f9f69",
       "scoring": "scoring/long-coding.json",
-      "scoring_sha256": "f454d57496f26591571569034e74e91a113df1f74e4d4f6737f6731d9fe11a38",
+      "scoring_sha256": "f6ea084162e3ebfbcbc850386ac2fc37f82969457f4d5ffc0688b58e51dd3aa9",
       "scoring_eval": "scoring/long-coding/eval.ts",
       "scoring_eval_sha256": "549f41faf4eeab3e6cd2454bf927ca55ddbfaed02e1c51a95bfafb7494848736",
       "scoring_modules": "scoring/long-coding-modules.json",

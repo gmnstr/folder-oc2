@@ -1669,7 +1669,7 @@ async function main(): Promise<void> {
     equal(zeroSummariser.reasoning, 0)
     equal(zeroSummariser.reasoningAvailable, true)
     equal(zeroAngles.tokens.source, "measured")
-    equal(zeroAngles.cost.source, "measured")
+    equal(zeroAngles.cost.source, "formula")
     notEqual(zeroAngles.cost.value, null)
   })
 
