@@ -32,7 +32,8 @@ class Daemon {
   private pending: Array<(line: string) => void> = [];
 
   constructor(path: string) {
-    this.child = spawn(...daemonArgv(path), { stdio: ["pipe", "pipe", "pipe"] });
+    const [bin, ...args] = daemonArgv(path);
+    this.child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
     this.child.stdout.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => {
       this.buffer += chunk;

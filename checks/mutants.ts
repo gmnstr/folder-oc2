@@ -179,8 +179,9 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     expect: "kill",
     note: "the log is best effort: a write failure is counted, never allowed to end the turn",
     find: `    } catch (error) {
-      // Best effort: the counter is the visible signal, stderr is the one-time
-      // notice. Neither reaches the admission decision.
+      // The counter is the visible signal and stderr the one-time notice. For
+      // most records that is enough; a caller that must persist first reads the
+      // `false` this returns and acts on it itself.
       this.failed += 1`,
     replace: `    } catch (error) {
       throw error`,

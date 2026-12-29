@@ -76,9 +76,6 @@ function freshness(): { ok: boolean; detail: string } {
 // path name exactly the same facts. A leg with a `reason` is one this file does
 // not implement: it is printed as a PEND on both paths and never counted as
 // coverage, so a green exit cannot imply coverage that does not exist.
-const V1_PRICE =
-  "v1 leg: PROTOCOL-V2.md:96-100 removes budget, dispatch, dispatch_tokens, observed and request_tokens, so the price this leg named is not on the v2 wire; the surviving fact is \"a measurement does not change the daemon's own estimate\", asserted live below"
-const FOLD_LEGS = "not this file's leg: the fold proposal and its commit are asserted in checks/bound.ts and checks/limits.ts"
 const LEGS: { name: string; reason?: string }[] = [
   // Implemented live below; the names here must match those checks verbatim.
   { name: "the daemon answers a sync" },
@@ -86,15 +83,9 @@ const LEGS: { name: string; reason?: string }[] = [
   { name: "the daemon states one estimate for the projection it returned" },
   { name: "and says where that lands against the target it restates" },
   { name: "a measurement does not change the daemon's own estimate" },
-  // Declared, not implemented.
-  { name: "with no measurement the dispatch tokens are this turn's projection", reason: V1_PRICE },
-  { name: "a sync carrying a measurement is priced with it", reason: V1_PRICE },
-  { name: "the measurement raises dispatch_tokens above the projection", reason: V1_PRICE },
-  { name: "a measured request past the window is not called safe", reason: V1_PRICE },
-  { name: "the measurement is dropped when the revision it described is gone", reason: V1_PRICE },
-  { name: "the daemon proposes a fold to commit", reason: FOLD_LEGS },
-  { name: "the fold commits", reason: FOLD_LEGS },
-  { name: "the fold validator refuses a fold that names several roots", reason: "unreachable from the wire: fn admit at project/src/main.rs:6214 is called only from fn prepare at :6243, fed daemon-built proposals with one root" },
+  // Removed: five v1 pricing legs (removed on v2 wire; surviving invariant is asserted above),
+  // two fold legs covered by checks/bound.ts and checks/limits.ts, and the multi-root admit leg
+  // (unreachable from the wire because daemon-built proposals always carry one root).
 ]
 
 const fresh = freshness()

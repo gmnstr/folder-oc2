@@ -52,6 +52,8 @@ export type EventKind =
   /** One line when a summary call passed the wait limit and its one duplicate was started: the fold, and
    * how long the first call had run. */
   | "summary_duplicate"
+  /** One line when a turn waited for a running detached fold to settle before sending. */
+  | "settle_wait"
 
 export interface EventStatus {
   /** Absolute path of the file this writer appends to. */

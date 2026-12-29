@@ -18,10 +18,10 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { analyseRun, type Analysis } from "../reports/soak-analyse"
-import { runSoak, type SoakConfig } from "../reports/soak-drive"
-import { readJsonl, writeJsonl, isRequestRow, isTurnRow, type Arm, type RequestRow, type RunManifest, type SoakRow, type TurnRow } from "../reports/soak-rows"
-import type { StubPlanEntry, StubLedgerEntry } from "../reports/soak-stub-provider"
+import { analyseRun, type Analysis } from "./support/soak-analyse"
+import { runSoak, type SoakConfig } from "./support/soak-drive"
+import { readJsonl, writeJsonl, isRequestRow, isTurnRow, type Arm, type RequestRow, type RunManifest, type SoakRow, type TurnRow } from "./support/soak-rows"
+import type { StubPlanEntry, StubLedgerEntry } from "./support/soak-stub-provider"
 
 // The controls below plant defects by rewriting a manifest or a row *after* the
 // run has been written, then re-reading the directory from disk. The wire types

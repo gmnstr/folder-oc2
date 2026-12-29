@@ -92,7 +92,8 @@ type Waiter = {
 
 function daemon(dir: string): Daemon {
   const generation = ++generations
-  const child = spawn(...daemonArgv(dir), { stdio: ["pipe", "pipe", "inherit"] })
+  const [bin, ...args] = daemonArgv(dir)
+  const child = spawn(bin, args, { stdio: ["pipe", "pipe", "inherit"] })
   let waiters: Waiter[] = []
   let buffer = ""
   const failOutstanding = (why: string) => {

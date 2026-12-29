@@ -20,7 +20,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { sha256 } from "../../../reports/soak-rows"
+import { sha256 } from "../../support/soak-rows"
 
 const HERE = import.meta.dir
 const CORPUS = join(HERE, "corpus")

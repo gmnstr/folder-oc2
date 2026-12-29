@@ -25,7 +25,8 @@ type Reply = Record<string, any>;
 type Daemon = { proc: ReturnType<typeof spawn>; next: () => Promise<Reply>; exited: Promise<{ code: number | null; stderr: string; stdout: string }> };
 
 function start(dir: string, extra: string[] = []): Daemon {
-  const proc = spawn(...daemonArgv(dir, extra), { stdio: ["pipe", "pipe", "pipe"] });
+  const [bin, ...args] = daemonArgv(dir, extra);
+  const proc = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
   let buffer = "";
   let stderr = "";
   let stdout = "";
