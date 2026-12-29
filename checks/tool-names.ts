@@ -29,7 +29,7 @@ const ALLOW: Array<{ file: string; contains: string; reason: string }> = [
 const NON_TOOL = new Set([
   "fold_bound", "fold_gate", "fold_last", "fold_ledger_store", "fold_malformed", "fold_moved", "fold_pinning",
   "fold_prompt", "fold_range", "fold_range_tokens", "fold_start", "fold_state", "fold_stopped", "fold_target", "fold_target_tokens",
-  "fold_threshold", "fold_token", "fold_output_floor_tokens", "fold_keep_tail_tokens", "fold_unresolved",
+  "fold_threshold", "fold_token", "fold_output_floor_tokens", "fold_keep_tail_tokens", "fold_tail_down", "fold_unresolved",
 ])
 
 type Rule = "retired-name" | "bare-hint" | "string-argument" | "call-compress" | "unregistered-fold-name"

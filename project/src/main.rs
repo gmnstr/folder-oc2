@@ -1292,6 +1292,7 @@ impl FoldTrigger {
 struct EconomicLimits {
     range: u64,
     tail: u64,
+    tail_down: bool,
     target: u64,
     gate: RollupGate,
 }
@@ -2487,6 +2488,7 @@ impl Session {
         EconomicLimits {
             range: limits.fold_range_tokens,
             tail: limits.fold_keep_tail_tokens,
+            tail_down: limits.fold_tail_down,
             target: limits.fold_target_tokens,
             gate: RollupGate {
                 thresholds: self.settings.settings.tier_nudge_tokens,
@@ -12346,6 +12348,7 @@ fn economic_leaf(
     let limits = EconomicPolicy {
         fold_range_tokens: econ.range,
         fold_keep_tail_tokens: econ.tail,
+        tail_down: econ.tail_down,
         min_messages: policy.min_covered,
     };
     let mut walls: HashSet<MsgId> = view
@@ -14165,8 +14168,11 @@ mod configured_tests {
             "detached_folds": 0,
             "fold_range_tokens": 0,
             "fold_keep_tail_tokens": 0,
+            "fold_tail_down": 0,
             "fold_target_tokens": 0,
             "fold_output_floor_tokens": 12000,
+            "settle_wait": 0,
+            "settle_wait_step_tokens": 12000,
             "tier_mass_share": 0,
             "models": {
                 "openai/gpt-5.1": {
@@ -23967,6 +23973,7 @@ mod cache_zone_and_rollup_tests {
         let econ = EconomicLimits {
             range: 20_000,
             tail: 2_000,
+            tail_down: false,
             target: 2_000,
             gate: RollupGate {
                 thresholds: settings::TierThresholds {

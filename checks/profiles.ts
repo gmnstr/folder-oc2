@@ -97,8 +97,11 @@ for (const name of names) {
     ["detached_folds", ts.detached_folds, limits.detached_folds],
     ["fold_range_tokens", ts.fold_range_tokens, limits.fold_range_tokens],
     ["fold_keep_tail_tokens", ts.fold_keep_tail_tokens, limits.fold_keep_tail_tokens],
+    ["fold_tail_down", ts.fold_tail_down, limits.fold_tail_down],
     ["fold_target_tokens", ts.fold_target_tokens, limits.fold_target_tokens],
     ["fold_output_floor_tokens", ts.fold_output_floor_tokens, limits.fold_output_floor_tokens],
+    ["settle_wait", ts.settle_wait, limits.settle_wait],
+    ["settle_wait_step_tokens", ts.settle_wait_step_tokens, limits.settle_wait_step_tokens],
     ["tier_mass_share", rational(ts.tier_mass_share), limits.tier_mass_share],
   ]
   // Object keys are sorted before comparing: the daemon prints a pair as
@@ -120,6 +123,8 @@ const def = await readSettings(profileFile("default"))
 check("default turns detached folds on", def.detached_folds === 1)
 check("default pins the range trigger at 45000", def.fold_range_tokens === 45_000, String(def.fold_range_tokens))
 check("default pins the kept tail at 8000", def.fold_keep_tail_tokens === 8_000, String(def.fold_keep_tail_tokens))
+check("default rounds the kept tail down to steps", def.fold_tail_down === 1)
+check("default settles a large arriving step", def.settle_wait === 1 && def.settle_wait_step_tokens === 12_000, `${def.settle_wait}/${def.settle_wait_step_tokens}`)
 check("default pins the writing target at 2000", def.fold_target_tokens === 2_000, String(def.fold_target_tokens))
 check("default pins the output floor at 12000", def.fold_output_floor_tokens === 12_000, String(def.fold_output_floor_tokens))
 check("default allows a summary of at least 4000 tokens", def.summary_max_tokens >= 4_000, String(def.summary_max_tokens))
@@ -127,7 +132,7 @@ check("default allows a summary of at least 4000 tokens", def.summary_max_tokens
 const pressure = await readSettings(profileFile("pressure"))
 check(
   "pressure keeps today's behaviour with every new trigger off",
-  pressure.detached_folds === 0 && pressure.fold_range_tokens === 0 && pressure.fold_keep_tail_tokens === 0 && pressure.fold_target_tokens === 0 && pressure.tier_mass_share === 0,
+  pressure.detached_folds === 0 && pressure.fold_range_tokens === 0 && pressure.fold_keep_tail_tokens === 0 && pressure.fold_tail_down === 0 && pressure.settle_wait === 0 && pressure.fold_target_tokens === 0 && pressure.tier_mass_share === 0,
 )
 
 // 5. An unknown name is refused, and the refusal lists the names that exist.

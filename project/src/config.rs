@@ -36,7 +36,7 @@ use serde_json::Value;
 pub const VERSION: u64 = 3;
 
 /// Every key a version 3 document carries, and the only keys it may carry.
-const ROOT_KEYS: [&str; 49] = [
+const ROOT_KEYS: [&str; 52] = [
     "admission_margin",
     "auto_compression",
     "daemon_request_timeout_ms",
@@ -53,6 +53,7 @@ const ROOT_KEYS: [&str; 49] = [
     "fold_keep_tail_tokens",
     "fold_output_floor_tokens",
     "fold_range_tokens",
+    "fold_tail_down",
     "fold_target_tokens",
     "frontier_cap",
     "leaf_bound_divisor",
@@ -72,6 +73,8 @@ const ROOT_KEYS: [&str; 49] = [
     "protected_recent_tokens",
     "rollup_bound_divisor",
     "selection",
+    "settle_wait",
+    "settle_wait_step_tokens",
     "shared_guidance",
     "size_gate",
     "span_target_tokens",
@@ -180,12 +183,27 @@ pub struct Limits {
     /// The newest token mass a range-triggered fold never touches, so the rows the
     /// model is working on are never folded out from under it.
     pub fold_keep_tail_tokens: u64,
+    /// 1 rounds the kept tail down to whole steps: the newest step is always kept,
+    /// and older whole steps only while the kept mass stays within
+    /// `fold_keep_tail_tokens`. 0 keeps the message that first reaches that mass,
+    /// included. The switch changes how a positive keep rounds, never what a zero
+    /// keep means: zero keeps nothing either way.
+    pub fold_tail_down: bool,
     /// The writing target stated in the summary prompt, in tokens. 0 keeps the
     /// existing share rule for the prompt's target.
     pub fold_target_tokens: u64,
     /// The smallest output allowance a summary call may carry. The summary's own
     /// request budget is never below this, whatever the target asks.
     pub fold_output_floor_tokens: u64,
+    /// 1 lets a turn that fits wait briefly for an already-running background summary
+    /// to settle when the arriving step is large (see `settle_wait_step_tokens`):
+    /// the wait is bounded by the turn's own wait limit, never past it. 0 proceeds
+    /// without the wait, as before. Read by the plugin; the daemon validates and
+    /// echoes it so both loaders agree on the document.
+    pub settle_wait: bool,
+    /// Estimated tokens of arriving step at or above which `settle_wait` waits for a
+    /// running background summary. 0 means every arriving step qualifies.
+    pub settle_wait_step_tokens: u64,
     /// The least share of the view a tier's summaries must hold before the economic
     /// trigger merges them. Zero asks for no share at all.
     pub tier_mass_share: Ratio,
@@ -317,8 +335,11 @@ impl Config {
                 "detached_folds": u64::from(limits.detached_folds),
                 "fold_range_tokens": limits.fold_range_tokens,
                 "fold_keep_tail_tokens": limits.fold_keep_tail_tokens,
+                "fold_tail_down": u64::from(limits.fold_tail_down),
                 "fold_target_tokens": limits.fold_target_tokens,
                 "fold_output_floor_tokens": limits.fold_output_floor_tokens,
+                "settle_wait": u64::from(limits.settle_wait),
+                "settle_wait_step_tokens": limits.settle_wait_step_tokens,
                 "tier_mass_share": ratio_json(limits.tier_mass_share),
             },
             "models": Value::Object(models),
@@ -456,8 +477,11 @@ fn read(value: &Value) -> Result<Config, String> {
             detached_folds: detached_folds(root)?,
             fold_range_tokens,
             fold_keep_tail_tokens: count(root, "fold_keep_tail_tokens", "settings", 0)?,
+            fold_tail_down: fold_tail_down(root)?,
             fold_target_tokens,
             fold_output_floor_tokens: count(root, "fold_output_floor_tokens", "settings", 1)?,
+            settle_wait: settle_wait(root)?,
+            settle_wait_step_tokens: count(root, "settle_wait_step_tokens", "settings", 0)?,
             tier_mass_share: rate(root, "tier_mass_share", "settings", Bound::Unit)?,
         },
         models: models(root)?,
@@ -632,6 +656,28 @@ fn detached_folds(root: &Object) -> Result<bool, String> {
         Value::Number(number) if number.as_u64() == Some(0) => Ok(false),
         Value::Number(number) if number.as_u64() == Some(1) => Ok(true),
         _ => Err("`settings.detached_folds` must be 0 or 1".to_string()),
+    }
+}
+
+/// The tail-rounding switch, read as the two values a switch has. It selects how a
+/// positive `fold_keep_tail_tokens` rounds to a boundary — up to the message that
+/// first reaches it, or down to whole steps — never what a zero keep means.
+fn fold_tail_down(root: &Object) -> Result<bool, String> {
+    match field(root, "fold_tail_down", "settings")? {
+        Value::Number(number) if number.as_u64() == Some(0) => Ok(false),
+        Value::Number(number) if number.as_u64() == Some(1) => Ok(true),
+        _ => Err("`settings.fold_tail_down` must be 0 or 1".to_string()),
+    }
+}
+
+/// The settle-wait switch, read as the two values a switch has. It selects whether a
+/// fitting turn may wait for a running background summary to settle; how long it may
+/// wait is the turn's wait limit, not this switch.
+fn settle_wait(root: &Object) -> Result<bool, String> {
+    match field(root, "settle_wait", "settings")? {
+        Value::Number(number) if number.as_u64() == Some(0) => Ok(false),
+        Value::Number(number) if number.as_u64() == Some(1) => Ok(true),
+        _ => Err("`settings.settle_wait` must be 0 or 1".to_string()),
     }
 }
 
@@ -1235,6 +1281,9 @@ mod config_tests {
         let config = parse(SHIPPED).expect("the pressure profile loads");
         let limits = &config.limits;
         assert!(!limits.detached_folds);
+        assert!(!limits.fold_tail_down);
+        assert!(!limits.settle_wait);
+        assert_eq!(limits.settle_wait_step_tokens, 12_000);
         assert_eq!(limits.fold_range_tokens, 0);
         assert_eq!(limits.fold_keep_tail_tokens, 0);
         assert_eq!(limits.fold_target_tokens, 0);
@@ -1247,6 +1296,9 @@ mod config_tests {
         let config = parse(DEFAULT_PROFILE).expect("the default profile loads");
         let limits = &config.limits;
         assert!(limits.detached_folds);
+        assert!(limits.fold_tail_down);
+        assert!(limits.settle_wait);
+        assert_eq!(limits.settle_wait_step_tokens, 12_000);
         assert_eq!(limits.fold_range_tokens, 45_000);
         assert_eq!(limits.fold_keep_tail_tokens, 8_000);
         assert_eq!(limits.fold_target_tokens, 2_000);
@@ -1268,6 +1320,25 @@ mod config_tests {
             value["detached_folds"] = bad;
             let error = read_value(&value).expect_err("an invented switch value is refused");
             assert_eq!(error, "`settings.detached_folds` must be 0 or 1");
+        }
+    }
+
+    #[test]
+    fn the_tail_down_and_settle_wait_switches_name_two_values() {
+        let mut value = shipped();
+        value["fold_tail_down"] = serde_json::json!(1);
+        value["settle_wait"] = serde_json::json!(1);
+        let config = read_value(&value).expect("both switches are on");
+        assert!(config.limits.fold_tail_down);
+        assert!(config.limits.settle_wait);
+
+        for name in ["fold_tail_down", "settle_wait"] {
+            for bad in [serde_json::json!(2), serde_json::json!(true), serde_json::json!("1")] {
+                value[name] = bad;
+                let error = read_value(&value).expect_err("an invented switch value is refused");
+                assert_eq!(error, format!("`settings.{name}` must be 0 or 1"));
+            }
+            value[name] = serde_json::json!(1);
         }
     }
 

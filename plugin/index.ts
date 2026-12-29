@@ -4389,6 +4389,23 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
     }
   }
 
+  /** Estimated tokens of the arriving step: the trailing run of non-user messages
+   * (the step in flight — the model's answer and its tool results), or the newest
+   * message alone when the array ends with the user. A step the counters cannot walk
+   * estimates at 0, so a settle wait simply does not engage for it. */
+  const arrivingStepTokens = (): number => {
+    let from = messages.length
+    while (from > 0 && (messages[from - 1] as { role?: unknown })?.role !== "user") from--
+    const step = from === messages.length ? messages.slice(-1) : messages.slice(from)
+    let total = 0
+    try {
+      for (const message of step) total += count([message]).est
+    } catch {
+      return 0
+    }
+    return total
+  }
+
   const hostStructure: Structure = validateStructure(messages)
   if (!hostStructure.ok) {
     const refusal = hostInvalid(hostStructure.violations, messages)
@@ -5765,6 +5782,37 @@ async function runContext(deps: ContextDeps, event: any, notice: FoldTurn, block
         // commit has landed in this attempt, a fitting request dispatches without
         // starting another blocking fold (review point 6).
         if (settings.detached_folds === 1) {
+          // Settle wait (`settle_wait`): a background summary from an earlier turn is
+          // still running and the arriving step is large, so this turn waits briefly
+          // for it to settle rather than dispatching beside it; the settled commit
+          // then shows on the re-sync below, and the fold this reply offers is not
+          // started over it. The wait shares the turn's wait limit through
+          // `withinLimit` — past the limit the token is capped exactly as a forced
+          // turn's wait would cap it, and this turn proceeds to the detached start
+          // below unchanged. With the limit off there is no settle wait at all: an
+          // unbounded wait for a settle is never bought.
+          const settling = runningDetached(deps, sessionID)
+          const stepTokens = settling !== undefined && settings.settle_wait === 1 ? arrivingStepTokens() : 0
+          if (
+            settling !== undefined && (deps.waitLimitMs ?? 0) > 0 &&
+            stepTokens >= settings.settle_wait_step_tokens
+          ) {
+            settling.gate?.open()
+            const settled = await withinLimit(settling.token, waitForDetached(settling))
+            deps.events?.append("settle_wait", sessionID, {
+              fold: settling.token,
+              step_tokens: stepTokens,
+              settled: settled !== undefined,
+              limit_ms: deps.waitLimitMs ?? 0,
+            })
+            if (settled !== undefined) {
+              // The commit changed the history under the loop; re-sync against it, as
+              // the commit arms below do, instead of dispatching the pre-settle array.
+              deficit = deficitOf(messages, reply.tokens)
+              previousSignature = undefined
+              continue
+            }
+          }
           // The fold is started and not awaited: this turn dispatches the array it has.
           if (reply.fold !== null && reply.fold !== undefined && folds < settings.max_folds_per_turn) {
             const coverage = foldCoverage(reply.fold)

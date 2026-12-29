@@ -163,8 +163,11 @@ const LIMIT_KEYS = [
   "detached_folds",
   "fold_range_tokens",
   "fold_keep_tail_tokens",
+  "fold_tail_down",
   "fold_target_tokens",
   "fold_output_floor_tokens",
+  "settle_wait",
+  "settle_wait_step_tokens",
   "tier_mass_share",
 ] as const
 const LIMIT_SHARES = new Set([
@@ -374,8 +377,11 @@ const CANONICAL = {
   detached_folds: 0,
   fold_range_tokens: 0,
   fold_keep_tail_tokens: 0,
+  fold_tail_down: 0,
   fold_target_tokens: 0,
   fold_output_floor_tokens: 12_000,
+  settle_wait: 0,
+  settle_wait_step_tokens: 12_000,
   tier_mass_share: 0,
   models: {
     "openai/gpt-5.1": { kind: "unbounded", framing_bytes: 0, derivation: "provider docs: context 400000; no count endpoint" },
@@ -400,6 +406,10 @@ const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
     settings.detached_folds === 0 && settings.fold_range_tokens === 0 && settings.fold_keep_tail_tokens === 0 && settings.fold_target_tokens === 0,
   )
   check("the fold output floor and tier mass share are read", settings.fold_output_floor_tokens === 12_000 && settings.tier_mass_share === 0)
+  check(
+    "the tail-down and settle-wait switches are read and off in the pressure profile",
+    settings.fold_tail_down === 0 && settings.settle_wait === 0 && settings.settle_wait_step_tokens === 12_000,
+  )
   check("the model policy keeps its kind and framing", settings.models["anthropic/claude-opus-4-6"].kind === "validated" && settings.models["anthropic/claude-opus-4-6"].framing_bytes === 16)
 }
 
@@ -435,6 +445,12 @@ const broken: ReadonlyArray<{ name: string; mutate: (file: Record<string, any>) 
   { name: "a missing detached-fold switch", mutate: (f) => delete f.detached_folds },
   { name: "a missing fold range", mutate: (f) => delete f.fold_range_tokens },
   { name: "a missing fold tail", mutate: (f) => delete f.fold_keep_tail_tokens },
+  { name: "a tail-down value that is neither mode", mutate: (f) => (f.fold_tail_down = 2) },
+  { name: "a missing tail-down switch", mutate: (f) => delete f.fold_tail_down },
+  { name: "a settle-wait value that is neither mode", mutate: (f) => (f.settle_wait = 2) },
+  { name: "a missing settle-wait switch", mutate: (f) => delete f.settle_wait },
+  { name: "a missing settle-wait step threshold", mutate: (f) => delete f.settle_wait_step_tokens },
+  { name: "a negative settle-wait step threshold", mutate: (f) => (f.settle_wait_step_tokens = -1) },
   { name: "a missing fold target", mutate: (f) => delete f.fold_target_tokens },
   { name: "a missing fold output floor", mutate: (f) => delete f.fold_output_floor_tokens },
   { name: "a zero fold output floor", mutate: (f) => (f.fold_output_floor_tokens = 0) },

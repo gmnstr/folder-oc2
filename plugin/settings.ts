@@ -121,10 +121,20 @@ export interface Settings {
   readonly fold_range_tokens: number
   /** Newest token mass the range trigger never folds. */
   readonly fold_keep_tail_tokens: number
+  /** 1 rounds the kept tail down to whole steps: the newest step always kept, older
+   * steps only while the kept mass stays within `fold_keep_tail_tokens`. 0 keeps the
+   * message that first reaches that mass. A zero keep keeps nothing either way. */
+  readonly fold_tail_down: number
   /** The writing target stated in the summary prompt; 0 keeps the share rule. */
   readonly fold_target_tokens: number
   /** Smallest output allowance a summary call may carry. */
   readonly fold_output_floor_tokens: number
+  /** 1 lets a fitting turn wait briefly for an already-running background summary to
+   * settle when the arriving step is large; the wait stays within the turn's wait
+   * limit. 0 proceeds without the wait. */
+  readonly settle_wait: number
+  /** Estimated tokens of arriving step at or above which `settle_wait` waits. */
+  readonly settle_wait_step_tokens: number
   /** Least share of the view a tier's summaries must hold before the economic trigger merges them. */
   readonly tier_mass_share: number
   readonly models: Readonly<Record<string, ModelPolicy>>
@@ -147,6 +157,7 @@ const TOP_KEYS = [
   "fold_keep_tail_tokens",
   "fold_output_floor_tokens",
   "fold_range_tokens",
+  "fold_tail_down",
   "fold_target_tokens",
   "frontier_cap",
   "leaf_bound_divisor",
@@ -166,6 +177,8 @@ const TOP_KEYS = [
   "protected_recent_tokens",
   "rollup_bound_divisor",
   "selection",
+  "settle_wait",
+  "settle_wait_step_tokens",
   "shared_guidance",
   "size_gate",
   "span_target_tokens",
@@ -319,6 +332,18 @@ export function parseSettings(value: unknown): Settings {
   if (detachedFolds !== 0 && detachedFolds !== 1) {
     fail("settings.detached_folds", "must be 0 or 1")
   }
+  // The same two-value shape for the tail rounding: 1 rounds the kept tail down to
+  // whole steps, 0 keeps the message that first reaches the kept mass.
+  const foldTailDown = field(root, "fold_tail_down", "settings")
+  if (foldTailDown !== 0 && foldTailDown !== 1) {
+    fail("settings.fold_tail_down", "must be 0 or 1")
+  }
+  // And for the settle wait: 1 may wait for a running background summary to settle,
+  // 0 never does. How long the wait may run is the turn's wait limit, not this switch.
+  const settleWait = field(root, "settle_wait", "settings")
+  if (settleWait !== 0 && settleWait !== 1) {
+    fail("settings.settle_wait", "must be 0 or 1")
+  }
   // A range trigger sizes its summary by the writing target. Refused as a pair, the
   // same refusal the daemon gives, so neither loader guesses a length.
   const foldRangeTokens = tokens("fold_range_tokens")
@@ -383,8 +408,11 @@ export function parseSettings(value: unknown): Settings {
     detached_folds: detachedFolds,
     fold_range_tokens: foldRangeTokens,
     fold_keep_tail_tokens: tokens("fold_keep_tail_tokens"),
+    fold_tail_down: foldTailDown,
     fold_target_tokens: foldTargetTokens,
     fold_output_floor_tokens: tokens("fold_output_floor_tokens", 1),
+    settle_wait: settleWait,
+    settle_wait_step_tokens: tokens("settle_wait_step_tokens"),
     tier_mass_share: rate("tier_mass_share", unit),
     models: models(field(root, "models", "settings"), "settings.models"),
   }
