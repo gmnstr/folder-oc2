@@ -23,13 +23,13 @@ export const SETTINGS_VERSION = 3
 
 /** The named policy profiles this package ships, each name to its file relative to
  * the package root. `pressure` is the policy the daemon shipped before the fold
- * triggers existed; `bili` is the default and carries the fold baseline. */
+ * triggers existed; `default` is the default and carries the fold baseline. */
 export const PROFILES: Readonly<Record<string, string>> = {
   pressure: "project/settings-v3.json",
-  bili: "project/profiles/bili.json",
+  default: "project/profiles/default.json",
 }
 
-export const DEFAULT_PROFILE = "bili"
+export const DEFAULT_PROFILE = "default"
 
 const PACKAGE_ROOT = new URL("../", import.meta.url)
 

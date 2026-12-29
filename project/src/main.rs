@@ -22806,15 +22806,15 @@ mod economic_tests {
         dir
     }
 
-    /// The bili profile states a 2 000-token writing target. Every fold writes to that
+    /// The default profile states a 2 000-token writing target. Every fold writes to that
     /// target or less on its first ask: a pressure leaf and a rollup with an 8 000-token
     /// bound both ask for at most 2 000, where the acceptance bound alone would give 4 000.
     /// A refusal still lowers the ask below the target.
     #[test]
     fn the_writing_target_caps_pressure_and_rollup_asks() {
-        let bili = config::parse(include_str!("../profiles/bili.json")).expect("the bili profile loads");
-        assert_eq!(bili.limits.fold_target_tokens, 2_000, "the profile states the target");
-        let policy = Session::new(PathBuf::from("unused"), "ses_bili_target", 100_000, bili).policy();
+        let default_profile = config::parse(include_str!("../profiles/default.json")).expect("the default profile loads");
+        assert_eq!(default_profile.limits.fold_target_tokens, 2_000, "the profile states the target");
+        let policy = Session::new(PathBuf::from("unused"), "ses_default_target", 100_000, default_profile).policy();
         let pressure_leaf = summary_target(8_000, None, &policy);
         let rollup = summary_target(8_000, None, &policy);
         assert!(pressure_leaf <= 2_000, "a pressure leaf asks {pressure_leaf}");
@@ -23272,19 +23272,19 @@ mod review_fault_ab_tests {
         std::fs::create_dir_all(&dir).expect("scratch dir");
         dir
     }
-    /// The shipped bili profile with the fold numbers it had before the change to larger
+    /// The shipped default profile with the fold numbers it had before the change to larger
     /// folds, stated here because these fold rules depend on them: a 20 000 range, a
     /// 2 000 writing target, a 0.75 pressure band, a frontier of 2, a pair merge and a
     /// 120 000-character summary prompt.
-    fn bili() -> crate::config::Config {
-        let mut value: serde_json::Value = serde_json::from_str(include_str!("../profiles/bili.json")).expect("bili profile is JSON");
+    fn default_profile() -> crate::config::Config {
+        let mut value: serde_json::Value = serde_json::from_str(include_str!("../profiles/default.json")).expect("default profile is JSON");
         value["fold_range_tokens"] = serde_json::json!(20_000);
         value["fold_target_tokens"] = serde_json::json!(2_000);
         value["max_context_pressure"] = serde_json::json!(0.75);
         value["frontier_cap"] = serde_json::json!(2);
         value["wide_merge_width"] = serde_json::json!(1);
         value["summary_prompt_chars"] = serde_json::json!(120_000);
-        config::parse(&value.to_string()).expect("bili profile at the prior numbers")
+        config::parse(&value.to_string()).expect("default profile at the prior numbers")
     }
     fn user(id: &str, chars: usize) -> Row {
         Row { id: id.into(), raw: serde_json::json!({"type": "user", "text": "plain words here ".repeat(chars / 17 + 1)}) }
@@ -23317,7 +23317,7 @@ mod review_fault_ab_tests {
     fn r1_oversized_step_keeps_the_end_of_every_result() {
         let mut rows = step(0, 11, 11_800);
         for n in 1..5 { rows.extend(step(n, 11, 11_800)); }
-        let mut s = Session::new(scratch("r1"), "ses_r1", 120_000, bili());
+        let mut s = Session::new(scratch("r1"), "ses_r1", 120_000, default_profile());
         let reply = s.sync(&rows, None, None).expect("sync");
         report("r1", &reply, 11);
         let prompt = reply["fold"]["prompt"].as_str().expect("offered");
@@ -23329,7 +23329,7 @@ mod review_fault_ab_tests {
     fn r2_lone_plain_row_before_an_oversized_step() {
         let mut rows = vec![user("msg_lone", 600)];
         for n in 0..5 { rows.extend(step(n, 11, 11_800)); }
-        let mut s = Session::new(scratch("r2"), "ses_r2", 120_000, bili());
+        let mut s = Session::new(scratch("r2"), "ses_r2", 120_000, default_profile());
         let reply = s.sync(&rows, None, None).expect("sync");
         report("r2", &reply, 11);
         let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("no fold offered: {}", reply["terminal"]));
@@ -23341,7 +23341,7 @@ mod review_fault_ab_tests {
     fn r3_short_plain_rows_before_an_oversized_step() {
         let mut rows = vec![user("msg_p0", 600), user("msg_p1", 600)];
         for n in 0..5 { rows.extend(step(n, 11, 11_800)); }
-        let mut s = Session::new(scratch("r3"), "ses_r3", 120_000, bili());
+        let mut s = Session::new(scratch("r3"), "ses_r3", 120_000, default_profile());
         let reply = s.sync(&rows, None, None).expect("sync");
         report("r3", &reply, 11);
         let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("no fold offered: {}", reply["terminal"]));
@@ -23353,7 +23353,7 @@ mod review_fault_ab_tests {
     fn r4_economic_trigger_with_a_small_step_in_front() {
         let mut rows = step(0, 1, 1_600);
         for n in 1..4 { rows.extend(step(n, 11, 11_800)); }
-        let mut s = Session::new(scratch("r4"), "ses_r4", 1_000_000, bili());
+        let mut s = Session::new(scratch("r4"), "ses_r4", 1_000_000, default_profile());
         let reply = s.sync(&rows, None, None).expect("sync");
         report("r4", &reply, 11);
         let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("no economic fold offered although about 100K tokens are eligible"));
@@ -23558,7 +23558,7 @@ mod review_fault_ab_tests {
         let mut rows = group_rows("w", &[36_000; 15]);
         rows.extend(tail_material("w", 20));
         let originals: Vec<String> = (0..15).map(|i| marked_output("w", i, 36_000)).collect();
-        let mut s = Session::new(scratch(&format!("w{limit}")), &format!("ses_w{limit}"), limit, bili());
+        let mut s = Session::new(scratch(&format!("w{limit}")), &format!("ses_w{limit}"), limit, default_profile());
         s.move_cap = Some(0);
         let reply = s.sync(&rows, None, None).expect("sync");
         let prompt = reply["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("fold offered at window {limit}: {}", reply["terminal"])).to_string();
@@ -23634,7 +23634,7 @@ mod review_fault_ab_tests {
         rows.extend(step(10, 11, 11_800));
         rows.extend(step(11, 11, 11_800));
         rows.extend(tail_material("backlog", 180));
-        let mut s = Session::new(scratch("backlog"), "ses_backlog", 120_000, bili());
+        let mut s = Session::new(scratch("backlog"), "ses_backlog", 120_000, default_profile());
         let first = s.sync(&rows, None, None).expect("sync");
         let p1 = first["fold"]["prompt"].as_str().unwrap_or_else(|| panic!("first fold offered: {}", first["terminal"]));
         assert!(p1.contains("OLDUSERMARKER"), "the old backlog row comes first");
@@ -23677,7 +23677,7 @@ mod review_fault_ab_tests {
             scratch(&format!("r7-{label}")),
             &format!("ses_r7_{}", label.replace([' ', '+'], "_")),
             window,
-            bili(),
+            default_profile(),
         );
         let reply = session.sync(&rows, None, None).expect("sync");
         println!(

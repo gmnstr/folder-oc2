@@ -315,9 +315,11 @@ export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
       ? (options.folderFrozenDaemon ?? resolveArmPath(options.manifest, "folder-frozen", "daemon_path"))
       : (options.folderDaemon ?? resolveArmPath(options.manifest, "folder", "daemon_path"))
     // Phase 1 baseline guard: never pass a settingsFile override. The shipped profile
-    // "bili" is the single authority for fold range/tail/target constants.
+    // ("default" live, "bili" for the pinned frozen copy) is the single authority for
+    // fold range/tail/target constants.
+    const profileName = frozen ? "bili" : "default"
     if (options.folderSettingsPath) {
-      throw new Error(`baseline assertion failed: folder settingsFile override is forbidden in Phase 1 (${options.folderSettingsPath}); use shipped profile "bili"`)
+      throw new Error(`baseline assertion failed: folder settingsFile override is forbidden in Phase 1 (${options.folderSettingsPath}); use shipped profile "${profileName}"`)
     }
     const folderOptions: Record<string, unknown> = {
       ...(daemon ? { backend: daemon } : {}),
@@ -326,15 +328,15 @@ export function buildCleanEnv(options: BuildEnvOptions): CleanEnvPlan {
       nativeCompaction: "off",
       // The pinned plugin of the frozen arm knows only "on" and "off".
       handoff: frozen ? "off" : "view",
-      profile: "bili",
+      profile: profileName,
     }
     const folderBaseline = options.arm === "folder-frozen" ? baseline.folder_frozen : baseline.folder
-    const shippedProfile = readShippedFolderProfile(folderPlugin, folderBaseline.expected)
+    const shippedProfile = readShippedFolderProfile(folderPlugin, folderBaseline.expected, frozen ? "bili.json" : "default.json")
     plugins.push({ package: folderPlugin, options: folderOptions })
     armConfig[options.arm] = {
       plugin: folderPlugin,
       options: folderOptions,
-      profile: "bili",
+      profile: profileName,
       settingsFile: null,
       effectiveConstants: shippedProfile.constants,
       effectiveConstantsSource: shippedProfile.source,
@@ -474,12 +476,12 @@ function canonical(value: unknown): string {
   return JSON.stringify(value)
 }
 
-function readShippedFolderProfile(pluginPath: string, expected: Record<string, unknown>): { constants: Record<string, unknown>; source: string } {
+function readShippedFolderProfile(pluginPath: string, expected: Record<string, unknown>, profileFileName: string): { constants: Record<string, unknown>; source: string } {
   const pluginRoot = dirname(resolve(pluginPath))
   const candidates = [
-    join(pluginRoot, "project/profiles/bili.json"),
-    join(pluginRoot, "../project/profiles/bili.json"),
-    join(process.cwd(), "project/profiles/bili.json"),
+    join(pluginRoot, "project/profiles", profileFileName),
+    join(pluginRoot, "../project/profiles", profileFileName),
+    join(process.cwd(), "project/profiles", profileFileName),
   ]
   for (const candidate of candidates) {
     if (!existsSync(candidate)) continue

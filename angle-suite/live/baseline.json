@@ -1,9 +1,9 @@
 {
   "schema_version": "angle-suite.live.baseline.v1",
   "phase": "phase-1",
-  "notes": "Folder arm uses the plugin's shipped profile \"bili\" without a settingsFile override. Bili arm (2026-12-28) runs official upstream billion-context@0.1.219 with empty compress {} (its own upstream defaults: maxContextLimit 75%, nudgeGrowthTokens 50000, minGrowthFloor 20000, promptPack default) \u2014 NOT matched to folder's defaults.",
+  "notes": "Folder arm uses the plugin's shipped profile \"default\" without a settingsFile override. Bili arm (2026-12-28) runs official upstream billion-context@0.1.219 with empty compress {} (its own upstream defaults: maxContextLimit 75%, nudgeGrowthTokens 50000, minGrowthFloor 20000, promptPack default) \u2014 NOT matched to folder's defaults.",
   "folder": {
-    "profile": "bili",
+    "profile": "default",
     "settingsFile": null,
     "expected": {
       "fold_range_tokens": 45000,

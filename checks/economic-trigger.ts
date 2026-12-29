@@ -4,7 +4,7 @@
 //
 // A fold is due by token mass even while the projection is far under the pressure
 // band, once the eligible history reaches `fold_range_tokens`. The settings are the
-// operator's profile, project/profiles/bili.json, with the economic keys stated here.
+// operator's profile, project/profiles/default.json, with the economic keys stated here.
 // Each scenario names the observation that fails when the trigger is missing, so a
 // green line could have been red.
 //
@@ -20,7 +20,7 @@ const { readSettings } = await import("../plugin/settings.ts")
 import { gateDaemonBinary } from "./daemon-args.ts"
 
 const ROOT = join(import.meta.dir, "..")
-const BILI = JSON.parse(readFileSync(join(ROOT, "project", "profiles", "bili.json"), "utf8"))
+const DEFAULT_PROFILE_DOC = JSON.parse(readFileSync(join(ROOT, "project", "profiles", "default.json"), "utf8"))
 const SHIPPED = JSON.parse(readFileSync(join(ROOT, "project", "settings-v3.json"), "utf8"))
 
 // Bounded: a hung daemon is a named failure, not a stalled sweep.
@@ -46,7 +46,7 @@ function economicFile(tag: string, overrides: Record<string, unknown>): string {
   const dir = mkdtempSync(join(tmpdir(), `acp-economic-${tag}-`))
   const path = join(dir, "policy.json")
   writeFileSync(path, JSON.stringify({
-    ...BILI,
+    ...DEFAULT_PROFILE_DOC,
     fold_range_tokens: RANGE,
     fold_keep_tail_tokens: TAIL,
     fold_target_tokens: 2_000,

@@ -111,7 +111,7 @@ run options:
   --folder-daemon PATH       fixed folder-oc2d binary (default: /tmp/work/angle-runtime/bin/folder-oc2d)
   --folder-frozen-plugin PATH  frozen Folder pinned-arm plugin (default: <suite>/pinned-arm/plugin)
   --folder-frozen-daemon PATH  frozen folder-oc2d pinned-arm daemon (default: <suite>/pinned-arm/daemon/folder-oc2d)
-  --folder-settings PATH     FORBIDDEN in Phase 1 baseline (folder always uses profile "bili")
+  --folder-settings PATH     FORBIDDEN in Phase 1 baseline (folder always uses shipped profile "default"; folder-frozen pinned profile "bili")
   --bili-plugin PATH         bili plugin (default: /tmp/work/angle-runtime/bin/bili-plugin)
   --bili-dist PATH           bili native plugin file (overrides plugin dir)
   --bili-settings PATH       bili settings override (must match baseline or assert fails)

@@ -72,7 +72,7 @@ export interface RunnerResult {
 const DEFAULT_OPENCODE = "/app/dist/opencode-linux-x64/bin/opencode"
 const DEFAULT_FOLDER_DAEMON = "/tmp/work/angle-runtime/bin/folder-oc2d"
 const DEFAULT_BILI_PLUGIN = "/tmp/work/angle-runtime/bin/bili-plugin"
-const DEFAULT_FOLDER_PROFILE = "/tmp/work/angle-runtime/bin/profiles/bili.json"
+const DEFAULT_FOLDER_PROFILE = "/tmp/work/angle-runtime/bin/profiles/default.json"
 const DEFAULT_RUNTIME_MANIFEST = "/tmp/work/angle-runtime/local-manifest.json"
 const DEFAULT_CREDENTIAL_DB = "/mnt/vault/system/opencode/local/share/opencode/opencode.db"
 const BILI_PORTS = [18787, 18431, 18432]

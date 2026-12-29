@@ -79,7 +79,7 @@ is refused unless `--allow-fewer-repeats` is explicitly passed (warning is print
 | `--opencode PATH` | OpenCode 2.5.1 binary (default `/app/dist/opencode-linux-x64/bin/opencode` if present). |
 | `--folder-plugin PATH` | Folder plugin directory (default workspace `plugin/`). |
 | `--folder-daemon PATH` | `folder-oc2d` binary (default `/tmp/work/angle-runtime/bin/folder-oc2d`). |
-| `--folder-settings PATH` | **Refused** in Phase 1 baseline (folder always uses profile `bili`). |
+| `--folder-settings PATH` | **Refused** in Phase 1 baseline (folder always uses shipped profile `default`; folder-frozen pinned profile `bili`). |
 | `--bili-plugin PATH` | Bili plugin directory (default `/tmp/work/angle-runtime/bin/bili-plugin`). |
 | `--bili-dist PATH` | Bili native plugin file (alternative to wrapper dir). |
 | `--bili-settings PATH` | Override bili compress settings (baseline assertion then fails unless it matches pinned baseline). |
@@ -118,8 +118,8 @@ pointing only there. Generated `opencode.json` contains only:
 - singular `provider` entry for the pinned model route (OC 2.5.1 legacy shape migrated
   by config normalize; model `limit.context = task.window_tokens`, `limit.output =
   manifest.model.output_limit`, costs from `pricing.json`),
-- the arm plugin (`folder` options with `profile: "bili"`, `nativeCompaction: "off"`,
-  `handoff: "view"` (`"off"` for the pinned `folder-frozen` plugin); `bili` compress settings from `baseline.json`; `control` = vanilla),
+- the arm plugin (`folder` options with `profile: "default"`, `nativeCompaction: "off"`,
+  `handoff: "view"` (`"off"` and pinned `profile: "bili"` for the `folder-frozen` plugin); `bili` compress settings from `baseline.json`; `control` = vanilla),
 - `compaction: { auto: false }`,
 - `mcp: {}` (no MCP servers/plugins),
 - restrictive `permissions`: deny `*` first, then allow only task-needed tools
@@ -171,7 +171,7 @@ fails closed instead of racing another session.
 ### Baseline constants
 
 `baseline.json` freezes the Phase 1 arm constants. Folder must use the shipped
-`profile: "bili"` (fold range 20K, keep-tail 8K, target 2K, etc.) and must not
+`profile: "default"` (fold range 20K, keep-tail 8K, target 2K, etc.) and must not
 inherit offline fallback settings such as `fold_range_tokens: 60000`. Bili keeps the
 pinned `bili-compress.json` protected constants (range 20K, keep-tail 8K, target 2K,
 output floor 12K, mass 0.35, detached 1, async) while `foldStartTokens` is

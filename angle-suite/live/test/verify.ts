@@ -291,7 +291,7 @@ async function main(): Promise<void> {
         const p = plugins[0] as { package: string; options: Record<string, unknown> }
         equal(p.package, arm === "folder-frozen" ? join(suiteDir, "pinned-arm", "plugin") : join(root, "fake-folder-plugin"))
         equal(p.options.nativeCompaction, "off")
-        equal(p.options.profile, "bili")
+        equal(p.options.profile, arm === "folder-frozen" ? "bili" : "default")
         equal(p.options.settingsFile, undefined, "folder settingsFile must not be set")
         deepEqual(plan.armConfig[arm] && (plan.armConfig[arm] as Record<string, unknown>).effectiveConstants, arm === "folder-frozen" ? baseline.folder_frozen.expected : baseline.folder.expected)
       } else {

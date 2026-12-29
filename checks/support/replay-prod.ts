@@ -186,9 +186,9 @@ const PLUGIN = arg("plugin", join(ROOT, "plugin", "index.ts"))
 const BIN = arg("bin", join(ROOT, "project", "target", "debug", "folder-oc2d"))
 const SHIPPED_BASE = join(ROOT, "project", "settings-v3.json")
 /** What the plugin's default wiring resolves to when the operator names no settings:
- *  the default profile, `bili` (plugin/settings.ts DEFAULT_PROFILE), not the shipped
+ *  the default profile, `default` (plugin/settings.ts DEFAULT_PROFILE), not the shipped
  *  `pressure` file. Read here rather than assumed, so a change of default is one edit. */
-const DEFAULT_WIRED = join(ROOT, "project", "profiles", "bili.json")
+const DEFAULT_WIRED = join(ROOT, "project", "profiles", "default.json")
 /** `explicit`: the operator names the shipped file (`options.settingsFile`).
  *  `default`: the operator names nothing — the plugin's own default wiring. */
 const WIRING = arg("wiring", "explicit") as "explicit" | "default"
@@ -1306,7 +1306,7 @@ async function auditConfiguration(mode: string): Promise<never> {
     "config:default",
     fallback.hook && fallbackArgs.length > 0 && fallbackArgs.every((path) => path.length > 0 && realpathSync(path) === realpathSync(DEFAULT_WIRED)) && fallback.leftBehind === 0,
     `hook ${fallback.hook ? "registered" : "missing"}; daemon argv ${fallback.argv.length === 0 ? "(no daemon)" : fallbackArgs.join(",") || "(no --settings)"}; ${fallback.leftBehind} daemon(s) left; log ${JSON.stringify(probeDigest(fallback.logs))}`,
-    "default wiring resolves project/profiles/bili.json (the default profile) through the plugin's own path and passes it to the daemon",
+    "default wiring resolves project/profiles/default.json (the default profile) through the plugin's own path and passes it to the daemon",
   )
 
   if (mode === "daemon-no-settings") {
@@ -2424,7 +2424,7 @@ const conditions: Array<{ id: string; ok: boolean; detail: string }> = [
       : `${augmentationAtHeadCount} of ${admitted.length} admitted dispatch(es) carried the ${AUGMENT_TEXT.length}-char augmentation as their user head; ${new Set(augmentationHeads).size} distinct head text(s)`,
   },
   { id: "C1 the shipped settings file is the policy that runs", ok: !records.some((entry) => entry.logs.some((line) => /managing nothing:/.test(line))), detail: `settings file ${SHIPPED}; ${records.filter((entry) => entry.logs.some((line) => /managing nothing:/.test(line))).length} request log(s) reported "managing nothing"` },
-  { id: "C2 the daemon is started with the resolved settings file", ok: daemonSettingsOk, detail: `daemon argv ${daemonArgvSeen.length === 0 ? "(no daemon)" : JSON.stringify(daemonSettings)} at invocation ${daemonArgvAt}; expected ${EXPECTED_SETTINGS === DEFAULT_WIRED ? "the default profile bili.json" : "the shipped file"}` },
+  { id: "C2 the daemon is started with the resolved settings file", ok: daemonSettingsOk, detail: `daemon argv ${daemonArgvSeen.length === 0 ? "(no daemon)" : JSON.stringify(daemonSettings)} at invocation ${daemonArgvAt}; expected ${EXPECTED_SETTINGS === DEFAULT_WIRED ? "the default profile default.json" : "the shipped file"}` },
   { id: "C3 explicit and default wiring resolve the same policy", ok: true, detail: "one arm only; cross-arm comparison in the matrix runner" },
   // O7 has two halves: the oracle's own self-test, and — only on the arm that
   // deliberately puts envelope literals in host tool text — evidence that such a

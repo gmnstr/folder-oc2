@@ -1227,8 +1227,8 @@ mod config_tests {
         assert_eq!(error, "version 4 is not supported; this build reads version 3");
     }
 
-    /// The bili profile the daemon ships as its default, read as a daemon reads it.
-    const BILI: &str = include_str!("../profiles/bili.json");
+    /// The default profile the daemon ships as its default, read as a daemon reads it.
+    const DEFAULT_PROFILE: &str = include_str!("../profiles/default.json");
 
     #[test]
     fn the_pressure_profile_keeps_today_behaviour_with_the_new_triggers_off() {
@@ -1243,8 +1243,8 @@ mod config_tests {
     }
 
     #[test]
-    fn the_bili_profile_carries_the_baseline_numbers() {
-        let config = parse(BILI).expect("the bili profile loads");
+    fn the_default_profile_carries_the_baseline_numbers() {
+        let config = parse(DEFAULT_PROFILE).expect("the default profile loads");
         let limits = &config.limits;
         assert!(limits.detached_folds);
         assert_eq!(limits.fold_range_tokens, 45_000);

@@ -59,9 +59,9 @@ async function printPolicy(path: string): Promise<{ code: number; stdout: string
 
 const names = Object.keys(PROFILES)
 
-// 1. The profiles are the ones this check knows, and the default is bili.
-check("the shipped profiles are pressure and bili", names.includes("pressure") && names.includes("bili"), names.join(", "))
-check("the default profile is bili", DEFAULT_PROFILE === "bili", DEFAULT_PROFILE)
+// 1. The profiles are the ones this check knows, and the default is default.
+check("the shipped profiles are pressure and default", names.includes("pressure") && names.includes("default"), names.join(", "))
+check("the default profile is default", DEFAULT_PROFILE === "default", DEFAULT_PROFILE)
 check("profileFile() with no name is the default profile", profileFile() === profileFile(DEFAULT_PROFILE))
 for (const name of names) {
   check(`${name} resolves to an absolute path`, isAbsolute(profileFile(name)), profileFile(name))
@@ -72,9 +72,9 @@ const keysOf = (name: string) =>
   Object.keys(JSON.parse(readFileSync(profileFile(name), "utf8")) as Record<string, unknown>)
     .sort()
     .join(" ")
-const reference = keysOf("bili")
+const reference = keysOf("default")
 for (const name of names) {
-  check(`${name} states exactly the same keys as bili`, keysOf(name) === reference)
+  check(`${name} states exactly the same keys as default`, keysOf(name) === reference)
 }
 
 // 3. Each profile loads in both loaders, and they agree on every fold field.
@@ -116,13 +116,13 @@ for (const name of names) {
 }
 
 // 4. The default profile pins the baseline fold numbers.
-const bili = await readSettings(profileFile("bili"))
-check("bili turns detached folds on", bili.detached_folds === 1)
-check("bili pins the range trigger at 45000", bili.fold_range_tokens === 45_000, String(bili.fold_range_tokens))
-check("bili pins the kept tail at 8000", bili.fold_keep_tail_tokens === 8_000, String(bili.fold_keep_tail_tokens))
-check("bili pins the writing target at 2000", bili.fold_target_tokens === 2_000, String(bili.fold_target_tokens))
-check("bili pins the output floor at 12000", bili.fold_output_floor_tokens === 12_000, String(bili.fold_output_floor_tokens))
-check("bili allows a summary of at least 4000 tokens", bili.summary_max_tokens >= 4_000, String(bili.summary_max_tokens))
+const def = await readSettings(profileFile("default"))
+check("default turns detached folds on", def.detached_folds === 1)
+check("default pins the range trigger at 45000", def.fold_range_tokens === 45_000, String(def.fold_range_tokens))
+check("default pins the kept tail at 8000", def.fold_keep_tail_tokens === 8_000, String(def.fold_keep_tail_tokens))
+check("default pins the writing target at 2000", def.fold_target_tokens === 2_000, String(def.fold_target_tokens))
+check("default pins the output floor at 12000", def.fold_output_floor_tokens === 12_000, String(def.fold_output_floor_tokens))
+check("default allows a summary of at least 4000 tokens", def.summary_max_tokens >= 4_000, String(def.summary_max_tokens))
 
 const pressure = await readSettings(profileFile("pressure"))
 check(

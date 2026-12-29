@@ -31,7 +31,7 @@ Bun.plugin({
 const P = (await import("../plugin/index.ts")) as any
 
 const ROOT = join(import.meta.dir, "..")
-const SHIPPED_PROFILE = JSON.parse(readFileSync(join(ROOT, "project", "profiles", "bili.json"), "utf8"))
+const SHIPPED_PROFILE = JSON.parse(readFileSync(join(ROOT, "project", "profiles", "default.json"), "utf8"))
 
 const LIMIT = 128000
 const SYS = "S".repeat(15300) // the constant prefix of every request: 3,828 tokens
@@ -39,7 +39,7 @@ const STEPS = 35
 const RESENT_LIMIT = 0.15
 const SUMMARY_LIMIT = 0.1
 
-// The prior numbers of the bili profile, before the larger folds. They are stated here
+// The prior numbers of the default profile, before the larger folds. They are stated here
 // so the same run can show what the 15% figure does on them; nothing else reads them.
 const PRIOR_NUMBERS = {
   fold_range_tokens: 20000,
@@ -284,7 +284,7 @@ const k = (chars: number) => `${Math.round(chars / 4000)}k`
 const pct = (part: number, whole: number) => (whole === 0 ? "0.0" : ((100 * part) / whole).toFixed(1))
 
 const ARMS: Arm[] = [
-  { label: "shipped bili", set: {} },
+  { label: "shipped default", set: {} },
   { label: "prior numbers", set: PRIOR_NUMBERS },
 ]
 
@@ -297,7 +297,7 @@ for (const arm of ARMS) {
   console.log(
     `${arm.label.padEnd(16)} steps ${STEPS} folds ${f.folds} refused ${f.refused} | sent ${k(f.sent)} cached ${k(f.cached)} resent ${k(f.resent)} resent share ${pct(f.resent, f.cached + f.resent)}% | summaries ${f.summaries}: sent ${k(f.summariesSent)} uncached ${k(uncached)} (${pct(uncached, f.summariesSent)}%)`,
   )
-  if (arm.label === "shipped bili") {
+  if (arm.label === "shipped default") {
     if (f.refused !== 0) {
       failures++
       console.log(`FAIL the shipped profile refused ${f.refused} turn(s)`)
