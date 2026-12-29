@@ -4,7 +4,10 @@ tsconfig.tsbuildinfo
 
 # Rust build artifacts
 target/
+project/.kernel
 
-# Local run state
+# Local planning, internal reports/suites, and run state (never committed)
+.planning/
+.internal/
 *.log
 .state/

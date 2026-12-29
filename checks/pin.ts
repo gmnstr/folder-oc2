@@ -4,7 +4,7 @@
 //      bun checks/pin.ts --link     (also (re)creates project/.kernel)
 //
 // Cargo reads `project/.kernel/Cargo.toml` before `project/build.rs` can run,
-// so a fresh tree in a non-Vault layout (classic sibling, nested, or an
+// so a fresh tree in any layout (classic sibling, nested, or an
 // explicit FOLDER_OC2_KERNEL_DIR) must run `--link` once before its first
 // cargo build: it resolves the folder.rev-pinned checkout exactly as the
 // plain check does and points `project/.kernel` at it with a relative
@@ -28,7 +28,7 @@
 // The kernel checkout is resolved in this one place, identically in the build:
 // `FOLDER_OC2_KERNEL_DIR` (legacy `ACP_OC2_KERNEL_DIR` honoured) first, then the
 // layouts at every checkout depth — `../../folder-angle` / `../../folder` (this
-// repository in a Vault worktree: the kernel sits two levels above the worktree
+// repository in a worktree layout: the kernel sits two levels above the worktree
 // root), `../folder-angle` / `../folder` (classic sibling), `folder/` (kernel
 // nested in this repository). A layout that exists but is not at the pinned
 // revision is skipped, never accepted: first-existing would verify (and

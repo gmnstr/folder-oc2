@@ -33,5 +33,5 @@ Reports are in scope when they show any of the following:
   carries another session's rows.
 
 Reports about behaviour that is documented as a limit, such as the one-writer rule per
-state directory or power-loss behaviour that the roadmap says has not been verified, are
+state directory or power-loss behaviour documented as not yet verified, are
 welcome as issues, not as security reports.

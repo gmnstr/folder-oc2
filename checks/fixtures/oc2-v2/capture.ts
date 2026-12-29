@@ -6,7 +6,7 @@
 // Redacted: every string is replaced by its length before anything leaves this
 // process, so the output holds structure, part types, statuses and lengths — no
 // transcript text. The file is written under /tmp/work and must never be copied
-// into the vault; only the counts in README.md are recorded there.
+// into version control; only the counts in README.md are recorded there.
 //
 // The store is the live one this container hosts. It is not part of the
 // repository and is not needed to run the checks: the synthetic corpus in

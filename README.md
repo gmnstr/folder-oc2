@@ -21,7 +21,7 @@ Formerly `acp-oc2`, the first client of folder (formerly `acp-rust`).
 - The original rows stay in the store. `fold_expand` reads them back, and `fold_search` finds where earlier material was condensed.
 - If the daemon cannot be reached, the plugin leaves the request as OpenCode built it, unless that request is over budget. Then it is refused, not sent.
 
-Summaries are written in the background ("detached") in the `bili` profile: a turn that fits is not held up; a turn that does not fit waits up to `waitLimitMs` and then goes out, with long tool results shortened when it needs the room. Search has a scope behind summaries, and expand accepts a row range.
+Summaries are written in the background ("detached") in the `default` profile: a turn that fits is not held up; a turn that does not fit waits up to `waitLimitMs` and then goes out, with long tool results shortened when it needs the room. Search has a scope behind summaries, and expand accepts a row range.
 
 The wire protocol is in [docs/protocol.md](docs/protocol.md).
 
@@ -42,6 +42,7 @@ git clone https://github.com/gmnstr/folder.git
 git clone https://github.com/gmnstr/folder-oc2.git
 cd folder-oc2
 git -C ../folder checkout "$(cat project/folder.rev)"
+bun checks/pin.ts --link
 (cd project && cargo build --release)
 ```
 
@@ -76,10 +77,10 @@ The plugin's `id` is `folder-oc2`.
 | `waitLimitMs` | `8000` | the most milliseconds a turn waits for a summary. `0` turns the wait limit and the second summary call off. See [docs/settings.md](docs/settings.md#the-wait-limit) |
 | `waitLimitAnswerTokens` | `4096` | the answer room a request sent at the wait limit aims for; `0` aims for the floor only. A change needs an OpenCode restart, not a rebuild. See [docs/settings.md](docs/settings.md#the-wait-limit) |
 | `nativeCompaction` | not set | must be `"off"`. The plugin declines to manage a session while OpenCode's own compaction is on |
-| `profile` | `bili` | the policy profile, `bili` or `pressure` |
+| `profile` | `default` | the policy profile, `default` or `pressure` |
 | `settingsFile` | the shipped policy | a policy file of your own, in place of the profile |
 
-`profile` selects one of two shipped policy profiles, `bili` (the default) and `pressure`. `settingsFile` names a file of your own instead; it is read and checked the same way. Both are described in [docs/settings.md](docs/settings.md).
+`profile` selects one of two shipped policy profiles, `default` and `pressure`. `settingsFile` names a file of your own instead; it is read and checked the same way. Both are described in [docs/settings.md](docs/settings.md).
 
 Do not add the plugin to a shared configuration while other sessions are running. It takes over the context of every session it loads into.
 
@@ -99,9 +100,9 @@ bun checks/pin.ts
 bun checks/typecheck.ts
 ```
 
-`plugin` needs no daemon. `pin` checks that `../folder` is at `project/folder.rev` with no tracked changes. `typecheck` needs `tsc`. Any other check runs as `bun checks/<name>.ts` and needs the daemon built in `project/target/debug/folder-oc2d`. Each check exits non-zero when it fails.
+`plugin` needs no daemon. `pin` checks that `../folder` is at `project/folder.rev` with no tracked changes. `typecheck` needs `tsc`. Any other check runs as `bun checks/<name>.ts` and needs the daemon built in `project/target/debug/folder-oc2d`. Run the full local check suite with `bun tools/full-gate.ts` (also `bun run check:full`). Each check exits non-zero when it fails.
 
-The full run, with the kernel's Lean build and its axiom sweep, is `../folder/verify.sh --oc2` in the kernel repository. Rust runs in a build container on a remote host.
+The maintainer full verification run (Lean build, axiom sweep, kernel tests, and OC2 checks) is `../folder/verify.sh --oc2` in the kernel repository. It runs Rust and Lean in a remote build container.
 
 For that container run, `VERIFY_REMOTE`, `VERIFY_CT` and `VERIFY_SSH_KEY` are required and have no defaults.
 
@@ -113,7 +114,7 @@ For that container run, `VERIFY_REMOTE`, `VERIFY_CT` and `VERIFY_SSH_KEY` are re
 - Token counts are a `chars / 4` estimate, not a provider's tokenizer.
 - Recovery is exact or refused. A host that really removed rows must `reset` the session.
 - Pressure targets are best effort, and the band is graded only when it can be met.
-- Power-loss behaviour is not verified. See [docs/roadmap.md](docs/roadmap.md).
+- Power-loss behaviour is not verified.
 
 Details are in [docs/internals.md](docs/internals.md#known-limits).
 
@@ -122,7 +123,6 @@ Details are in [docs/internals.md](docs/internals.md#known-limits).
 - [docs/protocol.md](docs/protocol.md): the wire protocol.
 - [docs/settings.md](docs/settings.md): the policy file, field by field.
 - [docs/internals.md](docs/internals.md): layout, recovery, the wiring details, what the checks pin, and the known limits.
-- [docs/roadmap.md](docs/roadmap.md): next steps and further clients.
 
 ## Credits
 

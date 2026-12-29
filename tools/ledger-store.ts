@@ -2,7 +2,7 @@
 //
 // Run: bun checks/ledger-adapter.ts
 //
-// `scripts/ledger.ts` in the vault repository writes one append-only `events.jsonl` per
+// An external ledger writer produces one append-only `events.jsonl` per
 // project at `<git-common-dir>/ledger`, or `<dir>/.ledger` outside a repository, with
 // `LEDGER_DIR` overriding both. This module finds that file the same way and parses it,
 // and it is deliberately the only module in the pair that reads bytes: `ledger-adapter.ts`

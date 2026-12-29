@@ -11,8 +11,8 @@
 //
 // The kernel checkout is resolved, in order: `FOLDER_OC2_KERNEL_DIR` (the legacy
 // `ACP_OC2_KERNEL_DIR` is still honoured), then the layouts at every checkout
-// depth — `../../../folder-angle` / `../../../folder` (this manifest in a Vault
-// worktree: the kernel sits three levels above `project/`), `../../folder-angle`
+// depth — `../../../folder-angle` / `../../../folder` (a worktree layout
+// where the kernel sits three levels above `project/`), `../../folder-angle`
 // / `../../folder` (classic sibling of the repository root), `../folder`
 // (kernel nested in this repository) — all relative to this manifest's
 // directory, so the tree verifies from any checkout depth. A layout that
@@ -281,7 +281,7 @@ fn sibling_ref(sibling: &Path, git_dir: &Path) -> Option<PathBuf> {
 }
 
 /// (Re)point `project/.kernel` at the verified kernel checkout. A relative
-/// link (`../../../folder-angle`, the Vault worktree layout — created-but-
+/// link (`../../../folder-angle`, a worktree layout — created-but-
 /// uncommitted in a dirty tree; `bun checks/pin.ts --link` (re)creates it in
 /// any layout) keeps a fresh tree buildable before this script runs — Cargo
 /// reads the path

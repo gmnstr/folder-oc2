@@ -5,7 +5,7 @@ The overview is in the [README](../README.md). The policy file the daemon reads 
 [settings.md](settings.md), and the daemon's internals are in [internals.md](internals.md).
 
 Every example below is a real reply, from a daemon built from this tree and started on a
-state directory of its own. The policy was the `bili` profile with four gates set to 1:
+state directory of its own. The policy was the `default` profile with four gates set to 1:
 `nudge_growth_tokens`, `min_growth_floor`, `min_pressure_benefit_tokens` and `tier_nudge_tokens`.
 That is the change `checks/policy.ts` makes, so that a small test history can fold. The other
 values are the shipped ones. Long strings and long lists are shortened and marked with `…`.

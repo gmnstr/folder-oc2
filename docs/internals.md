@@ -10,7 +10,7 @@ plugin starts and stops the daemon, and what is not yet verified. The wire proto
 project/            folder-oc2d, the daemon (Rust; one dependency, serde_json)
 project/build.rs    refuses to build against another kernel revision
 project/folder.rev  the kernel revision the checks were run against
-project/profiles/   the shipped policy profiles (bili.json)
+project/profiles/   the shipped policy profiles (default.json)
 project/settings-v3.json  the pressure profile
 plugin/             the OpenCode plugin (TypeScript; no npm dependencies)
 plugin/projection.ts  builds the projection the daemon describes, apart from the host runtime
@@ -25,7 +25,7 @@ The daemon depends on the kernel, `folder-core`, by path. The kernel is a siblin
 
 ## Build and check
 
-Build the daemon with `cargo build` in `project/`. The build fails if the sibling kernel checkout is
+Link the pinned kernel once with `bun checks/pin.ts --link`, then build the daemon with `cargo build` in `project/`. The build fails if the sibling kernel checkout is
 missing, is at another commit than `project/folder.rev`, or has tracked changes. Set
 `FOLDER_OC2_ALLOW_DIRTY=1` to allow the tracked changes only. It never allows a wrong revision.
 

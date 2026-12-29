@@ -93,7 +93,7 @@ function parseArgs(argv: string[]): Opts {
     foldDelayMs: num("fold-delay-ms", 8000),
     turnChars: num("turn-chars", 12000),
     contextLimit: num("context-limit", 140000),
-    profile: get("profile", "bili")!,
+    profile: get("profile", "default")!,
     policy: get("policy", null),
     handoff: get("handoff", "off") === "on" ? "on" : "off",
     keep: argv.includes("--keep"),
@@ -205,7 +205,7 @@ async function main() {
   for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true })
   mkdirSync(join(dirs.config, "opencode"), { recursive: true })
 
-  // The default is the plugin's own profile (`bili`). A file given with --policy replaces it.
+  // The default is the plugin's own profile (`default`). A file given with --policy replaces it.
   const policyOption = opts.policy === null ? {} : { settingsFile: resolve(opts.policy) }
 
   const stubRecords: Record[] = []

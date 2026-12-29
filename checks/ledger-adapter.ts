@@ -384,7 +384,7 @@ check("render: the rendering has no trailing newline", !multiItem.endsWith("\n")
 
 // ---------------------------------------------------------------- 6. the real store
 
-// The store the vault is actually using, when this check runs beside it. Read-only, and a
+// An external live store, when this check runs beside it. Read-only, and a
 // missing store is not a failure: the point is that the adapter reads what exists without
 // inventing anything, not that this machine happens to hold a store. (The fixture sections
 // above are the gate; this section is the extra assurance that the real vocabulary is
@@ -396,7 +396,7 @@ function checkRealStore() {
   try {
     const realRead = store.readStore(vaultStore)
     check(
-      "real: the vault store parses whole, with no refused line",
+      "real: the live store parses whole, with no refused line",
       realRead.records.length > 0 && realRead.diagnostics.length === 0,
       `${realRead.records.length} record(s), ${realRead.diagnostics.length} diagnostic(s): ${realRead.diagnostics
         .slice(0, 3)
@@ -416,11 +416,11 @@ function checkRealStore() {
       realView.items.filter((item) => item.reading.status === "unknown").map((item) => `${item.id}:${item.reading.tag}`).join(","),
     )
     const realText = adapter.renderCanonical({ records: realRead.records })
-    check("real: the vault store renders with no bare delimiter", !/<(\s*\/?\s*conversation\s*-?\s*checkpoint)/i.test(realText))
+    check("real: the live store renders with no bare delimiter", !/<(\s*\/?\s*conversation\s*-?\s*checkpoint)/i.test(realText))
     check("real: two renders of the same store are byte-equal", realText === adapter.renderCanonical({ records: realRead.records }))
     console.log(`real: ${realText.split("\n")[0]}`)
   } catch (error) {
-    check("real: reading the vault store does not throw", false, (error as Error).message)
+    check("real: reading the live store does not throw", false, (error as Error).message)
   }
 }
 

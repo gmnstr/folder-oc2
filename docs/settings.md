@@ -11,17 +11,17 @@ Two profiles ship with the plugin. Pick one with the plugin option `profile`.
 
 | profile | file | use |
 |---|---|---|
-| `bili` (default) | `project/profiles/bili.json` | The fold baseline. `detached_folds` is `1`, and the economic-trigger fields are set. |
+| `default` | `project/profiles/default.json` | The fold baseline. `detached_folds` is `1`, and the economic-trigger fields are set. |
 | `pressure` | `project/settings-v3.json` | The policy the daemon shipped before the fold triggers existed. Only the pressure band folds. |
 
-In the tables below, "bili" and "pressure" name the value each profile states. A field is shipped
+In the tables below, "default" and "pressure" name the value each profile states. A field is shipped
 with the value in the table for the profile named.
 
 ## Plugin options
 
 | option | what it does |
 |---|---|
-| `profile` | The name of a shipped profile, `bili` or `pressure`. Absent means `bili`. An unknown name is refused, and the error lists the known names. |
+| `profile` | The name of a shipped profile, `default` or `pressure`. Absent means `default`. An unknown name is refused, and the error lists the known names. |
 | `settingsFile` | The path to a policy file of your own. It is resolved to a real path, and it must be a regular file. |
 | `stateDir` | The state directory. It is resolved once, at setup, to an absolute path. The default is `.folder-oc2` under the project directory. |
 | `handoff` | Experimental. `"view"`, `"on"` or `"off"`. The default is `"view"`. See below. |
@@ -108,7 +108,7 @@ so `0.45` is nine twentieths. `--print-settings` prints each share as `{"numerat
 
 Each field is in the table once. The value columns give the shipped value in each profile.
 
-| field | bili | pressure | decides |
+| field | default | pressure | decides |
 |---|---|---|---|
 | `version` | 3 | 3 | The file format. Must be `3`. |
 | `leaf_bound_divisor` | 4 | 4 | The share of a window that one leaf fold may spend on the material it replaces. |
@@ -176,7 +176,7 @@ Range merges join two neighbours of one tier and stop after the third tier; pres
 - `framing_bytes`: the bytes the request adds around the rows, per request;
 - `derivation`: a non-empty sentence that says where the numbers came from.
 
-The bili profile and the pressure profile both name `openai/gpt-5.1` (`unbounded`) and
+The default profile and the pressure profile both name `openai/gpt-5.1` (`unbounded`) and
 `anthropic/claude-opus-4-6` (`validated`, 16 framing bytes).
 
 ## Tiers

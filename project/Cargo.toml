@@ -24,7 +24,7 @@ one-unit = []
 # `project/.kernel`, a relative symlink at the checkout verified against
 # `folder.rev` — so the compiled crate is the pinned one at every checkout
 # depth. Bootstrap: Cargo reads the dependency manifest through the link
-# before any build script runs, so a fresh tree in a non-Vault layout
+# before any build script runs, so a fresh tree in any layout
 # (classic sibling, nested, or explicit FOLDER_OC2_KERNEL_DIR) runs
 # `bun checks/pin.ts --link` once before its first cargo build; it resolves
 # the pinned checkout (env override, then sibling/depth candidates with a

@@ -2,8 +2,8 @@
 
 ## Discuss first
 
-Open an issue before you open a pull request. Describe the problem, the change you have in
-mind, and which part of the roadmap in `docs/roadmap.md` it touches. A short discussion first
+Open an issue before you open a pull request. Describe the problem and the change you have in
+mind. A short discussion first
 saves work on both sides, especially for changes to the wire protocol, the settings file, or
 recovery and identity rules.
 
@@ -27,6 +27,7 @@ Pull requests are accepted only from the maintainer account (and future maintain
 See the README for the commands that run without any private host. From the repository root:
 
 ```sh
+bun checks/pin.ts --link
 cd project && cargo test && cargo build && cd ..
 bun checks/typecheck.ts
 bun checks/plugin.ts
