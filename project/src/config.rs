@@ -1296,8 +1296,8 @@ mod config_tests {
         let config = parse(DEFAULT_PROFILE).expect("the default profile loads");
         let limits = &config.limits;
         assert!(limits.detached_folds);
-        assert!(limits.fold_tail_down);
-        assert!(limits.settle_wait);
+        assert!(!limits.fold_tail_down);
+        assert!(!limits.settle_wait);
         assert_eq!(limits.settle_wait_step_tokens, 12_000);
         assert_eq!(limits.fold_range_tokens, 45_000);
         assert_eq!(limits.fold_keep_tail_tokens, 8_000);

@@ -44,10 +44,10 @@
   "detached_folds": 1,
   "fold_range_tokens": 45000,
   "fold_keep_tail_tokens": 8000,
-  "fold_tail_down": 1,
+  "fold_tail_down": 0,
   "fold_target_tokens": 2000,
   "fold_output_floor_tokens": 12000,
-  "settle_wait": 1,
+  "settle_wait": 0,
   "settle_wait_step_tokens": 12000,
   "tier_mass_share": 0.35,
   "models": {
