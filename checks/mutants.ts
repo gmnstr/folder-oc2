@@ -181,7 +181,7 @@ const MUTANTS: ReadonlyArray<Mutant> = [
     find: `    } catch (error) {
       // The counter is the visible signal and stderr the one-time notice. For
       // most records that is enough; a caller that must persist first reads the
-      // `false` this returns and acts on it itself.
+      // \`false\` this returns and acts on it itself.
       this.failed += 1`,
     replace: `    } catch (error) {
       throw error`,
