@@ -77,12 +77,15 @@ The plugin's `id` is `folder-oc2`.
 | `waitLimitMs` | `8000` | the most milliseconds a turn waits for a summary. `0` turns the wait limit and the second summary call off. See [docs/settings.md](docs/settings.md#the-wait-limit) |
 | `waitLimitAnswerTokens` | `4096` | the answer room a request sent at the wait limit aims for; `0` aims for the floor only. A change needs an OpenCode restart, not a rebuild. See [docs/settings.md](docs/settings.md#the-wait-limit) |
 | `nativeCompaction` | not set | must be `"off"`. The plugin declines to manage a session while OpenCode's own compaction is on |
+| `handoff` | `"off"` | experimental cache-reuse mode (`"off"`, `"view"`, or `"on"`). See [docs/settings.md](docs/settings.md#handoff) |
 | `profile` | `default` | the policy profile, `default` or `pressure` |
 | `settingsFile` | the shipped policy | a policy file of your own, in place of the profile |
 
 `profile` selects one of two shipped policy profiles, `default` and `pressure`. `settingsFile` names a file of your own instead; it is read and checked the same way. Both are described in [docs/settings.md](docs/settings.md).
 
 Do not add the plugin to a shared configuration while other sessions are running. It takes over the context of every session it loads into.
+
+**Privacy:** `.folder-oc2` stores full session text in its journals inside your project directory. Add `.folder-oc2/` to your project's `.gitignore` (or point `stateDir` outside the repository) so transcripts are never committed.
 
 ## Tools the agent gets
 

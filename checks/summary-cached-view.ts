@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// A fold's summary request reuses the prompt cache. With `handoff: "view"` (the default) a background
+// A fold's summary request reuses the prompt cache. With `handoff: "view"` (opt-in experimental; default is `"off"`) a background
 // fold asks for its summary only after the turn that started it has been sent and has begun its answer,
 // unless the view last sent already holds every covered row: then it asks at once. Either way the summary
 // request starts with exactly the rows that were sent, and the in-view prompt names the covered rows
@@ -341,7 +341,7 @@ await scenario("(e)", async () => {
 // ---- (f) the option: absent means view; any other value is refused -------------------------------
 
 await scenario("(f)", async () => {
-  check("(f) an absent option means view", handoffModeOf({}) === "view")
+  check("(f) an absent option means off", handoffModeOf({}) === "off")
   check("(f) off means off", handoffModeOf({ handoff: "off" }) === "off")
   check("(f) on means on", handoffModeOf({ handoff: "on" }) === "on")
   check("(f) view means view", handoffModeOf({ handoff: "view" }) === "view")

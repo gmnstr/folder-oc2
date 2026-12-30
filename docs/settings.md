@@ -24,7 +24,7 @@ with the value in the table for the profile named.
 | `profile` | The name of a shipped profile, `default` or `pressure`. Absent means `default`. An unknown name is refused, and the error lists the known names. |
 | `settingsFile` | The path to a policy file of your own. It is resolved to a real path, and it must be a regular file. |
 | `stateDir` | The state directory. It is resolved once, at setup, to an absolute path. The default is `.folder-oc2` under the project directory. |
-| `handoff` | Experimental. `"view"`, `"on"` or `"off"`. The default is `"view"`. See below. |
+| `handoff` | Experimental. `"view"`, `"on"` or `"off"`. The default is `"off"`. See below. |
 | `waitLimitMs` | The most whole milliseconds a turn waits for a summary. Absent means `8000`. `0` turns the wait limit and the second summary call off. Any other value that is not a whole number of zero or more is refused at setup. See [The wait limit](#the-wait-limit). |
 | `waitLimitAnswerTokens` | The answer room, in whole tokens, that a request sent at the wait limit aims for. Absent means `4096`. `0` aims for the `output_floor_tokens` floor only. Any other value that is not a whole number of zero or more is refused at setup. A change takes effect when OpenCode is restarted; no rebuild is needed. See [The wait limit](#the-wait-limit). |
 
@@ -68,7 +68,7 @@ The limit adds these events:
 
 ### handoff
 
-`handoff` takes three values. The default is `"view"`. Any other value is refused at setup, and the error names the three.
+`handoff` takes three values. The default is `"off"`. Any other value is refused at setup, and the error names the three.
 
 - `"view"`: the plugin registers the http and generate hooks. A background fold asks for its summary at once when every row it covers is in the view the conversation last sent. Otherwise it asks only after the turn that started it has been sent and has begun its answer, because only then is that turn's view in the provider's cache. The summary request starts with the rows that were sent. When that view shows every row the fold covers, the prompt names those rows and does not quote them again. A row edited since the view was sent gets the full prompt. A blocking fold whose current turn does not fit plans over the view the conversation last received. The conversation does not hold its old view: it switches to a new projection on its next request. When that view leaves no room for the prompt, the request carries only its start, to the end of the covered rows. The turn's unfinished answer is never in the request.
 - `"on"`: the same hooks and the same timing for the summary. In addition, after a background fold commits, the conversation keeps its old view for now. New messages are added to that view as they arrive. The next fold's summary request then carries the new view in front of its prompt. When that request has finished, the conversation switches to the new view.

@@ -305,7 +305,7 @@ interface Options {
    * builds this context can name it. Absent leaves the request without an
    * `augmentation` key, which the daemon reads as "unchanged". */
   augmentationFile?: string
-  /** Staged handoff for the provider cache (`handoff.ts`). Absent means "view". "off" registers nothing
+  /** Staged handoff for the provider cache (`handoff.ts`). Absent means "off". "off" registers nothing
    * new and sends what it always has. "view" registers the http and generate hooks, and the summary
    * request shows the view the conversation sent, with no hold. "on" does the same and also holds the
    * old view while a commit's new view is primed. Any other value is refused. */
@@ -319,11 +319,11 @@ interface Options {
   waitLimitAnswerTokens?: number
 }
 
-/** The handoff's mode: "view" when the option is absent, otherwise the value given. Any other value is
+/** The handoff's mode: "off" when the option is absent, otherwise the value given. Any other value is
  * refused before the plugin starts anything, naming the three that are allowed. */
 export type HandoffMode = "on" | "off" | "view"
 export function handoffModeOf(options: Pick<Options, "handoff">): HandoffMode {
-  const mode = options.handoff ?? "view"
+  const mode = options.handoff ?? "off"
   if (mode === "on" || mode === "off" || mode === "view") return mode
   throw new Error(`handoff must be "view", "on" or "off", not ${JSON.stringify(mode)}`)
 }
