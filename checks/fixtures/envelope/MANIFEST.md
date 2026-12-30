@@ -19,7 +19,7 @@ point, not a routine update.
 
 ## Wording status
 
-**D6 is pending operator approval.** The envelope wording is model-facing
+The envelope wording is model-facing
 prompt text adjacent to operator-owned text (`project/src/main.rs:128-153`,
 `SUMMARY_INSTRUCTIONS` / `ROLLUP_INSTRUCTIONS`), so these goldens pin the
 *current* constant as implemented in `plugin/projection.ts:45-61` and are
@@ -27,7 +27,7 @@ expected to change exactly once, when D6 is decided. Until then a golden diff
 means the wording moved without the decision.
 
 Two changes preceded it. On 2026-12-24 the tool was renamed from `acp_expand` to
-`fold_expand` (task t-j9kvbkrt). The goldens differ from the earlier ones in that
+`fold_expand`. The goldens differ from the earlier ones in that
 name and in nothing else.
 
 A second one, approved by the operator on the same day: `verbatim` became

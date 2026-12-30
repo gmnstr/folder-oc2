@@ -6,6 +6,8 @@ folder-oc2 keeps long OpenCode 2 sessions inside the model's window. It has two 
 
 Formerly `acp-oc2`, the first client of folder (formerly `acp-rust`).
 
+Some pre-rename `acp` identifiers remain as frozen wire and disk compatibility tags — `source="acp-oc2"`, `.acp-oc2`, `acp-oc2-held`, and `acp-oc2-lineage`. They are kept so existing envelopes and state can still be read; they are not current product names.
+
 ## Status
 
 - Version 0.1.0, the first public release.
@@ -17,8 +19,8 @@ Formerly `acp-oc2`, the first client of folder (formerly `acp-rust`).
 
 - The plugin sends the session's rows to the daemon with each request, as one JSON line.
 - The daemon decides whether a fold is due and which rows it covers. If one is due, it asks the plugin to have the model write a summary.
-- The plugin makes that model call and sends the text back. The daemon checks it, records it in a journal, and answers with the projection: the request the model should see, where each summary stands where its rows stood.
-- The original rows stay in the store. `fold_expand` reads them back, and `fold_search` finds where earlier material was condensed.
+- The plugin makes that model call and sends the text back. The daemon checks it, records it in a journal, and answers with the projection: the request the model should see, with summaries rendered first in one leading, append-ordered zone ahead of the unfolded rows kept verbatim.
+- The original rows stay in the store. `fold_expand` reads them back, `fold_search` finds where earlier material was condensed, and `fold_ledger` reads the decision ledger.
 - If the daemon cannot be reached, the plugin leaves the request as OpenCode built it, unless that request is over budget. Then it is refused, not sent.
 
 Summaries are written in the background ("detached") in the `default` profile: a turn that fits is not held up; a turn that does not fit waits up to `waitLimitMs` and then goes out, with long tool results shortened when it needs the room. Search has a scope behind summaries, and expand accepts a row range.
@@ -81,7 +83,7 @@ The plugin's `id` is `folder-oc2`.
 | `profile` | `default` | the policy profile, `default` or `pressure` |
 | `settingsFile` | the shipped policy | a policy file of your own, in place of the profile |
 
-`profile` selects one of two shipped policy profiles, `default` and `pressure`. `settingsFile` names a file of your own instead; it is read and checked the same way. Both are described in [docs/settings.md](docs/settings.md).
+`profile` selects one of two shipped policy profiles: `default` (`project/profiles/default.json`, the default profile) or `pressure` (`project/settings-v3.json`, the pressure profile). `settingsFile` names a file of your own instead; it is read and checked the same way. Both are described in [docs/settings.md](docs/settings.md).
 
 Do not add the plugin to a shared configuration while other sessions are running. It takes over the context of every session it loads into.
 
@@ -91,6 +93,7 @@ Do not add the plugin to a shared configuration while other sessions are running
 
 - `fold_expand` reads back what a condensed record replaced. The handle is `blk:<n>` for a summary or `row:<n>` for a withheld exchange. Without `depth`, it returns the next summary level up. With `depth: "full"`, it returns the original rows, in pages.
 - `fold_search` finds where earlier material was condensed. It returns handles and a short location line.
+- `fold_ledger` reads the decision ledger as text: its head, every item with the record it rests on, and the reader's diagnostics — the same rendering a checkpoint projection carries. Read-only.
 
 ## Checks without a private host
 
@@ -129,7 +132,7 @@ Details are in [docs/internals.md](docs/internals.md#known-limits).
 
 ## Credits
 
-folder-oc2 uses [billion-context](https://github.com/ranxianglei/billion-context). Credit also goes to [acp-kernel](https://github.com/ranxianglei/acp-kernel).
+folder-oc2 uses [billion-context](https://github.com/ranxianglei/billion-context): the fold prompt (`project/src/fold_prompt.rs`) and the title rules derive from it, under the MIT License and Additional Term in [NOTICE](NOTICE). Credit also goes to [acp-kernel](https://github.com/ranxianglei/acp-kernel) where applicable, as that term requires.
 
 ## Contributing and security
 
