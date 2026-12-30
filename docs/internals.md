@@ -172,7 +172,7 @@ as they were.
 ### The handoff modes
 
 `handoff` selects one of three modes, read once at setup by `handoffModeOf`. The default, when the option is
-absent, is `"view"`. `"off"` registers nothing new. `"view"` and `"on"` register the http.request, http.response
+absent, is `"off"`. `"off"` registers nothing new. `"view"` and `"on"` register the http.request, http.response
 and generate hooks. They also make the daemon send `prompt_in_view`.
 
 A background fold that starts in a turn waits for that turn's answer before it asks for its summary, unless with

@@ -10,6 +10,8 @@ Some pre-rename `acp` identifiers remain as frozen wire and disk compatibility t
 
 ## Status
 
+**Experimental / pre-1.0, verification-first.** OpenCode 2 only, tested with OpenCode 2.5.1, and not packaged yet.
+
 - Version 0.1.0, the first public release.
 - OpenCode 2 only. Tested with OpenCode 2.5.1.
 - Not packaged yet. You build it from two git checkouts placed side by side (see Install).

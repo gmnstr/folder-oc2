@@ -18,8 +18,9 @@ Pull requests are accepted only from the maintainer account (and future maintain
 - **No new dependencies without a discussion.** The daemon has one dependency, `serde_json`.
   The shim has none. Keep it that way unless the issue agreed otherwise.
 - **No default policy in the kernel.** Thresholds, budgets and target sizes belong to the
-  settings file (`project/settings-v3.json`, or a file the operator names), not to code that
-  reads them with a fallback.
+  settings file (the shipped `default` profile, `project/profiles/default.json`;
+  `project/settings-v3.json` is the `pressure` profile; or a file the operator names), not to
+  code that reads them with a fallback.
 - **Doc comments that say why.** Explain the reason for a rule, not just what the code does.
 
 ## Running the checks

@@ -5,10 +5,12 @@ The overview is in the [README](../README.md). The policy file the daemon reads 
 [settings.md](settings.md), and the daemon's internals are in [internals.md](internals.md).
 
 Every example below is a real reply, from a daemon built from this tree and started on a
-state directory of its own. The policy was the `default` profile with four gates set to 1:
+state directory of its own. The policy was the shipped `project/settings-v3.json`
+(the `pressure` profile) with four gates set to 1:
 `nudge_growth_tokens`, `min_growth_floor`, `min_pressure_benefit_tokens` and `tier_nudge_tokens`.
 That is the change `checks/policy.ts` makes, so that a small test history can fold. The other
-values are the shipped ones. Long strings and long lists are shortened and marked with `…`.
+values are the shipped `settings-v3.json` values. Long strings and long lists are shortened and
+marked with `…`.
 Fold tokens and digests are shortened in the same way.
 
 ## Framing
@@ -84,7 +86,8 @@ A projection entry is one of five kinds. Send them in the order of the list.
 
 - `{"kind":"message","id":…}` is the row with that id, unchanged.
 - `{"kind":"summary","block":…,"at":…,"covers":[…],"text":…}` is a summary. It replaces the rows in
-  `covers` and stands at `at`, the first of them.
+  `covers` and renders in the leading summary zone ahead of the verbatim rows; `at` is
+  earliest-cover provenance metadata, not its render position.
 - `{"kind":"section","at":…,"covers":[…],"text":…,"pointers":[…]}` replaces the one row in `covers`, a
   file read of which the conversation already shows some lines. `text` holds the other lines and
   names the rows that show the rest. Each pointer is `{"handle","from","to"}`: a row, and the lines it
