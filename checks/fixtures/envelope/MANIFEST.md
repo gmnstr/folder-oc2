@@ -1,4 +1,4 @@
-# Envelope goldens (WP5)
+# Envelope goldens
 
 Byte-exact `Buffer` comparison of what `plugin/projection.ts:checkpointEnvelope`
 renders for each case: the two summary cases through `enveloped()`, the rest
@@ -19,12 +19,10 @@ point, not a routine update.
 
 ## Wording status
 
-The envelope wording is model-facing
-prompt text adjacent to operator-owned text (`project/src/main.rs:128-153`,
-`SUMMARY_INSTRUCTIONS` / `ROLLUP_INSTRUCTIONS`), so these goldens pin the
-*current* constant as implemented in `plugin/projection.ts:45-61` and are
-expected to change exactly once, when D6 is decided. Until then a golden diff
-means the wording moved without the decision.
+The envelope wording is model-facing prompt text, so these goldens pin the
+*current* constant as implemented in `plugin/projection.ts`
+(`checkpointEnvelope` / `checkpointParts`). A golden diff means the envelope
+wording changed and requires deliberate review before re-capturing.
 
 Two changes preceded it. On 2026-12-24 the tool was renamed from `acp_expand` to
 `fold_expand`. The goldens differ from the earlier ones in that
@@ -36,12 +34,12 @@ A second one, approved by the operator on the same day: `verbatim` became
 ## Provenance
 
 - `one-leaf-digest` and `digest-saved-output-marker` use a `row:<seq>` handle;
-  the digest body is the daemon's (`project/src/digest.rs`, WP4b) and is pinned
+  the digest body is the daemon's (`project/src/digest.rs`) and is pinned
   here only as the envelope's payload.
 - `two-leaf-rollup` and `empty-history` go through `enveloped()`, so their
   handle is the block handle `checkpointHandle()` produces (`blk:<block>`).
 - The saved-output marker is `toolOutput.truncate`'s line
-  (`core/src/tool-output.ts:13-14, 69-118`); the fixture source is the same
+  (originally from OpenCode's `core/src/tool-output.ts`); the fixture source is the same
   50 KiB tool output as `checks/fixtures/oc2-v2/make.ts` `tool-output-50k`.
 
 ## Where this check is not the production path

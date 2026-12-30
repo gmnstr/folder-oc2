@@ -1,6 +1,6 @@
 # folder-oc2
 
-[folder](https://github.com/gmnstr/folder) is a transactional context kernel. folder-oc2 is its working OpenCode 2 client. The design was battle-tested in the billion-context fork.
+[folder](https://github.com/gmnstr/folder) is a transactional context kernel. folder-oc2 is its working OpenCode 2 client.
 
 folder-oc2 keeps long OpenCode 2 sessions inside the model's window. It has two parts: a Rust daemon, `folder-oc2d`, that owns each session's context state, and a thin TypeScript plugin that OpenCode loads. The daemon decides what to fold, what to keep and what a summary means. The plugin forwards each request, applies the answer, and steps aside when the daemon is not available.
 
@@ -10,7 +10,7 @@ Some pre-rename `acp` identifiers remain as frozen wire and disk compatibility t
 
 ## Status
 
-**Experimental / pre-1.0, verification-first.** OpenCode 2 only, tested with OpenCode 2.5.1, and not packaged yet.
+**Experimental / pre-1.0, verification-first.**
 
 - Version 0.1.0, the first public release.
 - OpenCode 2 only. Tested with OpenCode 2.5.1.
@@ -119,7 +119,7 @@ For that container run, `VERIFY_REMOTE`, `VERIFY_CT` and `VERIFY_SSH_KEY` are re
 - A single message larger than the window cannot be folded. The turn is refused, with both sizes in the error, when it is still over the window after every legal fold.
 - A very long row is cut in the summary prompt, so the summariser reads only its start and end. The stored row is not changed, and `fold_expand` returns all of it.
 - One writer per state directory. The daemon does not fence other processes.
-- Token counts are a `chars / 4` estimate, not a provider's tokenizer.
+- Token counts are a `div_ceil(4)` estimate (characters divided by 4, rounded up), not a provider's tokenizer.
 - Recovery is exact or refused. A host that really removed rows must `reset` the session.
 - Pressure targets are best effort, and the band is graded only when it can be met.
 - Power-loss behaviour is not verified.

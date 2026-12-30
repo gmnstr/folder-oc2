@@ -254,8 +254,9 @@ The checks are in `checks/`. Each file opens with a header that says what it che
 - A summary longer than its `bound_tokens` is refused with `over_bound`. A merge whose rules and file list
   the daemon writes is measured whole: its stored text is those two parts and the index. Two refusals in a row for the same
   rows stand those rows down, so they are not offered again while nothing else changes.
-- One writer per state directory. The kernel models the order of fsync and rename, not cross-process
-  locking.
+- One writer per state directory. `folder`'s file store acquires an advisory `flock` on
+  `<journal>.lock` (`StoreError::WriterBusy`) to exclude a second local writer on one host/mount,
+  while the kernel model covers the order of fsync and rename rather than distributed locking.
 - The kernel is resolved by path. The checks are meaningful only at the revision in `project/folder.rev`.
   Changing that revision is a deliberate step.
 - A rewrite that drops a parent block also drops the retired children that name it. The survivors are
