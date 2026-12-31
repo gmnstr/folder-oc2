@@ -1,0 +1,36 @@
+{
+  "name": "wire-media-replaced-by-call",
+  "expect": [],
+  "expectRepairs": 0,
+  "expectWire": "mismatch",
+  "note": "T1 is one slot for one slot and media-only: a media part may be replaced by a text part and by nothing else (checks/oracle.ts compareWire contract). Here the wire puts a tool-call token where the hook had a media part, so the comparison must report the slot as unexplained.",
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "what is in this image" },
+        {
+          "type": "media",
+          "mediaType": "image/png",
+          "filename": "synthetic-tree.png",
+          "data": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z0BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        }
+      ]
+    },
+    { "id": "msg_a1", "role": "assistant", "content": [{ "type": "text", "text": "a single transparent pixel" }] }
+  ],
+  "wire": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "what is in this image" },
+        { "type": "tool-call", "id": "call_substituted", "name": "read_file", "input": { "path": "tree.png" } }
+      ]
+    },
+    { "id": "msg_a1", "role": "assistant", "content": [{ "type": "text", "text": "a single transparent pixel" }] }
+  ]
+}

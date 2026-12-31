@@ -1,0 +1,43 @@
+[package]
+name = "folder-oc2d"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "folder-oc2d: the folder context kernel behind an OpenCode 2 plugin."
+repository = "https://github.com/gmnstr/folder-oc2"
+publish = false
+
+[[bin]]
+name = "folder-oc2d"
+path = "src/main.rs"
+
+[dependencies]
+# The kernel crate. This adapter consumes it as a path dependency and never
+# modifies it. Cargo resolves `path` relative to this manifest through
+# `project/.kernel`, a relative symlink at the checkout verified against
+# `folder.rev` — so the compiled crate is the pinned one at every checkout
+# depth. Bootstrap: Cargo reads the dependency manifest through the link
+# before any build script runs, so a fresh tree in any layout
+# (classic sibling, nested, or explicit FOLDER_OC2_KERNEL_DIR) runs
+# `bun checks/pin.ts --link` once before its first cargo build; it resolves
+# the pinned checkout (env override, then sibling/depth candidates with a
+# folder.rev pin-check) and (re)creates the link. Plain `bun checks/pin.ts`
+# stays check-only. `project/build.rs` (`ensure_kernel_link`) repoints the
+# link at the verified checkout on every build thereafter. The link in a
+# dirty tree is created-but-uncommitted unless everything commits together.
+folder-core = { path = ".kernel" }
+# `arbitrary_precision` keeps a number's literal text, so the settings loader can
+# read `0.45` as the exact fraction 9/20 instead of a binary float, and can refuse a
+# literal like `1e999` by the field that states it rather than failing the document.
+# Every other number this daemon reads goes through `as_u64`, which is unaffected.
+serde_json = { version = "1.0.149", features = ["arbitrary_precision"] }
+
+# The development profile is what the gate builds, and `checks/tiers.ts` drives
+# 1 800 syncs whose per-turn cost is dominated by the daemon's own passes over the
+# stored history. Unoptimised that run needs more than the gate's 900 s per-check
+# budget in the test container (measured: killed at 900 s, 0 verdict lines); at opt-level 1 the
+# same unchanged check finishes in 286 s. Assertions and overflow checks stay on
+# (both are Cargo's defaults for `dev`), and a release build - what a deployment
+# ships - is unaffected by this table.
+[profile.dev]
+opt-level = 1

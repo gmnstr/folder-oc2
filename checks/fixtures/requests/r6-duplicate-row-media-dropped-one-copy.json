@@ -1,0 +1,44 @@
+{
+  "name": "r6-duplicate-row-media-dropped-one-copy",
+  "expect": ["R6"],
+  "expectRepairs": 0,
+  "expectWire": "not-covered",
+  "note": "R6 direction (b): a row id that survives more than once must still carry its media at the same content index in every copy. Here the row appears twice and only the second copy lost the image, so direction (a) (order over the media that are present) is satisfied and the loss is only visible per copy.",
+  "preProjection": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "what is in this image" },
+        {
+          "type": "media",
+          "mediaType": "image/png",
+          "filename": "synthetic-tree.png",
+          "data": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z0BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        }
+      ]
+    }
+  ],
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "what is in this image" },
+        {
+          "type": "media",
+          "mediaType": "image/png",
+          "filename": "synthetic-tree.png",
+          "data": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z0BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        }
+      ]
+    },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [{ "type": "text", "text": "what is in this image" }]
+    }
+  ]
+}

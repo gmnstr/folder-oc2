@@ -1,0 +1,12 @@
+ledger head=10 items=3 records=10
+item=acp-oc2.t5-augmentation status=open epistemic=corrected type="decision" text="the augmentation is re-sent every sync and replaces the set" corrects=seq=3 ref=acp-oc2.t5-augmentation#9 src=agent:implement at=2026-11-30T08:08:00Z last=acp-oc2.t5-augmentation#9
+item=acp-oc2.t6-eligibility status=done epistemic=operational type="done" text="done: the gate reads the floor before capacity" ref=acp-oc2.t6-eligibility#10 src=agent:implement at=2026-11-30T08:09:00Z last=acp-oc2.t6-eligibility#10 blocker="no captured live route, so no cache claim"
+item=acp-oc2.t8-replay status=open epistemic=asserted type="finding" text="the ledger arm reaches the dispatched head on every admission" evidence="reports/2026-11-30-acp-oc2-ledger-augmented-replay.md" sha256=384417f0bdb13e93f720984766ca87e88e7befad0538ea8027d2ca483808a545 ref=acp-oc2.t8-replay#8 src=agent:implement at=2026-11-30T08:07:00Z last=acp-oc2.t8-replay#8
+diagnostics none
+delta head=6->10 count=6
+added seq=7 item=acp-oc2.t8-replay epistemic=operational type="claim" ref=acp-oc2.t8-replay#7 src=agent:implement at=2026-11-30T08:06:00Z
+added seq=8 item=acp-oc2.t8-replay epistemic=asserted type="finding" text="the ledger arm reaches the dispatched head on every admission" evidence="reports/2026-11-30-acp-oc2-ledger-augmented-replay.md" sha256=384417f0bdb13e93f720984766ca87e88e7befad0538ea8027d2ca483808a545 ref=acp-oc2.t8-replay#8 src=agent:implement at=2026-11-30T08:07:00Z
+added seq=9 item=acp-oc2.t5-augmentation epistemic=corrected type="decision" text="the augmentation is re-sent every sync and replaces the set" corrects=seq=3 ref=acp-oc2.t5-augmentation#9 src=agent:implement at=2026-11-30T08:08:00Z
+added seq=10 item=acp-oc2.t6-eligibility epistemic=operational type="done" text="done: the gate reads the floor before capacity" ref=acp-oc2.t6-eligibility#10 src=agent:implement at=2026-11-30T08:09:00Z
+superseded seq=3 by=seq=9 item=acp-oc2.t5-augmentation ref=acp-oc2.t5-augmentation#9
+invalidated item=acp-oc2.t6-eligibility reason=status status=blocked->done by=seq=10 ref=acp-oc2.t6-eligibility#10

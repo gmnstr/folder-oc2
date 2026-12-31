@@ -1,0 +1,17 @@
+{
+  "name": "r5-system-repeat-present-in-both",
+  "expect": [],
+  "expectRepairs": 0,
+  "note": "R5 control: the pre-projection array carries the same system row twice and the request carries it twice. Both directions count matching rows, so a legitimate repeat stays valid.",
+  "preProjection": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] }
+  ],
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] }
+  ],
+  "expectWire": "not-covered"
+}

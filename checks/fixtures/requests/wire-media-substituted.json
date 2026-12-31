@@ -1,0 +1,36 @@
+{
+  "name": "wire-media-substituted",
+  "expect": [],
+  "expectRepairs": 0,
+  "expectWire": "matched",
+  "note": "Declared host transform T1: after the context hook returns, `boundImages(unsupportedParts(...))` replaces an unsupported media part with short text (CORRECTIONS-OC2-2.2.5.md §2.3). The wire body differs from the hook array at exactly that slot and nowhere else, so the comparison must pass.",
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "what is in this image" },
+        {
+          "type": "media",
+          "mediaType": "image/png",
+          "filename": "synthetic-tree.png",
+          "data": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z0BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        }
+      ]
+    },
+    { "id": "msg_a1", "role": "assistant", "content": [{ "type": "text", "text": "a single transparent pixel" }] }
+  ],
+  "wire": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        { "type": "text", "text": "what is in this image" },
+        { "type": "text", "text": "[image omitted: not supported by this provider]" }
+      ]
+    },
+    { "id": "msg_a1", "role": "assistant", "content": [{ "type": "text", "text": "a single transparent pixel" }] }
+  ]
+}

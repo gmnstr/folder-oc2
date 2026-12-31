@@ -1,0 +1,7 @@
+{
+  "model": "fake-model",
+  "messages": [
+    { "role": "system", "content": "You are a synthetic harness." },
+    { "role": "user", "content": "list the second tree" }
+  ]
+}

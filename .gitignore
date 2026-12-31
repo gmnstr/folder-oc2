@@ -1,0 +1,13 @@
+# React and TypeScript build artifacts
+node_modules/
+tsconfig.tsbuildinfo
+
+# Rust build artifacts
+target/
+project/.kernel
+
+# Local planning, internal reports/suites, and run state (never committed)
+.planning/
+.internal/
+*.log
+.state/

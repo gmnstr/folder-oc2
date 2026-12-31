@@ -1,0 +1,50 @@
+{
+  "schema": "folder-oc2-quality-corpus/v1",
+  "db": "checks/fixtures/soak (synthetic — no live DB was read)",
+  "table": "session_message",
+  "row_shape": "{ seq, id, type, raw }",
+  "renderer": "reports/2026-11-10-settings-pilot.ts renderedChars",
+  "note": "Fixture corpus for soak negative controls. Real export replaces this file-for-file; only the pins change.",
+  "sessions": [
+    {
+      "session": "ses_soak_long_tools",
+      "file": "corpus/ses_soak_long_tools.jsonl",
+      "sha256": "0447adcd9987295cd4c66face6a28a40320681ab5c14ad3979fa22a3597eb178",
+      "rows": 48,
+      "turns": 12,
+      "stratum": "long-with-tools",
+      "chars": 20949
+    },
+    {
+      "session": "ses_soak_overflow",
+      "file": "corpus/ses_soak_overflow.jsonl",
+      "sha256": "38607ba6add171ed7d81cea97f95ce530ff7d4625e8c9796e084965f2c27c6fc",
+      "rows": 32,
+      "turns": 8,
+      "stratum": "overflow-boundary",
+      "chars": 48728
+    },
+    {
+      "session": "ses_soak_toolheavy",
+      "file": "corpus/ses_soak_toolheavy.jsonl",
+      "sha256": "a25bebf014dd01e990b2ee89eedeb31dad3066f4211f0c0164f650d1b44ad9d8",
+      "rows": 48,
+      "turns": 6,
+      "stratum": "tool-heavy",
+      "chars": 52560
+    },
+    {
+      "session": "ses_soak_compaction",
+      "file": "corpus/ses_soak_compaction.jsonl",
+      "sha256": "ffcac1d94ba043e41d9f913fe68b8bb329428be7f842a9bd24e61b552d3ff641",
+      "rows": 64,
+      "turns": 16,
+      "stratum": "compaction-adjacent",
+      "chars": 36156
+    }
+  ],
+  "totals": {
+    "sessions": 4,
+    "rows": 192
+  }
+}

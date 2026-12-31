@@ -1,0 +1,16 @@
+{
+  "name": "r5-system-repeated-not-in-pre",
+  "expect": ["R5"],
+  "expectRepairs": 0,
+  "note": "R5 direction (b): the request repeats a preserved system row the pre-projection array carried once. The forward subsequence pass is satisfied (the row is present, in order); only counting sees the extra copy.",
+  "preProjection": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] }
+  ],
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] }
+  ],
+  "expectWire": "not-covered"
+}

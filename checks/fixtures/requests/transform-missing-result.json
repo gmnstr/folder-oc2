@@ -1,0 +1,56 @@
+{
+  "name": "transform-missing-result",
+  "expect": [],
+  "expectRepairs": 1,
+  "note": "A call with no result is the shape the daemon repairs to a synthetic `Tool result missing` (CORRECTIONS-OC2-2.2.5.md §2.3). The hook array is legitimate; the oracle records one declared repair instead of a violation.",
+  "request": [
+    {
+      "role": "system",
+      "content": [
+        {
+          "type": "text",
+          "text": "synthetic system prompt"
+        }
+      ]
+    },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "list the synthetic tree"
+        }
+      ]
+    },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "reading the synthetic tree"
+        },
+        {
+          "type": "tool-call",
+          "id": "call_1",
+          "name": "glob",
+          "input": {
+            "pattern": "synthetic/**/*.png"
+          }
+        }
+      ]
+    },
+    {
+      "id": "msg_a2",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "continuing without the result"
+        }
+      ]
+    }
+  ],
+  "expectWire": "not-covered"
+}

@@ -1,0 +1,52 @@
+{
+  "tag": "refusal-duplicate-result",
+  "kind": "hand-authored",
+  "preProjection": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [{ "type": "text", "text": "list the tree" }]
+    },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "listing" },
+        { "type": "tool-call", "id": "call_1", "name": "tree", "input": {} }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [{ "type": "tool-result", "id": "call_1", "result": "a\nb" }]
+    }
+  ],
+  "messages": [
+    { "role": "system", "content": [{ "type": "text", "text": "You are a synthetic harness." }] },
+    {
+      "id": "msg_u1",
+      "role": "user",
+      "content": [{ "type": "text", "text": "list the tree" }]
+    },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "listing" },
+        { "type": "tool-call", "id": "call_1", "name": "tree", "input": {} }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [{ "type": "tool-result", "id": "call_1", "result": "a\nb" }]
+    },
+    {
+      "role": "tool",
+      "content": [{ "type": "tool-result", "id": "call_1", "result": "a\nb" }]
+    }
+  ],
+  "expected": { "admission": "refused" },
+  "expect": ["R1"],
+  "expectRepairs": 0,
+  "expectWire": "not-covered"
+}

@@ -1,0 +1,1 @@
+{"ts":1000,"invocation":1,"tag":"unconsumed-primary","sessionID":"ses_probe_unconsumed","system":[{"type":"text","text":"You are a synthetic harness."}],"messages":[{"id":"msg_u1","role":"user","content":[{"type":"text","text":"list the tree"}]}]}

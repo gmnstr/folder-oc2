@@ -1,0 +1,35 @@
+{
+  "name": "wire-trailing-inserted-repair",
+  "expect": [],
+  "expectRepairs": 1,
+  "expectWire": "matched",
+  "note": "Declared host transform T2 at the tail of the body: the final assistant message calls `glob` and nothing follows it, so the daemon repairs the missing result into a synthetic `Tool result missing` carried by a whole extra `role:\"tool\"` message — the LAST token run of the wire body. The comparison must recognise the inserted repair before it decides the wire has run out of hook tokens, or a body the oracle's own header declares acceptable is refused (oracle.ts:36-39).",
+  "request": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "reading the synthetic tree" },
+        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "synthetic/**/*.png" } }
+      ]
+    }
+  ],
+  "wire": [
+    { "role": "system", "content": [{ "type": "text", "text": "synthetic system prompt" }] },
+    { "id": "msg_u1", "role": "user", "content": [{ "type": "text", "text": "list the synthetic tree" }] },
+    {
+      "id": "msg_a1",
+      "role": "assistant",
+      "content": [
+        { "type": "text", "text": "reading the synthetic tree" },
+        { "type": "tool-call", "id": "call_1", "name": "glob", "input": { "pattern": "synthetic/**/*.png" } }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [{ "type": "tool-result", "id": "call_1", "name": "glob", "result": "Tool result missing" }]
+    }
+  ]
+}

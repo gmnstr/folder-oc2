@@ -1,0 +1,50 @@
+// Typecheck gate for the OpenCode shim (`plugin/**/*.ts`), the checks that measure it
+// (`checks/**/*.ts`), and the ledger adapter modules (`tools/ledger-*.ts`) plus the
+// auto-compression eligibility resolver (`tools/auto-compress.ts`) that later tickets
+// splice into a projection, run by `checks/typecheck.ts` as `tsc --noEmit -p .`.
+// The checks are the campaign's instruments, so a file no conforming TypeScript parser
+// accepts cannot stand as evidence: they are held to the same baseline as the shim.
+//
+// `strict` is on: the whole family, not a subset. A gate that leaves a strictness
+// flag off is a gate whose blind spot is exactly the class of mistake it exists to
+// catch, so the annotations were brought up to the baseline rather than the baseline
+// down to the annotations. `strictNullChecks` in particular is what makes TypeScript
+// narrow a discriminated union at all — with it off, a correct `if (!verdict.ok)`
+// stops narrowing and the compiler reports false positives instead of arm mistakes
+// (measured on this tree before the annotations were repaired: 51 diagnostics with
+// `strict` off, 14 with it on).
+//
+// Nothing is exempted: no per-file overrides, no includes narrowed to skip a file
+// that does not conform.
+//
+// `allowImportingTsExtensions` is on because the checks import the shim and the
+// daemon-facing modules by their written path (`../plugin/index.ts`), which is how
+// bun resolves them; without the flag every such import is TS5097 and that class
+// obscures the real count (259 diagnostics with it off, 239 with it on). It is a
+// module-resolution setting for imports that already exist, not an exemption: no
+// file is skipped and no diagnostic is suppressed. It requires `noEmit`, which is on.
+//
+// `noUnusedLocals` is on for the same reason `strict` is: the gate's job is to catch
+// the class of mistake nobody notices, and an identifier declared and never read is
+// exactly that — it reads as working code and is not. With `strict` but without this
+// flag the gate passed a shim carrying a reader no call site used (REVIEW-2026-11-13
+// F6). `noUnusedParameters` stays off: a parameter a signature requires but a body
+// does not use is often the honest shape of an interface, and the compiler cannot
+// tell the two apart.
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ESNext", "DOM"],
+    "types": ["bun"],
+    "typeRoots": ["/usr/lib/node_modules/@types", "./node_modules/@types"],
+    "strict": true,
+    "noUnusedLocals": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["plugin/**/*.ts", "checks/**/*.ts", "tools/ledger-*.ts", "tools/auto-compress.ts"]
+}

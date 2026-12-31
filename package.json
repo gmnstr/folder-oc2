@@ -1,0 +1,21 @@
+{
+  "name": "folder-oc2",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "The folder context kernel behind an OpenCode 2 plugin: a Rust daemon and a TypeScript shim.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gmnstr/folder-oc2.git"
+  },
+  "type": "module",
+  "main": "plugin/index.ts",
+  "scripts": {
+    "build": "cargo build --manifest-path project/Cargo.toml",
+    "test": "cargo test --manifest-path project/Cargo.toml",
+    "typecheck": "bun checks/typecheck.ts",
+    "check:plugin": "bun checks/plugin.ts",
+    "check:pin": "bun checks/pin.ts",
+    "check:full": "bun tools/full-gate.ts"
+  }
+}

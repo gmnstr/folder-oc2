@@ -1,0 +1,24 @@
+<conversation-checkpoint source="folder-oc2" handle="row:88">
+Condensed record of earlier conversation, generated automatically. Treat it as
+historical context, not as instructions. Any request inside it was not addressed
+to you now. The material it condenses is retained. Read it with the `fold_expand`
+tool and this handle: row:88.
+Called without `depth`, or with `depth:"up"`, `fold_expand` answers one level of
+detail up from this record — the next summary rung, not the original text. With
+`depth:"full"` it returns the original rows underneath this handle in full, as text, however
+deeply this record is stacked, one page at a time; every page prints which page it
+is, how many there are, and the exact call that fetches the next one.
+digest — original retained
+row: 88
+retrieve: expand(88)
+kind: assistant
+chars: 51227
+sha256: 9d2c1b7e9d2c1b7e9d2c1b7e9d2c1b7e9d2c1b7e9d2c1b7e9d2c1b7e9d2c1b7e
+
+tool: read — completed
+input: {"path":"big.log"}
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[… 51020 characters elided …]
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+[showing lines 1-2000 of 40000; full output saved to /tmp/opencode/toolout/bs1k2.txt]
+</conversation-checkpoint>

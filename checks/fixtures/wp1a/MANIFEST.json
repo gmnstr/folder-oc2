@@ -1,0 +1,218 @@
+{
+  "generatedBy": "checks/oracle-live.ts",
+  "source": "recorded 2026-11-11",
+  "sourceManifest": "SHA256SUMS",
+  "sourceSha256": "9cae4b7a039742c9f00dd84e60ce2fdaf32beec74834028fb8c1388124fef2f7",
+  "captureCount": 19,
+  "coverage": "Partial by construction: the 13 title-kind bodies of the 32 provider requests in this capture have no hook invocation behind them, so no hook-vs-wire comparison exists for them. They are excluded, not validated. Any claim that \"every provider body was validated\" must exclude those 13; captureCount 19 is the number of primary requests with a hook array, not full coverage of the capture.",
+  "files": [
+    {
+      "name": "p1-inv1-req002.json",
+      "sha256": "35f9773f82d963a25d68caa77303f8dab87a60f67f353bb9e0c2c2dbc88c66f4"
+    },
+    {
+      "name": "p1-inv2-req003.json",
+      "sha256": "343daa1fcbe605d233df1d9f27ec5e8af859b36fa1aa645ef3a6c0f15ad08911"
+    },
+    {
+      "name": "p10-inv17-req026.json",
+      "sha256": "0ceece184aaaaa6244e857f9b99d456f68d1195fdce8bf435917752919af1f1f"
+    },
+    {
+      "name": "p10b-inv18-req028.json",
+      "sha256": "b5d791ceb864d719afbcece706e73f848684957cb66b827e2e8ee8e0179fa5ae"
+    },
+    {
+      "name": "p10c-inv19-req030.json",
+      "sha256": "d01da754d1664f092213716fa5f1f84c51d7ba1b4799dc052f4b6af8b677620d"
+    },
+    {
+      "name": "p11-inv20-req032.json",
+      "sha256": "59ea3c0fb8a89cba422c1d9ab22e08b4dc60ba72454ce0dd6f6d259d26c58d34"
+    },
+    {
+      "name": "p2-inplace-inv3-req005.json",
+      "sha256": "165e0b1b50c55a907f0b6a099b127421b31585da9b355d65da738378814b377d"
+    },
+    {
+      "name": "p2-inplace-inv4-req006.json",
+      "sha256": "75070d0ce9b0482eea727cd9e8374ebbddf715e55882c274916b83378bc76d83"
+    },
+    {
+      "name": "p2-reassign-inv5-req008.json",
+      "sha256": "55e65b4686835b4903d0a81972d29846e286d278cecd394330f1a36be78f509e"
+    },
+    {
+      "name": "p2-reassign-inv6-req009.json",
+      "sha256": "c5e69309aae9a3e82fb8fd53d1a9b3a00d2521b00b0cb2767e9b4248bbbc322f"
+    },
+    {
+      "name": "p3-inv7-req011.json",
+      "sha256": "5475cce3a40239994d66d2668826a14756cb48bae53d5038a2b027f7c61fe284"
+    },
+    {
+      "name": "p6-inv9-req014.json",
+      "sha256": "ab4dc316a76c8f5ce114ac57ad128e23438f9fd8f343879a7491f48524990549"
+    },
+    {
+      "name": "p6-inv10-req015.json",
+      "sha256": "ab4dc316a76c8f5ce114ac57ad128e23438f9fd8f343879a7491f48524990549"
+    },
+    {
+      "name": "p7-inv11-req017.json",
+      "sha256": "c8ebce99c5640d05610cdaf48f530988cc739a3854b4779c3e200da5460cb049"
+    },
+    {
+      "name": "p7-inv12-req018.json",
+      "sha256": "1a8b6f5e5d190ea8342b440a2f30b3fb6023b187c03eceda56e8c7106551f6d8"
+    },
+    {
+      "name": "p8-inv13-req020.json",
+      "sha256": "791cca0fa54948ee9d834e12a41cb3576423d7dcc2d7da64e3d7d5fdaf65cf7d"
+    },
+    {
+      "name": "p8-inv14-req021.json",
+      "sha256": "baf7f441cc2c3b54e5ff841e9681fb77fa441d0d957cd714df67e2411a4c40ab"
+    },
+    {
+      "name": "p9-inv15-req023.json",
+      "sha256": "5bf2f4ee49ca768961b6f846cc48453eb5b23c2a4b6e3486352a4de4b5875a5a"
+    },
+    {
+      "name": "p9-inv16-req024.json",
+      "sha256": "56aea27694b1799b7fb8666a85bce433603dfb9a0287d1d9fc4dc05a7c8b0383"
+    }
+  ],
+  "ledgerUsed": [
+    {
+      "seq": 2,
+      "line": 2,
+      "at": "2026-11-11T17:32:29.541Z",
+      "fixture": "p1-inv1-req002.json"
+    },
+    {
+      "seq": 3,
+      "line": 3,
+      "at": "2026-11-11T17:32:29.623Z",
+      "fixture": "p1-inv2-req003.json"
+    },
+    {
+      "seq": 26,
+      "line": 26,
+      "at": "2026-11-11T17:32:50.523Z",
+      "fixture": "p10-inv17-req026.json"
+    },
+    {
+      "seq": 28,
+      "line": 28,
+      "at": "2026-11-11T17:32:50.907Z",
+      "fixture": "p10b-inv18-req028.json"
+    },
+    {
+      "seq": 30,
+      "line": 30,
+      "at": "2026-11-11T17:32:51.210Z",
+      "fixture": "p10c-inv19-req030.json"
+    },
+    {
+      "seq": 32,
+      "line": 32,
+      "at": "2026-11-11T17:32:51.602Z",
+      "fixture": "p11-inv20-req032.json"
+    },
+    {
+      "seq": 5,
+      "line": 5,
+      "at": "2026-11-11T17:32:29.913Z",
+      "fixture": "p2-inplace-inv3-req005.json"
+    },
+    {
+      "seq": 6,
+      "line": 6,
+      "at": "2026-11-11T17:32:29.986Z",
+      "fixture": "p2-inplace-inv4-req006.json"
+    },
+    {
+      "seq": 8,
+      "line": 8,
+      "at": "2026-11-11T17:32:30.238Z",
+      "fixture": "p2-reassign-inv5-req008.json"
+    },
+    {
+      "seq": 9,
+      "line": 9,
+      "at": "2026-11-11T17:32:30.331Z",
+      "fixture": "p2-reassign-inv6-req009.json"
+    },
+    {
+      "seq": 11,
+      "line": 11,
+      "at": "2026-11-11T17:32:33.612Z",
+      "fixture": "p3-inv7-req011.json"
+    },
+    {
+      "seq": 14,
+      "line": 14,
+      "at": "2026-11-11T17:32:47.478Z",
+      "fixture": "p6-inv9-req014.json"
+    },
+    {
+      "seq": 15,
+      "line": 15,
+      "at": "2026-11-11T17:32:49.290Z",
+      "fixture": "p6-inv10-req015.json"
+    },
+    {
+      "seq": 17,
+      "line": 17,
+      "at": "2026-11-11T17:32:49.564Z",
+      "fixture": "p7-inv11-req017.json"
+    },
+    {
+      "seq": 18,
+      "line": 18,
+      "at": "2026-11-11T17:32:49.621Z",
+      "fixture": "p7-inv12-req018.json"
+    },
+    {
+      "seq": 20,
+      "line": 20,
+      "at": "2026-11-11T17:32:49.860Z",
+      "fixture": "p8-inv13-req020.json"
+    },
+    {
+      "seq": 21,
+      "line": 21,
+      "at": "2026-11-11T17:32:49.908Z",
+      "fixture": "p8-inv14-req021.json"
+    },
+    {
+      "seq": 23,
+      "line": 23,
+      "at": "2026-11-11T17:32:50.178Z",
+      "fixture": "p9-inv15-req023.json"
+    },
+    {
+      "seq": 24,
+      "line": 24,
+      "at": "2026-11-11T17:32:50.229Z",
+      "fixture": "p9-inv16-req024.json"
+    }
+  ],
+  "excluded": [
+    "p1 req-001: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p10 req-025: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p10b req-027: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p10c req-029: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p11 req-031: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p2-inplace req-004: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p2-reassign req-007: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p3 req-010: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p4 hook8: no primary body was serialised for this turn (p4 produced only title-kind requests req-012)",
+    "p5 hook1: no http record for this tag, so no provider body can be attributed to this invocation",
+    "p6 req-013: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p7 req-016: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p8 req-019: title-kind body has no hook invocation (title prompts are not derived from the hook array)",
+    "p9 req-022: title-kind body has no hook invocation (title prompts are not derived from the hook array)"
+  ]
+}
